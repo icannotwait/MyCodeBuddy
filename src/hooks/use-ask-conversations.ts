@@ -63,14 +63,16 @@ export function applyAskConversationChange(
     if (index < 0) return rows
     return rows.filter((row) => row.id !== summary.id)
   }
-  const index = rows.findIndex((row) => row.id === change.id)
-  if (index < 0) return rows
   if (change.kind === "deleted") {
+    const index = rows.findIndex((row) => row.id === change.id)
+    if (index < 0) return rows
     return rows.filter((row) => row.id !== change.id)
   }
-  if (rows[index].status === change.status) return rows
+  const index = rows.findIndex((row) => row.id === change.patch.id)
+  if (index < 0) return rows
+  if (rows[index].status === change.patch.status) return rows
   const next = rows.slice()
-  next[index] = { ...rows[index], status: change.status }
+  next[index] = { ...rows[index], status: change.patch.status }
   return next
 }
 

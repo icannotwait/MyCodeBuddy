@@ -36,7 +36,6 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
-  useMemo,
   useRef,
   useState,
 } from "react"
@@ -60,12 +59,10 @@ import { useComposerAttachments } from "@/components/chat/composer/use-composer-
 import type { InputAttachment } from "@/components/chat/message-input-attachments"
 import { useComposerChromeFocus } from "@/components/chat/composer/use-composer-chrome-focus"
 import { useComposerMentionLabels } from "@/components/chat/composer/use-composer-mention-labels"
-import { useReferenceSearch } from "@/components/chat/composer/use-reference-search"
 import { ServerFileBrowserDialog } from "@/components/shared/server-file-browser-dialog"
 import { useReducedMotion } from "@/hooks/use-chat-motion"
 import { useShortcutSettings } from "@/hooks/use-shortcut-settings"
 import { useBotId } from "@/contexts/personal-agent-context"
-import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { usePersonalAgentUi } from "@/stores/personal-agent-ui-store"
 import { personalAgentSend } from "@/lib/api"
 import { extractAppCommandError } from "@/lib/app-error"
@@ -203,28 +200,7 @@ export function PersonalAgentComposer({
   const [awaiting, setAwaiting] = useState(() => outgoing.has(draftKey))
   const busy = sending || awaiting
 
-  const { groupLabels, uiLabels, primaryAssistantName } =
-    useComposerMentionLabels()
-  // The other assistants are named with `@` (D8): the brain reads each as
-  // its name and number, and hands work over itself if it should.
-  // The workspace's folders, offered whole ahead of the assistant's own
-  // files: "@my-app" names the project — not its task worktrees.
-  const openFolders = useAppWorkspaceStore((s) => s.folders)
-  const mentionFolders = useMemo(
-    () =>
-      openFolders
-        .filter((f) => f.parent_id == null)
-        .map((f) => ({ name: f.alias?.trim() || f.name, path: f.path })),
-    [openFolders]
-  )
-  const referenceSearch = useReferenceSearch({
-    defaultPath: agent.workdir,
-    enabled: true,
-    labels: groupLabels,
-    excludeAssistantUid: agent.uid,
-    primaryAssistantName,
-    folders: mentionFolders,
-  })
+  const { groupLabels, uiLabels } = useComposerMentionLabels()
   const attach = useComposerAttachments({
     editorRef,
     containerRef,
@@ -727,7 +703,6 @@ export function PersonalAgentComposer({
                   placeholder={placeholder}
                   ariaLabel={t("ariaLabel")}
                   disabled={readOnly || busy}
-                  referenceSearch={referenceSearch}
                   mentionUiLabels={uiLabels}
                   tabLabels={groupLabels}
                   mentionAnchorRef={containerRef}

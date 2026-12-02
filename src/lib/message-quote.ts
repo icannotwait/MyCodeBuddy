@@ -21,6 +21,11 @@
  * insert entirely. The result carries no trailing newline — separating it from
  * whatever is already in the draft is the caller's decision.
  */
+export function buildAskPrompt(selection: string, question: string): string {
+  const quoted = buildQuotedMarkdown(selection)
+  return quoted ? `${quoted}\n\n${question}` : question
+}
+
 export function buildQuotedMarkdown(text: string): string {
   const lines = text.replace(/\r\n?/g, "\n").split("\n")
 

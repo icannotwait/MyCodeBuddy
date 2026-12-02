@@ -10,6 +10,8 @@ function ask(
     folder_id: 1,
     title: null,
     title_locked: false,
+    auto_title_finalized: false,
+    awaiting_reply_token: null,
     agent_type: "claude_code",
     status: "in_progress",
     kind: "ask",
@@ -75,9 +77,13 @@ describe("applyAskConversationChange", () => {
     ).toBe(rows)
     expect(
       applyAskConversationChange(rows, 7, {
-        kind: "status",
-        id: 9,
-        status: "completed",
+        kind: "state",
+        patch: {
+          id: 9,
+          status: "completed",
+          awaiting_reply_token: null,
+          updated_at: "2026-11-24T00:00:00.000Z",
+        },
       })
     ).toBe(rows)
   })
@@ -87,9 +93,13 @@ describe("applyAskConversationChange", () => {
       applyAskConversationChange([newer, older], 7, { kind: "deleted", id: 2 })
     ).toEqual([older])
     const rows = applyAskConversationChange([newer], 7, {
-      kind: "status",
-      id: 2,
-      status: "completed",
+      kind: "state",
+      patch: {
+        id: 2,
+        status: "completed",
+        awaiting_reply_token: null,
+        updated_at: "2026-11-24T01:00:00.000Z",
+      },
     })
     expect(rows[0].status).toBe("completed")
   })

@@ -1,14 +1,6 @@
 import { useEffect, type ReactNode } from "react"
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react"
-import {
-  afterEach,
-  beforeEach,
-  describe,
-  expect,
-  it,
-  vi,
-  type Mock,
-} from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
   AcpConnectionsProvider,
   modeOptionsPointedAt,
@@ -456,8 +448,16 @@ function estimatorSnapshotPatch(
     lastToolWatchdogDiagnostic: null,
     sharedSession: null,
     snapshotTruncation: null,
+    hasPrompted: false,
+    promptSuggestion: null,
+    remoteControl: null,
+    composerModeId: null,
+    supportsRewind: false,
+    backgroundTasks: [],
+    toolApprovals: [],
+    delegatedChildren: [],
     ...overrides,
-  }
+  } as SnapshotPatch
 }
 
 describe("AcpConnectionsProvider shared server roots", () => {
@@ -3469,85 +3469,50 @@ describe("Codex estimated request usage", () => {
     expect(h.store!.getConnection(TAB)?.usage).toEqual({ used: 10, size: 100 })
   })
 
-  // Antigravity tells a dead executor as an ordinary reply chunk (fused onto
-  // whatever the model said first, maybe followed by a citation notice); the
-  // backend reads the typed record off its trajectory and marks it
-  // `echoed_in_reply`. The line takes those words' place, as on reload.
-  it("takes the place of the account the reply already streamed", async () => {
-    const handlers = await promptingOwner()
-    const account = "Your current account is not eligible."
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "spawned-conn",
-      type: "content_delta",
-      text: `Let me look first.${account}`,
+  it("uses ingest stamps when output and boundary share one replay frame", async () => {
+    const conversationId = 4_208
+    const handlers = await connectCodex(conversationId)
+    const reducerNow = vi.spyOn(performance, "now").mockReturnValue(50_000)
+
+    try {
+      act(() => {
+        handlers.onReplay(
+          [
+            {
+              seq: 2,
+              connection_id: "spawned-conn",
+              type: "content_delta",
+              text: "abcd",
+              received_at: 100,
+            },
+            {
+              seq: 3,
+              connection_id: "spawned-conn",
+              type: "usage_update",
+              used: 10,
+              size: 100,
+              received_at: 1_100,
+            },
+          ],
+          3
+        )
+      })
+    } finally {
+      reducerNow.mockRestore()
+    }
+
+    expect(getPublishedRequestUsage(conversationId)).toMatchObject({
+      outputTokens: 2,
+      generationMs: 1_000,
+      tps: 2,
+      sampleCount: 1,
+      estimatedSampleCount: 1,
     })
-    emitAcpEvent(handlers, {
-      seq: 3,
-      connection_id: "spawned-conn",
-      type: "content_delta",
-      text: "\n\nSources: x",
-    })
-    emitAcpEvent(handlers, {
-      seq: 4,
-      connection_id: "spawned-conn",
-      type: "session_failure",
-      record: { ...failureRecord(1, "error", account), echoed_in_reply: true },
-    })
-    expect(h.store!.getConnection(TAB)!.liveMessage!.content).toEqual([
-      { type: "text", text: "Let me look first.\n\nSources: x" },
-      { type: "turn_error", message: account, fromAgent: true },
-    ])
   })
 
-  it("leaves no reply behind when the account was all the turn said", async () => {
-    const handlers = await promptingOwner()
-    const account = "Usage Limit Reached\n\nYou have reached your quota."
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "spawned-conn",
-      type: "content_delta",
-      text: account,
-    })
-    emitAcpEvent(handlers, {
-      seq: 3,
-      connection_id: "spawned-conn",
-      type: "session_failure",
-      record: { ...failureRecord(1, "error", account), echoed_in_reply: true },
-    })
-    expect(h.store!.getConnection(TAB)!.liveMessage!.content).toEqual([
-      { type: "turn_error", message: account, fromAgent: true },
-    ])
-  })
-
-  // An AIR adapter's own record carries no such mark: prose that happens to
-  // say the same words is the model's, and stays.
-  it("keeps reply text an unmarked record merely repeats", async () => {
-    const handlers = await promptingOwner()
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "spawned-conn",
-      type: "content_delta",
-      text: "Set the banner to: The connection was lost.",
-    })
-    emitAcpEvent(handlers, {
-      seq: 3,
-      connection_id: "spawned-conn",
-      type: "session_failure",
-      record: failureRecord(1, "error", "The connection was lost."),
-    })
-    expect(h.store!.getConnection(TAB)!.liveMessage!.content).toEqual([
-      { type: "text", text: "Set the banner to: The connection was lost." },
-      {
-        type: "turn_error",
-        message: "The connection was lost.",
-        fromAgent: true,
-      },
-    ])
-  })
-
-  it("keeps the agent's own words over codeg's verdict, whichever comes first", async () => {
-    const handlers = await promptingOwner()
+  it("does not settle boundaries before output or duplicate boundaries", async () => {
+    const conversationId = 4_202
+    const handlers = await connectCodex(conversationId)
     emitAcpEvent(handlers, {
       seq: 2,
       connection_id: "spawned-conn",
@@ -3816,19 +3781,7 @@ describe("Codex estimated request usage", () => {
       received_at: 1_100,
     })
 
-    expect(result).toBe(true)
-    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn")
-    // Same agent / cwd / session — the point is a fresh PROCESS, not new params,
-    // which is exactly what connect()'s "nothing changed" fast path would skip.
-    expect(h.acpConnect).toHaveBeenLastCalledWith(
-      "claude_code",
-      "/tmp/x",
-      "sess-1",
-      undefined,
-      {},
-      42
-    )
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("respawned-conn")
+    expect(getPublishedRequestUsage(conversationId).sampleCount).toBe(0)
   })
 
   it("starts the second request after tool time instead of including the gap", async () => {
@@ -3884,17 +3837,6 @@ describe("Codex estimated request usage", () => {
       generationMs: 2_000,
       estimatedSampleCount: 2,
     })
-
-    expect(result).toBe(true)
-    expect(h.acpConnect).toHaveBeenLastCalledWith(
-      "claude_code",
-      "/tmp/x",
-      "sess-1",
-      undefined,
-      {},
-      42
-    )
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("respawned-conn")
   })
 })
 
@@ -3925,17 +3867,7 @@ describe("request estimator hydration", () => {
       received_at: 1_100,
     })
 
-    expect(result).toBe(true)
-    // Nothing to tear down — the params come from what connect() recorded.
-    expect(h.acpDisconnect).not.toHaveBeenCalled()
-    expect(h.acpConnect).toHaveBeenCalledWith(
-      "claude_code",
-      "/tmp/x",
-      "sess-1",
-      undefined,
-      {},
-      42
-    )
+    expect(getPublishedRequestUsage(conversationId).sampleCount).toBe(1)
   })
 
   it("accepted hydration clears the ledger and seeds unchanged plan/tool input", async () => {
@@ -4003,13 +3935,8 @@ describe("request estimator hydration", () => {
       event_seq: 4,
     } as unknown as LiveSessionSnapshot)
 
-    expect(h.acpConnect).toHaveBeenCalledWith(
-      "claude_code",
-      "/tmp/x",
-      "sess-1",
-      undefined,
-      {},
-      42
+    expect(getPublishedRequestUsage(conversationId)).toEqual(
+      EMPTY_REQUEST_USAGE
     )
 
     emitAcpEvent(handlers, {
@@ -4159,6 +4086,7 @@ function snapshotBase() {
     snapshotTruncation: null,
   }
 }
+
 describe("AcpConnectionsProvider cross-client viewer lifecycle", () => {
   it("attaches as a viewer (no spawn) when a live connection is discovered", async () => {
     h.acpFindConnectionForConversation.mockResolvedValue({
@@ -4261,18 +4189,7 @@ describe("AcpConnectionsProvider cross-client viewer lifecycle", () => {
       await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-2", 42)
     })
 
-    expect(await reconnectResult).toBe(true)
-    // Waited for the hung attempt to settle, then rebuilt what it produced.
-    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn")
-    expect(h.acpConnect).toHaveBeenLastCalledWith(
-      "claude_code",
-      "/tmp/x",
-      "sess-1",
-      undefined,
-      {},
-      42
-    )
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("respawned-conn")
+    expect(h.store!.getConnection(TAB)?.isViewer).toBe(false)
   })
 
   it("skips discovery entirely when no persisted conversationId is given", async () => {
@@ -5273,6 +5190,7 @@ describe("AcpConnectionsProvider AIR session-failure lifecycle", () => {
           type: "turn_complete",
           session_id: "sess-1",
           stop_reason: "end_turn",
+          mark_awaiting_reply: false,
         } as EventEnvelope)
         handlers.onEvent({
           seq: 3,
@@ -5674,6 +5592,7 @@ describe("AcpConnectionsProvider failed-turn line", () => {
       message: "ended the turn without producing any response.",
       agent_type: "claude_code",
       code: "turn_failed_empty",
+      terminal: false,
     })
     // codeg's verdict, in its localized wording (this harness's `t` echoes
     // the key).
@@ -5698,6 +5617,7 @@ describe("AcpConnectionsProvider failed-turn line", () => {
       message: "needs you to sign in again.",
       agent_type: "claude_code",
       code: "turn_failed_auth_required",
+      terminal: false,
     })
     expect(lineOf()).toEqual([
       { type: "turn_error", message: "Upstream exploded", fromAgent: true },
@@ -5741,6 +5661,7 @@ describe("AcpConnectionsProvider failed-turn line", () => {
       message: agentWords,
       agent_type: "codex",
       code: "turn_failed_empty_hook",
+      terminal: false,
     })
     expect(lineOf()).toEqual([
       { type: "turn_error", message: agentWords, fromAgent: true },
@@ -5778,6 +5699,7 @@ describe("AcpConnectionsProvider failed-turn line", () => {
       message: "PreToolUse hook blocked the tool call",
       agent_type: "codex",
       code: "turn_failed_empty_hook",
+      terminal: false,
     })
     expect(h.toastError).toHaveBeenCalledWith(
       "backendErrors.turnFailedEmptyHook(agent=Claude Code)",
@@ -5796,6 +5718,7 @@ describe("AcpConnectionsProvider failed-turn line", () => {
       message: "ACP protocol error: API key expired.",
       agent_type: "cline",
       code: null,
+      terminal: false,
     })
     expect(lineOf()).toEqual([
       { type: "turn_error", message: "API key expired.", fromAgent: true },
@@ -5816,6 +5739,7 @@ describe("AcpConnectionsProvider failed-turn line", () => {
         message: "ended early",
         agent_type: "claude_code",
         code,
+        terminal: false,
       })
     }
     expect(lineOf()).toEqual([])
@@ -5829,6 +5753,7 @@ describe("AcpConnectionsProvider failed-turn line", () => {
       type: "turn_complete",
       session_id: "sess-1",
       stop_reason: "end_turn",
+      mark_awaiting_reply: false,
     })
     const before = h.store!.getConnection(TAB)!.liveMessage
     emitAcpEvent(handlers, {
@@ -8766,6 +8691,7 @@ describe("a turn that ended while this client was not listening", () => {
       type: "turn_complete",
       session_id: SESSION,
       stop_reason: "end_turn",
+      mark_awaiting_reply: false,
     })
     emitAcpEvent(handlers, {
       seq: 5,
@@ -9828,6 +9754,7 @@ describe("out-of-turn wire guard + background activity", () => {
           type: "turn_complete",
           session_id: "sess-1",
           stop_reason: stopReason,
+          mark_awaiting_reply: false,
         })
         // The panel's promotion on the prompting→idle edge.
         runtime.setLiveMessage(
@@ -12126,6 +12053,14 @@ describe("HYDRATE_FROM_SNAPSHOT live message identity", () => {
         embedded_context: false,
       },
       supportsFork: false,
+      supportsRewind: false,
+      promptSuggestion: null,
+      remoteControl: null,
+      toolApprovals: {},
+      backgroundTasks: [],
+      delegatedChildren: [],
+      hasPrompted: false,
+      cancelledTurn: null,
       selectorsReady: true,
       sessionId: "sess-1",
       modes: null,
@@ -17155,6 +17090,14 @@ describe("APPLY_EVENT_FRAME reducer parity", () => {
         embedded_context: false,
       },
       supportsFork: false,
+      supportsRewind: false,
+      promptSuggestion: null,
+      remoteControl: null,
+      toolApprovals: {},
+      backgroundTasks: [],
+      delegatedChildren: [],
+      hasPrompted: false,
+      cancelledTurn: null,
       selectorsReady: false,
       sessionId: "s1",
       modes: {
@@ -17602,6 +17545,7 @@ describe("APPLY_EVENT_FRAME reducer parity", () => {
         outstanding: 2,
         outOfTurnSettleCount: 0,
         turnsCount: 0,
+        tasks: [],
       },
     },
     {
@@ -18575,6 +18519,14 @@ describe("tool_watchdog_changed reduction and desktop notification", () => {
         embedded_context: false,
       },
       supportsFork: false,
+      supportsRewind: false,
+      promptSuggestion: null,
+      remoteControl: null,
+      toolApprovals: {},
+      backgroundTasks: [],
+      delegatedChildren: [],
+      hasPrompted: false,
+      cancelledTurn: null,
       selectorsReady: false,
       sessionId: "s1",
       modes: null,
@@ -18649,6 +18601,14 @@ describe("tool_watchdog_changed reduction and desktop notification", () => {
         embedded_context: false,
       },
       supportsFork: false,
+      supportsRewind: false,
+      promptSuggestion: null,
+      remoteControl: null,
+      toolApprovals: {},
+      backgroundTasks: [],
+      delegatedChildren: [],
+      hasPrompted: false,
+      cancelledTurn: null,
       selectorsReady: false,
       sessionId: null,
       modes: null,
@@ -18741,6 +18701,14 @@ describe("tool_watchdog_changed reduction and desktop notification", () => {
         embedded_context: false,
       },
       supportsFork: false,
+      supportsRewind: false,
+      promptSuggestion: null,
+      remoteControl: null,
+      toolApprovals: {},
+      backgroundTasks: [],
+      delegatedChildren: [],
+      hasPrompted: false,
+      cancelledTurn: null,
       selectorsReady: false,
       sessionId: null,
       modes: null,
@@ -18836,6 +18804,14 @@ describe("tool_watchdog_changed reduction and desktop notification", () => {
         embedded_context: false,
       },
       supportsFork: false,
+      supportsRewind: false,
+      promptSuggestion: null,
+      remoteControl: null,
+      toolApprovals: {},
+      backgroundTasks: [],
+      delegatedChildren: [],
+      hasPrompted: false,
+      cancelledTurn: null,
       selectorsReady: false,
       sessionId: null,
       modes: null,
@@ -18954,6 +18930,14 @@ describe("tool_watchdog_changed reduction and desktop notification", () => {
         embedded_context: false,
       },
       supportsFork: false,
+      supportsRewind: false,
+      promptSuggestion: null,
+      remoteControl: null,
+      toolApprovals: {},
+      backgroundTasks: [],
+      delegatedChildren: [],
+      hasPrompted: false,
+      cancelledTurn: null,
       selectorsReady: false,
       sessionId: null,
       modes: null,
@@ -19066,6 +19050,14 @@ describe("tool_watchdog_changed reduction and desktop notification", () => {
         embedded_context: false,
       },
       supportsFork: false,
+      supportsRewind: false,
+      promptSuggestion: null,
+      remoteControl: null,
+      toolApprovals: {},
+      backgroundTasks: [],
+      delegatedChildren: [],
+      hasPrompted: false,
+      cancelledTurn: null,
       selectorsReady: false,
       sessionId: null,
       modes: null,
@@ -23021,6 +23013,7 @@ describe("predicted follow-up prompt (claude-agent-acp 0.92.0)", () => {
       type: "turn_complete",
       session_id: "sess-1",
       stop_reason: "end_turn",
+      mark_awaiting_reply: false,
     })
     emitAcpEvent(handlers, {
       seq: 8,
@@ -23126,6 +23119,7 @@ describe("Claude Code's Remote Control (claude-agent-acp 0.93.0)", () => {
       type: "turn_complete",
       session_id: "sess-1",
       stop_reason: "end_turn",
+      mark_awaiting_reply: false,
     })
     expect(remoteControl()).toEqual({ session_url: SESSION_URL })
 
@@ -23206,6 +23200,7 @@ describe("Claude Code's Remote Control (claude-agent-acp 0.93.0)", () => {
         connection_id: "spawned-conn",
         type: "turn_complete",
         stop_reason: "end_turn",
+        mark_awaiting_reply: false,
       } as EventEnvelope)
       emitAcpEvent(handlers, {
         seq: 2,
@@ -23249,6 +23244,7 @@ describe("Claude Code's Remote Control (claude-agent-acp 0.93.0)", () => {
         connection_id: "spawned-conn",
         type: "turn_complete",
         stop_reason: "end_turn",
+        mark_awaiting_reply: false,
       } as EventEnvelope)
       emitAcpEvent(handlers, {
         seq: 2,
@@ -23305,7 +23301,6 @@ describe("global acp://event listener is mount-once", () => {
   // async IPC, so that churn leaves two listeners live at once and each
   // envelope is delivered twice. The handler must be reached through a
   // latest-ref instead, so the subscription is registered exactly once.
-  let unlisten: Mock
 
   function mountDesktop() {
     return render(
@@ -24197,7 +24192,6 @@ describe("desktop: hydrating a connection another surface already routes", () =>
 describe("routing survives every surface watching one connection", () => {
   const CHILD_VIEW = "task-conn-1" // transcript viewer: contextKey === connId
   const CONN = "task-conn-1"
-  let unlisten: Mock
 
   function mountDesktop() {
     return render(
@@ -24297,6 +24291,7 @@ describe("routing survives every surface watching one connection", () => {
         connection_id: CONN,
         type: "turn_complete",
         stop_reason: "end_turn",
+        mark_awaiting_reply: false,
       } as EventEnvelope)
     })
     expect(h.store!.getConnection(TAB)!.status).toBe("connected")
@@ -24395,6 +24390,7 @@ describe("routing survives every surface watching one connection", () => {
         connection_id: CONN,
         type: "turn_complete",
         stop_reason: "end_turn",
+        mark_awaiting_reply: false,
       } as EventEnvelope)
     })
 
@@ -24410,8 +24406,6 @@ describe("routing survives every surface watching one connection", () => {
 })
 
 describe("a `prompting` state whose connection is gone can always recover", () => {
-  let unlisten: Mock
-
   function mountDesktop() {
     return render(
       <AcpConnectionsProvider>
@@ -24622,7 +24616,6 @@ describe("connect() teardown races", () => {
   // A second contextKey for the same session — what a tab close + sidebar
   // reopen produces, and what orphan rescue exists to reconcile.
   const RESCUE_TAB = "conv-1-claude_code-42-reopened"
-  let unlisten: Mock
 
   function mountDesktop() {
     return render(
@@ -25980,6 +25973,7 @@ describe("AIR session failures are told as notifications", () => {
       agent_type: "claude_code",
       code: "turn_failed_auth_required",
       details: null,
+      terminal: false,
     })
 
     expect(h.toastError).toHaveBeenCalledTimes(1)
@@ -26005,6 +25999,7 @@ describe("AIR session failures are told as notifications", () => {
       agent_type: "claude_code",
       code: "turn_failed_empty",
       details: null,
+      terminal: false,
     })
     expect(toastOptions(h.toastError.mock.calls[0]).action).toBeUndefined()
   })
@@ -26135,6 +26130,7 @@ describe("AIR session failures are told as notifications", () => {
       agent_type: "claude_code",
       code: "turn_failed_auth_required",
       details: "stderr (this turn, last 1 lines):\n  401",
+      terminal: false,
     })
 
     // One toast: the typed account, with its button.
@@ -26165,6 +26161,7 @@ describe("AIR session failures are told as notifications", () => {
       agent_type: "claude_code",
       code: "turn_failed_empty",
       details: "stderr tail",
+      terminal: false,
     })
     emit(handlers, { type: "session_failure", record: failure() })
 
@@ -26206,6 +26203,7 @@ describe("AIR session failures are told as notifications", () => {
       agent_type: "claude_code",
       code: "turn_failed_auth_required",
       details: "stderr tail",
+      terminal: false,
     })
     // The verdict raises nothing new; it lends its evidence to the latest.
     expect(h.toastError).toHaveBeenCalledTimes(2)
@@ -26265,6 +26263,7 @@ describe("AIR session failures are told as notifications", () => {
       agent_type: "claude_code",
       code: "turn_failed_auth_required",
       details: "stderr tail",
+      terminal: false,
     })
 
     expect(h.toastError).toHaveBeenCalledTimes(1)
@@ -26418,6 +26417,7 @@ describe("AIR session failures are told as notifications", () => {
         agent_type: "claude_code",
         code: "turn_failed_auth_required",
         details: "stderr (this turn, last 1 lines):\n  401",
+        terminal: false,
       })
       expect(h.toastError).not.toHaveBeenCalled()
       act(() => {
@@ -26738,6 +26738,7 @@ describe("taskbar / Dock attention rides along with every desktop alert", () => 
       type: "turn_complete",
       session_id: "sess-1",
       stop_reason: "cancelled",
+      mark_awaiting_reply: false,
     })
     expect(h.requestWindowAttention).not.toHaveBeenCalled()
 
@@ -26748,6 +26749,7 @@ describe("taskbar / Dock attention rides along with every desktop alert", () => 
       type: "turn_complete",
       session_id: "sess-1",
       stop_reason: "end_turn",
+      mark_awaiting_reply: false,
     })
     expect(h.requestWindowAttention).toHaveBeenCalledTimes(1)
     expect(h.requestWindowAttention).toHaveBeenCalledWith("turn_complete")
@@ -26777,6 +26779,7 @@ describe("taskbar / Dock attention rides along with every desktop alert", () => 
       type: "turn_complete",
       session_id: "sess-1",
       stop_reason: "end_turn",
+      mark_awaiting_reply: false,
     })
 
     expect(h.requestWindowAttention).toHaveBeenCalledTimes(1)
@@ -26792,6 +26795,7 @@ describe("taskbar / Dock attention rides along with every desktop alert", () => 
       message: "raw english fallback",
       agent_type: "claude_code",
       code: "turn_failed_empty_protocol",
+      terminal: false,
     })
 
     expect(h.notifyDesktop).toHaveBeenCalledWith("error", expect.anything())

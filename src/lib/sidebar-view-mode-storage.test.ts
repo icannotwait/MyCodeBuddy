@@ -12,7 +12,6 @@ import {
   loadSectionOrder,
   loadShowAssistant,
   loadShowRecent,
-  loadSortMode,
   loadTagFilter,
   loadRecentGroupingMode,
   saveRecentGroupingMode,
@@ -24,7 +23,6 @@ import {
   saveSectionOrder,
   saveShowAssistant,
   saveShowRecent,
-  saveSortMode,
   saveTagFilter,
   type SidebarRecentFilter,
 } from "./sidebar-view-mode-storage"

@@ -175,6 +175,8 @@ function detail(
       agent_type: "claude_code",
       title: "t",
       title_locked: false,
+      auto_title_finalized: false,
+      awaiting_reply_token: null,
       status: "completed",
       kind: "regular",
       model: null,
@@ -219,6 +221,12 @@ function seed(over: Partial<DbConversationDetail> = {}): void {
     loadingOlderTurns: false,
     olderTurnsPrependEpoch: 0,
     pendingOutOfTurnContent: false,
+    detailHistoryLoadingOlder: false,
+    delegationActivities: [],
+    delegateSyncError: null,
+    pendingCancel: null,
+    softFence: false,
+    ownerPreserve: false,
     pendingCleanup: false,
   }
   useConversationRuntimeStore.setState({

@@ -153,11 +153,7 @@ import { sessionToSuggestion } from "@/components/chat/composer/suggestion/adapt
 import { editorHasReference } from "@/components/chat/composer/attachment-files"
 import type { ReferenceAttrs } from "@/components/chat/composer/types"
 import type { Editor, JSONContent } from "@tiptap/core"
-import {
-  useReferenceSearchController,
-  type ReferenceGroupLabels,
-} from "@/components/chat/composer/use-reference-search"
-import type { MentionUiLabels } from "@/components/chat/composer/suggestion/types"
+import { useReferenceSearchController } from "@/components/chat/composer/use-reference-search"
 import { ComposerAddMenu } from "@/components/chat/composer/composer-add-menu"
 import { ComposerImageThumbnails } from "@/components/chat/composer/composer-image-thumbnails"
 import { useComposerMentionLabels } from "@/components/chat/composer/use-composer-mention-labels"

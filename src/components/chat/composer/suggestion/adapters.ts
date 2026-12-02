@@ -1,7 +1,10 @@
+import type { FlatFileEntry } from "@/hooks/use-file-tree"
 import {
   type AcpAgentInfo,
   type DbConversationSummary,
+  type DelegationProfile,
   type GitLogEntry,
+  type ReferenceCandidate,
   type RosterEntry,
 } from "@/lib/types"
 import { getAgentLabel } from "@/lib/custom-agents"
@@ -89,11 +92,35 @@ export function profileToSuggestion(
  * A whole folder (a workspace's project) → a folder reference by its absolute
  * path: sent as a `file://` link, as a directory picked from the file tree is.
  */
+function joinPath(root: string, relative: string): string {
+  const left = root.replace(/[/\\]+$/, "")
+  const right = relative.replace(/^[/\\]+/, "")
+  return left ? `${left}/${right}` : right
+}
+
+/** Workspace file → file reference (uri built from the workspace root). */
+export function fileToSuggestion(
+  entry: FlatFileEntry,
+  workspaceRoot: string
+): SuggestionItem {
+  return withControllerDefaults({
+    reference: {
+      refType: "file",
+      id: entry.relativePath,
+      label: entry.name,
+      uri: buildFileUri(joinPath(workspaceRoot, entry.relativePath)),
+      meta: { fileKind: entry.kind },
+    },
+    detail: entry.relativePath,
+    keywords: entry.relativePath,
+  })
+}
+
 export function folderToSuggestion(folder: {
   name: string
   path: string
 }): SuggestionItem {
-  return {
+  return withControllerDefaults({
     reference: {
       refType: "file",
       id: folder.path,
@@ -103,7 +130,7 @@ export function folderToSuggestion(folder: {
     },
     detail: folder.path,
     keywords: folder.path,
-  }
+  })
 }
 
 /**
@@ -148,7 +175,7 @@ export function assistantToSuggestion(
 ): SuggestionItem {
   const agentType = entry.work_agent_type ?? null
   const agentLabel = agentType ? getAgentLabel(agentType) : ""
-  return {
+  return withControllerDefaults({
     reference: {
       refType: "assistant",
       id: entry.uid,
@@ -162,7 +189,30 @@ export function assistantToSuggestion(
     },
     detail: detail || agentLabel || null,
     keywords: agentType ? `${agentLabel} ${agentType}` : "",
-  }
+  })
+}
+
+/** Git commit → commit reference (`codeg://commit/<repoKey>@<fullHash>`). */
+export function commitToSuggestion(
+  entry: GitLogEntry,
+  repoKey: string
+): SuggestionItem {
+  return withControllerDefaults({
+    reference: {
+      refType: "commit",
+      id: entry.full_hash,
+      label: entry.hash,
+      uri: `codeg://commit/${encodeURIComponent(repoKey)}@${entry.full_hash}`,
+      meta: {
+        shortHash: entry.hash,
+        message: entry.message,
+        author: entry.author,
+        pushed: entry.pushed,
+      },
+    },
+    detail: entry.message,
+    keywords: `${entry.hash} ${entry.message} ${entry.author}`,
+  })
 }
 
 /**

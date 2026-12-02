@@ -69,7 +69,7 @@ import {
 } from "@/lib/codex-command-action"
 import { COLLAB_AGENT_TOOL_NAME, mergeCollabOp } from "@/lib/collab-tool"
 import { collapseLiveCollabBlocks } from "@/lib/collab-collapse"
-import { antigravityStepsOfCall, kimiTodoWriteEntries } from "@/lib/plan-parse"
+import { kimiTodoWriteEntries } from "@/lib/plan-parse"
 import { toErrorMessage } from "@/lib/app-error"
 import {
   deriveNativeActivitiesFromToolCalls,
@@ -7897,7 +7897,7 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
           fetchId,
           runtimeRefetchHistoryFetchOptions(session)
         )
-    request
+    return request
       .then((detail) => {
         if (!isLatestGeneration(conversationId, generation)) return
         // Re-check fence: a cancel may have started while the fetch was in flight.

@@ -3066,6 +3066,8 @@ describe("conversation timeline - a steered message survives a mid-turn reload o
         agent_type: "claude",
         title: "c",
         title_locked: false,
+        auto_title_finalized: false,
+        awaiting_reply_token: null,
         status: "in_progress",
         kind: "regular",
         model: null,

@@ -101,6 +101,7 @@ function handlers(): AttachHandlers {
     onReplay: vi.fn(),
     onEvent: vi.fn(),
     onDetached: vi.fn(),
+    onAttachError: vi.fn(),
   }
 }
 

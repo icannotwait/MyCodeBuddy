@@ -350,6 +350,7 @@ export const SuggestionPopup = forwardRef<
   }, [pinnedTab, firstNonEmpty, groupByKind, selectedUri])
 
   const activeGroup = groupByKind.get(activeTab) ?? null
+  const activeKind: string | undefined = activeGroup?.kind
   const flat = useMemo(
     () => visibleItemsForSelection(activeGroup?.items ?? [], selectedUri),
     [activeGroup?.items, selectedUri]
@@ -899,7 +900,7 @@ export const SuggestionPopup = forwardRef<
               {moreLabel}
             </div>
           )}
-          {manageAssistants && activeGroup?.kind === "assistant" ? (
+          {manageAssistants && activeKind === "assistant" ? (
             // Not an option: a way out of the panel, to where the
             // assistants are managed.
             <button

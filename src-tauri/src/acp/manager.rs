@@ -6000,9 +6000,6 @@ impl ConnectionManager {
     /// (the delegation broker, internal/test paths). The UI send path uses
     /// [`send_prompt_linked_with_message_id`] so the sender's optimistic turn
     /// dedups against the broadcast `UserMessage` echo by exact id.
-    // Plan-required public signature includes `capture`; argument count is
-    // intentional and shared with the message-id variant below.
-    #[allow(clippy::too_many_arguments)]
     /// Editing a message would cut the session back to just before the message
     /// it replaces. That rewind path is not wired on this connection manager:
     /// refuse before any side effect so the prompt is not sent uncut.
@@ -6152,6 +6149,9 @@ impl ConnectionManager {
         .await
     }
 
+    // Plan-required public signature includes `capture`; argument count is
+    // intentional and shared with the message-id variant below.
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_prompt_linked(
         &self,
         db: &AppDatabase,

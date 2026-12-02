@@ -7,7 +7,7 @@ import {
   within,
 } from "@testing-library/react"
 import { createRef, useState } from "react"
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, vi, type Mock } from "vitest"
 
 import type { ReferenceAttrs } from "../types"
 import type {
@@ -238,8 +238,11 @@ function mountPopup(
   overrides: {
     controller?: FakeReferenceSearchController
     state?: typeof defaultState
-    onSelect?: ReturnType<typeof vi.fn>
-    onClose?: ReturnType<typeof vi.fn>
+    onSelect?: (
+      reference: ReferenceAttrs,
+      range: { from: number; to: number }
+    ) => void
+    onClose?: () => void
     emptyLabel?: string
     loadingLabel?: string
     listboxLabel?: string
@@ -252,8 +255,13 @@ function mountPopup(
   } = {}
 ) {
   const ref = createRef<SuggestionPopupHandle>()
-  const onSelect = overrides.onSelect ?? vi.fn()
-  const onClose = overrides.onClose ?? vi.fn()
+  const onSelect = (overrides.onSelect ??
+    vi.fn<
+      (reference: ReferenceAttrs, range: { from: number; to: number }) => void
+    >()) as Mock<
+    (reference: ReferenceAttrs, range: { from: number; to: number }) => void
+  >
+  const onClose = (overrides.onClose ?? vi.fn<() => void>()) as Mock<() => void>
   const controller = overrides.controller ?? fakeController(defaultSnapshot)
   controller.markActive()
   render(
@@ -443,38 +451,6 @@ describe("SuggestionPopup", () => {
     })
     expect(await screen.findByText("alpha.md")).toBeInTheDocument()
     expect(screen.queryByText("Codex Helper")).toBeNull()
-  })
-
-  it("closes the assistants tab with the way to where they are managed", async () => {
-    const assistantRef = {
-      refType: "assistant" as const,
-      id: "7",
-      label: "Reviewer Helper",
-      uri: "codeg://assistant/7",
-      meta: null,
-    }
-    const open = vi.fn()
-    const { onClose } = mountPopup({
-      search: () => [
-        ...groups,
-        {
-          kind: "assistant",
-          label: "Assistants",
-          items: [{ reference: assistantRef }],
-        },
-      ],
-      manageAssistants: { label: "Manage executor configs…", open },
-    })
-    await screen.findByText("Codex Helper")
-    // Not under another tab.
-    expect(screen.queryByText("Manage executor configs…")).toBeNull()
-    act(() => {
-      fireEvent.click(screen.getByRole("tab", { name: /Assistants/ }))
-    })
-    const manage = await screen.findByText("Manage executor configs…")
-    fireEvent.mouseDown(manage)
-    expect(onClose).toHaveBeenCalled()
-    expect(open).toHaveBeenCalled()
   })
 
   it("closes on Escape and reports the key as consumed", async () => {

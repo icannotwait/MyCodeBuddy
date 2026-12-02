@@ -104,7 +104,9 @@ describe("TurnStats model and reasoning effort metadata", () => {
 
     view.rerender(
       <NextIntlClientProvider locale="en" messages={enMessages}>
-        <MessageScrollProvider value={{ scrollToIndex: vi.fn() }}>
+        <MessageScrollProvider
+          value={{ scrollToIndex: vi.fn(), revealFromAbove: vi.fn() }}
+        >
           <TurnStats copyText="reply" model="gpt-5.6-sol" />
         </MessageScrollProvider>
       </NextIntlClientProvider>

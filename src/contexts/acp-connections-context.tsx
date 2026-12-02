@@ -125,10 +125,7 @@ import {
   type StreamingPerfReport,
 } from "@/lib/perf/streaming-perf-report"
 import { denormalizeSnapshot } from "@/lib/snapshot-denormalize"
-import {
-  filterSessionConfigOptions,
-  isHiddenSessionConfigOptionId,
-} from "@/lib/session-config-filter"
+import { filterSessionConfigOptions } from "@/lib/session-config-filter"
 import { buildDelegationSeedEnvelopes } from "@/lib/delegation-seed"
 import { reduceToolWatchdogProjection as reduceToolWatchdogProjectionMap } from "@/lib/tool-watchdog-projection"
 import { isNewerDiagnostic as isNewerDiagnosticProjection } from "@/lib/tool-watchdog-diagnostic"
@@ -7481,9 +7478,10 @@ export interface AcpActionsValue {
       folderId?: number | null
       conversationId?: number | null
       clientMessageId?: string | null
+      promptContext?: AcpPromptContext
       rewind?: PromptRewindTarget | null
     }
-  ): Promise<boolean>
+  ): Promise<PromptEnqueueResult | null>
   setMode(contextKey: string, modeId: string): Promise<void>
   /**
    * Apply a config option pick. `saveAsDefault` also records it as the
@@ -15177,7 +15175,9 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           sessionId,
           savedPrefs.modeId,
           savedPrefs.configValues,
-          conversationId != null && conversationId > 0 ? conversationId : null
+          conversationId != null && conversationId > 0 ? conversationId : null,
+          request.delegationRouteOverride ?? null,
+          coldOwnerOperationId
         )
 
         // If disconnect was requested while connect was in flight,

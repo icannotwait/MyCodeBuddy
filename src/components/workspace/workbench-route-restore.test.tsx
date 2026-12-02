@@ -72,6 +72,7 @@ function folder(id: number): FolderDetail {
     path: `/f${id}`,
     git_branch: null,
     default_agent_type: "codex",
+    last_agent_type: null,
     last_opened_at: "2026-11-15T00:00:00Z",
     sort_order: id,
     color: "blue",

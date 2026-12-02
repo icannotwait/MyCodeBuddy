@@ -5,7 +5,6 @@ import { createRef, useState } from "react"
 import { describe, expect, it, vi } from "vitest"
 
 import enMessages from "@/i18n/messages/en.json"
-import type { ReferenceSearch } from "@/components/chat/composer/suggestion/types"
 import type {
   AgentSkillItem,
   AgentType,

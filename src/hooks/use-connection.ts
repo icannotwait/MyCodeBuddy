@@ -16,7 +16,6 @@ import {
   type SharedConnectionState,
 } from "@/contexts/acp-connections-context"
 import type {
-  AcpPromptContext,
   AgentType,
   AvailableCommandInfo,
   ConfigStaleKind,
@@ -208,7 +207,7 @@ export interface UseConnectionReturn {
       clientMessageId?: string | null
       rewind?: PromptRewindTarget | null
     }
-  ) => Promise<boolean>
+  ) => Promise<PromptEnqueueResult | null>
   setMode: (modeId: string) => Promise<void>
   setConfigOption: (
     configId: string,

@@ -115,6 +115,7 @@ describe("childConversationToDelegationSource", () => {
       errorCode: null,
       assistantId: null,
       assistantName: null,
+      botUid: null,
     })
     expect(parseDelegationMeta(source.meta)?.status).toBe("running")
   })
@@ -137,6 +138,7 @@ describe("childConversationToDelegationSource", () => {
       errorCode: null,
       assistantId: null,
       assistantName: null,
+      botUid: null,
     })
     expect(parseDelegationMeta(source.meta)?.status).toBe("running")
   })

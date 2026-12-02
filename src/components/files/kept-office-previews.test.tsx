@@ -67,6 +67,7 @@ function fileTab(
     language,
     content: "",
     loading: false,
+    hasLoadedSuccessfully: false,
   }
 }
 

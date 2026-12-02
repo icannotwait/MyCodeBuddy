@@ -296,6 +296,7 @@ describe("SidebarConversationCard move to folder", () => {
     const base = {
       git_branch: null,
       default_agent_type: null,
+      last_agent_type: null,
       last_opened_at: "2026-11-12T00:00:00Z",
       color: "inherit",
       parent_id: null,

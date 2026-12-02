@@ -1342,6 +1342,7 @@ export function parseInput(raw: string | null | undefined): ParsedInput {
   const namesBot = obj.bot !== undefined && obj.bot !== null
   return {
     agentType: namesBot ? null : coerceAgentType(obj.agent_type),
+    profileLabel: readNonEmptyString(obj.profile_label),
     assistantId: namesBot ? null : coerceAssistantId(obj.assistant_id),
     botUid: coerceBotUid(obj.bot),
     task: typeof obj.task === "string" ? obj.task : null,

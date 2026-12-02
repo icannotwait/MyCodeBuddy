@@ -456,21 +456,6 @@ describe("computeTurnMetadataPatches", () => {
     // after B, so the parse is [B, C] and ends on an assistant turn. Treating
     // the parse tail as "the reply that just completed" would name B with C's
     // id and fork from B at C.
-    const parsedAssistantTurns = [
-      asst({
-        id: "B",
-        duration_ms: 100,
-        usage: usage(1),
-        agent_message_id: "msg-B",
-      }),
-      asst({
-        id: "C",
-        duration_ms: 200,
-        usage: usage(2),
-        agent_message_id: "msg-C",
-      }),
-    ]
-
     const patches = computeTurnMetadataPatches({
       localTurns: [user("p"), live("B")],
       parsedTurns: [

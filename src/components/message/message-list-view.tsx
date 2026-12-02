@@ -1794,13 +1794,35 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
         <Message
           from={group.role}
           className={risesIn ? "chat-enter-rise" : undefined}
+          data-check-key={
+            checks && group.role === "assistant" && isResponseComplete
+              ? checkKey
+              : undefined
+          }
         >
           {group.role === "user" && group.images.length > 0 ? (
             <UserImageAttachments images={group.images} className="self-end" />
           ) : null}
-          {group.role === "user" ? (
+          {group.role === "user" && editing && editTurn && onEditUserTurn ? (
+            <UserMessageEditor
+              initialText={unescapeComposerText(
+                extractTextFromParts(group.parts)
+              )}
+              disabled={editDisabled}
+              onCancel={() => setEditing(false)}
+              onSubmit={async (text) => {
+                if (await onEditUserTurn(editTurn.id, text)) setEditing(false)
+              }}
+            />
+          ) : group.role === "user" ? (
             <div className="group/user-msg flex w-fit ml-auto max-w-full items-start gap-1">
               <UserMessageTaskButton parts={group.parts} />
+              {canEdit ? (
+                <UserMessageEditButton
+                  disabled={editDisabled}
+                  onClick={() => setEditing(true)}
+                />
+              ) : null}
               <UserMessageCopyButton parts={group.parts} />
               <MessageContent>
                 <CollapsibleUserMessage
@@ -1842,6 +1864,9 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
             />
           ) : null}
         </Message>
+      ) : null}
+      {checks && replyText ? (
+        <CheckMarks text={replyText} askedOf={askedOf} />
       ) : null}
       {showInterruptedFooter ? (
         <div
@@ -1949,13 +1974,6 @@ function waitingPlaceholderLiveMessage(startedAtMs: number): LiveMessage {
   }
 }
 
-type LiveStatsMessage = ComponentProps<typeof LiveTurnStats>["message"]
-
-interface LiveActivityContent {
-  /** The running turn, `null` when none runs. */
-  message: LiveStatsMessage
-  runs: LiveRunsList
-}
 /**
  * The live activity row above the composer: the running turn's figures and the
  * "N running" chip — what is live, so a turn that ends with work still running

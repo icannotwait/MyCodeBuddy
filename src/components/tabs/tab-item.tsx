@@ -129,6 +129,7 @@ export const TabItem = memo(function TabItem({
   onTouchSortingEnd,
 }: TabItemProps) {
   const t = useTranslations("Folder.tabs")
+  const tPop = useTranslations("ConversationPopout")
   // 等待原因复用侧栏已翻译好的三种说法，不新增文案。
   const tSidebar = useTranslations("Folder.sidebar")
   const itemRef = useRef<HTMLDivElement>(null)

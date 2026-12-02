@@ -25,7 +25,6 @@ vi.mock("@/lib/api", () => ({
   assistantUpdate: vi.fn(),
   assistantDelete: vi.fn(),
   assistantReorder: vi.fn(),
-  describeAgentOptions: vi.fn(() => new Promise(() => {})),
 }))
 vi.mock("@/hooks/use-acp-agents", () => ({
   useAcpAgents: () => ({ agents: [], fresh: true, refresh: () => {} }),

@@ -1159,7 +1159,6 @@
       "missingAgentPlatformConfig": "請填寫 API Key，或同時填寫專案與區域 —— 兩者缺一不可，否則工作階段無法啟動。",
       "missingEnterpriseConfig": "Gemini Enterprise 需要同時填寫專案與區域。",
       "settingsFileHint": "Antigravity CLI 自己的設定檔（僅供參考，codeg 不會改寫此檔案）。",
-      "syncSkipped": "你的選擇已經存下來了，但 codeg 沒能寫進 ACP 服務端的 settings.json，所以 Antigravity 仍然按那個檔案裡寫的方式認證。請自己在裡面設定 auth.type，或者把它移走再儲存一次。",
       "save": "儲存",
       "headless": {
         "title": "在沒有瀏覽器的機器上登入",
@@ -1752,7 +1751,6 @@
       "qoderSaved": "Qoder 設定已儲存",
       "saveQoderConfigFailed": "儲存 Qoder 設定失敗",
       "antigravitySaved": "Antigravity 設定已儲存",
-      "antigravitySyncSkipped": "已儲存，但沒有改動 Antigravity 的 settings.json",
       "saveAntigravityConfigFailed": "儲存 Antigravity 設定失敗",
       "saveThinkingVisibilityFailed": "儲存思考顯示設定失敗",
       "systemInstructionsSaved": "系統級提示詞已儲存",

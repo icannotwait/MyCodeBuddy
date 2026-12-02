@@ -203,7 +203,9 @@ export function DelegationProvider({ children }: { children: ReactNode }) {
           agentType: envelope.agent_type,
           status: "running",
           task: envelope.task_preview ?? null,
-          taskId: envelope.task_id ?? null,
+          taskId: envelope.task_id,
+          startedAt: envelope.started_at,
+          runtimeStats: envelope.runtime_stats,
           assistantId: envelope.assistant_id ?? null,
           assistantName: envelope.assistant_name ?? null,
           botUid: envelope.bot_uid ?? null,
@@ -251,7 +253,9 @@ export function DelegationProvider({ children }: { children: ReactNode }) {
             // Missed-start synthesis: the completion event carries no task
             // label; the card recovers it from the terminal meta instead.
             task: null,
-            taskId: null,
+            taskId: envelope.task_id,
+            startedAt: envelope.runtime_stats.started_at,
+            runtimeStats: envelope.runtime_stats,
             assistantId: envelope.assistant_id ?? null,
             assistantName: envelope.assistant_name ?? null,
             botUid: envelope.bot_uid ?? null,

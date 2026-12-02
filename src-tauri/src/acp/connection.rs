@@ -5654,7 +5654,6 @@ fn map_session_config_category(category: &SessionConfigOptionCategory) -> String
 /// One entry of a select option. `of_model` says the select is the agent's
 /// model selector, the only option whose entries name a model — and so the
 /// only one whose entries' AIR `reasoningEfforts` is read.
-
 fn air_model_reasoning_efforts(
     meta: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> Option<ModelReasoningEffortsInfo> {
@@ -10032,17 +10031,6 @@ pub(crate) fn agent_reads_own_mcp_config(agent_type: AgentType) -> bool {
 /// hostage, since a login the CLI already stored still serves it.
 const TRAE_PAT_SIGN_IN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// The auth method a TRAE CLI connection signs in with before `session/new`,
-/// or `None` when there is nothing to do.
-///
-/// TRAE CLI keeps its login in its own store (`traecli login`), which the ACP
-/// server reuses; a `TRAECLI_PERSONAL_ACCESS_TOKEN` in its environment is NOT
-/// read on its own — `session/new` still answers `Authentication required` —
-/// until the PAT method runs through ACP `authenticate` (verified against
-/// 0.209.1, where it attempts the token exchange). So codeg sends it when the
-/// launch carries a PAT and the server advertises the method; a server that
-/// stops advertising it gets nothing it would reject.
-
 const ANTIGRAVITY_HANDSHAKE_AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Whether the handshake should send Antigravity a non-interactive `authenticate`.
@@ -10125,6 +10113,16 @@ async fn sign_in_antigravity_non_interactive(
     Ok(())
 }
 
+/// The auth method a TRAE CLI connection signs in with before `session/new`,
+/// or `None` when there is nothing to do.
+///
+/// TRAE CLI keeps its login in its own store (`traecli login`), which the ACP
+/// server reuses; a `TRAECLI_PERSONAL_ACCESS_TOKEN` in its environment is NOT
+/// read on its own — `session/new` still answers `Authentication required` —
+/// until the PAT method runs through ACP `authenticate` (verified against
+/// 0.209.1, where it attempts the token exchange). So codeg sends it when the
+/// launch carries a PAT and the server advertises the method; a server that
+/// stops advertising it gets nothing it would reject.
 fn trae_pat_sign_in_method(
     agent_type: AgentType,
     pat_configured: bool,
@@ -18760,6 +18758,10 @@ fn admit_cancel_terminal_control(
     });
 }
 
+// The error is the command itself when it is not ancillary, so the caller can
+// dispatch it on the main path. Boxing every variant would touch the whole
+// command enum for a size lint.
+#[allow(clippy::result_large_err)]
 fn start_ancillary_command(
     command: ConnectionCommand,
     cx: ConnectionTo<Agent>,

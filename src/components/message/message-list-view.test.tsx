@@ -380,7 +380,7 @@ vi.mock("./content-parts-renderer", async () => {
               {step.part?.text}
             </span>
           ))}
-          {polls.map((step, index) => (
+          {polls.map((_step, index) => (
             <span
               key={`poll-${index}`}
               data-testid="delegation-status-residual"
@@ -894,6 +894,7 @@ function seedHistory(
           externalId: "sid-1",
           dbConversationId,
           activeTurnToken: null,
+          pendingCancelledTurnReports: null,
           pendingCleanup: false,
           delegationActivities: [],
           historyAssistantBaseline: null,
@@ -3810,6 +3811,8 @@ describe("hoistedCompaction", () => {
     ],
     resources: [],
     images: [],
+    autolinkableTextParts: new Set(),
+    grokSessionImageTextParts: new Set(),
   })
   const reply = (id: string): ResolvedMessageGroup => ({
     id,
@@ -3817,6 +3820,8 @@ describe("hoistedCompaction", () => {
     parts: [{ type: "text", text: `reply ${id}` }],
     resources: [],
     images: [],
+    autolinkableTextParts: new Set(),
+    grokSessionImageTextParts: new Set(),
   })
   const user = (id: string): ResolvedMessageGroup => ({
     ...reply(id),

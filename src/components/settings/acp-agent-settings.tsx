@@ -9358,7 +9358,7 @@ export function AcpAgentSettings() {
                 </p>
                 <AgentThinkingVisibilitySwitch
                   agentType={selectedAgent.agent_type}
-                  checked={selectedAgent.show_thinking}
+                  checked={selectedAgent.show_thinking ?? false}
                   onCheckedChange={handleThinkingVisibilityChange}
                 />
               </div>

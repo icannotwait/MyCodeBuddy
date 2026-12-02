@@ -8331,9 +8331,6 @@ pub fn render_authoring_result(outcome: &Value) -> Value {
     })
 }
 
-/// Build the human-readable summary block for a found session: a metadata header
-/// plus, when present, a "Recent messages" section.
-
 /// Map a personal-agent tool outcome (a serialized
 /// [`crate::personal_agent::tools::ToolOutcome`]) into an MCP `tools/call`
 /// result. The text rides in `content` and the whole outcome in
@@ -8353,6 +8350,8 @@ pub fn render_personal_agent_result(outcome: &Value) -> Value {
     })
 }
 
+/// Build the human-readable summary block for a found session: a metadata header
+/// plus, when present, a "Recent messages" section.
 fn render_session_summary_text(o: &Value) -> String {
     let s = |k: &str| o.get(k).and_then(|v| v.as_str());
     let id = o.get("session_id").and_then(|v| v.as_i64()).unwrap_or(0);

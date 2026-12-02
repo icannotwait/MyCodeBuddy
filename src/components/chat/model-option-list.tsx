@@ -313,6 +313,7 @@ export function ModelOptionList({
                     const selected = row.option.value === currentValue
                     const active = optionIndex === activeIndexClamped
                     const aside = asides?.get(row.option.value) ?? null
+                    const label = configOptionDisplayLabel(row.option)
                     return (
                       <button
                         key={row.key}

@@ -14740,6 +14740,27 @@ impl DelegationBroker {
         self.settle_drained_for_parent_end(drained, &context).await;
     }
 
+    /// Turn-scoped detach: the parent connection stays alive and running
+    /// children keep going. Drops this turn's unclaimed tool-call ids and
+    /// flags in-flight setups so a child that has not been acked is torn down
+    /// at the next checkpoint.
+    pub async fn detach_parent_turn(&self, parent_connection_id: &str) {
+        self.drop_tool_calls_for_parent(parent_connection_id, true)
+            .await;
+        let context =
+            ParentEndContext::legacy(ParentTurnEndReason::JoinAbandoned, Utc::now(), true);
+        let mut inner = self.pending.inner.lock().await;
+        inner.mark_inflight_canceled_for_parent(parent_connection_id, context);
+    }
+
+    /// Cancel every delegation this parent still runs while the connection
+    /// stays alive. Settles admission and running work through the fork
+    /// parent-turn path, then backgrounds child teardown.
+    pub async fn cancel_children_of_parent(&self, parent_connection_id: &str) {
+        self.cancel_by_parent_turn(parent_connection_id, ParentTurnEndReason::ParentCanceled)
+            .await;
+    }
+
     /// Cascade-cancel every live descendant under `parent_connection_id` for a
     /// **turn/prompt end** where the parent connection STAYS ALIVE (user Cancel,
     /// turn failure, or clean `end_turn` that abandons live Codeg children).
@@ -14763,28 +14784,6 @@ impl DelegationBroker {
     /// dropping it would let a host re-emit of an already-handled
     /// `tool_call_id` re-register and mis-bind the next same-key delegation on
     /// this live connection — see `drop_tool_calls_for_parent`.
-
-    /// Turn-scoped detach: the parent connection stays alive and running
-    /// children keep going. Drops this turn's unclaimed tool-call ids and
-    /// flags in-flight setups so a child that has not been acked is torn down
-    /// at the next checkpoint.
-    pub async fn detach_parent_turn(&self, parent_connection_id: &str) {
-        self.drop_tool_calls_for_parent(parent_connection_id, true)
-            .await;
-        let context =
-            ParentEndContext::legacy(ParentTurnEndReason::JoinAbandoned, Utc::now(), true);
-        let mut inner = self.pending.inner.lock().await;
-        inner.mark_inflight_canceled_for_parent(parent_connection_id, context);
-    }
-
-    /// Cancel every delegation this parent still runs while the connection
-    /// stays alive. Settles admission and running work through the fork
-    /// parent-turn path, then backgrounds child teardown.
-    pub async fn cancel_children_of_parent(&self, parent_connection_id: &str) {
-        self.cancel_by_parent_turn(parent_connection_id, ParentTurnEndReason::ParentCanceled)
-            .await;
-    }
-
     pub async fn cancel_by_parent_turn(
         &self,
         parent_connection_id: &str,

@@ -11,7 +11,6 @@ import { useConnection, type UseConnectionReturn } from "@/hooks/use-connection"
 import { notify } from "@/lib/notify"
 import { TurnBusyError } from "@/lib/turn-busy"
 import { ContinuationWaitingError } from "@/lib/continuation-waiting"
-import { getCurrentEffectiveAppLocale } from "@/lib/i18n"
 import { extractAppCommandError } from "@/lib/app-error"
 import {
   isConnectionBusy,
@@ -29,7 +28,10 @@ import {
 } from "@/lib/types"
 import { getAgentLabel } from "@/lib/custom-agents"
 import { isDelegateViewerOnlyRejection } from "@/lib/delegate-access"
-import { recordFrontendTurnTrace } from "@/lib/acp/frontend-turn-trace"
+import {
+  recordFrontendTurnTrace,
+  type FrontendTurnTraceOutcome,
+} from "@/lib/acp/frontend-turn-trace"
 
 interface UseConnectionLifecycleOptions {
   contextKey: string
@@ -144,7 +146,7 @@ export interface UseConnectionLifecycleReturn {
       /** Called only after broker queue admission is authoritative. */
       onPromptAdmitted?: (result: PromptEnqueueResult | null) => void
     }
-  ) => Promise<void>
+  ) => Promise<PromptEnqueueResult | null>
   /** `saveAsDefault`: the pick also becomes the new-conversation default —
    *  only for an explicit pick in a draft (codeg#1179). */
   handleSetConfigOption: (
@@ -701,6 +703,27 @@ export function useConnectionLifecycle({
         opts?.onDelegateViewerOnly ??
         (() => onDelegateViewerOnlyRef.current?.())
       const onSendFailed = opts?.onSendFailed
+      const traceBase = {
+        contextKey,
+        ...(opts?.conversationId != null
+          ? { conversationId: opts.conversationId }
+          : {}),
+        ...(opts?.clientMessageId
+          ? { clientMessageId: opts.clientMessageId }
+          : {}),
+      }
+      const startedAt = performance.now()
+      let traced = false
+      const finish = (outcome: FrontendTurnTraceOutcome) => {
+        if (traced) return
+        traced = true
+        recordFrontendTurnTrace({
+          phase: "send_completed",
+          ...traceBase,
+          elapsedMs: Math.max(0, performance.now() - startedAt),
+          outcome,
+        })
+      }
       // Returned (handled: it never rejects) so a draft's first send can hold
       // its selector lock until the prompt was acknowledged or failed.
       return (async () => {
@@ -711,11 +734,26 @@ export function useConnectionLifecycle({
           // calls before CurrentModeUpdate arrives from the agent.
           modeIdRef.current = modeId
         }
-        if (!(await sendPrompt(draft.blocks, opts))) opts?.onNotSent?.()
+        recordFrontendTurnTrace({ phase: "send_started", ...traceBase })
+        const admitted = await sendPrompt(draft.blocks, opts)
+        if (admitted === null) {
+          opts?.onNotSent?.()
+          finish("failed")
+          return null
+        }
+        finish("success")
+        if (admitted) opts?.onPromptAdmitted?.(admitted)
+        return admitted ?? null
       })().catch((e: unknown) => {
         if (e instanceof RewindRefusedError && opts?.onRewindRefused) {
           opts.onRewindRefused(e.reason)
-          return
+          finish("failed")
+          return null
+        }
+        if (e instanceof ContinuationWaitingError) {
+          onContinuationWaiting?.()
+          finish("continuation_waiting")
+          return null
         }
         if (e instanceof TurnBusyError) {
           // A turn was already in flight on the connection (another
@@ -723,11 +761,13 @@ export function useConnectionLifecycle({
           // observed yet). Not an error — the draft is re-queued by the caller
           // so it auto-sends when the current turn finishes.
           onTurnInProgress?.()
+          finish("turn_busy")
           if (conn.sharedSession) throw e
           return null
         }
         if (isDelegateViewerOnlyRejection(e)) {
           onViewerOnly()
+          finish("viewer_only")
           if (conn.sharedSession) throw e
           return null
         }
@@ -750,6 +790,7 @@ export function useConnectionLifecycle({
           })
           void useAppWorkspaceStore.getState().refreshConversations()
           onSendFailed?.(e)
+          finish("failed")
           return null
         }
         console.error("[ConnLifecycle] sendPrompt:", e)
@@ -767,6 +808,7 @@ export function useConnectionLifecycle({
         // flushing). Runs after the notification so the state rollback can't hide
         // the failure.
         onSendFailed?.(e)
+        finish("failed")
         if (conn.sharedSession) throw e
         return null
       })
@@ -793,7 +835,11 @@ export function useConnectionLifecycle({
   }, [connCancel])
 
   const handleSetConfigOption = useCallback(
-    (configId: string, valueId: string, opts?: { saveAsDefault?: boolean }) => {
+    (
+      configId: string,
+      valueId: string,
+      _opts?: { saveAsDefault?: boolean }
+    ) => {
       // The connection here still belongs to another agent (a draft mid-switch,
       // or one whose new pick could not connect), so the options on screen are
       // the selected agent's cached ones. Applying the edit would hand the

@@ -1269,6 +1269,9 @@ export function sidebarRowKey(row: SidebarRow): string {
       ? `recent-subloading-${row.parentId}`
       : `subloading-${row.parentId}`
   }
+  if (row.kind === "assistants") return "assistants"
+  if (row.kind === "workspace-empty") return "workspace-empty"
+  if (row.kind === "recent-time-group") return `recent-time-${row.groupId}`
   if (row.kind === "conversation" && row.recent) {
     return `recent-conv-${row.conversation.agent_type}-${row.conversation.id}`
   }
@@ -1772,6 +1775,8 @@ export function buildRows(args: {
           rows,
           conv,
           0,
+          conv.id,
+          conv.kind === "chat" ? "chat" : `folder:${conv.folder_id}`,
           conversationExpanded,
           childrenByParent,
           childrenLoading,
@@ -1802,6 +1807,8 @@ export function buildRows(args: {
             rows,
             conv,
             0,
+            conv.id,
+            conv.kind === "chat" ? "chat" : `folder:${conv.folder_id}`,
             conversationExpanded,
             childrenByParent,
             childrenLoading,

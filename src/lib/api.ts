@@ -367,7 +367,9 @@ export async function acpConnect(
   /** The existing conversation this connect opens (a real row id). Its own
    *  stored selection then wins over the preferences above, which are only
    *  the new-conversation default (codeg#1179). */
-  conversationId?: number | null
+  conversationId?: number | null,
+  delegationRouteOverride?: DelegationRoutePolicy | null,
+  ownerOperationId?: string | null
 ): Promise<string> {
   return getTransport().call("acp_connect", {
     agentType,
@@ -376,6 +378,8 @@ export async function acpConnect(
     preferredModeId: preferredModeId ?? null,
     preferredConfigValues: preferredConfigValues ?? null,
     conversationId: conversationId ?? null,
+    delegationRouteOverride: delegationRouteOverride ?? null,
+    ownerOperationId: ownerOperationId ?? null,
   })
 }
 

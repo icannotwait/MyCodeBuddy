@@ -176,9 +176,9 @@ vi.mock("@/lib/api", () => ({
   acpFindConnectionForConversation: vi.fn(),
   acpConnect: vi.fn(),
   acpConnectOrAttach: vi.fn(),
-  acpDisconnect: vi.fn(),
-  acpReleaseLease: vi.fn(),
-  acpTerminateSharedSession: vi.fn(),
+  acpDisconnect: vi.fn(async () => {}),
+  acpReleaseLease: vi.fn(async () => {}),
+  acpTerminateSharedSession: vi.fn(async () => {}),
   acpGetSessionSnapshot: vi.fn(),
   acpTouchConnection: vi.fn(),
   getHomeDirectory: vi.fn(),
@@ -7590,7 +7590,7 @@ it("retains mobile conversation identity, connection and runtime through A(files
     eventSeq: 0,
   })
   vi.mocked(api.acpGetSessionSnapshot).mockResolvedValue(null)
-  vi.mocked(api.acpDisconnect).mockReset().mockResolvedValue(true)
+  vi.mocked(api.acpDisconnect).mockReset().mockResolvedValue(undefined)
   const mounted = vi.fn()
   const unmounted = vi.fn()
   const filesUnmounted = vi.fn()
@@ -7927,7 +7927,7 @@ describe("Folder-tabs shared file buffers and selections", () => {
         resolveHome = resolve
       })
     )
-    let opening!: Promise<string | null>
+    let opening!: ReturnType<typeof scopedWorkspace.openFilePreview>
     act(() => {
       opening = scopedWorkspace.openFilePreview("~/late.ts")
     })

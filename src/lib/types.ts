@@ -8080,7 +8080,9 @@ export interface AcpAgentInfo {
    */
   custom_source: string | null
   enabled: boolean
-  show_thinking: boolean
+  /** Omitted by older payloads and test fixtures; the settings switch treats
+   *  that as off. */
+  show_thinking?: boolean
   sort_order: number
   installed_version: string | null
   env: Record<string, string>
@@ -8247,7 +8249,7 @@ export interface GrokSettings {
   auto_compact_threshold_percent: number | null
   /** [endpoints].cli_chat_proxy_base_url — Grok CLI chat-proxy (default
    * https://cli-chat-proxy.grok.com/v1). Independent of [model.<id>]. */
-  cli_chat_proxy_base_url: string | null
+  cli_chat_proxy_base_url?: string | null
 }
 
 /** Structured-control values the Grok settings panel sends on save. Each

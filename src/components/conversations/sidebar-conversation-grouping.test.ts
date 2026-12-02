@@ -25,6 +25,7 @@ import {
   worktreeChildrenByParent,
   worktreeHeaderAlias,
   type ConversationRow,
+  type SidebarBucketKey,
   type SidebarRow,
 } from "./sidebar-conversation-grouping"
 

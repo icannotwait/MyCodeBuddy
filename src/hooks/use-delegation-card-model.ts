@@ -727,6 +727,7 @@ export function buildDelegationCardModel(input: {
     | (DelegationBinding & {
         assistantId?: number | null
         assistantName?: string | null
+        botUid?: string | null
       })
     | undefined
   const assistantId =
@@ -746,7 +747,17 @@ export function buildDelegationCardModel(input: {
     toolOutput?.agentType ??
     parsedMeta?.agentType ??
     agentTypeFromRunSnapshot(effectiveRunSnapshot)
-  const identity: DelegationIdentity = { agentType, assistantId, assistantName }
+  const identity: DelegationIdentity = {
+    agentType,
+    assistantId,
+    assistantName,
+    botUid:
+      assistantBinding?.botUid ??
+      parsedInput.botUid ??
+      toolOutput?.botUid ??
+      effectiveMeta?.botUid ??
+      null,
+  }
   // Cold recovery may only have summary error_code — fold projection last.
   // Correlation failures never mint a run snapshot; surface the wire code from
   // the parent tool outcome so the badge is not mislabeled as spawn/unresumable.

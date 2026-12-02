@@ -36,6 +36,9 @@ function binding(
     status: "running",
     task: null,
     taskId: "task-1",
+    assistantId: null,
+    assistantName: null,
+    botUid: null,
     startedAt: "2026-07-19T00:00:00.000Z",
     runtimeStats: emptyRuntimeStats("2026-07-19T00:00:00.000Z"),
     observation: "active",
@@ -102,6 +105,7 @@ describe("parseDelegationMeta", () => {
       syntheticHistorical: false,
       assistantId: null,
       assistantName: null,
+      botUid: null,
     })
   })
 
@@ -674,6 +678,7 @@ describe("parseToolOutput — durationMs retention", () => {
       errorCode: null,
       assistantId: null,
       assistantName: null,
+      botUid: null,
     })
   })
 
@@ -746,6 +751,7 @@ describe("parseToolOutput — durationMs retention", () => {
       errorCode: null,
       assistantId: null,
       assistantName: null,
+      botUid: null,
     })
   })
 
@@ -765,6 +771,7 @@ describe("parseToolOutput — durationMs retention", () => {
       errorCode: null,
       assistantId: null,
       assistantName: null,
+      botUid: null,
     })
   })
 })
@@ -789,6 +796,7 @@ describe("parseToolOutput — correlation / provisional error codes", () => {
       errorCode: "delegation_correlation_missing",
       assistantId: null,
       assistantName: null,
+      botUid: null,
     })
   })
 
@@ -867,6 +875,7 @@ describe("parseInput — correlation_id is transport-only", () => {
       workingDir: null,
       workUnitKey: null,
       assistantId: null,
+      botUid: null,
       targetTaskId: null,
       replacesTaskId: null,
     })
@@ -1078,8 +1087,8 @@ describe("codex live-wire result envelope", () => {
       errorCode: null,
       // A plain agent delegation names no assistant.
       assistantId: null,
-      botUid: null,
       assistantName: null,
+      botUid: null,
     })
   })
 

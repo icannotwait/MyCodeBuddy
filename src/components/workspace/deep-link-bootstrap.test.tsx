@@ -1,17 +1,6 @@
-import { act, render, waitFor, cleanup } from "@testing-library/react"
-import {
-  afterEach,
-  beforeEach,
-  describe,
-  expect,
-  it,
-  vi,
-  type Mock,
-} from "vitest"
-import {
-  resetAppWorkspaceStore,
-  useAppWorkspaceStore,
-} from "@/stores/app-workspace-store"
+import { act, render, waitFor } from "@testing-library/react"
+import { beforeEach, describe, expect, it, vi, type Mock } from "vitest"
+import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 
 let tabs: { tabsHydrated: boolean; openTab: Mock }
 
@@ -39,10 +28,6 @@ vi.mock("@/contexts/workbench-route-context", () => ({
 
 import { DeepLinkBootstrap } from "./deep-link-bootstrap"
 
-function setSearch(search: string) {
-  window.history.replaceState({}, "", `/workspace${search}`)
-}
-
 const CONVERSATION = {
   id: 42,
   folder_id: 7,
@@ -53,11 +38,7 @@ describe("DeepLinkBootstrap", () => {
   beforeEach(() => {
     h.toastError.mockReset()
     h.openConversations.mockReset()
-    window.history.replaceState(
-      {},
-      "",
-      "/workspace?folderId=7&conversationId=42&agent=grok"
-    )
+    window.history.replaceState({}, "", "/workspace")
     useAppWorkspaceStore.setState({
       foldersHydrated: false,
       conversationsLoading: true,
@@ -66,7 +47,14 @@ describe("DeepLinkBootstrap", () => {
       addFolderToWorkspaceById: vi.fn(),
     })
     tabs = { tabsHydrated: true, openTab: vi.fn() }
+  })
 
+  it("opens the conversation the link names once the list arrives", async () => {
+    window.history.replaceState(
+      {},
+      "",
+      "/workspace?folderId=7&conversationId=42&agent=grok"
+    )
     render(<DeepLinkBootstrap />)
     act(() => {
       useAppWorkspaceStore.setState({ foldersHydrated: true })
