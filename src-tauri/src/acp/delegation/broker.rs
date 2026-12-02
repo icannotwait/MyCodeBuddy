@@ -2551,7 +2551,6 @@ fn report_from_outcome(
         blocked_on: None,
         assistant_id: None,
         assistant_name: None,
-        bot: None,
         progress: None,
     }
 }
@@ -2916,7 +2915,6 @@ fn running_ack(
         blocked_on: None,
         assistant_id: None,
         assistant_name: None,
-        bot: None,
         progress: None,
     }
 }
@@ -3132,7 +3130,6 @@ fn resume_ack(
         blocked_on: None,
         assistant_id: None,
         assistant_name: None,
-        bot: None,
         progress: None,
     }
 }
@@ -3587,17 +3584,7 @@ fn report_to_outcome(report: &DelegationTaskReport) -> DelegationOutcome {
                 .error_code
                 .clone()
                 .unwrap_or_else(|| "canceled".to_string()),
-            // The resume pointer is for the delegating agent, not part of
-            // the outcome this shim stands in for.
-            message: report
-                .message
-                .as_deref()
-                .map(|m| {
-                    m.strip_suffix(RESUME_HINT)
-                        .map_or(m, |m| m.trim_end_matches('\n'))
-                })
-                .unwrap_or_default()
-                .to_string(),
+            message: report.message.clone().unwrap_or_default(),
             child_conversation_id: report.child_conversation_id,
         },
     }
@@ -5390,22 +5377,10 @@ impl DelegationBroker {
     }
 
     /// The assistant a `delegate_to_agent` call may run as — with the agent
-    /// its work runs on — read now, never frozen at session launch: by its
-    /// uid (`bot`), or by the collaboration settings' assistant an old link
-    /// names (`assistant_id`).
-    pub async fn resolve_bot(&self, uid: &str) -> Option<(AgentType, DelegationAssistant)> {
+    /// it runs on — read now, never frozen at session launch.
+    pub async fn resolve_assistant(&self, id: i32) -> Option<(AgentType, DelegationAssistant)> {
         self.assistants
-            .by_uid(uid)
-            .await
-            .map(|a| (a.agent_type, a.into()))
-    }
-
-    pub async fn resolve_legacy_assistant(
-        &self,
-        legacy_id: i32,
-    ) -> Option<(AgentType, DelegationAssistant)> {
-        self.assistants
-            .by_legacy_id(legacy_id)
+            .delegatable(id)
             .await
             .map(|a| (a.agent_type, a.into()))
     }
@@ -14480,17 +14455,6 @@ impl DelegationBroker {
         self.event_emitter
             .emit_child_running(parent_connection_id, child_connection_id, false)
             .await;
-        // One of the owner's assistants ran it: a line in its own log, off
-        // this path (D4).
-        if let Some(uid) = assistant.and_then(|a| a.bot_uid.clone()) {
-            let assistants = self.assistants.clone();
-            let result = result.clone();
-            tokio::spawn(async move {
-                assistants
-                    .record_delegation(&uid, child_conversation_id, &result)
-                    .await;
-            });
-        }
         if is_synthetic_parent_tool_use_id(parent_tool_use_id) {
             return;
         }
@@ -14778,6 +14742,31 @@ impl DelegationBroker {
     /// dropping it would let a host re-emit of an already-handled
     /// `tool_call_id` re-register and mis-bind the next same-key delegation on
     /// this live connection — see `drop_tool_calls_for_parent`.
+
+    /// Turn-scoped detach: the parent connection stays alive and running
+    /// children keep going. Drops this turn's unclaimed tool-call ids and
+    /// flags in-flight setups so a child that has not been acked is torn down
+    /// at the next checkpoint.
+    pub async fn detach_parent_turn(&self, parent_connection_id: &str) {
+        self.drop_tool_calls_for_parent(parent_connection_id, true)
+            .await;
+        let context = ParentEndContext::legacy(
+            ParentTurnEndReason::JoinAbandoned,
+            Utc::now(),
+            true,
+        );
+        let mut inner = self.pending.inner.lock().await;
+        inner.mark_inflight_canceled_for_parent(parent_connection_id, context);
+    }
+
+    /// Cancel every delegation this parent still runs while the connection
+    /// stays alive. Settles admission and running work through the fork
+    /// parent-turn path, then backgrounds child teardown.
+    pub async fn cancel_children_of_parent(&self, parent_connection_id: &str) {
+        self.cancel_by_parent_turn(parent_connection_id, ParentTurnEndReason::ParentCanceled)
+            .await;
+    }
+
     pub async fn cancel_by_parent_turn(
         &self,
         parent_connection_id: &str,
@@ -16957,24 +16946,16 @@ impl DelegationBroker {
         let assistant = match &ctx.assistant {
             ResumeAssistant::None => None,
             ResumeAssistant::Snapshot(assistant) => Some(assistant),
-            ResumeAssistant::Unrecoverable { bot_uid, .. } => {
+            ResumeAssistant::Unrecoverable { .. } => {
                 self.drop_inflight(inflight_id).await;
-                // Named as a new call would name it: the owner's assistant
-                // by its uid, an old one by its id.
-                let how = match bot_uid {
-                    Some(uid) => format!("with bot \"{uid}\""),
-                    None => "with its assistant_id".to_string(),
-                };
                 return not_resumable_report(
                     &req.task_id,
                     ctx.status,
                     Some(ctx.child_conversation_id),
                     Some(ctx.agent_type),
-                    &format!(
-                        "the assistant settings this task ran with could not be read back, so \
-                         it cannot be resumed as that assistant. Start a new delegate_to_agent \
-                         call {how} instead."
-                    ),
+                    "the assistant settings this task ran with could not be read back, so \
+                     it cannot be resumed as that assistant. Start a new delegate_to_agent \
+                     call with its assistant_id instead.",
                 );
             }
         };
@@ -17867,12 +17848,7 @@ impl ConversationDepthLookup for DbDepthLookup {
             .one(&self.db.conn)
             .await
             .map_err(|e| DelegationError::SubagentRuntimeError(format!("db: {e}")))?;
-        // Only a delegation counts toward the depth: an ask conversation hangs
-        // off the conversation it was asked from, but the user drives it, so
-        // it delegates from the top like any root.
-        Ok(row
-            .filter(|r| r.kind == crate::db::entities::conversation::ConversationKind::Delegate)
-            .and_then(|r| r.parent_id))
+        Ok(row.and_then(|r| r.parent_id))
     }
 }
 
@@ -17906,38 +17882,6 @@ fn task_status_from_row(
             _ => TaskStatus::Unknown,
         },
     }
-}
-
-/// Who a delegation child ran as, off its row: one of the owner's
-/// assistants (`bot_uid`, its row's id read again — a deleted one's too), or
-/// a collaboration settings' assistant from before them (`assistant_id`).
-/// `None` for a plain agent child.
-async fn child_identity(
-    db: &crate::db::AppDatabase,
-    summary: &crate::models::DbConversationSummary,
-) -> Option<AssistantRef> {
-    let name = summary.assistant_name.clone().unwrap_or_default();
-    if let Some(uid) = summary.bot_uid.clone() {
-        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-        let id = crate::db::entities::personal_agent::Entity::find()
-            .filter(crate::db::entities::personal_agent::Column::Uid.eq(uid.clone()))
-            .one(&db.conn)
-            .await
-            .ok()
-            .flatten()
-            .map(|b| b.id)
-            .unwrap_or(0);
-        return Some(AssistantRef {
-            id,
-            name,
-            bot_uid: Some(uid),
-        });
-    }
-    summary.assistant_id.map(|id| AssistantRef {
-        id,
-        name,
-        bot_uid: None,
-    })
 }
 
 #[async_trait]
@@ -17985,25 +17929,22 @@ impl ChildStatusLookup for DbChildStatusLookup {
         // never the assistant's current configuration. Whether the child IS an
         // assistant child is the summary's say (`assistant_id`), so a failed or
         // unreadable snapshot read cannot pass one off as a plain agent child.
-        let assistant = match child_identity(&self.db, &summary).await {
+        let assistant = match summary.assistant_id {
             None => ResumeAssistant::None,
-            Some(who) => match crate::db::service::conversation_service::get_assistant_run(
+            Some(id) => match crate::db::service::conversation_service::get_assistant_run(
                 &self.db.conn,
                 summary.id,
             )
             .await
             {
-                Ok(Some(Some(snapshot))) => ResumeAssistant::Snapshot(DelegationAssistant {
-                    id: who.id,
-                    bot_uid: who.bot_uid.clone(),
+                Ok(Some((_, Some(snapshot)))) => ResumeAssistant::Snapshot(DelegationAssistant {
+                    id,
                     name: snapshot.name,
                     agent_options: snapshot.agent_options,
                     instructions: snapshot.instructions,
-                    avatar: snapshot.avatar,
                 }),
                 Ok(_) => ResumeAssistant::Unrecoverable {
-                    id: who.id,
-                    bot_uid: who.bot_uid.clone(),
+                    id,
                     name: summary.assistant_name.clone(),
                 },
                 Err(e) => {
@@ -18012,8 +17953,7 @@ impl ChildStatusLookup for DbChildStatusLookup {
                         summary.id
                     );
                     ResumeAssistant::Unrecoverable {
-                        id: who.id,
-                        bot_uid: who.bot_uid.clone(),
+                        id,
                         name: summary.assistant_name.clone(),
                     }
                 }
@@ -26713,7 +26653,7 @@ mod tests {
         // already-claimed id (e.g. a terminal status-flip) re-registers as fresh
         // `pending` and the next same-key delegation mis-binds to it — the
         // dead-card/wrong-child class this correlation machinery exists to
-        // prevent. `detach_parent_turn` retains `consumed`, so the re-emit
+        // prevent. `cancel_by_parent_turn` retains `consumed`, so the re-emit
         // stays rejected by the Tier-1 consumed check.
         let broker = DelegationBroker::new(
             Arc::new(MockSpawner::new()) as Arc<dyn ConnectionSpawner>,
@@ -26850,7 +26790,6 @@ mod tests {
         while broker.pending_count().await == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let call_id = broker.peek_first_pending_call_id().await;
         // ...plus a separate unclaimed keyed tracker entry on the same parent.
         broker
             .register_pending_tool_call_with_key(
@@ -34376,102 +34315,6 @@ mod tests {
         assert_eq!(broker.pending_count().await, 0);
     }
 
-    /// A turn detach still tears down a delegation caught in its SETUP window:
-    /// its `delegate_to_agent` call never answered the dying turn, so no
-    /// task_id reached the LLM and nothing could ever poll or cancel the child.
-    /// Only acked (running) delegations survive a turn interrupt.
-    #[tokio::test]
-    async fn turn_detach_in_spawn_window_still_tears_the_unacked_child_down() {
-        let mock = Arc::new(MockSpawner::new());
-        mock.queue_spawn(Ok("c-setup".into())).await;
-        mock.queue_send(Ok(99)).await; // staged but must NOT be consumed
-        let release = mock.install_spawn_gate().await;
-        let broker =
-            DelegationBroker::new(mock.clone() as Arc<dyn ConnectionSpawner>, shallow_lookup());
-        enable_delegation(&broker).await;
-
-        let driver = {
-            let broker = broker.clone();
-            tokio::spawn(async move { broker.handle_request(request(1, "pt-setup")).await })
-        };
-        loop {
-            if !mock.spawn_args.lock().await.is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        assert_eq!(broker.inflight_count().await, 1);
-
-        broker.detach_parent_turn("parent-conn").await;
-        let _ = release.send(());
-
-        match driver.await.unwrap() {
-            DelegationOutcome::Err { code, .. } => assert_eq!(code, "canceled"),
-            other => panic!("expected canceled, got {other:?}"),
-        }
-        assert_eq!(mock.disconnects.lock().await.as_slice(), &["c-setup"]);
-        assert_eq!(
-            mock.send_results.lock().await.len(),
-            1,
-            "no prompt may reach a child whose task_id the parent never got"
-        );
-        assert_eq!(broker.inflight_count().await, 0);
-    }
-
-    /// An explicit stop of the parent's work (`cancel_children_of_parent`, the
-    /// connection staying up) still cascades: the tracker is tombstoned and the
-    /// parked delegation drained synchronously, then the child is torn down in
-    /// the background and the result recorded as canceled exactly once.
-    #[tokio::test]
-    async fn cancel_children_of_parent_drains_synchronously_then_tears_down_child() {
-        let mock = Arc::new(MockSpawner::new());
-        mock.queue_spawn(Ok("child-1".into())).await;
-        mock.queue_send(Ok(7)).await;
-        let broker =
-            DelegationBroker::new(mock.clone() as Arc<dyn ConnectionSpawner>, shallow_lookup());
-        enable_delegation(&broker).await;
-
-        let driver = {
-            let broker = broker.clone();
-            tokio::spawn(async move { broker.handle_request(request(1, "pt-1")).await })
-        };
-        while broker.pending_count().await == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        broker
-            .register_pending_tool_call_with_key(
-                "parent-conn",
-                "tc-z".into(),
-                Some(task_key("task Z")),
-            )
-            .await;
-
-        broker.cancel_children_of_parent("parent-conn").await;
-
-        // Synchronously — no sleep.
-        assert_eq!(broker.pending_count().await, 0);
-        assert!(broker
-            .take_matching_tool_call("parent-conn", &task_key("task Z"))
-            .await
-            .is_none());
-
-        match driver.await.unwrap() {
-            DelegationOutcome::Err { code, .. } => assert_eq!(code, "canceled"),
-            other => panic!("expected canceled, got {other:?}"),
-        }
-        // The teardown is backgrounded: the canceled result can be observed
-        // before it runs, so wait for it.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while mock.disconnects.lock().await.is_empty() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("background child teardown");
-        assert_eq!(mock.cancels.lock().await.as_slice(), &["child-1"]);
-        assert_eq!(mock.disconnects.lock().await.as_slice(), &["child-1"]);
-    }
-
     // -- Item 1: parent-cancel coverage of the `handle_request` setup window --
 
     /// A parent cancel that lands while `handle_request` is INSIDE `spawn` (the
@@ -41581,6 +41424,12 @@ mod tests {
             absolute_run.workspace_path.as_deref(),
             Some(canonical.as_str())
         );
+        // Turn detach — parent still alive.
+        broker.detach_parent_turn("p1").await;
+        // Host re-emits the now-consumed id with the same key.
+        broker
+            .register_pending_tool_call_with_key("p1", "tc-A".into(), Some(task_key("task A")))
+            .await;
         assert!(
             std::path::Path::new(relative_run.workspace_path.as_deref().unwrap()).is_absolute(),
             "snapshot workspace must be absolute"
@@ -43611,6 +43460,108 @@ mod tests {
         assert_eq!(gen2.request_fingerprint.as_deref(), Some(cont_fp.as_str()));
     }
 
+    /// A turn detach still tears down a delegation caught in its SETUP window:
+    /// its `delegate_to_agent` call never answered the dying turn, so no
+    /// task_id reached the LLM and nothing could ever poll or cancel the child.
+    /// Only acked (running) delegations survive a turn interrupt.
+    #[tokio::test]
+    async fn turn_detach_in_spawn_window_still_tears_the_unacked_child_down() {
+        let mock = Arc::new(MockSpawner::new());
+        mock.queue_spawn(Ok("c-setup".into())).await;
+        mock.queue_send(Ok(99)).await; // staged but must NOT be consumed
+        let release = mock.install_spawn_gate().await;
+        let broker =
+            DelegationBroker::new(mock.clone() as Arc<dyn ConnectionSpawner>, shallow_lookup());
+        enable_delegation(&broker).await;
+
+        let driver = {
+            let broker = broker.clone();
+            tokio::spawn(async move { broker.handle_request(request(1, "pt-setup")).await })
+        };
+        loop {
+            if !mock.spawn_args.lock().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(broker.inflight_count().await, 1);
+
+        broker.detach_parent_turn("parent-conn").await;
+        let _ = release.send(());
+
+        match driver.await.unwrap() {
+            DelegationOutcome::Err { code, .. } => assert_eq!(code, "canceled"),
+            other => panic!("expected canceled, got {other:?}"),
+        }
+        assert_eq!(mock.disconnects.lock().await.as_slice(), &["c-setup"]);
+        assert_eq!(
+            mock.send_results.lock().await.len(),
+            1,
+            "no prompt may reach a child whose task_id the parent never got"
+        );
+        assert_eq!(broker.inflight_count().await, 0);
+    }
+
+    /// An explicit stop of the parent's work (`cancel_children_of_parent`, the
+    /// connection staying up) still cascades: the tracker is tombstoned and the
+    /// parked delegation drained synchronously, then the child is torn down in
+    /// the background and the result recorded as canceled exactly once.
+    #[tokio::test]
+    async fn cancel_children_of_parent_drains_synchronously_then_tears_down_child() {
+        let mock = Arc::new(MockSpawner::new());
+        mock.queue_spawn(Ok("child-1".into())).await;
+        mock.queue_send(Ok(7)).await;
+        let broker =
+            DelegationBroker::new(mock.clone() as Arc<dyn ConnectionSpawner>, shallow_lookup());
+        enable_delegation(&broker).await;
+
+        let driver = {
+            let broker = broker.clone();
+            tokio::spawn(async move { broker.handle_request(request(1, "pt-1")).await })
+        };
+        while broker.pending_count().await == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        broker
+            .register_pending_tool_call_with_key(
+                "parent-conn",
+                "tc-z".into(),
+                Some(task_key("task Z")),
+            )
+            .await;
+
+        broker.cancel_children_of_parent("parent-conn").await;
+
+        // Synchronously — no sleep.
+        assert_eq!(broker.pending_count().await, 0);
+        assert!(broker
+            .take_matching_tool_call("parent-conn", &task_key("task Z"))
+            .await
+            .is_none());
+
+        match driver.await.unwrap() {
+            DelegationOutcome::Err { code, .. } => assert_eq!(code, "canceled"),
+            other => panic!("expected canceled, got {other:?}"),
+        }
+        // The teardown is backgrounded: the canceled result can be observed
+        // before it runs, so wait for it.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while mock.disconnects.lock().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("background child teardown");
+        assert_eq!(mock.cancels.lock().await.as_slice(), &["child-1"]);
+        assert_eq!(mock.disconnects.lock().await.as_slice(), &["child-1"]);
+    }
+
+    // -- Item 1: parent-cancel coverage of the `handle_request` setup window --
+
+    /// A parent cancel that lands while `handle_request` is INSIDE `spawn` (the
+    /// child exists but no prompt has been sent) must disconnect the child and
+    /// bail — never send it a prompt — instead of no-oping and letting it run
+    /// orphaned. Pinned with the spawn gate.
     #[tokio::test]
     async fn after_exact_claim_resolution_tracing_does_not_log_correlation_id_field() {
         // After resolution, structured tracing must not newly log `correlation_id=`.
@@ -43817,6 +43768,8 @@ mod tests {
                 orchestration_binding: None,
             })
             .await;
+        broker.cancel_by_parent("parent-conn").await;
+        let _ = release.send(());
 
         assert!(
             report.error_code.is_none(),
@@ -45182,43 +45135,6 @@ mod tests {
         let huge = "x".repeat(10 * 1024);
         let capped = build_resume_prompt(Some(&huge));
         assert!(capped.len() < bare.len() + RESUME_REASON_CAP + 128);
-    }
-
-    /// The status of interrupted work points at `resume_delegation` — the
-    /// agent learns of the interruption from that read, nowhere else.
-    #[tokio::test]
-    async fn interrupted_status_points_at_resume() {
-        // Recorded canceled (e.g. the parent's connection went away).
-        let (_mock, _lookup, broker) = resume_harness(Some(resume_ctx(TaskStatus::Canceled))).await;
-        let report = broker
-            .get_task_status("parent-conn", Some(1), "task-1", StatusWait::Immediate)
-            .await;
-        assert_eq!(report.status, TaskStatus::Canceled);
-        let message = report.message.unwrap();
-        assert!(message.starts_with("Result no longer cached"), "{message}");
-        assert!(message.ends_with(RESUME_HINT), "{message}");
-
-        // A running row nothing drives: a crash stranded it.
-        let (mock, _lookup, broker) = resume_harness(Some(resume_ctx(TaskStatus::Running))).await;
-        let report = broker
-            .get_task_status("parent-conn", Some(1), "task-1", StatusWait::Immediate)
-            .await;
-        assert_eq!(report.status, TaskStatus::Running);
-        assert_eq!(report.message.as_deref(), Some(RESUME_HINT));
-        // The same row while the user drives the child in a tab: not stranded.
-        mock.mark_conversation_live(42).await;
-        let report = broker
-            .get_task_status("parent-conn", Some(1), "task-1", StatusWait::Immediate)
-            .await;
-        assert!(!report.message.unwrap().contains("resume_delegation"));
-
-        // Finished work is not offered a resume.
-        let (_mock, _lookup, broker) =
-            resume_harness(Some(resume_ctx(TaskStatus::Completed))).await;
-        let report = broker
-            .get_task_status("parent-conn", Some(1), "task-1", StatusWait::Immediate)
-            .await;
-        assert!(!report.message.unwrap().contains("resume_delegation"));
     }
 
     /// A crash-interrupted task (nothing in memory, DB row `cancelled`) resumes:
@@ -48324,6 +48240,14 @@ mod tests {
             AgentType::ClaudeCode,
             Some("1485 delegate acp parent".into()),
             None,
+            Some(link(
+                "call-a",
+                Some(AssistantLink {
+                    id: Some(3),
+                    bot_uid: None,
+                    snapshot: reviewer().run_snapshot(),
+                }),
+            )),
         )
         .await
         .expect("parent");

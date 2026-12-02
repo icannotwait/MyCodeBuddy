@@ -891,7 +891,18 @@ pub struct CompanionFeatures {
     pub automations: bool,
     /// `create_work_task` — queue a card on the work-task board from chat.
     pub taskboard: bool,
-    /// Built-in browser agent surface. Off unless the desktop setting says so.
+    /// The personal agent's tools (`assistant_list`, `project_list`,
+    /// `dispatch`, `dispatch_followup`, `item_list`, `item_read`,
+    /// `item_update`, `timeline_read`) — injected only into the personal
+    /// agent's own connection, which the app re-checks on every call.
+    pub personal_agent: bool,
+    /// The built-in browser's agent surface: `browser_list_tabs` /
+    /// `browser_snapshot` / `browser_console_messages` / `browser_screenshot`,
+    /// the five action tools (`browser_click`, `browser_hover`,
+    /// `browser_type`, `browser_press_key`, `browser_select_option`) and the
+    /// three that decide which tabs exist (`browser_open_tab`,
+    /// `browser_navigate`, `browser_close_tab`). Off unless the desktop
+    /// build's setting says otherwise.
     pub browser: bool,
     /// `browser_eval`, only meaningful together with `browser`.
     pub browser_eval: bool,
@@ -980,6 +991,7 @@ impl CompanionFeatures {
                 result: false,
                 automations: false,
                 taskboard: false,
+                personal_agent: false,
                 browser: false,
                 browser_eval: false,
                 computer: false,
@@ -1042,6 +1054,41 @@ impl CompanionFeatures {
             "submit_result" => self.result,
             "create_automation" => self.automations,
             "create_work_task" => self.taskboard,
+            "project_list"
+            | "dispatch"
+            | "dispatch_followup"
+            | "dispatch_answer"
+            | "dispatch_wait"
+            | "dispatch_stop"
+            | "item_list"
+            | "item_read"
+            | "item_update"
+            | "timeline_read"
+            | "bot_list"
+            | "bot_message"
+            | "prefs_update"
+            | "bot_create"
+            | "overview"
+            | "board_status"
+            | "session_list"
+            | "automation_status"
+            | "pr_status"
+            | "usage_summary"
+            | "activity_summary"
+            | "acceptance_decide"
+            | "forge_comment"
+            | "issue_close"
+            | "pr_merge"
+            | "bot_update"
+            | "routine_list"
+            | "routine_create"
+            | "routine_update"
+            | "wrap_up"
+            | "history_search"
+            | "pr_feedback_forward"
+            | "plan_create"
+            | "plan_update"
+            | "plan_read" => self.personal_agent,
             "browser_list_tabs"
             | "browser_snapshot"
             | "browser_console_messages"
@@ -1054,6 +1101,9 @@ impl CompanionFeatures {
             | "browser_open_tab"
             | "browser_navigate"
             | "browser_close_tab" => self.browser,
+            // Both, so a `--features browser_eval` with no `browser` — a
+            // parent bug, or someone editing the agent's MCP config by hand —
+            // cannot leave the strongest tool as the only one present.
             "browser_eval" => self.browser && self.browser_eval,
             "computer_list_apps"
             | "computer_list_windows"
@@ -1265,7 +1315,8 @@ async fn probe_assistant_support(socket_path: &str) -> Option<(bool, bool)> {
     if resp.outcome.get("ok").and_then(Value::as_bool) != Some(true) {
         return None;
     }
-    Some(resp.outcome.get("assistants").and_then(Value::as_bool) == Some(true))
+    let flag = |k: &str| resp.outcome.get(k).and_then(Value::as_bool) == Some(true);
+    Some((flag("assistants"), flag("bots")))
 }
 
 impl CompanionContext {
@@ -2125,6 +2176,9 @@ pub async fn dispatch_line(
             if ctx.features.compact_catalog {
                 compact_tools_for_fixed_stdio(&mut tools);
             }
+            if ctx.features.personal_agent {
+                offer_for_on_ask(&mut tools);
+            }
             remove_disabled_agents_from_delegate_enum(&mut tools, &ctx.disabled_agents);
             append_custom_agents_to_delegate_enum(&mut tools, &ctx.custom_agents);
             // The fixed Grok stdio budget cannot carry the assistant prose.
@@ -2148,6 +2202,36 @@ pub async fn dispatch_line(
         }
         "tools/call" => build_tools_call_spawn(ctx.clone(), inflight, id, req.params).await,
         _ => LineAction::Respond(err(id, -32601, format!("method not found: {}", req.method))),
+    }
+}
+
+
+/// A personal assistant's `ask_user_question` takes `for`: the input of its
+/// turn the question is for, so the question also shows in the conversation
+/// that input came from. Not in the embedded schema: no other agent has
+/// inputs to name.
+fn offer_for_on_ask(tools: &mut Value) {
+    let Some(list) = tools.as_array_mut() else {
+        return;
+    };
+    for t in list.iter_mut() {
+        if t.get("name").and_then(|n| n.as_str()) != Some("ask_user_question") {
+            continue;
+        }
+        if let Some(props) = t
+            .pointer_mut("/inputSchema/properties")
+            .and_then(|p| p.as_object_mut())
+        {
+            props.insert(
+                "for".into(),
+                json!({
+                    "type": "string",
+                    "description": "Only when this turn carries inputs from more than one \
+                                    source: the id of the input the question is for, as the \
+                                    delivery shows it (#58, m12)."
+                }),
+            );
+        }
     }
 }
 
@@ -2293,16 +2377,22 @@ async fn offer_assistants_in_delegate_schema(ctx: &CompanionContext, tools: &mut
     let lookup = async {
         match ctx.assistant_support.resolve(&ctx.socket_path).await {
             AssistantSupport::Unsupported => None,
-            AssistantSupport::Unknown => Some(None),
-            AssistantSupport::Supported => Some(fetch_assistant_roster(ctx).await),
+            AssistantSupport::Unknown => Some((None, true)),
+            AssistantSupport::Supported => {
+                // `bot` only for a listener that takes it: one from before
+                // the owner's assistants keeps `assistant_id` alone.
+                let bots = ctx.assistant_support.resolve_bots(&ctx.socket_path).await
+                    != AssistantSupport::Unsupported;
+                Some((fetch_assistant_roster(ctx).await, bots))
+            }
         }
     };
-    let roster = match tokio::time::timeout(TOOLS_LIST_ASSISTANT_BUDGET, lookup).await {
+    let (roster, bots) = match tokio::time::timeout(TOOLS_LIST_ASSISTANT_BUDGET, lookup).await {
         Ok(None) => return,
-        Ok(Some(roster)) => roster,
-        // Out of time: offer the parameter without a roster — calls by id do
-        // not depend on it.
-        Err(_) => None,
+        Ok(Some(found)) => found,
+        // Out of time: offer the parameters without a roster — calls by uid
+        // do not depend on it.
+        Err(_) => (None, true),
     };
     // Pre-Join text only when this parent might understand assistants. A
     // parent known to predate them keeps the embedded description verbatim.
@@ -2319,12 +2409,13 @@ async fn offer_assistants_in_delegate_schema(ctx: &CompanionContext, tools: &mut
             }
         }
     }
-    describe_assistants_in_delegate_schema(tools, roster.as_deref());
+    describe_assistants_in_delegate_schema(tools, roster.as_deref(), bots);
 }
 
 async fn fetch_assistant_roster(ctx: &CompanionContext) -> Option<Vec<AssistantRosterEntry>> {
     let req = BrokerListAssistantsRequest {
         token: ctx.token.clone(),
+        bots: true,
     };
     let resp = client_list_assistants_round_trip(&ctx.socket_path, &req)
         .await
@@ -2349,8 +2440,7 @@ pub(crate) const BOT_MENTION_SENTENCE: &str = " A mention of one of the user's a
 uid) and omit `agent_type` (an older `codeg://assistant/<number>` link: pass `assistant_id`).";
 
 /// Prefix put on `agent_type`'s description once `bot` exists.
-pub(crate) const AGENT_TYPE_UNLESS_BOT: &str =
-    "Required unless `bot` (or `assistant_id`) is given. ";
+pub(crate) const AGENT_TYPE_UNLESS_BOT: &str = "Required unless `bot` (or `assistant_id`) is given. ";
 
 /// `bot`'s description, before the roster sentence.
 pub(crate) const BOT_DESCRIPTION: &str = "The uid of one of the user's assistants, from a \
@@ -2529,6 +2619,7 @@ async fn build_tools_call_spawn(
                     "work_unit_key",
                     "replaces_task_id",
                     "replacement_reason",
+                    "bot",
                 ][..]
             } else {
                 &[
@@ -2580,7 +2671,17 @@ async fn build_tools_call_spawn(
             // as invalid — makes this an assistant call, which is forwarded
             // only to a parent known to understand it (see
             // `AssistantSupport`). Agent calls are never held up by the probe.
-            let names_assistant = arguments.get("assistant_id").is_some_and(|v| !v.is_null());
+            use crate::acp::delegation::types::{
+                delegation_target_from_args, DelegationTarget, DelegationTargetError,
+            };
+            let needs = match delegation_target_from_args(&arguments) {
+                Ok(DelegationTarget::Bot(_)) | Err(DelegationTargetError::InvalidBot(_)) => {
+                    Some(true)
+                }
+                Ok(DelegationTarget::Assistant(_))
+                | Err(DelegationTargetError::InvalidAssistantId(_)) => Some(false),
+                _ => None,
+            };
             let support = ctx.assistant_support.clone();
             let req = BrokerRequest {
                 token: ctx.token.clone(),
@@ -2590,8 +2691,13 @@ async fn build_tools_call_spawn(
                 input,
             };
             let round_trip = Box::pin(async move {
-                if names_assistant {
-                    match support.resolve(&socket).await {
+                if let Some(bot) = needs {
+                    let answer = if bot {
+                        support.resolve_bots(&socket).await
+                    } else {
+                        support.resolve(&socket).await
+                    };
+                    match answer {
                         AssistantSupport::Supported => {}
                         AssistantSupport::Unsupported => {
                             return Ok(local_delegation_refusal(
@@ -3586,7 +3692,8 @@ async fn build_tools_call_spawn(
                 crate::acp::delegation::transport::client_personal_agent_round_trip(&socket, &req)
                     .await
             });
-            register_and_spawn(inflight, id, None, round_trip, render_personal_agent_result).await
+            register_and_spawn(inflight, id, None, round_trip, render_personal_agent_result)
+                .await
         }
         other => LineAction::Respond(err(id, -32602, format!("unknown tool: {other}"))),
     }
@@ -5536,35 +5643,6 @@ fn render_feedback_result_with_streak(outcome: &Value, empty_streak: Option<u32>
             "hint": hint,
         },
     })
-}
-
-/// A personal assistant's `ask_user_question` takes `for`: the input of its
-/// turn the question is for, so the question also shows in the conversation
-/// that input came from. Not in the embedded schema: no other agent has
-/// inputs to name.
-fn offer_for_on_ask(tools: &mut Value) {
-    let Some(list) = tools.as_array_mut() else {
-        return;
-    };
-    for t in list.iter_mut() {
-        if t.get("name").and_then(|n| n.as_str()) != Some("ask_user_question") {
-            continue;
-        }
-        if let Some(props) = t
-            .pointer_mut("/inputSchema/properties")
-            .and_then(|p| p.as_object_mut())
-        {
-            props.insert(
-                "for".into(),
-                json!({
-                    "type": "string",
-                    "description": "Only when this turn carries inputs from more than one \
-                                    source: the id of the input the question is for, as the \
-                                    delivery shows it (#58, m12)."
-                }),
-            );
-        }
-    }
 }
 
 /// Map the `ask_user_question` round-trip outcome (a `{ answers, declined }`
@@ -8254,6 +8332,9 @@ pub fn render_authoring_result(outcome: &Value) -> Value {
     })
 }
 
+/// Build the human-readable summary block for a found session: a metadata header
+/// plus, when present, a "Recent messages" section.
+
 /// Map a personal-agent tool outcome (a serialized
 /// [`crate::personal_agent::tools::ToolOutcome`]) into an MCP `tools/call`
 /// result. The text rides in `content` and the whole outcome in
@@ -8273,8 +8354,6 @@ pub fn render_personal_agent_result(outcome: &Value) -> Value {
     })
 }
 
-/// Build the human-readable summary block for a found session: a metadata header
-/// plus, when present, a "Recent messages" section.
 fn render_session_summary_text(o: &Value) -> String {
     let s = |k: &str| o.get(k).and_then(|v| v.as_str());
     let id = o.get("session_id").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -10401,6 +10480,7 @@ mod tests {
         result: false,
         automations: false,
         taskboard: false,
+        personal_agent: false,
         browser: false,
         browser_eval: false,
         computer: false,
@@ -10420,6 +10500,7 @@ mod tests {
         result: false,
         automations: false,
         taskboard: false,
+        personal_agent: false,
         browser: false,
         browser_eval: false,
         computer: false,
@@ -10439,6 +10520,7 @@ mod tests {
         result: false,
         automations: false,
         taskboard: false,
+        personal_agent: false,
         browser: false,
         browser_eval: false,
         computer: false,
@@ -10458,6 +10540,7 @@ mod tests {
         result: false,
         automations: false,
         taskboard: false,
+        personal_agent: false,
         browser: false,
         browser_eval: false,
         computer: false,
@@ -10489,6 +10572,7 @@ mod tests {
             result: false,
             automations: false,
             taskboard: false,
+            personal_agent: false,
             browser: false,
             browser_eval: false,
             computer: false,
@@ -12302,6 +12386,7 @@ mod tests {
             result: false,
             automations: false,
             taskboard: false,
+            personal_agent: false,
             browser: false,
             browser_eval: false,
             computer: false,
@@ -12391,6 +12476,7 @@ mod tests {
             result: false,
             automations: false,
             taskboard: false,
+            personal_agent: false,
             browser: false,
             browser_eval: false,
             computer: false,
@@ -13799,6 +13885,7 @@ mod tests {
             result: false,
             automations: false,
             taskboard: false,
+            personal_agent: false,
             browser: false,
             browser_eval: false,
             computer: false,
@@ -13898,6 +13985,7 @@ mod tests {
             result: false,
             automations: false,
             taskboard: false,
+            personal_agent: false,
             browser: false,
             browser_eval: false,
             computer: false,
@@ -13957,6 +14045,7 @@ mod tests {
             result: false,
             automations: false,
             taskboard: false,
+            personal_agent: false,
             browser: false,
             browser_eval: false,
             computer: false,
@@ -14034,6 +14123,7 @@ mod tests {
             result: false,
             automations: false,
             taskboard: false,
+            personal_agent: false,
             browser: false,
             browser_eval: false,
             computer: false,
@@ -14324,6 +14414,158 @@ mod tests {
         );
     }
 
+    // -- personal agent: one group, only for its own connection -----------
+
+    const PERSONAL_AGENT_ONLY: CompanionFeatures = CompanionFeatures {
+        delegation: false,
+        feedback: false,
+        ask: false,
+        sessions: false,
+        tasks: false,
+        result: false,
+        automations: false,
+        taskboard: false,
+        personal_agent: true,
+        browser: false,
+        browser_eval: false,
+        computer: false,
+        computer_launch: false,
+        computer_clipboard: false,
+    };
+
+    const PERSONAL_AGENT_TOOLS: [&str; 35] = [
+        "project_list",
+        "dispatch",
+        "dispatch_followup",
+        "dispatch_answer",
+        "dispatch_wait",
+        "dispatch_stop",
+        "item_list",
+        "item_read",
+        "item_update",
+        "timeline_read",
+        "bot_list",
+        "bot_message",
+        "prefs_update",
+        "bot_create",
+        "overview",
+        "board_status",
+        "session_list",
+        "automation_status",
+        "pr_status",
+        "usage_summary",
+        "activity_summary",
+        "acceptance_decide",
+        "forge_comment",
+        "issue_close",
+        "pr_merge",
+        "bot_update",
+        "routine_list",
+        "routine_create",
+        "routine_update",
+        "wrap_up",
+        "history_search",
+        "pr_feedback_forward",
+        "plan_create",
+        "plan_update",
+        "plan_read",
+    ];
+
+    #[tokio::test]
+    async fn a_personal_assistants_ask_names_the_input_it_is_for() {
+        let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let ask_for = |action: LineAction| {
+            unwrap_respond(action).result.unwrap()["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == "ask_user_question")
+                .and_then(|t| t.pointer("/inputSchema/properties/for").cloned())
+        };
+        // Any other agent's ask takes no `for`: it has no inputs to name.
+        let plain = CompanionFeatures {
+            ask: true,
+            personal_agent: false,
+            ..PERSONAL_AGENT_ONLY
+        };
+        assert!(ask_for(dispatch_with_features(plain, list).await).is_none());
+        let assistant = CompanionFeatures {
+            ask: true,
+            ..PERSONAL_AGENT_ONLY
+        };
+        assert!(ask_for(dispatch_with_features(assistant, list).await).is_some());
+    }
+
+    #[test]
+    fn the_personal_agent_token_parses_on_its_own() {
+        let f = CompanionFeatures::parse(Some("personal_agent"));
+        assert!(f.personal_agent);
+        assert!(!f.delegation && !f.taskboard && !f.automations);
+        assert!(!CompanionFeatures::parse(None).personal_agent);
+    }
+
+    #[tokio::test]
+    async fn tools_list_offers_the_personal_agent_group_only_when_on() {
+        let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let names = list_tool_names(dispatch_for_test(list).await);
+        for tool in PERSONAL_AGENT_TOOLS {
+            assert!(!names.contains(&tool.to_string()), "{tool} leaked");
+        }
+        let mut names = list_tool_names(dispatch_with_features(PERSONAL_AGENT_ONLY, list).await);
+        names.sort();
+        let mut want: Vec<String> = PERSONAL_AGENT_TOOLS.iter().map(|t| t.to_string()).collect();
+        want.sort();
+        assert_eq!(names, want);
+    }
+
+    #[tokio::test]
+    async fn personal_agent_tools_are_unknown_when_the_group_is_off() {
+        for tool in PERSONAL_AGENT_TOOLS {
+            let line = json!({
+                "jsonrpc": "2.0", "id": 61, "method": "tools/call",
+                "params": { "name": tool, "arguments": {} }
+            })
+            .to_string();
+            let resp = unwrap_respond(dispatch_with_features(TASKBOARD_ONLY, &line).await);
+            let e = resp.error.expect("must be rejected");
+            assert_eq!(e.code, -32602);
+            assert!(e.message.contains("unknown tool"), "{tool}: {}", e.message);
+        }
+    }
+
+    #[tokio::test]
+    async fn personal_agent_tools_forward_objects_and_refuse_other_shapes() {
+        let ok = json!({
+            "jsonrpc": "2.0", "id": 62, "method": "tools/call",
+            "params": { "name": "dispatch", "arguments": { "mode": "chat" } }
+        })
+        .to_string();
+        assert!(matches!(
+            dispatch_with_features(PERSONAL_AGENT_ONLY, &ok).await,
+            LineAction::Spawn(_)
+        ));
+        let bad = json!({
+            "jsonrpc": "2.0", "id": 63, "method": "tools/call",
+            "params": { "name": "item_read", "arguments": [1] }
+        })
+        .to_string();
+        let resp = unwrap_respond(dispatch_with_features(PERSONAL_AGENT_ONLY, &bad).await);
+        assert_eq!(resp.error.expect("refused").code, -32602);
+    }
+
+    #[test]
+    fn a_personal_agent_outcome_renders_text_and_structure() {
+        let out = render_personal_agent_result(&json!({
+            "ok": false,
+            "text": "a chat dispatch takes no project_id",
+        }));
+        assert_eq!(out["isError"], false);
+        assert_eq!(out["content"][0]["text"], "a chat dispatch takes no project_id");
+        assert_eq!(out["structuredContent"]["ok"], false);
+    }
+
+    /// Calling a tool whose group is off is rejected as an unknown tool — same
+    /// no-leak shape as the other gated tools.
     #[tokio::test]
     async fn check_user_feedback_spawns_when_enabled() {
         let line = json!({
@@ -14810,159 +15052,6 @@ mod tests {
 
         let names = list_tool_names(dispatch_with_features(TASKBOARD_ONLY, list).await);
         assert_eq!(names, vec!["create_work_task".to_string()]);
-    }
-
-    // -- personal agent: one group, only for its own connection -----------
-
-    const PERSONAL_AGENT_ONLY: CompanionFeatures = CompanionFeatures {
-        delegation: false,
-        feedback: false,
-        ask: false,
-        sessions: false,
-        tasks: false,
-        result: false,
-        automations: false,
-        taskboard: false,
-        personal_agent: true,
-        browser: false,
-        browser_eval: false,
-        computer: false,
-        computer_launch: false,
-        computer_clipboard: false,
-    };
-
-    const PERSONAL_AGENT_TOOLS: [&str; 35] = [
-        "project_list",
-        "dispatch",
-        "dispatch_followup",
-        "dispatch_answer",
-        "dispatch_wait",
-        "dispatch_stop",
-        "item_list",
-        "item_read",
-        "item_update",
-        "timeline_read",
-        "bot_list",
-        "bot_message",
-        "prefs_update",
-        "bot_create",
-        "overview",
-        "board_status",
-        "session_list",
-        "automation_status",
-        "pr_status",
-        "usage_summary",
-        "activity_summary",
-        "acceptance_decide",
-        "forge_comment",
-        "issue_close",
-        "pr_merge",
-        "bot_update",
-        "routine_list",
-        "routine_create",
-        "routine_update",
-        "wrap_up",
-        "history_search",
-        "pr_feedback_forward",
-        "plan_create",
-        "plan_update",
-        "plan_read",
-    ];
-
-    #[tokio::test]
-    async fn a_personal_assistants_ask_names_the_input_it_is_for() {
-        let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
-        let ask_for = |action: LineAction| {
-            unwrap_respond(action).result.unwrap()["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|t| t["name"] == "ask_user_question")
-                .and_then(|t| t.pointer("/inputSchema/properties/for").cloned())
-        };
-        // Any other agent's ask takes no `for`: it has no inputs to name.
-        let plain = CompanionFeatures {
-            ask: true,
-            personal_agent: false,
-            ..PERSONAL_AGENT_ONLY
-        };
-        assert!(ask_for(dispatch_with_features(plain, list).await).is_none());
-        let assistant = CompanionFeatures {
-            ask: true,
-            ..PERSONAL_AGENT_ONLY
-        };
-        assert!(ask_for(dispatch_with_features(assistant, list).await).is_some());
-    }
-
-    #[test]
-    fn the_personal_agent_token_parses_on_its_own() {
-        let f = CompanionFeatures::parse(Some("personal_agent"));
-        assert!(f.personal_agent);
-        assert!(!f.delegation && !f.taskboard && !f.automations);
-        assert!(!CompanionFeatures::parse(None).personal_agent);
-    }
-
-    #[tokio::test]
-    async fn tools_list_offers_the_personal_agent_group_only_when_on() {
-        let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
-        let names = list_tool_names(dispatch_for_test(list).await);
-        for tool in PERSONAL_AGENT_TOOLS {
-            assert!(!names.contains(&tool.to_string()), "{tool} leaked");
-        }
-        let mut names = list_tool_names(dispatch_with_features(PERSONAL_AGENT_ONLY, list).await);
-        names.sort();
-        let mut want: Vec<String> = PERSONAL_AGENT_TOOLS.iter().map(|t| t.to_string()).collect();
-        want.sort();
-        assert_eq!(names, want);
-    }
-
-    #[tokio::test]
-    async fn personal_agent_tools_are_unknown_when_the_group_is_off() {
-        for tool in PERSONAL_AGENT_TOOLS {
-            let line = json!({
-                "jsonrpc": "2.0", "id": 61, "method": "tools/call",
-                "params": { "name": tool, "arguments": {} }
-            })
-            .to_string();
-            let resp = unwrap_respond(dispatch_with_features(TASKBOARD_ONLY, &line).await);
-            let e = resp.error.expect("must be rejected");
-            assert_eq!(e.code, -32602);
-            assert!(e.message.contains("unknown tool"), "{tool}: {}", e.message);
-        }
-    }
-
-    #[tokio::test]
-    async fn personal_agent_tools_forward_objects_and_refuse_other_shapes() {
-        let ok = json!({
-            "jsonrpc": "2.0", "id": 62, "method": "tools/call",
-            "params": { "name": "dispatch", "arguments": { "mode": "chat" } }
-        })
-        .to_string();
-        assert!(matches!(
-            dispatch_with_features(PERSONAL_AGENT_ONLY, &ok).await,
-            LineAction::Spawn(_)
-        ));
-        let bad = json!({
-            "jsonrpc": "2.0", "id": 63, "method": "tools/call",
-            "params": { "name": "item_read", "arguments": [1] }
-        })
-        .to_string();
-        let resp = unwrap_respond(dispatch_with_features(PERSONAL_AGENT_ONLY, &bad).await);
-        assert_eq!(resp.error.expect("refused").code, -32602);
-    }
-
-    #[test]
-    fn a_personal_agent_outcome_renders_text_and_structure() {
-        let out = render_personal_agent_result(&json!({
-            "ok": false,
-            "text": "a chat dispatch takes no project_id",
-        }));
-        assert_eq!(out["isError"], false);
-        assert_eq!(
-            out["content"][0]["text"],
-            "a chat dispatch takes no project_id"
-        );
-        assert_eq!(out["structuredContent"]["ok"], false);
     }
 
     /// Calling a tool whose group is off is rejected as an unknown tool — same

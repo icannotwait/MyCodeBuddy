@@ -546,6 +546,17 @@ pub struct BrokerRecoverWorkflowRequest {
 /// ready handshake: listener authenticates `token`, acks, then both keep the
 /// socket open until peer EOF or revoke.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+
+/// One call of a personal-agent tool (`assistant_list`, `project_list`,
+/// `dispatch`, …). Authenticated by the per-launch `token`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrokerPersonalAgentRequest {
+    pub token: String,
+    pub tool: String,
+    #[serde(default)]
+    pub arguments: serde_json::Value,
+}
+
 pub struct CompanionReadyRequest {
     pub token: String,
 }
@@ -756,6 +767,7 @@ pub enum BrokerMessage {
     SubmitResult(BrokerSubmitResultRequest),
     CreateAutomation(BrokerCreateAutomationRequest),
     CreateWorkTask(BrokerCreateWorkTaskRequest),
+    PersonalAgent(BrokerPersonalAgentRequest),
     ComputerApps(BrokerComputerAppsRequest),
     ComputerWindows(BrokerComputerWindowsRequest),
     ComputerCapture(BrokerComputerCaptureRequest),
@@ -1263,6 +1275,16 @@ pub async fn client_recover_workflow_round_trip(
     req: &BrokerRecoverWorkflowRequest,
 ) -> io::Result<BrokerResponse> {
     message_round_trip(socket_path, &BrokerMessage::RecoverWorkflow(req.clone())).await
+}
+
+
+/// Dispatch one personal-agent tool call and read back the serialized
+/// [`crate::personal_agent::tools::ToolOutcome`].
+pub async fn client_personal_agent_round_trip(
+    socket_path: &str,
+    req: &BrokerPersonalAgentRequest,
+) -> io::Result<BrokerResponse> {
+    message_round_trip(socket_path, &BrokerMessage::PersonalAgent(req.clone())).await
 }
 
 /// Dispatch a `browser_list_tabs` request and read back the serialized

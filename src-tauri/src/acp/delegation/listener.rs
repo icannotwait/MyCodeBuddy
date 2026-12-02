@@ -2524,6 +2524,23 @@ impl DelegationListener {
         }
     }
 
+
+    /// Validate the token and hand the call to the personal agent's engine,
+    /// which answers only its own current connection. The socket is gated by
+    /// the token alone and `--features` is a string in the agent's MCP config,
+    /// so hiding the tools from every other companion is not enough: the
+    /// engine re-checks that the caller is the personal agent.
+    async fn process_personal_agent(
+        &self,
+        req: crate::acp::delegation::transport::BrokerPersonalAgentRequest,
+    ) -> crate::personal_agent::tools::ToolOutcome {
+        let Some(entry) = self.tokens.lookup(&req.token).await else {
+            return crate::personal_agent::tools::ToolOutcome::refused("invalid token");
+        };
+        crate::personal_agent::tools::call(&entry.parent_connection_id, &req.tool, req.arguments)
+            .await
+    }
+
     /// Auth + Root/`workflow_v2` gate for workflow mutation/recovery tools.
     async fn workflow_auth_context(
         &self,
@@ -3330,11 +3347,7 @@ impl DelegationListener {
         if self.tokens.lookup(&req.token).await.is_none() {
             return serde_json::json!({ "assistants": [], "error": "invalid token" });
         }
-        let roster = crate::acp::delegation::assistants::roster_for_companion(
-            self.broker.assistant_roster().await,
-            req.bots,
-        );
-        serde_json::json!({ "assistants": roster })
+        serde_json::json!({ "assistants": self.broker.assistant_roster().await })
     }
 
     async fn process(&self, req: BrokerRequest) -> DelegationTaskReport {
@@ -3461,34 +3474,21 @@ impl DelegationListener {
         //    `assistant_id` wins over `agent_type` and is resolved NOW, from
         //    the database: the assistant supplies the agent, its options and
         //    its brief, frozen for this run.
-        //    `bot` (one of the owner's assistants, by uid) wins, then an old
-        //    link's `assistant_id` (the assistant converted from it); neither
-        //    found is refused, never run on a bare agent.
-        let asked = match delegation_target_from_args(&req.input) {
-            Ok(t) => t,
-            Err(DelegationTargetError::InvalidBot(raw))
-            | Err(DelegationTargetError::InvalidAssistantId(raw)) => {
+        let (agent_type, assistant) = match delegation_target_from_args(&req.input) {
+            Ok(DelegationTarget::Agent(agent_type)) => (agent_type, None),
+            Ok(DelegationTarget::Assistant(id)) => match self.broker.resolve_assistant(id).await {
+                Some((agent_type, assistant)) => (agent_type, Some(assistant)),
+                None => return self.assistant_not_found(&id.to_string()).await,
+            },
+            Err(DelegationTargetError::InvalidAssistantId(raw)) => {
                 return self.assistant_not_found(&raw).await;
             }
             Err(DelegationTargetError::InvalidAgentType(raw)) => return invalid_agent_type(&raw),
             Err(DelegationTargetError::Missing) => {
                 return report_failed(
                     "invalid_agent_type",
-                    "missing agent_type (or bot, to delegate to an assistant)",
+                    "missing agent_type (or assistant_id, to delegate to an assistant)",
                 );
-            }
-        };
-        let (agent_type, assistant) = match &asked {
-            DelegationTarget::Agent(agent_type) => (*agent_type, None),
-            DelegationTarget::Bot(uid) => match self.broker.resolve_bot(uid).await {
-                Some((agent_type, assistant)) => (agent_type, Some(assistant)),
-                None => return self.assistant_not_found(uid).await,
-            },
-            DelegationTarget::Assistant(id) => {
-                match self.broker.resolve_legacy_assistant(*id).await {
-                    Some((agent_type, assistant)) => (agent_type, Some(assistant)),
-                    None => return self.assistant_not_found(&id.to_string()).await,
-                }
             }
         };
         let task = match req.input.get("task").and_then(|v| v.as_str()) {
@@ -4330,7 +4330,6 @@ fn report_canceled(message: &str) -> DelegationTaskReport {
         blocked_on: None,
         assistant_id: None,
         assistant_name: None,
-        bot: None,
         progress: None,
     }
 }
@@ -4355,7 +4354,6 @@ fn report_failed(error_code: &str, message: &str) -> DelegationTaskReport {
         blocked_on: None,
         assistant_id: None,
         assistant_name: None,
-        bot: None,
         progress: None,
     }
 }
@@ -4381,7 +4379,6 @@ fn unknown_report(task_id: &str) -> DelegationTaskReport {
         blocked_on: None,
         assistant_id: None,
         assistant_name: None,
-        bot: None,
         progress: None,
     }
 }
@@ -15373,10 +15370,7 @@ mod tests {
             &self,
             legacy_id: i32,
         ) -> Option<crate::acp::delegation::assistants::DelegatableAssistant> {
-            self.0
-                .iter()
-                .find(|a| a.legacy_id == Some(legacy_id))
-                .cloned()
+            self.0.iter().find(|a| a.legacy_id == Some(legacy_id)).cloned()
         }
         async fn roster(&self) -> Vec<crate::acp::delegation::assistants::DelegatableAssistant> {
             self.0.clone()
@@ -15414,9 +15408,10 @@ mod tests {
                 mock as Arc<dyn ConnectionSpawner>,
                 Arc::new(AlwaysRootLookup) as Arc<dyn ConversationDepthLookup>,
             )
-            .with_assistants(Arc::new(StubAssistants(vec![assistant_info(
-                3, "Reviewer",
-            )]))),
+            .with_assistants(Arc::new(StubAssistants(vec![
+                assistant_info(7, "Reviewer", Some(3)),
+                assistant_info(8, "Writer", None),
+            ]))),
         );
         broker
             .set_config(DelegationConfig {
@@ -15477,8 +15472,10 @@ mod tests {
         )))
         .await;
         let (listener, _tokens) = assistant_listener(mock.clone()).await;
-        // `agent_type` is ignored once `assistant_id` is given — even a bogus
-        // one, and even with the id as a string.
+        // `agent_type` is ignored once an old link's `assistant_id` is given
+        // — even a bogus one, and even with the id as a string: it is the
+        // assistant converted from it, named by its uid (never its row id,
+        // which a caller could not pass back).
         let ack = serve(
             listener,
             call(json!({"assistant_id": "3", "agent_type": "not-an-agent", "task": "review"})),
@@ -15571,7 +15568,7 @@ mod tests {
     async fn ping_announces_assistant_support() {
         let (listener, _tokens) = assistant_listener(Arc::new(MockSpawner::new())).await;
         let pong = serve(listener, BrokerMessage::Ping).await;
-        assert_eq!(pong, json!({"ok": true, "assistants": true}));
+        assert_eq!(pong, json!({"ok": true, "assistants": true, "bots": true}));
     }
 
     #[tokio::test]
