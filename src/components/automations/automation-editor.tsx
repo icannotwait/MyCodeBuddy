@@ -158,14 +158,14 @@ export function AutomationEditor({
   // config snapshot scoped to the right folder.
   const folderPathResolving = folderId != null && folderPath == null
 
-  const { groupLabels, uiLabels } = useComposerMentionLabels()
-  // Independent-source @ panel. Folder + path scope commit identity / files;
-  // agents and global sessions still resolve when folderId is null.
+  const { groupLabels, uiLabels, primaryAssistantName } =
+    useComposerMentionLabels()
   const referenceController = useReferenceSearchController({
     folderId,
     defaultPath: folderPath,
     enabled: true,
     labels: groupLabels,
+    primaryAssistantName,
   })
 
   // One transient probe feeds both the config selectors and the `/` command menu

@@ -9,6 +9,11 @@ pub mod delegate_access;
 pub mod folder;
 pub mod message;
 pub mod model_provider;
+pub mod personal_agent;
+pub mod personal_agent_bots;
+pub mod personal_agent_overview;
+pub mod personal_agent_prefs;
+pub mod personal_agent_roster;
 pub mod pet;
 pub mod quick_message;
 pub mod remote_workspace_connection;
@@ -30,10 +35,11 @@ pub use canvas::{CanvasBoard, CanvasBoardSummary, CanvasMutation, CanvasNode, Ca
 pub use chat_channel::{ChannelStatusInfo, ChatChannelInfo, ChatChannelMessageLogInfo};
 pub use conversation::{
     AgentConversationCount, AgentStats, ConversationBranchTag, ConversationDetail,
-    ConversationOutline, ConversationStatePatch, ConversationSummary, ConversationTagDetail,
-    ConversationTurnsPage, DbConversationDetail, DbConversationSummary, FolderInfo,
-    HistoryWindowInfo, ImportFolderOutcome, ImportResult, ImportSelectedResult, ScanFolder,
-    ScanResult, ScanSession, ScanSessionStatus, SelectedSessionKey, SessionStats, SidebarData,
+    ConversationOutline, ConversationSelection, ConversationStatePatch, ConversationSummary,
+    ConversationTagDetail, ConversationTurnsPage, DbConversationDetail, DbConversationSummary,
+    FolderInfo, HistoryWindowInfo, ImportFolderOutcome, ImportResult, ImportSelectedResult,
+    ScanFolder, ScanResult, ScanSession, ScanSessionStatus, SelectedSessionKey, SessionStats,
+    SidebarData,
 };
 pub use delegate_access::{DelegateAccessMode, DelegateAccessReason, DelegateAccessState};
 pub use folder::{

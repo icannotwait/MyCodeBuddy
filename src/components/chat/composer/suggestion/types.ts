@@ -61,6 +61,9 @@ export interface MentionUiLabels {
   sourceError?: string
   /** Profile-catalog failure (agent tab). */
   profileError?: string
+  /** The row closing the assistants tab: where the assistants (executor
+   *  configs) are managed. */
+  manageAssistants?: { label: string; open: () => void }
 }
 
 /**

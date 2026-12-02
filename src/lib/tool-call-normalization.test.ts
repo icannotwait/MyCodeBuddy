@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 
-import { kimiTodoWriteEntries } from "./plan-parse"
+import { parseMcpToolName } from "./activity/mcp"
 import {
   aliasToolInputKeys,
   claudeCodeMarksSubagent,
@@ -1029,6 +1029,74 @@ describe("Antigravity MCP dispatch naming", () => {
   })
 })
 
+describe("Antigravity file tools", () => {
+  // agy 1.5.20 titles its file tools `File <path relative to the workspace>`;
+  // the backend keeps that title and rewrites the PascalCase arguments into
+  // the canonical keys (`canonical_file_tool_input`). In a `weiquan-agent`
+  // checkout the freeform title rule used to read every read and edit as
+  // "agent" — a column of "Sub-agent starting…" cards with `{}` (edit_file's
+  // rawOutput) under each.
+  const PATH = "/Users/x/work/weiquan-agent/app/providers/deepseek.py"
+  const TITLE = "File weiquan-agent/app/providers/deepseek.py"
+
+  it("classifies the canonicalized edit, write and read by their input", () => {
+    expect(
+      inferLiveToolName({
+        title: TITLE,
+        kind: "edit",
+        rawInput: JSON.stringify({
+          file_path: PATH,
+          new_string: "new",
+          old_string: "old",
+        }),
+      })
+    ).toBe("edit")
+    expect(
+      inferLiveToolName({
+        title: TITLE,
+        kind: "edit",
+        rawInput: JSON.stringify({ content: "hello\n", file_path: PATH }),
+      })
+    ).toBe("write")
+    expect(
+      inferLiveToolName({
+        title: TITLE,
+        kind: "read",
+        rawInput: JSON.stringify({ file_path: PATH, offset: 1, limit: 40 }),
+      })
+    ).toBe("read")
+  })
+
+  it("never makes a path-titled call a sub-agent", () => {
+    // A frame the backend has nothing to rewrite (no input yet, or a shape
+    // it does not know) is left to the title rules.
+    for (const rawInput of [null, "{}"]) {
+      expect(
+        inferLiveToolName({ title: TITLE, kind: "edit", rawInput })
+      ).not.toBe("agent")
+    }
+  })
+})
+
+describe("the freeform agent title rule", () => {
+  it("does not read a path or hyphenated name with an agent segment", () => {
+    for (const title of [
+      "File weiquan-agent/app/main.py",
+      "Read /repo/agent/index.ts",
+      "src/agent.ts",
+      "C:\\work\\agent\\x.py",
+    ]) {
+      expect(normalizeToolName(title)).not.toBe("agent")
+    }
+  })
+
+  it("still reads a title that names an agent", () => {
+    expect(normalizeToolName("Agent")).toBe("agent")
+    expect(normalizeToolName("Explore agent")).toBe("agent")
+    expect(normalizeToolName("agent: review the diff")).toBe("agent")
+  })
+})
+
 describe("Grok spawn_subagent routes to the Agent card", () => {
   it("aliases the raw spawn_subagent name to agent", () => {
     // The freeform `\bagent\b` matcher can NOT catch it — "subagent" has no
@@ -1846,5 +1914,70 @@ describe("inferLiveToolName meta.kiro.canonicalToolName override", () => {
         new_string: "b",
       })
     ).toBe("edit")
+  })
+})
+
+describe("inferLiveToolName on claude-agent-acp's readable MCP titles", () => {
+  // claude-agent-acp 0.109.1 (#1674) titles an MCP tool call `<server>: <tool>`
+  // where it sent the raw `mcp__<server>__<tool>`, and keeps the raw name in
+  // `_meta.claudeCode.toolName` — the frames below are the adapter's own (live,
+  // 0.110.0). Both titles must name the call alike, so a live card matches the
+  // one a reload draws from the transcript's raw name.
+  const frame = (server: string, tool: string, title: string) => ({
+    title,
+    kind: "other",
+    meta: {
+      claudeCode: { toolName: `mcp__${server}__${tool}` },
+      jetbrains: { air: { version: 1, mcp: { server, tool } } },
+      is_mcp_tool_call: true,
+    },
+  })
+  const cases: [string, string, string | null, string][] = [
+    [
+      "codeg-mcp",
+      "task_progress",
+      '{"message":"halfway"}',
+      "mcp__codeg-mcp__task_progress",
+    ],
+    ["codeg-mcp", "ask_user_question", '{"questions":[]}', "question"],
+    [
+      "codeg-mcp",
+      "delegate_to_agent",
+      '{"agent_type":"codex","task":"hi"}',
+      "delegate_to_agent",
+    ],
+    [
+      "codeg-mcp",
+      "get_delegation_status",
+      '{"task_ids":["t1"]}',
+      "get_delegation_status",
+    ],
+    ["codeg-mcp", "cancel_delegation", '{"task_id":"t1"}', "cancel_delegation"],
+    ["github", "create_issue", '{"title":"x"}', "mcp__github__create_issue"],
+    // The readable title reads as the built-in web search to the title rules;
+    // the raw name keeps it this server's MCP call.
+    ["web-search", "search", '{"query":"codeg"}', "mcp__web-search__search"],
+  ]
+
+  it.each(cases)("%s: %s", (server, tool, rawInput, expected) => {
+    const name = (title: string, input: string | null) =>
+      inferLiveToolName({ ...frame(server, tool, title), rawInput: input })
+    for (const input of [null, rawInput]) {
+      expect(name(`${server}: ${tool}`, input)).toBe(
+        name(`mcp__${server}__${tool}`, input)
+      )
+    }
+    expect(name(`${server}: ${tool}`, rawInput)).toBe(expected)
+  })
+
+  it("keeps a third-party tool's server for its MCP row", () => {
+    const name = inferLiveToolName({
+      ...frame("github", "create_issue", "github: create_issue"),
+      rawInput: null,
+    })
+    expect(parseMcpToolName(name)).toEqual({
+      server: "github",
+      tool: "create_issue",
+    })
   })
 })

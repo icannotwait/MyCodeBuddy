@@ -1,3 +1,5 @@
+import type { JSONContent } from "@tiptap/core"
+
 import { ALL_AGENT_TYPES, type AgentType } from "@/lib/types"
 import { randomUUID } from "@/lib/utils"
 
@@ -17,6 +19,9 @@ const DELEGATION_PROFILE_URI_LEGACY =
 // Assistant ids are positive integers, never zero-padded — the shape the
 // backend's routing scan (`agent_mentions.rs`) accepts, and the adapter writes.
 const ASSISTANT_URI = /^codeg:\/\/assistant\/([1-9]\d{0,9})$/i
+// A personal assistant by its uid — the shape the backend's routing scan
+// (`agent_mentions.rs` `bot_reference_regex`) accepts.
+const BOT_URI = /^codeg:\/\/bot\/([0-9a-z_-]{1,64})$/
 const SESSION_URI = /^codeg:\/\/session\/(.+)$/i
 const COMMIT_URI = /^codeg:\/\/commit\/.*@(.+)$/i
 // command / skill / expert tokens, surfaced as badges in transcript user messages
@@ -147,6 +152,21 @@ export function parseCodegReferenceUri(
     }
   }
 
+  const bot = uri.match(BOT_URI)
+  if (bot) {
+    const uid = bot[1]
+    return {
+      refType: "assistant",
+      id: uid,
+      // The link text is `@name`, as for an agent: strip a single leading `@`.
+      // The label is the name the sender saw; the badge draws the current
+      // face and name from the roster by uid.
+      label: (label || uid).replace(/^@/, "") || uid,
+      uri,
+      meta: { botUid: uid },
+    }
+  }
+
   const assistant = uri.match(ASSISTANT_URI)
   if (assistant) {
     const id = assistant[1]
@@ -250,4 +270,27 @@ function fileBaseName(uri: string): string {
   } catch {
     return last
   }
+}
+
+/** Drop embedded-attachment reference badges from a draft document before it is
+ *  persisted: their bytes live only in the in-memory `embeddedPayloadsRef` map
+ *  (never serialized into the draft), so a restored badge would send nothing.
+ *  Identified purely by the unambiguous `codeg://embedded/…` display uri (no map
+ *  needed) — a real `file://` attachment is never matched. Stripping at save
+ *  keeps the live badge visible this session but matches the pre-existing
+ *  behavior where out-of-band pasted bytes don't survive a draft round-trip. */
+export function stripEmbeddedReferences(doc: JSONContent): JSONContent {
+  if (!doc.content) return doc
+  const content: JSONContent[] = []
+  for (const child of doc.content) {
+    if (
+      child.type === "reference" &&
+      typeof child.attrs?.uri === "string" &&
+      isEmbeddedReferenceUri(child.attrs.uri)
+    ) {
+      continue
+    }
+    content.push(stripEmbeddedReferences(child))
+  }
+  return { ...doc, content }
 }

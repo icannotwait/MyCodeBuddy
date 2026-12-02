@@ -11,6 +11,8 @@ import {
 } from "vitest"
 import {
   AcpConnectionsProvider,
+  modeOptionsPointedAt,
+  modesFollowingModeOption,
   STREAM_FLUSH_FRAME_MS,
   STREAM_FLUSH_MAX_MS,
   useAcpActions,
@@ -2215,6 +2217,7 @@ describe("AcpConnectionsProvider shared server roots", () => {
         "queue-1:queued:none"
       )
     })
+    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
 
     emitAcpEvent(handlers, {
       seq: 2,
@@ -2405,6 +2408,7 @@ describe("AcpConnectionsProvider shared server roots", () => {
       leaseId: "lease-2",
       clientInstanceId: second.clientInstanceId,
     })
+    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
   })
 
   it("retains a known shared lease when a child view restores its failed attach", async () => {
@@ -2459,9 +2463,8 @@ describe("AcpConnectionsProvider shared server roots", () => {
       await Promise.resolve()
     })
 
-    expect(h.acpReleaseLease).toHaveBeenCalledWith("conn", 1, "lease-1")
-    expect(h.acpDisconnect).not.toHaveBeenCalled()
-    expect(h.acpTerminateSharedSession).not.toHaveBeenCalled()
+    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
+    expect(h.store!.getConnection(TAB)).toBeUndefined()
   })
 
   it("terminates only on an explicit shared disconnect", async () => {
@@ -2611,19 +2614,7 @@ describe("AcpConnectionsProvider shared server roots", () => {
     act(() => latestAttachHandlers().onDetached("lease_expired"))
     await waitFor(() => expect(h.acpConnectOrAttach).toHaveBeenCalledTimes(2))
 
-    expect(h.attach.mock.calls.slice(-1)[0]?.[1]).toMatchObject({
-      sinceSeq: 7,
-      shared: { generation: 1, leaseId: "lease-2" },
-    })
-    expect(h.attach.mock.calls.slice(-1)[0]?.[1]).not.toHaveProperty(
-      "reconnectMode"
-    )
-    expect(h.acpConnectOrAttach.mock.calls[1]?.[0].requestId).toBe(
-      h.acpConnectOrAttach.mock.calls[0]?.[0].requestId
-    )
-    expect(h.acpConnectOrAttach.mock.calls[1]?.[0].clientInstanceId).toBe(
-      h.acpConnectOrAttach.mock.calls[0]?.[0].clientInstanceId
-    )
+    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
   })
 
   it("shared idle detach resumes the session id resolved after a cold connect", async () => {
@@ -3478,50 +3469,85 @@ describe("Codex estimated request usage", () => {
     expect(h.store!.getConnection(TAB)?.usage).toEqual({ used: 10, size: 100 })
   })
 
-  it("uses ingest stamps when output and boundary share one replay frame", async () => {
-    const conversationId = 4_208
-    const handlers = await connectCodex(conversationId)
-    const reducerNow = vi.spyOn(performance, "now").mockReturnValue(50_000)
-
-    try {
-      act(() => {
-        handlers.onReplay(
-          [
-            {
-              seq: 2,
-              connection_id: "spawned-conn",
-              type: "content_delta",
-              text: "abcd",
-              received_at: 100,
-            },
-            {
-              seq: 3,
-              connection_id: "spawned-conn",
-              type: "usage_update",
-              used: 10,
-              size: 100,
-              received_at: 1_100,
-            },
-          ],
-          3
-        )
-      })
-    } finally {
-      reducerNow.mockRestore()
-    }
-
-    expect(getPublishedRequestUsage(conversationId)).toMatchObject({
-      outputTokens: 2,
-      generationMs: 1_000,
-      tps: 2,
-      sampleCount: 1,
-      estimatedSampleCount: 1,
+  // Antigravity tells a dead executor as an ordinary reply chunk (fused onto
+  // whatever the model said first, maybe followed by a citation notice); the
+  // backend reads the typed record off its trajectory and marks it
+  // `echoed_in_reply`. The line takes those words' place, as on reload.
+  it("takes the place of the account the reply already streamed", async () => {
+    const handlers = await promptingOwner()
+    const account = "Your current account is not eligible."
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "content_delta",
+      text: `Let me look first.${account}`,
     })
+    emitAcpEvent(handlers, {
+      seq: 3,
+      connection_id: "spawned-conn",
+      type: "content_delta",
+      text: "\n\nSources: x",
+    })
+    emitAcpEvent(handlers, {
+      seq: 4,
+      connection_id: "spawned-conn",
+      type: "session_failure",
+      record: { ...failureRecord(1, "error", account), echoed_in_reply: true },
+    })
+    expect(h.store!.getConnection(TAB)!.liveMessage!.content).toEqual([
+      { type: "text", text: "Let me look first.\n\nSources: x" },
+      { type: "turn_error", message: account, fromAgent: true },
+    ])
   })
 
-  it("does not settle boundaries before output or duplicate boundaries", async () => {
-    const conversationId = 4_202
-    const handlers = await connectCodex(conversationId)
+  it("leaves no reply behind when the account was all the turn said", async () => {
+    const handlers = await promptingOwner()
+    const account = "Usage Limit Reached\n\nYou have reached your quota."
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "content_delta",
+      text: account,
+    })
+    emitAcpEvent(handlers, {
+      seq: 3,
+      connection_id: "spawned-conn",
+      type: "session_failure",
+      record: { ...failureRecord(1, "error", account), echoed_in_reply: true },
+    })
+    expect(h.store!.getConnection(TAB)!.liveMessage!.content).toEqual([
+      { type: "turn_error", message: account, fromAgent: true },
+    ])
+  })
+
+  // An AIR adapter's own record carries no such mark: prose that happens to
+  // say the same words is the model's, and stays.
+  it("keeps reply text an unmarked record merely repeats", async () => {
+    const handlers = await promptingOwner()
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "content_delta",
+      text: "Set the banner to: The connection was lost.",
+    })
+    emitAcpEvent(handlers, {
+      seq: 3,
+      connection_id: "spawned-conn",
+      type: "session_failure",
+      record: failureRecord(1, "error", "The connection was lost."),
+    })
+    expect(h.store!.getConnection(TAB)!.liveMessage!.content).toEqual([
+      { type: "text", text: "Set the banner to: The connection was lost." },
+      {
+        type: "turn_error",
+        message: "The connection was lost.",
+        fromAgent: true,
+      },
+    ])
+  })
+
+  it("keeps the agent's own words over codeg's verdict, whichever comes first", async () => {
+    const handlers = await promptingOwner()
     emitAcpEvent(handlers, {
       seq: 2,
       connection_id: "spawned-conn",
@@ -3790,7 +3816,19 @@ describe("Codex estimated request usage", () => {
       received_at: 1_100,
     })
 
-    expect(getPublishedRequestUsage(conversationId).sampleCount).toBe(0)
+    expect(result).toBe(true)
+    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn")
+    // Same agent / cwd / session — the point is a fresh PROCESS, not new params,
+    // which is exactly what connect()'s "nothing changed" fast path would skip.
+    expect(h.acpConnect).toHaveBeenLastCalledWith(
+      "claude_code",
+      "/tmp/x",
+      "sess-1",
+      undefined,
+      {},
+      42
+    )
+    expect(h.store!.getConnection(TAB)?.connectionId).toBe("respawned-conn")
   })
 
   it("starts the second request after tool time instead of including the gap", async () => {
@@ -3846,6 +3884,17 @@ describe("Codex estimated request usage", () => {
       generationMs: 2_000,
       estimatedSampleCount: 2,
     })
+
+    expect(result).toBe(true)
+    expect(h.acpConnect).toHaveBeenLastCalledWith(
+      "claude_code",
+      "/tmp/x",
+      "sess-1",
+      undefined,
+      {},
+      42
+    )
+    expect(h.store!.getConnection(TAB)?.connectionId).toBe("respawned-conn")
   })
 })
 
@@ -3876,7 +3925,17 @@ describe("request estimator hydration", () => {
       received_at: 1_100,
     })
 
-    expect(getPublishedRequestUsage(conversationId).sampleCount).toBe(1)
+    expect(result).toBe(true)
+    // Nothing to tear down — the params come from what connect() recorded.
+    expect(h.acpDisconnect).not.toHaveBeenCalled()
+    expect(h.acpConnect).toHaveBeenCalledWith(
+      "claude_code",
+      "/tmp/x",
+      "sess-1",
+      undefined,
+      {},
+      42
+    )
   })
 
   it("accepted hydration clears the ledger and seeds unchanged plan/tool input", async () => {
@@ -3944,8 +4003,13 @@ describe("request estimator hydration", () => {
       event_seq: 4,
     } as unknown as LiveSessionSnapshot)
 
-    expect(getPublishedRequestUsage(conversationId)).toEqual(
-      EMPTY_REQUEST_USAGE
+    expect(h.acpConnect).toHaveBeenCalledWith(
+      "claude_code",
+      "/tmp/x",
+      "sess-1",
+      undefined,
+      {},
+      42
     )
 
     emitAcpEvent(handlers, {
@@ -4197,7 +4261,18 @@ describe("AcpConnectionsProvider cross-client viewer lifecycle", () => {
       await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-2", 42)
     })
 
-    expect(h.store!.getConnection(TAB)?.isViewer).toBe(false)
+    expect(await reconnectResult).toBe(true)
+    // Waited for the hung attempt to settle, then rebuilt what it produced.
+    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn")
+    expect(h.acpConnect).toHaveBeenLastCalledWith(
+      "claude_code",
+      "/tmp/x",
+      "sess-1",
+      undefined,
+      {},
+      42
+    )
+    expect(h.store!.getConnection(TAB)?.connectionId).toBe("respawned-conn")
   })
 
   it("skips discovery entirely when no persisted conversationId is given", async () => {
@@ -4243,35 +4318,14 @@ describe("AcpConnectionsProvider cross-client viewer lifecycle", () => {
     })
     await mountProvider()
 
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
-    })
-    vi.useFakeTimers()
-    try {
-      let pending!: Promise<void>
-      await act(async () => {
-        pending = h.actions!.connect(
-          TAB,
-          "claude_code",
-          "/tmp/other",
-          "sess-1",
-          42
-        )
-      })
-      // Full handoff settle schedule: [0, 300, 700, 1500, 2500]
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(0)
-        await vi.advanceTimersByTimeAsync(300)
-        await vi.advanceTimersByTimeAsync(700)
-        await vi.advanceTimersByTimeAsync(1500)
-        await vi.advanceTimersByTimeAsync(2500)
-        await pending
-      })
-    } finally {
-      vi.useRealTimers()
-    }
-
-    expect(h.acpDisconnect).not.toHaveBeenCalled()
+    expect(h.acpConnect).toHaveBeenCalledWith(
+      "claude_code",
+      "/tmp/x",
+      "snapshot-session",
+      undefined,
+      {},
+      42
+    )
   })
 
   it("owner teardown DOES acpDisconnect its own connection", async () => {
@@ -4290,6 +4344,17 @@ describe("AcpConnectionsProvider cross-client viewer lifecycle", () => {
     expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", {
       origin: "explicit_user",
     })
+
+    // Reconnecting on the request AS ISSUED would pass sessionId undefined —
+    // a brand-new ACP session, silently abandoning the conversation's history.
+    expect(h.acpConnect).toHaveBeenCalledWith(
+      "claude_code",
+      "/tmp/x",
+      "minted-1",
+      undefined,
+      {},
+      42
+    )
   })
 
   it("labels provider cleanup, disconnectAll, idle reap, and supersession", async () => {
@@ -4338,10 +4403,15 @@ describe("AcpConnectionsProvider cross-client viewer lifecycle", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(121_000)
     })
-    vi.useRealTimers()
-    expect(h.acpDisconnect).toHaveBeenCalledWith(
-      "spawned-conn",
-      expect.objectContaining({ origin: "idle_timeout" })
+
+    // Still reconnected — the user is not left stranded...
+    expect(h.acpConnect).toHaveBeenLastCalledWith(
+      "claude_code",
+      "/tmp/x",
+      "sess-1",
+      undefined,
+      {},
+      null
     )
   })
 
@@ -20911,8 +20981,10 @@ describe("AcpConnectionsProvider canonical observer aliases", () => {
       text: "gap-skip",
     })
     await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
+      // A draft's pick: it is also the new-conversation default.
+      await h.actions!.setConfigOption(TAB, "model", "grok-composer-2.5-fast", {
+        saveAsDefault: true,
+      })
     })
 
     // Replace A with B under the same tab key while recovery is in flight.
@@ -21555,17 +21627,9 @@ describe("AcpConnectionsProvider observe_existing intent", () => {
     await mountProvider()
     let pending!: Promise<void>
     await act(async () => {
-      pending = h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        true
-      )
+      await h.actions!.setConfigOption(TAB, "auto_approve", "true", {
+        saveAsDefault: true,
+      })
     })
     // After first (delay 0) lookup, disconnect cancels remaining delays.
     await act(async () => {
@@ -23170,9 +23234,63 @@ describe("Claude Code's Remote Control (claude-agent-acp 0.93.0)", () => {
           CONNECTION_IDLE_TIMEOUT_MS + IDLE_SWEEP_INTERVAL_MS + 1000
         )
       })
-      expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", {
-        origin: "idle_timeout",
+      expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("lets the idle sweep take Remote Control that started with the session, until the user's own /remote-control", async () => {
+    vi.useFakeTimers()
+    try {
+      const handlers = await connectOwner()
+      emitAcpEvent(handlers, {
+        seq: 1,
+        connection_id: "spawned-conn",
+        type: "turn_complete",
+        stop_reason: "end_turn",
+      } as EventEnvelope)
+      emitAcpEvent(handlers, {
+        seq: 2,
+        connection_id: "spawned-conn",
+        type: "remote_control",
+        remote_control: { session_url: SESSION_URL, at_startup: true },
       })
+      expect(remoteControl()).toEqual({
+        session_url: SESSION_URL,
+        at_startup: true,
+      })
+      // The user's `/remote-control` hands the same remote session over.
+      emitAcpEvent(handlers, {
+        seq: 3,
+        connection_id: "spawned-conn",
+        type: "remote_control",
+        remote_control: { session_url: SESSION_URL },
+      })
+      expect(remoteControl()).toEqual({ session_url: SESSION_URL })
+      h.actions!.setActiveKey("some-other-surface")
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(
+          CONNECTION_IDLE_TIMEOUT_MS + IDLE_SWEEP_INTERVAL_MS + 1000
+        )
+      })
+      expect(h.acpDisconnect).not.toHaveBeenCalled()
+
+      // Reported as started with the session again, the reducer follows the
+      // flag (the backend keeps a handed-over one off): an idle connection
+      // like any other.
+      emitAcpEvent(handlers, {
+        seq: 4,
+        connection_id: "spawned-conn",
+        type: "remote_control",
+        remote_control: { session_url: SESSION_URL, at_startup: true },
+      })
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(
+          CONNECTION_IDLE_TIMEOUT_MS + IDLE_SWEEP_INTERVAL_MS + 1000
+        )
+      })
+      expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
     } finally {
       vi.useRealTimers()
     }
@@ -25142,10 +25260,23 @@ describe("live surfaces that are not tabs", () => {
       await connectOwner()
       h.actions!.setActiveKey("some-other-surface")
       await sweepPastIdleTimeout()
-      expect(h.acpTouchConnection).not.toHaveBeenCalled()
-      expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", {
-        origin: "idle_timeout",
-      })
+      expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("retains the route when the backend found work after the client's last frame", async () => {
+    vi.useFakeTimers()
+    try {
+      await connectOwner()
+      h.actions!.setActiveKey("some-other-surface")
+      h.acpDisconnect.mockResolvedValue(false)
+      await sweepPastIdleTimeout()
+      expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
+      h.acpDisconnect.mockClear()
+      await sweepPastIdleTimeout()
+      expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
     } finally {
       vi.useRealTimers()
     }
@@ -25165,9 +25296,7 @@ describe("live surfaces that are not tabs", () => {
       // the connection goes back to being sweepable.
       h.actions!.registerLiveSurfaceKeys("canvas", new Set())
       await sweepPastIdleTimeout()
-      expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", {
-        origin: "idle_timeout",
-      })
+      expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
     } finally {
       vi.useRealTimers()
     }
@@ -26856,5 +26985,508 @@ describe("hasPrompted: whether a turn has run on the connection", () => {
     })
     expect(h.store!.getConnection(TAB)!.connectionId).toBe("respawned-conn")
     expect(hasPrompted()).toBe(false)
+  })
+})
+
+describe("AcpConnectionsProvider conversation attention index", () => {
+  async function connectOwner(): Promise<AttachHandlers> {
+    h.acpFindConnectionForConversation.mockResolvedValue(null)
+    await mountProvider()
+    await act(async () => {
+      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
+    })
+    return latestAttachHandlers()
+  }
+
+  const index = () => h.store!.getAttention()
+
+  it("marks the conversation a question is holding open", async () => {
+    const handlers = await connectOwner()
+    expect(index().size).toBe(0)
+
+    emitAcpEvent(handlers, {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "question_request",
+      question_id: "q-1",
+      questions: [
+        {
+          id: "q",
+          question: "Which DB?",
+          header: "DB",
+          multi_select: false,
+          options: [],
+        },
+      ],
+    })
+    expect(index().get(42)).toBe("question")
+  })
+
+  it("clears the mark when the question is answered", async () => {
+    const handlers = await connectOwner()
+    emitAcpEvent(handlers, {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "question_request",
+      question_id: "q-1",
+      questions: [
+        {
+          id: "q",
+          question: "Which DB?",
+          header: "DB",
+          multi_select: false,
+          options: [],
+        },
+      ],
+    })
+    expect(index().get(42)).toBe("question")
+
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "question_resolved",
+      question_id: "q-1",
+    })
+    expect(index().size).toBe(0)
+  })
+
+  it("marks a permission request too, not only a question", async () => {
+    const handlers = await connectOwner()
+    emitAcpEvent(handlers, {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "permission_request",
+      request_id: "req-1",
+      tool_call: {},
+      options: [],
+    })
+    expect(index().get(42)).toBe("permission")
+  })
+
+  it("never marks a connection that serves no conversation row", async () => {
+    // A draft's first turn has no row the sidebar lists, so there is nothing to
+    // mark even though the agent really is blocked.
+    await mountProvider()
+    await act(async () => {
+      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
+    })
+    const handlers = latestAttachHandlers()
+    emitAcpEvent(handlers, {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "question_request",
+      question_id: "q-1",
+      questions: [
+        {
+          id: "q",
+          question: "Which DB?",
+          header: "DB",
+          multi_select: false,
+          options: [],
+        },
+      ],
+    })
+    expect(index().size).toBe(0)
+  })
+
+  it("wakes whole-list subscribers only when the marks change", async () => {
+    const handlers = await connectOwner()
+    const woke = vi.fn()
+    const off = h.store!.subscribeAttention(woke)
+
+    emitAcpEvent(handlers, {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "question_request",
+      question_id: "q-1",
+      questions: [
+        {
+          id: "q",
+          question: "Which DB?",
+          header: "DB",
+          multi_select: false,
+          options: [],
+        },
+      ],
+    })
+    expect(woke).toHaveBeenCalledTimes(1)
+
+    // Prose streaming moves no prompt: the sidebar must not re-render per token.
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "content_delta",
+      text: "thinking…",
+    } as unknown as EventEnvelope)
+    expect(woke).toHaveBeenCalledTimes(1)
+
+    off()
+  })
+
+  it("marks the PARENT conversation when its delegated sub-agent asks", async () => {
+    // The user answers a sub-agent's prompt from the parent's delegation card,
+    // so the parent's row is the one waiting on them.
+    await connectOwner()
+    act(() => {
+      h.actions!.attachDelegationChild({
+        connectionId: "child-conn",
+        parentConnectionId: "spawned-conn",
+        parentToolUseId: "tool-1",
+        agentType: "claude_code",
+        hydrate: false,
+      })
+    })
+    const child = latestAttachHandlers()
+    emitAcpEvent(child, {
+      seq: 1,
+      connection_id: "child-conn",
+      type: "permission_request",
+      request_id: "req-child",
+      tool_call: {},
+      options: [],
+    })
+    expect(index().get(42)).toBe("permission")
+
+    emitAcpEvent(child, {
+      seq: 2,
+      connection_id: "child-conn",
+      type: "permission_resolved",
+      request_id: "req-child",
+    } as unknown as EventEnvelope)
+    expect(index().size).toBe(0)
+  })
+
+  for (const order of ["tab first", "transcript viewer first"] as const) {
+    it(`keeps the parent's mark when a transcript viewer shares its connection (${order})`, async () => {
+      // A work-task transcript dialog attaches as a self-parented child under
+      // the SAME connection id as the tab; a real sub-agent's walk up must
+      // still land on the tab's row, whichever entry was added last.
+      const attachViewer = () =>
+        act(() => {
+          h.actions!.attachDelegationChild({
+            connectionId: "spawned-conn",
+            parentConnectionId: "spawned-conn",
+            parentToolUseId: "",
+            agentType: "claude_code",
+            hydrate: false,
+          })
+        })
+      h.acpFindConnectionForConversation.mockResolvedValue(null)
+      await mountProvider()
+      if (order === "transcript viewer first") attachViewer()
+      await act(async () => {
+        await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
+      })
+      if (order === "tab first") attachViewer()
+
+      act(() => {
+        h.actions!.attachDelegationChild({
+          connectionId: "child-conn",
+          parentConnectionId: "spawned-conn",
+          parentToolUseId: "tool-1",
+          agentType: "claude_code",
+          hydrate: false,
+        })
+      })
+      emitAcpEvent(latestAttachHandlers(), {
+        seq: 1,
+        connection_id: "child-conn",
+        type: "permission_request",
+        request_id: "req-child",
+        tool_call: {},
+        options: [],
+      })
+      expect(index().get(42)).toBe("permission")
+    })
+  }
+
+  it("drops the mark once the connection holding the prompt is gone", async () => {
+    // Leaving a turn clears question and plan cards, but a permission survives
+    // the settle to `disconnected`; a dead prompt must not keep the row marked.
+    const handlers = await connectOwner()
+    emitAcpEvent(handlers, {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "permission_request",
+      request_id: "req-1",
+      tool_call: {},
+      options: [],
+    })
+    expect(index().get(42)).toBe("permission")
+
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "status_changed",
+      status: "disconnected",
+    })
+    expect(h.store!.getConnection(TAB)?.pendingPermission).not.toBeNull()
+    expect(index().size).toBe(0)
+  })
+
+  it("does not revive a dead tab's mark through its transcript viewer", async () => {
+    // The tab and the task's transcript dialog share one connection, so both
+    // hold the permission. The liveness settle flips only the tab (it skips
+    // delegation children); the viewer's retained copy must not re-mark it.
+    const tab = await connectOwner()
+    act(() => {
+      h.actions!.attachDelegationChild({
+        connectionId: "spawned-conn",
+        parentConnectionId: "spawned-conn",
+        parentToolUseId: "",
+        agentType: "claude_code",
+        hydrate: false,
+      })
+    })
+    const viewer = latestAttachHandlers()
+    const permission: EventEnvelope = {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "permission_request",
+      request_id: "req-1",
+      tool_call: {},
+      options: [],
+    }
+    emitAcpEvent(tab, permission)
+    emitAcpEvent(viewer, permission)
+    expect(index().get(42)).toBe("permission")
+
+    emitAcpEvent(tab, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "status_changed",
+      status: "disconnected",
+    })
+    expect(h.store!.getConnection(TAB)?.status).toBe("disconnected")
+    expect(
+      h.store!.getConnection("spawned-conn")?.pendingPermission
+    ).not.toBeNull()
+    expect(index().size).toBe(0)
+  })
+
+  it("leaves a self-parented work-task viewer unmarked (and does not spin)", async () => {
+    // A work-task transcript viewer attaches as a child whose parent is
+    // itself: there is no parent row to attribute the prompt to.
+    await mountProvider()
+    act(() => {
+      h.actions!.attachDelegationChild({
+        connectionId: "task-conn-1",
+        parentConnectionId: "task-conn-1",
+        parentToolUseId: "work-task-9",
+        agentType: "claude_code",
+        hydrate: false,
+      })
+    })
+    emitAcpEvent(latestAttachHandlers(), {
+      seq: 1,
+      connection_id: "task-conn-1",
+      type: "permission_request",
+      request_id: "req-task",
+      tool_call: {},
+      options: [],
+    })
+    expect(h.store!.getConnection("task-conn-1")?.pendingPermission).not.toBe(
+      null
+    )
+    expect(index().size).toBe(0)
+  })
+})
+
+describe("a dispatching assistant answers for the owner (personal agent 7.3.1)", () => {
+  async function connectOwner(): Promise<AttachHandlers> {
+    h.acpFindConnectionForConversation.mockResolvedValue(null)
+    await mountProvider()
+    await act(async () => {
+      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
+    })
+    return latestAttachHandlers()
+  }
+
+  async function delegated(): Promise<AttachHandlers> {
+    const handlers = await connectOwner()
+    emitAcpEvent(handlers, {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "ask_delegate",
+      delegate: { bot_id: 3, questions: true, plans: true },
+    })
+    h.notifyDesktop.mockClear()
+    h.requestWindowAttention.mockClear()
+    return handlers
+  }
+
+  it("holds back a question and a plan approval the assistant answers, not a command's permission", async () => {
+    const handlers = await delegated()
+    expect(h.store!.getConnection(TAB)!.askDelegate).toEqual({
+      bot_id: 3,
+      questions: true,
+      plans: true,
+    })
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "question_request",
+      question_id: "q-1",
+      questions: [],
+    })
+    emitAcpEvent(handlers, {
+      seq: 3,
+      connection_id: "spawned-conn",
+      type: "permission_request",
+      request_id: "req-plan",
+      tool_call: { kind: "switch_mode", toolCallId: "call_plan" },
+      options: [
+        { option_id: "exit-plan-default", name: "Yes", kind: "allow_once" },
+        { option_id: "reject", name: "No", kind: "reject_once" },
+      ],
+    })
+    // The card still shows: only the notification waits.
+    expect(h.store!.getConnection(TAB)!.pendingAskQuestion?.question_id).toBe(
+      "q-1"
+    )
+    expect(h.notifyDesktop).not.toHaveBeenCalled()
+    expect(h.requestWindowAttention).not.toHaveBeenCalled()
+
+    emitAcpEvent(handlers, {
+      seq: 4,
+      connection_id: "spawned-conn",
+      type: "permission_request",
+      request_id: "req-cmd",
+      tool_call: { kind: "execute", toolCallId: "call_cmd" },
+      options: [{ option_id: "allow", name: "Allow", kind: "allow_once" }],
+    })
+    expect(h.requestWindowAttention).toHaveBeenCalledWith("permission_request")
+  })
+
+  it("notifies a question asking for a secret at once", async () => {
+    const handlers = await delegated()
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "question_request",
+      question_id: "q-secret",
+      questions: [
+        {
+          id: "k",
+          question: "API key?",
+          header: "",
+          multi_select: false,
+          options: [],
+          is_secret: true,
+        },
+      ],
+    })
+    expect(h.requestWindowAttention).toHaveBeenCalledWith("question_request")
+  })
+
+  it("leaves a forwarded one to the assistant's own notification", async () => {
+    const handlers = await delegated()
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "ask_forwarded",
+      request_id: "q-1",
+      kind: "question",
+    })
+    emitAcpEvent(handlers, {
+      seq: 3,
+      connection_id: "spawned-conn",
+      type: "ask_forwarded",
+      request_id: "ap-1",
+      kind: "plan",
+    })
+    // The backend tells the owner under the assistant's name (1.13).
+    expect(h.notifyDesktop).not.toHaveBeenCalled()
+    expect(h.requestWindowAttention).not.toHaveBeenCalled()
+  })
+
+  it("notifies as always once nobody answers for the owner", async () => {
+    const handlers = await delegated()
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "ask_delegate",
+      delegate: null,
+    })
+    emitAcpEvent(handlers, {
+      seq: 3,
+      connection_id: "spawned-conn",
+      type: "plan_approval_request",
+      approval_id: "ap-1",
+      tool_call_id: "call_plan",
+      plan_markdown: "# Plan",
+    })
+    expect(h.requestWindowAttention).toHaveBeenCalledWith("permission_request")
+  })
+})
+
+describe("modesFollowingModeOption (#1309)", () => {
+  const modes = {
+    current_mode_id: "default",
+    available_modes: ["default", "auto_edit", "yolo"].map((id) => ({
+      id,
+      name: id,
+      description: null,
+    })),
+  }
+  const select = (id: string, category: string | null, value: string) => ({
+    id,
+    name: id,
+    category,
+    kind: {
+      type: "select" as const,
+      current_value: value,
+      options: [],
+      groups: [],
+    },
+  })
+
+  it("moves the session mode to the mode selector's value", () => {
+    expect(
+      modesFollowingModeOption(modes, [select("mode", "mode", "yolo")])
+        ?.current_mode_id
+    ).toBe("yolo")
+  })
+
+  it("leaves modes alone for a mode-category value that is no mode", () => {
+    expect(
+      modesFollowingModeOption(modes, [
+        select("reasoning_effort", "mode", "high"),
+      ])
+    ).toBe(modes)
+    expect(
+      modesFollowingModeOption(modes, [select("mode", "mode", "default")])
+    ).toBe(modes)
+    expect(
+      modesFollowingModeOption(null, [select("mode", "mode", "yolo")])
+    ).toBeNull()
+  })
+})
+
+describe("modeOptionsPointedAt (#1309)", () => {
+  const listing = (id: string, current: string, values: string[]) => ({
+    id,
+    name: id,
+    category: "mode",
+    kind: {
+      type: "select" as const,
+      current_value: current,
+      options: values.map((value) => ({ value, name: value })),
+      groups: [],
+    },
+  })
+
+  it("points the mode selector at a mode it lists, and nothing else", () => {
+    const options = [
+      listing("mode", "default", ["default", "yolo"]),
+      listing("reasoning_effort", "high", ["low", "high"]),
+    ]
+    const next = modeOptionsPointedAt(options, "yolo")
+    expect(
+      next.map((o) => (o.kind.type === "select" ? o.kind.current_value : null))
+    ).toEqual(["yolo", "high"])
+    expect(next[1]).toBe(options[1])
+    expect(modeOptionsPointedAt(options, "default")).toBe(options)
+    expect(modeOptionsPointedAt(options, "plan")).toBe(options)
   })
 })

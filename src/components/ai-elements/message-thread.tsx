@@ -346,8 +346,28 @@ export type MessageThreadScrollButtonProps = ComponentProps<typeof Button> & {
   onBeforeScrollToBottom?: () => void
 }
 
-export const MessageThreadScrollButton = ({
+/** The round way back down over a thread's bottom centre: the
+ *  conversation's, and the personal agent's (which says when it shows). */
+export const ScrollToLatestButton = ({
   className,
+  onBeforeScrollToBottom,
+  ...props
+}: MessageThreadScrollButtonProps) => (
+  <Button
+    className={cn(
+      "absolute bottom-4 left-[50%] translate-x-[-50%] rounded-full bg-background/90 hover:bg-muted/90",
+      className
+    )}
+    size="icon"
+    type="button"
+    variant="outline"
+    {...props}
+  >
+    <ArrowDownIcon className="size-4" />
+  </Button>
+)
+
+export const MessageThreadScrollButton = ({
   onBeforeScrollToBottom,
   ...props
 }: MessageThreadScrollButtonProps) => {
@@ -363,20 +383,11 @@ export const MessageThreadScrollButton = ({
 
   return (
     !isAtBottom && (
-      <Button
-        className={cn(
-          "absolute bottom-4 left-[50%] translate-x-[-50%] rounded-full bg-background/90 hover:bg-muted/90",
-          className
-        )}
+      <ScrollToLatestButton
         onClick={handleScrollToBottom}
         data-message-scroll-to-bottom
-        size="icon"
-        type="button"
-        variant="outline"
         {...props}
-      >
-        <ArrowDownIcon className="size-4" />
-      </Button>
+      />
     )
   )
 }

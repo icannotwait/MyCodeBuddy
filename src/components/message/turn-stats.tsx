@@ -9,7 +9,7 @@ import {
   CopyIcon,
   Gauge,
   ListTodo,
-  Plane,
+  ShieldCheck,
   Split,
   Timer,
 } from "lucide-react"
@@ -58,6 +58,9 @@ interface TurnStatsProps {
    * name the backend can resolve yet (`unnamed` — the post-turn reparse fills
    * it in a moment later). Only read while `forkDisabled`. */
   forkDisabledReason?: "busy" | "unnamed"
+  /** "Is this right?" (10.3): have the assistant check this reply. Undefined
+   *  hides it — nobody to ask, or nothing stored to check. */
+  onCheck?: () => void
 }
 
 const iconButtonClass =
@@ -80,11 +83,13 @@ export function TurnStats({
   onForkFromHere,
   forkDisabled = false,
   forkDisabledReason = "busy",
+  onCheck,
 }: TurnStatsProps) {
   const locale = useLocale()
   const t = useTranslations("Folder.chat.messageList")
   const tLive = useTranslations("Folder.chat.liveTurnStats")
   const tTasks = useTranslations("Tasks")
+  const tCheck = useTranslations("MessageCheck")
   const scroll = useMessageScroll()
   const chatAnimations = useChatAnimationsEnabled()
   const modelLabel = useModelLabel()
@@ -272,6 +277,22 @@ export function TurnStats({
             <TooltipContent side="top">
               {tTasks("createFromMessage")}
             </TooltipContent>
+          </Tooltip>
+        )}
+        {hasCopy && onCheck && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                onClick={onCheck}
+                className={iconButtonClass}
+                aria-label={tCheck("action")}
+                data-check-message
+              >
+                <ShieldCheck aria-hidden="true" className="h-3.5 w-3.5" />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent side="top">{tCheck("action")}</TooltipContent>
           </Tooltip>
         )}
         {onForkFromHere && (

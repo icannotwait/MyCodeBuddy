@@ -60,6 +60,9 @@ import { remarkRestoreWindowsPaths } from "./remark-windows-paths"
 import { remarkLocalImages } from "./remark-local-images"
 import { rehypeListDirection } from "./rehype-list-direction"
 import { markdownLocalImageComponents } from "./markdown-local-image"
+import { markdownImageComponents } from "./markdown-image-zoom"
+import { rehypeLinkedImages } from "./rehype-linked-images"
+import { MATH_FENCE_PAD, useStreamdownPlugins } from "./streamdown-plugins"
 
 export type MessageProps = HTMLAttributes<HTMLDivElement> & {
   from: UIMessage["role"]
@@ -541,6 +544,8 @@ const remarkPluginsForGrokSessionImagesWithLocalPaths = [
 const rehypePlugins = [
   ...rehypePluginsAllowingCodeg(withRelativeFileLinks(defaultRehypePlugins)),
   rehypeListDirection,
+  // Last, so it sees the links sanitize and harden kept.
+  rehypeLinkedImages,
 ]
 const grokSessionImageRehypePlugins = [
   ...rehypePluginsAllowingCodeg(withRelativeFileLinks(defaultRehypePlugins), {
@@ -722,52 +727,60 @@ function MessageResponseImpl({
   )
 
   return (
-    <div ref={ref} className="min-w-0">
-      <Streamdown
-        className={cn(
-          // `chat-markdown`: while it streams, its blocks keep the spacing they
-          // settle with (globals.css).
-          "chat-markdown size-full [&>*:first-child]:mt-0 [&>*:last-child]:mb-0 [&_ul]:list-disc [&_ol]:list-decimal [&_ul]:ps-2 [&_ol]:ps-2",
-          // Each block takes the direction of its own text (`dir="auto"`
-          // below), so indents and rules go on the logical start side. An item
-          // re-states `text-align: start`: the UA gives <li>
-          // `-webkit-match-parent`, which would align an English item in an
-          // Arabic list (or the reverse) by the list's side, not its own.
-          "[&_li]:text-start",
-          // Streamdown gives `blockquote` its own `border-l-4
-          // border-muted-foreground/30 … italic`, but those class names live in
-          // node_modules, which Tailwind v4 does not scan — so the two border
-          // utilities generate no CSS and a quote renders as bare indented text
-          // with no rule (the `pl-4`/`my-4`/`text-muted-foreground` on the same
-          // element only survive because they happen to be used elsewhere in src).
-          // Re-declare the rule here, where it IS scanned; the descendant selector
-          // also outranks Streamdown's plain utility class. Rule and indent sit
-          // on the quote's start side, which follows its text: in a left-to-right
-          // quote `ps-4` is Streamdown's own `pl-4`; in a right-to-left one `pe-0`
-          // drops that left padding.
-          // Upright, not italic: CJK has no true italic, so a browser fakes it by
-          // skewing, which looks broken.
-          "[&_blockquote]:border-s-2 [&_blockquote]:border-border [&_blockquote]:ps-4 [&_blockquote]:pe-0 [&_blockquote]:not-italic",
-          className
-        )}
-        plugins={plugins}
-        remarkPlugins={combinedRemarkPlugins}
-        rehypePlugins={combinedRehypePlugins}
-        mode={mode}
-        parseIncompleteMarkdown={parseIncompleteMarkdown}
-        remend={remend ? { ...remend, ...LIVE_REMEND } : LIVE_REMEND}
-        // Every paragraph, heading, list item, quote and cell takes the
-        // direction of its own text (code stays left-to-right): an English reply
-        // in the Arabic interface reads left-to-right with its full stop at the
-        // end, and an Arabic one in an English interface the other way.
-        dir="auto"
-        key={pipelineKey}
-        {...props}
-        components={components}
-      >
-        {normalized}
-      </Streamdown>
-    </div>
+    <Streamdown
+      className={cn(
+        // `chat-markdown`: while it streams, its blocks keep the spacing they
+        // settle with (globals.css).
+        "chat-markdown size-full [&>*:first-child]:mt-0 [&>*:last-child]:mb-0 [&_ul]:list-disc [&_ol]:list-decimal [&_ul]:ps-2 [&_ol]:ps-2",
+        // Each block takes the direction of its own text (`dir="auto"`
+        // below), so indents and rules go on the logical start side. An item
+        // re-states `text-align: start`: the UA gives <li>
+        // `-webkit-match-parent`, which would align an English item in an
+        // Arabic list (or the reverse) by the list's side, not its own.
+        "[&_li]:text-start",
+        // Streamdown gives `blockquote` its own `border-l-4
+        // border-muted-foreground/30 … italic`, but those class names live in
+        // node_modules, which Tailwind v4 does not scan — so the two border
+        // utilities generate no CSS and a quote renders as bare indented text
+        // with no rule (the `pl-4`/`my-4`/`text-muted-foreground` on the same
+        // element only survive because they happen to be used elsewhere in src).
+        // Re-declare the rule here, where it IS scanned; the descendant selector
+        // also outranks Streamdown's plain utility class. Rule and indent sit
+        // on the quote's start side, which follows its text: in a left-to-right
+        // quote `ps-4` is Streamdown's own `pl-4`; in a right-to-left one `pe-0`
+        // drops that left padding.
+        // Upright, not italic: CJK has no true italic, so a browser fakes it by
+        // skewing, which looks broken.
+        "[&_blockquote]:border-s-2 [&_blockquote]:border-border [&_blockquote]:ps-4 [&_blockquote]:pe-0 [&_blockquote]:not-italic",
+        className
+      )}
+      plugins={plugins}
+      remarkPlugins={combinedRemarkPlugins}
+      rehypePlugins={rehypePlugins}
+      mode={mode}
+      parseIncompleteMarkdown={parseIncompleteMarkdown}
+      remend={remend ? { ...remend, ...LIVE_REMEND } : LIVE_REMEND}
+      // Every paragraph, heading, list item, quote and cell takes the
+      // direction of its own text (code stays left-to-right): an English reply
+      // in the Arabic interface reads left-to-right with its full stop at the
+      // end, and an Arabic one in an English interface the other way.
+      dir="auto"
+      {...props}
+      // Merge after spreading props so a caller can still override other
+      // elements, but the link icon + safety routing on `a`, the diagram and
+      // json-render blocks on `pre` and the table's scrollbars always win.
+      components={{
+        ...markdownLocalImageComponents,
+        // A remote image opens at full size when clicked, as a local one does.
+        ...markdownImageComponents,
+        ...props.components,
+        ...markdownLinkComponents,
+        ...messageBlockComponents,
+        ...scrollportComponents,
+      }}
+    >
+      {normalized}
+    </Streamdown>
   )
 }
 

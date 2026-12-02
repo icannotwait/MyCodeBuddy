@@ -18,6 +18,8 @@ import {
   type ConnectionWork,
 } from "@/lib/connection-teardown"
 import { ConversationMovedError } from "@/lib/conversation-moved"
+import { RewindRefusedError } from "@/lib/rewind-refused"
+import type { PromptRewindTarget } from "@/lib/api"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import {
   type AgentType,
@@ -112,6 +114,18 @@ export interface UseConnectionLifecycleReturn {
       folderId?: number | null
       conversationId?: number | null
       clientMessageId?: string | null
+      /** An edited message's rewind, done with the send (`acpPrompt`). */
+      rewind?: PromptRewindTarget | null
+      /**
+       * Called instead of the error toast when the agent declined the
+       * `rewind`: nothing changed and nothing was sent.
+       */
+      onRewindRefused?: (reason: string) => void
+      /**
+       * Called when nothing was sent because there was no connection to send
+       * on (a reconnect removed it while the send waited for a setter).
+       */
+      onNotSent?: () => void
       /**
        * Called when the backend rejected the send because a turn was already
        * in flight (a second, concurrent prompt). The caller re-queues the
@@ -130,8 +144,14 @@ export interface UseConnectionLifecycleReturn {
       /** Called only after broker queue admission is authoritative. */
       onPromptAdmitted?: (result: PromptEnqueueResult | null) => void
     }
-  ) => Promise<PromptEnqueueResult | null>
-  handleSetConfigOption: (configId: string, valueId: string) => void
+  ) => Promise<void>
+  /** `saveAsDefault`: the pick also becomes the new-conversation default —
+   *  only for an explicit pick in a draft (codeg#1179). */
+  handleSetConfigOption: (
+    configId: string,
+    valueId: string,
+    opts?: { saveAsDefault?: boolean }
+  ) => void
   handleCancel: () => void
   handleRespondPermission: (requestId: string, optionId: string) => void
 }
@@ -538,7 +558,7 @@ export function useConnectionLifecycle({
           transientUnmount,
         })
       ) {
-        connDisconnectRef.current("provider_unmount").catch(() => {})
+        connDisconnectRef.current(true).catch(() => {})
       }
       // The active key names the view on screen, and this one is gone. Left
       // claimed, it would hold the busy owner kept running above out of both
@@ -663,6 +683,9 @@ export function useConnectionLifecycle({
         folderId?: number | null
         conversationId?: number | null
         clientMessageId?: string | null
+        rewind?: PromptRewindTarget | null
+        onRewindRefused?: (reason: string) => void
+        onNotSent?: () => void
         onTurnInProgress?: () => void
         onContinuationWaiting?: () => void
         onDelegateViewerOnly?: () => void
@@ -678,22 +701,8 @@ export function useConnectionLifecycle({
         opts?.onDelegateViewerOnly ??
         (() => onDelegateViewerOnlyRef.current?.())
       const onSendFailed = opts?.onSendFailed
-      const onPromptAdmitted = opts?.onPromptAdmitted
-      const traceStartedAt = performance.now()
-      const traceIdentity = {
-        contextKey,
-        ...(connectionId ? { connectionId } : {}),
-        ...(opts?.conversationId != null
-          ? { conversationId: opts.conversationId }
-          : {}),
-        ...(opts?.clientMessageId
-          ? { clientMessageId: opts.clientMessageId }
-          : {}),
-      }
-      recordFrontendTurnTrace({
-        phase: "send_started",
-        ...traceIdentity,
-      })
+      // Returned (handled: it never rejects) so a draft's first send can hold
+      // its selector lock until the prompt was acknowledged or failed.
       return (async () => {
         const currentModeId = modeIdRef.current
         if (modeId && modeId !== currentModeId) {
@@ -702,42 +711,11 @@ export function useConnectionLifecycle({
           // calls before CurrentModeUpdate arrives from the agent.
           modeIdRef.current = modeId
         }
-        const result = await sendPrompt(draft.blocks, {
-          folderId: opts?.folderId,
-          conversationId: opts?.conversationId,
-          clientMessageId: opts?.clientMessageId,
-          promptContext: {
-            visibleText: draft.displayText,
-            locale: getCurrentEffectiveAppLocale(),
-          },
-        })
-        recordFrontendTurnTrace({
-          phase: "send_completed",
-          ...traceIdentity,
-          elapsedMs: performance.now() - traceStartedAt,
-          outcome: "success",
-        })
-        onPromptAdmitted?.(result)
-        return result
+        if (!(await sendPrompt(draft.blocks, opts))) opts?.onNotSent?.()
       })().catch((e: unknown) => {
-        const outcome =
-          e instanceof ContinuationWaitingError
-            ? "continuation_waiting"
-            : e instanceof TurnBusyError
-              ? "turn_busy"
-              : isDelegateViewerOnlyRejection(e)
-                ? "viewer_only"
-                : "failed"
-        recordFrontendTurnTrace({
-          phase: "send_completed",
-          ...traceIdentity,
-          elapsedMs: performance.now() - traceStartedAt,
-          outcome,
-        })
-        if (e instanceof ContinuationWaitingError) {
-          onContinuationWaiting?.()
-          if (conn.sharedSession) throw e
-          return null
+        if (e instanceof RewindRefusedError && opts?.onRewindRefused) {
+          opts.onRewindRefused(e.reason)
+          return
         }
         if (e instanceof TurnBusyError) {
           // A turn was already in flight on the connection (another
@@ -815,7 +793,7 @@ export function useConnectionLifecycle({
   }, [connCancel])
 
   const handleSetConfigOption = useCallback(
-    (configId: string, valueId: string) => {
+    (configId: string, valueId: string, opts?: { saveAsDefault?: boolean }) => {
       // The connection here still belongs to another agent (a draft mid-switch,
       // or one whose new pick could not connect), so the options on screen are
       // the selected agent's cached ones. Applying the edit would hand the

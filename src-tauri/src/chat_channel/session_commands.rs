@@ -963,43 +963,38 @@ pub async fn handle_resume(
         }
     };
 
-    // Spawn agent with session_id for resume; resolve route once against the
-    // live runtime and the persisted conversation row (agent-type validated).
-    let app_db = AppDatabase { conn: db.clone() };
-    let runtime_snap = runtime.snapshot();
-    let launch_inputs = match crate::acp::terminal_context::build_acp_launch_inputs(
-        &app_db,
+    let runtime_env = match build_chat_session_runtime_env(
+        db,
         conv.agent_type,
         conv.external_id.as_deref(),
         data_dir,
-        crate::acp::terminal_context::AcpRouteRequest::root(Some(conv.id), None),
-        &runtime_snap,
     )
     .await
     {
-        Ok(inputs) => inputs,
+        Ok(env) => env,
         Err(e) => {
             return RichMessage::error(format!("{}{e}", i18n::failed_to_start_agent_label(lang)));
         }
     };
-    let launch_context = channel_launch_context_from_db(db).await;
+    let _ = runtime;
 
+    // Spawn agent with session_id for resume.
     let owner_label = owner_label_for(channel_id, sender_id, target);
-    let connection_id = match conn_mgr
-        .spawn_agent(
-            conv.agent_type,
-            Some(folder.path.clone()),
-            conv.external_id.clone(),
-            launch_inputs,
-            owner_label,
-            emitter.clone(),
-            None,
-            BTreeMap::new(),
-            launch_context,
-            None,
-            None,
-        )
-        .await
+    // The conversation's own stored selection is replayed (codeg#1179).
+    let connection_id = match crate::commands::acp::spawn_with_conversation_selection(
+        conn_mgr,
+        db,
+        conv.agent_type,
+        Some(folder.path.clone()),
+        conv.external_id.clone(),
+        runtime_env,
+        owner_label,
+        emitter.clone(),
+        Some(conv.id),
+        None,
+        BTreeMap::new(),
+    )
+    .await
     {
         Ok(id) => id,
         Err(e) => {
@@ -1092,11 +1087,13 @@ pub async fn handle_cancel(
         }
     };
 
-    // Cancel the ACP connection (CAS-updates InProgress → Cancelled, emits
-    // per-connection ConversationStatusChanged + global State patch when the
-    // CAS wins). Do not write status again here — a second unconditional write
-    // would emit a duplicate/out-of-order patch for the same user cancel.
-    let _ = conn_mgr.cancel(db, &session_ref.connection_id).await;
+    // Cancel the ACP connection (also CAS-updates the row to Cancelled and
+    // emits ConversationStatusChanged when the row is still InProgress).
+    // A plain turn cancel leaves delegated sub-agents running; `/cancel` also
+    // unbinds the session from the channel, so it stops them with the turn.
+    let _ = conn_mgr
+        .cancel_with_delegated_children(db, &session_ref.connection_id)
+        .await;
 
     // Remove from bridge
     bridge.lock().await.remove(&session_ref.connection_id);
@@ -1636,35 +1633,28 @@ async fn spawn_chat_connection_for_conversation(
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| i18n::folder_not_found(Lang::En).to_string())?;
-    let app_db = AppDatabase { conn: db.clone() };
-    let launch_inputs = crate::acp::terminal_context::build_acp_launch_inputs(
-        &app_db,
+    let runtime_env =
+        build_chat_session_runtime_env(db, conv.agent_type, conv.external_id.as_deref(), data_dir)
+            .await
+            .map_err(|e| e.to_string())?;
+    let _ = runtime;
+    let owner_label = owner_label_for(channel_id, sender_id, target);
+    // The conversation's own stored selection is replayed (codeg#1179).
+    let connection_id = crate::commands::acp::spawn_with_conversation_selection(
+        conn_mgr,
+        db,
         conv.agent_type,
-        conv.external_id.as_deref(),
-        data_dir,
-        crate::acp::terminal_context::AcpRouteRequest::root(Some(conv.id), None),
-        &runtime.snapshot(),
+        Some(folder.path.clone()),
+        conv.external_id.clone(),
+        runtime_env,
+        owner_label,
+        emitter.clone(),
+        Some(conv.id),
+        None,
+        BTreeMap::new(),
     )
     .await
     .map_err(|e| e.to_string())?;
-    let owner_label = owner_label_for(channel_id, sender_id, target);
-    let launch_context = channel_launch_context_from_db(db).await;
-    let connection_id = conn_mgr
-        .spawn_agent(
-            conv.agent_type,
-            Some(folder.path.clone()),
-            conv.external_id.clone(),
-            launch_inputs,
-            owner_label,
-            emitter.clone(),
-            None,
-            BTreeMap::new(),
-            launch_context,
-            None,
-            None,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
 
     Ok((connection_id, folder))
 }

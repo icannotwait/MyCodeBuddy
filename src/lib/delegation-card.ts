@@ -50,6 +50,8 @@ export type ParsedInput = {
   /** The assistant the call names (`assistant_id`). When set, the call's
    *  `agent_type` is not evidence of anything: the backend ignores it. */
   assistantId: number | null
+  /** The owner's assistant the call names (`bot`, its uid) — likewise. */
+  botUid: string | null
   task: string | null
   workingDir: string | null
   workUnitKey: string | null
@@ -99,6 +101,16 @@ function coerceAssistantName(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value : null
 }
 
+/**
+ * Narrow an untrusted wire value to an owner's assistant uid, or `null`: the
+ * shape the backend accepts for `bot` (`delegation_target_from_args`).
+ */
+export function coerceBotUid(value: unknown): string | null {
+  if (typeof value !== "string") return null
+  const uid = value.trim()
+  return /^[0-9a-z_-]{1,64}$/.test(uid) ? uid : null
+}
+
 // Derived from the canonical `ALL_AGENT_TYPES` so a newly added agent is
 // recognized here automatically. A hand-maintained duplicate previously drifted
 // (it omitted `grok` and `cursor`), so their delegation cards resolved
@@ -136,147 +148,9 @@ export type ParsedMeta = {
   /** The assistant the task ran as, and its name when it started. */
   assistantId: number | null
   assistantName: string | null
-  startedAt: string | null
-  finishedAt: string | null
-  /** Wire snake_case object when shape is valid; never throws on bad input. */
-  runtimeStats: DelegationRuntimeStats | null
-  attentionRequest: AttentionRequestSummary | null
-  textPreview: string | null
-  /** Durable run generation injected while reconstructing cold history. */
-  generation: number | null
-  /** Historical metadata is correlation seed, not fresher than a run DTO. */
-  syntheticHistorical: boolean
-}
-
-function readOptionalString(value: unknown): string | null {
-  return typeof value === "string" ? value : null
-}
-
-function readNonEmptyString(value: unknown): string | null {
-  return typeof value === "string" && value.length > 0 ? value : null
-}
-
-/** Optional string|null field. Missing → omit; wrong type → invalid. */
-function readOptionalNullableString(
-  obj: Record<string, unknown>,
-  key: string
-): { ok: true; value?: string | null } | { ok: false } {
-  if (!(key in obj)) return { ok: true }
-  const value = obj[key]
-  if (value === null) return { ok: true, value: null }
-  if (typeof value === "string") return { ok: true, value }
-  return { ok: false }
-}
-
-function readOptionalNullableCount(
-  obj: Record<string, unknown>,
-  key: string
-): { ok: true; value?: number | null } | { ok: false } {
-  if (!(key in obj)) return { ok: true }
-  const value = obj[key]
-  if (value === null) return { ok: true, value: null }
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return { ok: true, value }
-  }
-  return { ok: false }
-}
-
-/**
- * Validate a single touched-file entry. Invalid entries fail the whole
- * runtime_stats object (never partially accept malformed rollups).
- */
-function parseTouchedFile(value: unknown): DelegationTouchedFile | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null
-  const obj = value as Record<string, unknown>
-  if (typeof obj.path !== "string") return null
-  if (typeof obj.outside_workspace !== "boolean") return null
-  const additions = readOptionalNullableCount(obj, "additions")
-  if (!additions.ok) return null
-  const deletions = readOptionalNullableCount(obj, "deletions")
-  if (!deletions.ok) return null
-  const file: DelegationTouchedFile = {
-    path: obj.path,
-    outside_workspace: obj.outside_workspace,
-  }
-  if (additions.value !== undefined) file.additions = additions.value
-  if (deletions.value !== undefined) file.deletions = deletions.value
-  return file
-}
-
-/**
- * Shape-guard `runtime_stats` from meta/event JSON. Missing or malformed
- * objects become `null` (never throw; never invent zero counts).
- */
-export function parseRuntimeStats(
-  value: unknown
-): DelegationRuntimeStats | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return null
-  }
-  const obj = value as Record<string, unknown>
-  if (typeof obj.started_at !== "string") return null
-  if (
-    typeof obj.tool_call_count !== "number" ||
-    !Number.isFinite(obj.tool_call_count)
-  ) {
-    return null
-  }
-  if (
-    typeof obj.edit_tool_call_count !== "number" ||
-    !Number.isFinite(obj.edit_tool_call_count)
-  ) {
-    return null
-  }
-  if (!Array.isArray(obj.touched_files)) return null
-  if (typeof obj.touched_files_truncated !== "boolean") return null
-  if (typeof obj.line_counts_complete !== "boolean") return null
-
-  const touchedFiles: DelegationTouchedFile[] = []
-  for (const entry of obj.touched_files) {
-    const file = parseTouchedFile(entry)
-    if (!file) return null
-    touchedFiles.push(file)
-  }
-
-  const finishedAt = readOptionalNullableString(obj, "finished_at")
-  if (!finishedAt.ok) return null
-  const additions = readOptionalNullableCount(obj, "additions")
-  if (!additions.ok) return null
-  const deletions = readOptionalNullableCount(obj, "deletions")
-  if (!deletions.ok) return null
-
-  const stats: DelegationRuntimeStats = {
-    started_at: obj.started_at,
-    tool_call_count: obj.tool_call_count,
-    edit_tool_call_count: obj.edit_tool_call_count,
-    touched_files: touchedFiles,
-    touched_files_truncated: obj.touched_files_truncated,
-    line_counts_complete: obj.line_counts_complete,
-  }
-  if (finishedAt.value !== undefined) stats.finished_at = finishedAt.value
-  if (additions.value !== undefined) stats.additions = additions.value
-  if (deletions.value !== undefined) stats.deletions = deletions.value
-  return stats
-}
-
-/**
- * Shape-guard `attention_request` from meta/event JSON. Invalid → null.
- */
-export function parseAttentionRequest(
-  value: unknown
-): AttentionRequestSummary | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null
-  const obj = value as Record<string, unknown>
-  if (typeof obj.request_id !== "string" || !obj.request_id) return null
-  if (typeof obj.task_id !== "string" || !obj.task_id) return null
-  if (typeof obj.message !== "string") return null
-  if (typeof obj.created_at !== "string") return null
-  return {
-    request_id: obj.request_id,
-    task_id: obj.task_id,
-    message: obj.message,
-    created_at: obj.created_at,
-  }
+  /** The owner's assistant it ran as (its uid); with it, `assistantId` is
+   *  that assistant's row, not a collaboration settings' assistant. */
+  botUid: string | null
 }
 
 /**
@@ -334,18 +208,7 @@ export function parseDelegationMeta(
     errorCode: typeof error_code === "string" ? error_code : null,
     assistantId: coerceAssistantId(obj["assistant_id"]),
     assistantName: coerceAssistantName(obj["assistant_name"]),
-    startedAt: readOptionalString(obj["started_at"]),
-    finishedAt: readOptionalString(obj["finished_at"]),
-    runtimeStats: parseRuntimeStats(obj["runtime_stats"]),
-    attentionRequest: parseAttentionRequest(obj["attention_request"]),
-    textPreview: readOptionalString(obj["text_preview"]),
-    generation:
-      typeof generation === "number" &&
-      Number.isInteger(generation) &&
-      generation > 0
-        ? generation
-        : null,
-    syntheticHistorical: obj["synthetic_historical"] === true,
+    botUid: coerceBotUid(obj["bot_uid"]),
   }
 }
 
@@ -353,6 +216,7 @@ const EMPTY_PARSED_INPUT: ParsedInput = {
   agentType: null,
   profileLabel: null,
   assistantId: null,
+  botUid: null,
   task: null,
   workingDir: null,
   workUnitKey: null,
@@ -401,10 +265,8 @@ function findDelegationArgs(
     typeof obj.agent_type === "string" ||
     typeof obj.profile_label === "string" ||
     typeof obj.working_dir === "string" ||
-    typeof obj.work_unit_key === "string" ||
-    typeof obj.task_id === "string" ||
-    typeof obj.replaces_task_id === "string" ||
-    coerceAssistantId(obj.assistant_id) !== null
+    coerceAssistantId(obj.assistant_id) !== null ||
+    coerceBotUid(obj.bot) !== null
   ) {
     return obj
   }
@@ -1078,7 +940,13 @@ function codeModeCallOf(parsed: unknown): {
  *  SHORTHAND property (or a variable in value position) — either way its
  *  value is a runtime value, and a shorthand after an explicit spelling
  *  overrides it. */
-const CODE_MODE_ARG_KEYS = ["agent_type", "task", "working_dir", "assistant_id"]
+const CODE_MODE_ARG_KEYS = [
+  "agent_type",
+  "task",
+  "working_dir",
+  "assistant_id",
+  "bot",
+]
 
 /** Conservative pre-pass over the argument region: `false` when the region
  *  contains syntax whose effect the scanner cannot evaluate. Spread
@@ -1181,18 +1049,24 @@ function parseCodeModeInput(parsed: unknown): ParsedInput | null {
     return EMPTY_PARSED_INPUT
   }
   const assistantAt = codeModeFindKey(code, start, close, "assistant_id")
+  const botAt = codeModeFindKey(code, start, close, "bot")
   const agentAt = codeModeFindKey(code, start, close, "agent_type")
   const workingAt = codeModeFindKey(code, start, close, "working_dir")
   const taskAt = codeModeFindKey(code, start, close, "task")
+  // A `bot` wins over `assistant_id` and `agent_type`, as on the backend
+  // (`delegation_target_from_args`) — even one that cannot be read, which
+  // the backend refuses: never drawn as whoever the others name.
   return {
     agentType:
-      agentAt !== null
+      agentAt !== null && botAt === null
         ? coerceAgentType(objectStringValue(code, agentAt))
         : null,
     assistantId:
-      assistantAt !== null
+      assistantAt !== null && botAt === null
         ? coerceAssistantId(readAssistantIdValue(code, assistantAt))
         : null,
+    botUid:
+      botAt !== null ? coerceBotUid(objectStringValue(code, botAt)) : null,
     task: taskAt !== null ? objectTaskValue(code, taskAt) : null,
     workingDir: workingAt !== null ? objectStringValue(code, workingAt) : null,
     profileLabel: null,
@@ -1313,11 +1187,14 @@ export function parseInput(raw: string | null | undefined): ParsedInput {
     }
     return EMPTY_PARSED_INPUT
   }
+  // A `bot` wins over `assistant_id` and `agent_type`, as on the backend
+  // (`delegation_target_from_args`) — even one that cannot be read, which
+  // the backend refuses: never drawn as whoever the others name.
+  const namesBot = obj.bot !== undefined && obj.bot !== null
   return {
-    agentType: coerceAgentType(obj.agent_type),
-    profileLabel:
-      typeof obj.profile_label === "string" ? obj.profile_label : null,
-    assistantId: coerceAssistantId(obj.assistant_id),
+    agentType: namesBot ? null : coerceAgentType(obj.agent_type),
+    assistantId: namesBot ? null : coerceAssistantId(obj.assistant_id),
+    botUid: coerceBotUid(obj.bot),
     task: typeof obj.task === "string" ? obj.task : null,
     workingDir: typeof obj.working_dir === "string" ? obj.working_dir : null,
     workUnitKey: readNonEmptyString(obj.work_unit_key),
@@ -1384,6 +1261,8 @@ export type ParsedToolOutput =
 type ReportedAssistant = {
   assistantId?: number | null
   assistantName?: string | null
+  /** `DelegationTaskReport.bot`: the owner's assistant it runs as. */
+  botUid?: string | null
 }
 
 /**
@@ -1595,6 +1474,7 @@ function interpretReport(
   const assistant: ReportedAssistant = {
     assistantId: coerceAssistantId(obj.assistant_id),
     assistantName: coerceAssistantName(obj.assistant_name),
+    botUid: coerceBotUid(obj.bot),
   }
   // Carried on EVERY variant, not just the failed ones: a refused resume pairs
   // `not_resumable` with the task's real status, so the code is the only thing

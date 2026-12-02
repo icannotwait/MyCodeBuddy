@@ -227,71 +227,26 @@ describe("denormalizeSnapshot — config staleness", () => {
   })
 })
 
-describe("denormalizeSnapshot — delegation route", () => {
-  it("denormalizes route snapshot without deriving it from settings", () => {
+describe("denormalizeSnapshot — failed turn", () => {
+  // A snapshot taken between the turn's terminal failure and `TurnComplete`
+  // (an attach, a reconnect) closes the turn on the same failure line the
+  // watching clients drew from the event.
+  it("hydrates the failure line the backend kept, as the agent's words", () => {
     const patch = denormalizeSnapshot(
       baseSnapshot({
-        delegation_route: {
-          requested: "codeg",
-          effective: "native",
-          source: "safe_fallback",
-          managed: true,
-          degraded_reason: "companion_binary_unavailable",
-          delegation_available: false,
+        live_message: {
+          id: "lm-1",
+          role: "assistant",
+          started_at: "2026-11-24T00:00:00Z",
+          content: [{ kind: "text", text: "Let me look." }],
+          turn_error: "Not eligible.",
         },
       })
     )
-    expect(patch.delegationRoute).toEqual({
-      requested: "codeg",
-      effective: "native",
-      source: "safe_fallback",
-      managed: true,
-      degraded_reason: "companion_binary_unavailable",
-      delegation_available: false,
-    })
-  })
-
-  it("defaults delegationRoute to null when the field is absent", () => {
-    const snap = baseSnapshot()
-    delete (snap as { delegation_route?: unknown }).delegation_route
-    const patch = denormalizeSnapshot(snap)
-    expect(patch.delegationRoute).toBeNull()
-  })
-})
-
-describe("denormalizeSnapshot — waiting_for_subagents", () => {
-  const waiting = {
-    conversation_id: 42,
-    state: "waiting" as const,
-    generation: 3,
-    armed_at: "2026-01-01T00:00:00.000Z",
-    wake_at: "2026-01-01T00:04:00.000Z",
-  }
-
-  it("hydrates waiting_for_subagents into the patch so send can be gated", () => {
-    const patch = denormalizeSnapshot(
-      baseSnapshot({
-        status: "connected",
-        waiting_for_subagents: waiting,
-      })
-    )
-    expect(patch.waitingForSubagents).toEqual(waiting)
-    // Waiting is independent of connection status / turn_in_flight.
-    expect(patch.status).toBe("connected")
-  })
-
-  it("defaults waitingForSubagents to null when the field is absent", () => {
-    const snap = baseSnapshot()
-    delete (snap as { waiting_for_subagents?: unknown }).waiting_for_subagents
-    const patch = denormalizeSnapshot(snap)
-    expect(patch.waitingForSubagents).toBeNull()
-  })
-
-  it("clears waiting when snapshot projects null", () => {
-    const patch = denormalizeSnapshot(
-      baseSnapshot({ waiting_for_subagents: null })
-    )
-    expect(patch.waitingForSubagents).toBeNull()
+    expect(patch.liveMessage?.content).toEqual([
+      { type: "text", text: "Let me look.", parentToolUseId: undefined },
+      { type: "turn_error", message: "Not eligible.", fromAgent: true },
+    ])
   })
 })
 

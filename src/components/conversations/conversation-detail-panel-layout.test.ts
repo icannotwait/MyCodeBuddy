@@ -645,9 +645,14 @@ describe("ConversationDetailPanel send-path hardening", () => {
     )
     expect(effectWithDeps).toContain("if (queueSteerInFlight) return")
     // …and as a dependency, so releasing the hold re-runs the flush.
-    // Fork flush deps are multiline (sharedSession / waiting / lock / pause);
-    // accept either the upstream one-liner or a trailing-comma last entry.
-    expect(effectWithDeps).toMatch(/queueSteerInFlight\s*,?\s*\]\)/)
+    expect(effectWithDeps).toMatch(
+      /queueSteerInFlight,\s+editInFlight,\s+\]\)$/
+    )
+    // An edited message between its rewind and its send holds it the same
+    // way (`handleEditUserTurn`): nothing else may take the cut session's
+    // first turn, so the timer re-checks the ref too.
+    expect(effectWithDeps).toContain("if (editInFlight) return")
+    expect(effectWithDeps).toContain("if (editInFlightRef.current) return")
 
     const steerStart = source.indexOf("const handleQueueSteer = useCallback")
     expect(steerStart).toBeGreaterThan(-1)
@@ -689,7 +694,7 @@ describe("ConversationDetailPanel send-path hardening", () => {
     const guardIdx = source.indexOf("shouldRejectDuplicateCreate(")
     // The CALL site (assignment), not the function definition earlier in the file.
     const optimisticIdx = source.indexOf(
-      "const builtOptimistic = buildOptimisticUserTurnFromDraft("
+      "const builtTurn = buildOptimisticUserTurnFromDraft("
     )
     expect(guardIdx).toBeGreaterThan(-1)
     expect(optimisticIdx).toBeGreaterThan(guardIdx)

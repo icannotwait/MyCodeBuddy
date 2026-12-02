@@ -154,7 +154,12 @@ pub async fn submit_session_feedback(
         &connection_id,
     )
     .await?;
-    manager.submit_feedback(&connection_id, text, blocks).await
+    let item = manager
+        .submit_feedback(&connection_id, text, blocks)
+        .await?;
+    // A person steering a dispatched conversation has taken it over.
+    crate::personal_agent::note_owner_prompt(&connection_id, None);
+    Ok(item)
 }
 
 #[cfg(test)]

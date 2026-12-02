@@ -160,6 +160,22 @@ struct CachedConn {
     emitter: EventEmitter,
 }
 
+/// A connection's `(state, emitter)`, as the manager hands them out.
+type ConnHandle = (Arc<RwLock<SessionState>>, EventEmitter);
+
+/// The connection's handle from the manager while it is still registered
+/// (`true`), else the one its worker kept from an earlier event (`false`).
+async fn live_or_known(
+    manager: &ConnectionManager,
+    connection_id: &str,
+    known: Option<&ConnHandle>,
+) -> Option<(ConnHandle, bool)> {
+    match manager.get_state_and_emitter(connection_id).await {
+        Some(handle) => Some((handle, true)),
+        None => known.cloned().map(|handle| (handle, false)),
+    }
+}
+
 /// Backoff schedule for `handle_event` DB writes. Most transient
 /// SQLite contention clears within the first retry; the third gives a
 /// final chance before we fall back to "log loudly and move on".
@@ -1591,6 +1607,7 @@ fn find_delegation_args(
     // `assistant_id` counts whether a host sent it as a number or a string.
     if obj.get("task").and_then(|v| v.as_str()).is_some()
         || obj.get("agent_type").and_then(|v| v.as_str()).is_some()
+        || obj.get("bot").and_then(|v| v.as_str()).is_some()
         || obj.get("working_dir").and_then(|v| v.as_str()).is_some()
         || obj
             .get("assistant_id")
@@ -2253,16 +2270,28 @@ fn extract_code_mode_match_key(raw_input: Option<&str>) -> Option<DelegationMatc
     if !code_mode_args_transparent(code, region) {
         return None;
     }
-    // Mixed-shape guard: a present `assistant_id` resolves to Assistant(id)
-    // on the MCP side and wins over `agent_type`; guessing Agent(…) from the
-    // code text would mint a keyed entry no round-trip can ever claim.
-    // Quoted spellings (`"assistant_id": 3`) are keys too — see
+    // `bot` — one of the owner's assistants — wins over `assistant_id` and
+    // `agent_type`, as on the MCP side (`delegation_target_from_args`):
+    // keyed by it when its value can be read, never guessed.
+    let bot = match code_mode_find_key(code, region, b"bot") {
+        Some(at) => Some(object_string_value(code, at)?),
+        None => None,
+    };
+    // Mixed-shape guard: with no `bot`, a present `assistant_id` resolves to
+    // Assistant(id) on the MCP side and wins over `agent_type`; guessing
+    // Agent(…) from the code text would mint a keyed entry no round-trip can
+    // ever claim. Quoted spellings (`"assistant_id": 3`) are keys too — see
     // [`code_mode_find_key`].
-    if code_mode_find_key(code, region, b"assistant_id").is_some() {
+    if bot.is_none() && code_mode_find_key(code, region, b"assistant_id").is_some() {
         return None;
     }
-    let agent_type_at = code_mode_find_key(code, region, b"agent_type")?;
-    let agent_type = object_string_value(code, agent_type_at)?;
+    let agent_type = match bot {
+        Some(_) => None,
+        None => {
+            let at = code_mode_find_key(code, region, b"agent_type")?;
+            Some(object_string_value(code, at)?)
+        }
+    };
     // `working_dir` is OPTIONAL in the key: ABSENT yields `working_dir:
     // None`, but present-and-unreadable (backslash path, template, variable,
     // concatenation) must bail the WHOLE key — the MCP side sees Some(…),
@@ -5532,7 +5561,9 @@ mod tests {
                 session_id: "ext-99".into(),
             },
         };
-        handle_event(&db.conn, &mgr, &env, None).await.unwrap();
+        handle_event(&db.conn, &mgr, &env, None, None)
+            .await
+            .unwrap();
         let reloaded = conversation_service::get_by_id(&db.conn, conv.id)
             .await
             .unwrap();
@@ -5574,7 +5605,9 @@ mod tests {
                     approval: approval.clone(),
                 },
             };
-            handle_event(&db.conn, &mgr, &env, None).await.unwrap();
+            handle_event(&db.conn, &mgr, &env, None, None)
+                .await
+                .unwrap();
         }
         // The unbound connection's copy had nowhere to go.
         let kept = tool_approval_service::list_by_conversation(&db.conn, conv.id)
@@ -5610,7 +5643,9 @@ mod tests {
                 transcript_id: "new-sess".into(),
             },
         };
-        handle_event(&db.conn, &mgr, &env, None).await.unwrap();
+        handle_event(&db.conn, &mgr, &env, None, None)
+            .await
+            .unwrap();
         let reloaded = conversation_service::get_by_id(&db.conn, conv.id)
             .await
             .unwrap();
@@ -5624,7 +5659,9 @@ mod tests {
                 transcript_id: "newer-sess".into(),
             },
         };
-        handle_event(&db.conn, &mgr, &env2, None).await.unwrap();
+        handle_event(&db.conn, &mgr, &env2, None, None)
+            .await
+            .unwrap();
         let reloaded = conversation_service::get_by_id(&db.conn, conv.id)
             .await
             .unwrap();
@@ -5659,7 +5696,9 @@ mod tests {
                 session_id: "ext-99".into(),
             },
         };
-        handle_event(&db.conn, &mgr, &env, None).await.unwrap();
+        handle_event(&db.conn, &mgr, &env, None, None)
+            .await
+            .unwrap();
 
         // external_id persisted on the row...
         let reloaded = conversation_service::get_by_id(&db.conn, conv.id)
@@ -5703,7 +5742,9 @@ mod tests {
                 title: "  Fix login flow  ".into(),
             },
         };
-        handle_event(&db.conn, &mgr, &env, None).await.unwrap();
+        handle_event(&db.conn, &mgr, &env, None, None)
+            .await
+            .unwrap();
 
         let reloaded = conversation_service::get_by_id(&db.conn, conv.id)
             .await
@@ -5751,7 +5792,7 @@ mod tests {
                 title: "agent title".into(),
             },
         };
-        handle_event(&db.conn, &mgr, &locked_env, None)
+        handle_event(&db.conn, &mgr, &locked_env, None, None)
             .await
             .unwrap();
         let unbound_env = EventEnvelope {
@@ -5761,7 +5802,7 @@ mod tests {
                 title: "should not land anywhere".into(),
             },
         };
-        handle_event(&db.conn, &mgr, &unbound_env, None)
+        handle_event(&db.conn, &mgr, &unbound_env, None, None)
             .await
             .unwrap();
 
@@ -5822,7 +5863,9 @@ mod tests {
                 session_id: "session-S2".into(),
             },
         };
-        handle_event(&db.conn, &mgr, &env, None).await.unwrap();
+        handle_event(&db.conn, &mgr, &env, None, None)
+            .await
+            .unwrap();
 
         // The deleted row is untouched: still deleted, still S1, same updated_at.
         let after = conversation::Entity::find_by_id(conv.id)
@@ -5870,7 +5913,9 @@ mod tests {
                 session_id: "should-not-write".into(),
             },
         };
-        handle_event(&db.conn, &mgr, &env, None).await.unwrap();
+        handle_event(&db.conn, &mgr, &env, None, None)
+            .await
+            .unwrap();
 
         // Sentinel row must still have no external_id — dispatcher correctly
         // skipped the write because the connection had no conversation_id.
@@ -6929,7 +6974,9 @@ mod tests {
         conversation_service::update_status(&db.conn, conv.id, ConversationStatus::Completed)
             .await
             .unwrap();
-        handle_event(&db.conn, &mgr, &turn(7), None).await.unwrap();
+        handle_event(&db.conn, &mgr, &turn(7), None, None)
+            .await
+            .unwrap();
         assert_eq!(
             read_row_status(&db, conv.id).await,
             ConversationStatus::Completed,
@@ -6949,7 +6996,9 @@ mod tests {
         conversation_service::update_status(&db.conn, conv.id, ConversationStatus::InProgress)
             .await
             .unwrap();
-        handle_event(&db.conn, &mgr, &turn(9), None).await.unwrap();
+        handle_event(&db.conn, &mgr, &turn(9), None, None)
+            .await
+            .unwrap();
         assert_eq!(
             read_row_status(&db, conv.id).await,
             ConversationStatus::PendingReview,
@@ -7624,6 +7673,18 @@ mod tests {
             code: None,
             details: None,
             terminal: true,
+        }));
+        // The conversation's stored selection follows these.
+        assert!(is_lifecycle_relevant(&AcpEvent::ModeChanged {
+            mode_id: "plan".into(),
+        }));
+        assert!(is_lifecycle_relevant(&AcpEvent::SessionConfigOptions {
+            config_options: Vec::new(),
+        }));
+        assert!(is_lifecycle_relevant(&AcpEvent::SelectorsReady));
+        assert!(is_lifecycle_relevant(&AcpEvent::ComposerModeChanged {
+            mode_id: None,
+            explicit: false,
         }));
 
         // Rejected (worker no-ops on these — must not enter the queue):

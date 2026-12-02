@@ -63,6 +63,9 @@ pub mod harness;
 /// Installing MCP servers from Harness, and the record of what was installed
 /// (both runtimes).
 pub mod harness_mcp;
+/// Installing plugins from Harness, updating, switching and repairing them
+/// (both runtimes).
+pub mod harness_plugins;
 /// Installing skills from Harness through the skills engine (both
 /// runtimes).
 pub mod harness_skills;
@@ -83,11 +86,16 @@ pub mod mcp_service;
 pub mod model_provider;
 #[cfg(feature = "tauri-runtime")]
 pub mod notification;
+#[cfg(feature = "tauri-runtime")]
+pub mod notification;
 pub mod office_tools;
+pub mod open_in;
 pub mod open_in;
 /// OpenCode 2's provider credentials, through OpenCode's own API (both
 /// runtimes).
 pub mod opencode_credentials;
+/// The personal agent's page (both runtimes).
+pub mod personal_agent;
 pub mod pet;
 pub mod project_boot;
 pub mod question;

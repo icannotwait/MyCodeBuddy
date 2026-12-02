@@ -24,7 +24,14 @@
 
 import { useCallback, useEffect, useRef, useState } from "react"
 import { useTranslations } from "next-intl"
-import { AlertTriangle, Bubbles, Gauge, HardDrive, Power } from "lucide-react"
+import {
+  AlertTriangle,
+  Bubbles,
+  Gauge,
+  HardDrive,
+  Power,
+  Users,
+} from "lucide-react"
 import { toast } from "sonner"
 
 import { Button } from "@/components/ui/button"
@@ -38,6 +45,10 @@ import {
   SettingsSaveBar,
   SettingsSection,
 } from "@/components/shared/settings-section"
+import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
+import { Switch } from "@/components/ui/switch"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import {
   acpListAgents,
   type DelegationSettings,
@@ -48,17 +59,12 @@ import {
 import { toErrorMessage } from "@/lib/app-error"
 import { subscribe } from "@/lib/platform"
 import { DELEGATION_SETTINGS_CHANGED_EVENT } from "@/lib/types"
-import type {
-  AgentDelegationDefaults,
-  AgentType,
-  DelegationProfile,
-  DelegationRoutePolicy,
-} from "@/lib/types"
-import { AssistantsPanel } from "./assistants-panel"
+import type { AgentDelegationDefaults, AgentType } from "@/lib/types"
+import { openPersonalAgentPage } from "@/lib/personal-agent-open"
 import { DelegationAgentDefaultsPanel } from "./delegation-agent-defaults"
 import { DelegationProfilesPanel } from "./delegation-profiles"
 
-type DelegationTab = "general" | "agentDefaults" | "assistants"
+type DelegationTab = "general" | "agentDefaults"
 
 function sameDefaults(
   a: Partial<Record<AgentType, AgentDelegationDefaults>>,
@@ -346,10 +352,6 @@ export function DelegationSettingsSection() {
   const defaultsDirty =
     persisted !== null &&
     !sameDefaults(agentDefaults, persisted.agent_defaults ?? {})
-  const unsavedTabs = [
-    ...(generalDirty ? [t("tabGeneral")] : []),
-    ...(defaultsDirty ? [t("tabAgentDefaults")] : []),
-  ]
   const unsavedDot = (
     <span
       role="img"
@@ -459,46 +461,29 @@ export function DelegationSettingsSection() {
               }
             />
           </SettingCard>
-
-          <div className="flex items-center justify-between gap-3">
-            <div className="space-y-1 min-w-0">
-              <span className="text-sm font-medium">{t("routePolicy")}</span>
-              <p className="text-xs text-muted-foreground">
-                {t("routePolicyHint")}
-              </p>
-              {!enabled && (
-                <p className="text-xs text-muted-foreground">
-                  {t("routeEffectiveNative")}
-                </p>
-              )}
-            </div>
-            <ButtonGroup aria-label={t("routePolicy")} className="shrink-0">
-              {(["codeg", "native"] as const).map((policy) => {
-                const selected = routePolicy === policy
-                return (
-                  <Button
-                    key={policy}
-                    type="button"
-                    // `default` (primary fill) vs `outline` — same pattern as
-                    // other segmented toggles. `secondary` was nearly
-                    // indistinguishable from `outline` in this theme.
-                    variant={selected ? "default" : "outline"}
-                    aria-pressed={selected}
-                    disabled={loading || !enabled}
-                    onClick={() => setRoutePolicy(policy)}
-                    size="sm"
-                    className={
-                      selected
-                        ? "relative z-10 shadow-sm ring-1 ring-primary/40"
-                        : undefined
-                    }
-                  >
-                    {t(`route.${policy}`)}
-                  </Button>
-                )
-              })}
-            </ButtonGroup>
-          </div>
+          {/* The assistants @ hands work to are the owner's assistants,
+              managed in the sidebar's group of them. */}
+          <SettingCard className="mt-3">
+            <SettingRow
+              icon={Users}
+              title={t("assistantsMoved")}
+              description={t("assistantsMovedHint")}
+              control={
+                <Button
+                  size="sm"
+                  variant="outline"
+                  data-assistants-moved
+                  onClick={() =>
+                    void openPersonalAgentPage("assistants").catch((err) =>
+                      toast.error(toErrorMessage(err))
+                    )
+                  }
+                >
+                  {t("assistantsMovedOpen")}
+                </Button>
+              }
+            />
+          </SettingCard>
         </TabsContent>
 
         <TabsContent value="agentDefaults" className="pt-2">
@@ -534,15 +519,13 @@ export function DelegationSettingsSection() {
         </TabsContent>
       </Tabs>
 
-      {tab !== "assistants" ? (
-        <SettingsSaveBar
-          onSave={() => void save()}
-          saving={saving}
-          disabled={loading}
-          label={t("save")}
-          savingLabel={t("saving")}
-        />
-      ) : null}
+      <SettingsSaveBar
+        onSave={() => void save()}
+        saving={saving}
+        disabled={loading}
+        label={t("save")}
+        savingLabel={t("saving")}
+      />
     </SettingsSection>
   )
 }

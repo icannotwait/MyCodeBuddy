@@ -20,8 +20,7 @@ import {
 } from "@/lib/maybe-close-empty-folder"
 import { resolveDefaultAgent } from "@/lib/resolve-default-agent"
 import { formatConversationTitle } from "@/lib/conversation-title"
-import { webPopoutMayOwn } from "@/lib/conversation-popout-web-presence"
-import { isLocalDesktop } from "@/lib/platform"
+import { isMobileViewport } from "@/hooks/use-mobile"
 import {
   firstLeafId,
   isLayoutNode,
@@ -50,7 +49,6 @@ import {
   moveMessageInputDraft,
   sweepOrphanDraftKeys,
 } from "@/lib/message-input-draft"
-import { discardAskSelectionPrompts } from "@/lib/ask-selection-handoff"
 import {
   batchCloseSlots,
   pushClosedTab,
@@ -276,6 +274,7 @@ export interface TabStoreState {
     folderId: number,
     conversationId: number,
     agentType: AgentType,
+    /** Ignored (always pinned) on a mobile viewport — see the action. */
     pin?: boolean,
     title?: string,
     opts?: {
@@ -1889,136 +1888,15 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
     requestedFolderId,
     conversationId,
     agentType,
-    pin = false,
+    pinRequested = false,
     title,
     opts
   ) => {
-    // Workspace `conversations` is root-only (delegation children never land
-    // there). Root/parent sessions always open pinned so a later preview open
-    // (e.g. subagent child via openDelegatedChildSession) cannot replace them.
-    // Callers may still pass pin=false for unknown ids / children / tests.
-    if (
-      !pin &&
-      conversationId > 0 &&
-      useAppWorkspaceStore
-        .getState()
-        .conversations.some((c) => c.id === conversationId)
-    ) {
-      pin = true
-    }
-
-    // No-mirror: on local desktop, await focus of an existing detached window
-    // before adding/activating a main tab. On web, a live pop-out is the only
-    // owner — focus it or refuse, and never start a second own_or_observe.
-    // Dynamic import avoids a circular dependency with conversation-popout
-    // (which imports this store).
-    //
-    // Serialize with pop-out transfer via epoch + fence/cache. Capture epoch
-    // before any focus await; after awaits only create a main tab if the epoch
-    // is unchanged, not in flight, focus still misses, and cache is empty.
-    // Avoid multi-probe races: a stale false that spanned a full transfer
-    // advances the epoch and must not open a main/detached mirror.
-    const blockLiveWebPopout = async (): Promise<boolean> => {
-      const { guardMainWebPopoutReopen } =
-        await import("@/lib/conversation-popout")
-      if (typeof guardMainWebPopoutReopen !== "function") return false
-      const decision = await guardMainWebPopoutReopen({
-        conversationId,
-        agentType,
-      })
-      if (decision === "absent") return false
-      const owned = get().rawTabs.filter(
-        (tab) => tab.conversationId === conversationId
-      )
-      for (const tab of owned) get().closeTab(tab.id)
-      webPopoutRefusalSeq += 1
-      set({
-        sidebarSelection: { id: conversationId, agentType },
-        ...(decision === "refused"
-          ? {
-              webPopoutReopenRefusal: {
-                conversationId,
-                seq: webPopoutRefusalSeq,
-              },
-            }
-          : {}),
-      })
-      return true
-    }
-
-    // Desktop always fences: a detached window is only visible after the
-    // focus probe. Web (and tests) have no such window unless a pop-out
-    // handle or presence record already exists, so the tab can be inserted
-    // before the first await. Callers that read the store synchronously —
-    // upstream tests, and a click handler that checks the tab it just
-    // opened — then see the tab. A live web pop-out still takes the fence.
-    // A partial `vi.mock("@/lib/platform")` omits `isLocalDesktop` and throws
-    // on access. That is a test double, not a desktop window: skip the fence
-    // unless a web pop-out record already exists. Real desktop builds and the
-    // pop-out tests (which stub `isLocalDesktop: () => true`) still fence.
-    let localDesktop = false
-    try {
-      localDesktop = isLocalDesktop()
-    } catch {
-      localDesktop = false
-    }
-    const needsPopoutFence =
-      conversationId > 0 && (localDesktop || webPopoutMayOwn(conversationId))
-
-    if (needsPopoutFence) {
-      try {
-        if (await blockLiveWebPopout()) return false
-        const {
-          focusDetachedConversation,
-          isPopOutInFlight,
-          isConversationDetachedCache,
-          getTransferEpoch,
-        } = await import("@/lib/conversation-popout")
-        const { isTransferringOut } =
-          await import("@/lib/conversation-popout-acp-bridge")
-        const epochAtStart = getTransferEpoch(conversationId)
-        const shouldSkipMainTab = () =>
-          getTransferEpoch(conversationId) !== epochAtStart ||
-          isTransferringOut(conversationId) ||
-          isPopOutInFlight(conversationId) ||
-          isConversationDetachedCache(conversationId)
-        const markDetachedSidebarSelection = () => {
-          // No main tab change — still highlight the card and drive
-          // awaiting-reply clear via ConversationAwaitingReplyClearer.
-          set({
-            sidebarSelection: { id: conversationId, agentType },
-          })
-        }
-
-        if (shouldSkipMainTab()) {
-          // Still await focus so a sidebar click brings the pop-out window
-          // forward and lands the composer caret (OS focus alone is not enough).
-          await focusDetachedConversation(conversationId).catch(() => false)
-          markDetachedSidebarSelection()
-          return false
-        }
-
-        if (await focusDetachedConversation(conversationId)) {
-          markDetachedSidebarSelection()
-          return false
-        }
-
-        // Post-await barrier: transfer started/ended or still fenced/detached.
-        if (shouldSkipMainTab()) {
-          await focusDetachedConversation(conversationId).catch(() => false)
-          markDetachedSidebarSelection()
-          return false
-        }
-      } catch {
-        /* ignore when module unavailable (SSR / tests without mock) */
-      }
-      try {
-        if (await blockLiveWebPopout()) return false
-      } catch {
-        /* ignore when module unavailable (SSR / tests without mock) */
-      }
-    }
-
+    // A preview (unpinned) tab is made permanent by a second click; a phone
+    // has no such gesture — a tap on a sidebar row opens it and closes the
+    // drawer — so there every opened conversation is a pinned tab rather than
+    // one the next open silently replaces.
+    const pin = pinRequested || isMobileViewport()
     const folderId = canonicalConversationFolder(
       requestedFolderId,
       conversationId,
@@ -2175,12 +2053,6 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
         closingTab.conversationId == null
           ? buildNewConversationDraftStorageKey(closingTab.id)
           : null
-      // An "ask about this selection" prompt parked for this tab has no panel
-      // left to drain it. Drop it rather than leave it in the module buffer for
-      // the rest of the session — the tab id is never reused, so it could only
-      // sit there.
-      discardAskSelectionPrompts(closingTab.id)
-
       let draftKeyHandedOver = false
 
       if (useFolderTabsStore.getState().enabled && !next.some(isTabInScope)) {
@@ -3972,6 +3844,23 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
 }))
 
 /**
+ * A change of this window's own making — the startup passes recovering or
+ * pruning the tab set, not anything the user did — that may move the focus.
+ * Marked as a remote snapshot's focus is (`consumeRemoteActivation`): the
+ * route-sync chokepoint takes it as no activation, so the window stays on the
+ * view it opened on (the assistants page it was left on, say). Marked only
+ * when the focus did move: a mark nothing consumes would swallow the user's
+ * next activation.
+ */
+function moveFocusPassively(change: () => void) {
+  const before = useTabStore.getState().activeTabId
+  change()
+  if (useTabStore.getState().activeTabId !== before) {
+    remoteActivationPending = true
+  }
+}
+
+/**
  * Correction / recovery are one-shot per session (module flags). `TabProvider`
  * calls these gate wrappers when their conditions flip, replacing the former
  * `correctionRanRef` / `recoveryRanRef`.
@@ -3985,7 +3874,7 @@ export function runCorrectionOnce() {
 export function runRecoveryOnce() {
   if (recoveryRan || useFolderTabsStore.getState().enabled) return
   recoveryRan = true
-  useTabStore.getState().recoverActiveContext()
+  moveFocusPassively(() => useTabStore.getState().recoverActiveContext())
 }
 
 /**
@@ -4009,17 +3898,19 @@ export function pruneOrphanDraftsOnce() {
   if (orphaned.length === 0) return
   const orphanIds = new Set(orphaned.map((tab) => tab.id))
   const next = st.rawTabs.filter((tab) => !orphanIds.has(tab.id))
-  useTabStore.setState({
-    rawTabs: next,
-    activeTabId:
-      st.activeTabId != null && orphanIds.has(st.activeTabId)
-        ? (next[0]?.id ?? null)
-        : st.activeTabId,
+  moveFocusPassively(() => {
+    useTabStore.setState({
+      rawTabs: next,
+      activeTabId:
+        st.activeTabId != null && orphanIds.has(st.activeTabId)
+          ? (next[0]?.id ?? null)
+          : st.activeTabId,
+    })
+    for (const tab of orphaned) {
+      clearMessageInputDraftV2(buildNewConversationDraftStorageKey(tab.id))
+    }
+    recomputeTabs()
   })
-  for (const tab of orphaned) {
-    clearMessageInputDraftV2(buildNewConversationDraftStorageKey(tab.id))
-  }
-  recomputeTabs()
 }
 
 // Recompute `tabs` whenever the app-workspace `conversations` list changes (any
@@ -4353,7 +4244,8 @@ function applyRemoteSnapshot(change: TabsChanged) {
   }
 
   // A focus change driven by the remote snapshot must not trip the route-sync
-  // chokepoint into the conversations route.
+  // chokepoint into the conversations route (nor must the startup passes':
+  // `moveFocusPassively`).
   if (nextActiveId !== prev.activeTabId) {
     remoteActivationPending = true
   }

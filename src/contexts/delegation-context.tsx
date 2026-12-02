@@ -13,9 +13,7 @@
  * filters the two delegation variants and exposes a tool-use-id-keyed lookup
  * so the row can resolve the binding by the field it already has in hand.
  *
- * Map transitions are pure (`applyDelegationEnvelope`). Attach / detach grace
- * timers are the only side effects here — detach runs only when a completion
- * is accepted (matching `task_id` or synthesized when no binding exists).
+ * Attach / detach grace timers are the only side effects here.
  *
  * State stays in-memory; persistence across reloads relies on the
  * parent_tool_use_id stored on the child's DB row (Phase 7).
@@ -46,7 +44,6 @@ import {
 
 import type { EventEnvelope } from "@/lib/types"
 import {
-  applyDelegationEnvelope,
   type DelegationBinding as ReducerDelegationBinding,
   type DelegationStatus,
 } from "@/lib/delegation-binding-reduce"
@@ -62,6 +59,9 @@ import {
 export interface DelegationBinding extends ReducerDelegationBinding {
   assistantId: number | null
   assistantName: string | null
+  /** The owner's assistant it runs as (its uid); with it, `assistantId` is
+   *  that assistant's row. */
+  botUid: string | null
 }
 
 export type { DelegationStatus }
@@ -157,14 +157,6 @@ export function DelegationProvider({ children }: { children: ReactNode }) {
     Map<string, DelegationBinding>
   >(() => new Map())
 
-  // Mirror of map state so sequential envelopes in one tick apply in order
-  // without waiting for React to commit (and so detach decisions use the
-  // same pure transition as the map update).
-  const mapRef = useRef(byToolUseId)
-  useEffect(() => {
-    mapRef.current = byToolUseId
-  }, [byToolUseId])
-
   // Stable refs so the event-subscription effect doesn't tear down on
   // every action identity change (the actions object is memoized but
   // its members are stable callbacks; still, defensive ref-pinning
@@ -196,50 +188,31 @@ export function DelegationProvider({ children }: { children: ReactNode }) {
 
   const handleEnvelope = useCallback(
     (envelope: EventEnvelope, delivery?: AcpEventDelivery) => {
-      const applied = applyDelegationEnvelope(
-        mapRef.current as Map<string, ReducerDelegationBinding>,
-        envelope
-      )
-      const next = new Map(applied.next) as Map<string, DelegationBinding>
-      const { acceptedCompletionToolUseId } = applied
-
-      const stampAssistant = (toolUseId: string, clearWhenAbsent: boolean) => {
-        if (
-          envelope.type !== "delegation_started" &&
-          envelope.type !== "delegation_completed"
-        ) {
-          return
-        }
-        const current = next.get(toolUseId)
-        if (!current) return
-        const assistantId = clearWhenAbsent
-          ? (envelope.assistant_id ?? null)
-          : (envelope.assistant_id ?? current.assistantId ?? null)
-        const assistantName = clearWhenAbsent
-          ? (envelope.assistant_name ?? null)
-          : (envelope.assistant_name ?? current.assistantName ?? null)
-        next.set(toolUseId, { ...current, assistantId, assistantName })
-      }
-
-      if (envelope.type === "delegation_started") {
-        stampAssistant(envelope.parent_tool_use_id, true)
-      } else if (
-        envelope.type === "delegation_completed" &&
-        acceptedCompletionToolUseId !== null
-      ) {
-        stampAssistant(acceptedCompletionToolUseId, false)
-      }
-
-      mapRef.current = next
-      setByToolUseId(next)
-
       if (envelope.type === "delegation_runtime_stats_changed") {
         useWorkflowGraphStore
           .getState()
           .applyRuntimeStats(envelope.task_id, envelope.runtime_stats)
+        return
       }
-
       if (envelope.type === "delegation_started") {
+        const next: DelegationBinding = {
+          parentConnectionId: envelope.parent_connection_id,
+          parentToolUseId: envelope.parent_tool_use_id,
+          childConnectionId: envelope.child_connection_id,
+          childConversationId: envelope.child_conversation_id,
+          agentType: envelope.agent_type,
+          status: "running",
+          task: envelope.task_preview ?? null,
+          taskId: envelope.task_id ?? null,
+          assistantId: envelope.assistant_id ?? null,
+          assistantName: envelope.assistant_name ?? null,
+          botUid: envelope.bot_uid ?? null,
+        }
+        setByToolUseId((prev) => {
+          const m = new Map(prev)
+          m.set(envelope.parent_tool_use_id, next)
+          return m
+        })
         // Cancel any pending detach for this parent_tool_use_id —
         // delegation_started can be replayed after a partial flow
         // (e.g. reconnect), and an in-flight detach would tear the
@@ -260,14 +233,50 @@ export function DelegationProvider({ children }: { children: ReactNode }) {
         })
         return
       }
+      if (envelope.type === "delegation_completed") {
+        setByToolUseId((prev) => {
+          const existing = prev.get(envelope.parent_tool_use_id)
+          // If we missed the start event (e.g. context mounted mid-flight,
+          // reconnect, or snapshot replay that only re-delivered the
+          // completion), synthesize a minimal binding so the parent UI still
+          // shows the result — with the real agent_type the event now carries,
+          // so the card renders the correct agent icon/label.
+          const base: DelegationBinding = existing ?? {
+            parentConnectionId: envelope.parent_connection_id,
+            parentToolUseId: envelope.parent_tool_use_id,
+            childConnectionId: envelope.child_connection_id,
+            childConversationId: envelope.child_conversation_id,
+            agentType: envelope.agent_type,
+            status: "running",
+            // Missed-start synthesis: the completion event carries no task
+            // label; the card recovers it from the terminal meta instead.
+            task: null,
+            taskId: null,
+            assistantId: envelope.assistant_id ?? null,
+            assistantName: envelope.assistant_name ?? null,
+            botUid: envelope.bot_uid ?? null,
+          }
+          const updated: DelegationBinding =
+            envelope.result.kind === "ok"
+              ? {
+                  ...base,
+                  status: "ok",
+                }
+              : {
+                  ...base,
+                  status: "err",
+                  errorCode: envelope.result.error_code,
+                }
+          const m = new Map(prev)
+          m.set(envelope.parent_tool_use_id, updated)
+          return m
+        })
 
-      // Detach ONLY when completion was accepted (match or synthesize).
-      // Mismatched task_id → acceptedCompletionToolUseId is null → no timer.
-      if (
-        acceptedCompletionToolUseId !== null &&
-        envelope.type === "delegation_completed"
-      ) {
-        const parentToolUseId = acceptedCompletionToolUseId
+        // Schedule detach of the synthetic child entry. We keep it
+        // around briefly so the final assistant text rendered from
+        // live state survives long enough for the user to read it
+        // before the parent UI falls back to the DB-persisted view.
+        const parentToolUseId = envelope.parent_tool_use_id
         const childConnectionId = envelope.child_connection_id
         cancelDetachTimer(parentToolUseId)
         const timer = setTimeout(() => {
@@ -280,10 +289,6 @@ export function DelegationProvider({ children }: { children: ReactNode }) {
     [cancelDetachTimer]
   )
 
-  // Single subscription via the provider's fanout. `useAcpEvent` fires for
-  // every mapped envelope on both the Tauri firehose and the per-connection
-  // attach streams, so the parent-stream delegation events reach us in both
-  // desktop and web/server runtimes; non-delegation types are ignored above.
   useAcpEvent(handleEnvelope)
 
   // Clear any pending detach timers on unmount. The synthetic children are
