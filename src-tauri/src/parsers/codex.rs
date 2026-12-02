@@ -3664,12 +3664,52 @@ fn parse_codex_subagent_stats(
 }
 
 impl CodexParser {
+    fn parse_conversation_detail_from_bytes(
+        &self,
+        path: &Path,
+        conversation_id: &str,
+        bytes: &[u8],
+    ) -> Result<ConversationDetail, ParseError> {
+        let file_name = path
+            .file_name()
+            .unwrap_or(std::ffi::OsStr::new("rollout.jsonl"));
+        let suffix: String = conversation_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(24)
+            .collect();
+        let dir = std::env::temp_dir().join(format!(
+            "codeg-codex-{}-{}-{}",
+            std::process::id(),
+            suffix,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let file_path = dir.join(file_name);
+        let result = match std::fs::write(&file_path, bytes) {
+            Ok(()) => self.parse_conversation_detail(&file_path, conversation_id),
+            Err(error) => Err(error.into()),
+        };
+        let _ = std::fs::remove_file(&file_path);
+        let _ = std::fs::remove_dir(&dir);
+        result
+    }
+
     fn parse_conversation_detail(
         &self,
         path: &Path,
         conversation_id: &str,
     ) -> Result<ConversationDetail, ParseError> {
+        let own_bytes = fs::read(path)?;
+        let consumed_complete_bytes = codex_complete_records(&own_bytes)
+            .map(|(start, record)| start + record.len() as u64)
+            .last()
+            .unwrap_or(0);
         let lines = self.rollout_lines_tagged(path)?;
+        let mut native_spans: Vec<CodexNativeTurnSpan> = Vec::new();
 
         let mut messages = Vec::new();
         let mut cwd: Option<String> = None;

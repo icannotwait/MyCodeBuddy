@@ -3131,8 +3131,8 @@ pub fn set_tray_count(app: &RetainedAppHandle, count: u32) {
             tracing::warn!("[Tray] title not set: {e}");
         }
         let tooltip = match count {
-            0 => "Codeg".to_string(),
-            n => format!("Codeg ({n})"),
+            0 => "DrawCode".to_string(),
+            n => format!("DrawCode ({n})"),
         };
         if let Err(e) = tray.set_tooltip(Some(tooltip)) {
             tracing::warn!("[Tray] tooltip not set: {e}");
