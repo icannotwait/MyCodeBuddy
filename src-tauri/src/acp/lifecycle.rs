@@ -1,3 +1,4 @@
+#![allow(dead_code)] // merge leftovers kept until their call sites are wired
 //! Background subscriber that watches the in-process `InternalEventBus` for
 //! ACP events that need cross-connection DB persistence (e.g. binding the
 //! agent's external session id onto a conversation row when SessionStarted
@@ -2312,7 +2313,9 @@ fn extract_code_mode_match_key(raw_input: Option<&str>) -> Option<DelegationMatc
         None => None,
     };
     let mut args = serde_json::Map::new();
-    args.insert("agent_type".into(), serde_json::Value::String(agent_type));
+    if let Some(agent_type) = agent_type {
+        args.insert("agent_type".into(), serde_json::Value::String(agent_type));
+    }
     args.insert("task".into(), serde_json::Value::String(task));
     args.insert(
         "correlation_id".into(),
@@ -5561,9 +5564,7 @@ mod tests {
                 session_id: "ext-99".into(),
             },
         };
-        handle_event(&db.conn, &mgr, &env, None, None)
-            .await
-            .unwrap();
+        handle_event(&db.conn, &mgr, &env, None).await.unwrap();
         let reloaded = conversation_service::get_by_id(&db.conn, conv.id)
             .await
             .unwrap();
@@ -5605,9 +5606,7 @@ mod tests {
                     approval: approval.clone(),
                 },
             };
-            handle_event(&db.conn, &mgr, &env, None, None)
-                .await
-                .unwrap();
+            handle_event(&db.conn, &mgr, &env, None).await.unwrap();
         }
         // The unbound connection's copy had nowhere to go.
         let kept = tool_approval_service::list_by_conversation(&db.conn, conv.id)
@@ -5643,9 +5642,7 @@ mod tests {
                 transcript_id: "new-sess".into(),
             },
         };
-        handle_event(&db.conn, &mgr, &env, None, None)
-            .await
-            .unwrap();
+        handle_event(&db.conn, &mgr, &env, None).await.unwrap();
         let reloaded = conversation_service::get_by_id(&db.conn, conv.id)
             .await
             .unwrap();
@@ -5659,9 +5656,7 @@ mod tests {
                 transcript_id: "newer-sess".into(),
             },
         };
-        handle_event(&db.conn, &mgr, &env2, None, None)
-            .await
-            .unwrap();
+        handle_event(&db.conn, &mgr, &env2, None).await.unwrap();
         let reloaded = conversation_service::get_by_id(&db.conn, conv.id)
             .await
             .unwrap();
@@ -5696,9 +5691,7 @@ mod tests {
                 session_id: "ext-99".into(),
             },
         };
-        handle_event(&db.conn, &mgr, &env, None, None)
-            .await
-            .unwrap();
+        handle_event(&db.conn, &mgr, &env, None).await.unwrap();
 
         // external_id persisted on the row...
         let reloaded = conversation_service::get_by_id(&db.conn, conv.id)
@@ -5742,9 +5735,7 @@ mod tests {
                 title: "  Fix login flow  ".into(),
             },
         };
-        handle_event(&db.conn, &mgr, &env, None, None)
-            .await
-            .unwrap();
+        handle_event(&db.conn, &mgr, &env, None).await.unwrap();
 
         let reloaded = conversation_service::get_by_id(&db.conn, conv.id)
             .await
@@ -5792,7 +5783,7 @@ mod tests {
                 title: "agent title".into(),
             },
         };
-        handle_event(&db.conn, &mgr, &locked_env, None, None)
+        handle_event(&db.conn, &mgr, &locked_env, None)
             .await
             .unwrap();
         let unbound_env = EventEnvelope {
@@ -5802,7 +5793,7 @@ mod tests {
                 title: "should not land anywhere".into(),
             },
         };
-        handle_event(&db.conn, &mgr, &unbound_env, None, None)
+        handle_event(&db.conn, &mgr, &unbound_env, None)
             .await
             .unwrap();
 
@@ -5863,9 +5854,7 @@ mod tests {
                 session_id: "session-S2".into(),
             },
         };
-        handle_event(&db.conn, &mgr, &env, None, None)
-            .await
-            .unwrap();
+        handle_event(&db.conn, &mgr, &env, None).await.unwrap();
 
         // The deleted row is untouched: still deleted, still S1, same updated_at.
         let after = conversation::Entity::find_by_id(conv.id)
@@ -5913,9 +5902,7 @@ mod tests {
                 session_id: "should-not-write".into(),
             },
         };
-        handle_event(&db.conn, &mgr, &env, None, None)
-            .await
-            .unwrap();
+        handle_event(&db.conn, &mgr, &env, None).await.unwrap();
 
         // Sentinel row must still have no external_id — dispatcher correctly
         // skipped the write because the connection had no conversation_id.
@@ -6974,9 +6961,7 @@ mod tests {
         conversation_service::update_status(&db.conn, conv.id, ConversationStatus::Completed)
             .await
             .unwrap();
-        handle_event(&db.conn, &mgr, &turn(7), None, None)
-            .await
-            .unwrap();
+        handle_event(&db.conn, &mgr, &turn(7), None).await.unwrap();
         assert_eq!(
             read_row_status(&db, conv.id).await,
             ConversationStatus::Completed,
@@ -6996,9 +6981,7 @@ mod tests {
         conversation_service::update_status(&db.conn, conv.id, ConversationStatus::InProgress)
             .await
             .unwrap();
-        handle_event(&db.conn, &mgr, &turn(9), None, None)
-            .await
-            .unwrap();
+        handle_event(&db.conn, &mgr, &turn(9), None).await.unwrap();
         assert_eq!(
             read_row_status(&db, conv.id).await,
             ConversationStatus::PendingReview,
@@ -8262,6 +8245,7 @@ mod tests {
             recovery_authorization_id: None,
             orchestration_binding: None,
             assistant: None,
+            asked: None,
         }
     }
 

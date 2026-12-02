@@ -1,10 +1,22 @@
 "use client"
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react"
 
 import { useAcpAgents } from "@/hooks/use-acp-agents"
 import type { FlatFileEntry } from "@/hooks/use-file-tree"
-import { getGitHead, gitLog, listAllConversations, searchWorkspaceFiles } from "@/lib/api"
+import {
+  getGitHead,
+  gitLog,
+  listAllConversations,
+  searchWorkspaceFiles,
+} from "@/lib/api"
 import { referenceSearchCache } from "@/lib/reference-search-cache"
 import { getActiveBackendCacheKey } from "@/lib/transport"
 import type {

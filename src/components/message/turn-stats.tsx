@@ -9,6 +9,7 @@ import {
   CopyIcon,
   Gauge,
   ListTodo,
+  Plane,
   ShieldCheck,
   Split,
   Timer,

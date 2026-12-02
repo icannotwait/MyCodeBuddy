@@ -2524,7 +2524,6 @@ impl DelegationListener {
         }
     }
 
-
     /// Validate the token and hand the call to the personal agent's engine,
     /// which answers only its own current connection. The socket is gated by
     /// the token alone and `--features` is a string in the agent's MCP config,
@@ -3476,11 +3475,16 @@ impl DelegationListener {
         //    its brief, frozen for this run.
         let (agent_type, assistant) = match delegation_target_from_args(&req.input) {
             Ok(DelegationTarget::Agent(agent_type)) => (agent_type, None),
+            Ok(DelegationTarget::Bot(uid)) => match self.broker.resolve_bot(&uid).await {
+                Some((agent_type, assistant)) => (agent_type, Some(assistant)),
+                None => return self.assistant_not_found(&uid).await,
+            },
             Ok(DelegationTarget::Assistant(id)) => match self.broker.resolve_assistant(id).await {
                 Some((agent_type, assistant)) => (agent_type, Some(assistant)),
                 None => return self.assistant_not_found(&id.to_string()).await,
             },
-            Err(DelegationTargetError::InvalidAssistantId(raw)) => {
+            Err(DelegationTargetError::InvalidBot(raw))
+            | Err(DelegationTargetError::InvalidAssistantId(raw)) => {
                 return self.assistant_not_found(&raw).await;
             }
             Err(DelegationTargetError::InvalidAgentType(raw)) => return invalid_agent_type(&raw),
@@ -3562,6 +3566,7 @@ impl DelegationListener {
             recovery_authorization_id,
             orchestration_binding,
             assistant,
+            asked: None,
         };
         self.broker
             .start_delegation_for_incarnation(delegation_req, &connection_incarnation)
@@ -4331,6 +4336,7 @@ fn report_canceled(message: &str) -> DelegationTaskReport {
         assistant_id: None,
         assistant_name: None,
         progress: None,
+        bot: None,
     }
 }
 
@@ -4355,6 +4361,7 @@ fn report_failed(error_code: &str, message: &str) -> DelegationTaskReport {
         assistant_id: None,
         assistant_name: None,
         progress: None,
+        bot: None,
     }
 }
 
@@ -4380,6 +4387,7 @@ fn unknown_report(task_id: &str) -> DelegationTaskReport {
         assistant_id: None,
         assistant_name: None,
         progress: None,
+        bot: None,
     }
 }
 
@@ -4410,6 +4418,7 @@ fn wait_cancel_report(
         assistant_id: None,
         assistant_name: None,
         progress: None,
+        bot: None,
     }
 }
 
@@ -4433,6 +4442,7 @@ fn timeout_cancel_guidance_report(task_id: &str) -> DelegationTaskReport {
         assistant_id: None,
         assistant_name: None,
         progress: None,
+        bot: None,
     }
 }
 
@@ -7900,6 +7910,7 @@ mod tests {
                 recovery_authorization_id: None,
                 orchestration_binding: None,
                 assistant: None,
+                asked: None,
             })
             .await;
         let task_id = ack.task_id.clone().expect("running task carries an id");
@@ -9576,6 +9587,7 @@ mod tests {
                         recovery_authorization_id: None,
                         orchestration_binding: None,
                         assistant: None,
+                        asked: None,
                     })
                     .await
                     .task_id
@@ -9689,6 +9701,7 @@ mod tests {
                 recovery_authorization_id: None,
                 orchestration_binding: None,
                 assistant: None,
+                asked: None,
             })
             .await;
         let task_id = ack.task_id.clone().unwrap();
@@ -9743,6 +9756,7 @@ mod tests {
                 recovery_authorization_id: None,
                 orchestration_binding: None,
                 assistant: None,
+                asked: None,
             })
             .await;
         let task_id = ack.task_id.clone().unwrap();
@@ -9936,6 +9950,7 @@ mod tests {
                     recovery_authorization_id: None,
                     orchestration_binding: None,
                     assistant: None,
+                    asked: None,
                 };
                 broker.handle_request(req).await
             })
@@ -10644,6 +10659,7 @@ mod tests {
                 recovery: None,
                 allow_other: true,
             }],
+            for_input: None,
         })
     }
 
@@ -11802,6 +11818,7 @@ mod tests {
                 assistant_id: None,
                 assistant_name: None,
                 progress: None,
+                bot: None,
             };
 
             let report_response = fixture
@@ -11887,6 +11904,7 @@ mod tests {
                 assistant_id: None,
                 assistant_name: None,
                 progress: None,
+                bot: None,
             };
 
             let report_response = fixture
@@ -12690,6 +12708,7 @@ mod tests {
                 computer_launch: false,
                 computer_clipboard: false,
                 result: false,
+                personal_agent: false,
             },
             role: CompanionRole::Root,
             can_spawn_child: true,
@@ -13049,6 +13068,7 @@ mod tests {
                 recovery_authorization_id: None,
                 orchestration_binding: None,
                 assistant: None,
+                asked: None,
             })
             .await;
         let task_id = ack.task_id.expect("running");
@@ -13472,6 +13492,7 @@ mod tests {
                 recovery_authorization_id: None,
                 orchestration_binding: None,
                 assistant: None,
+                asked: None,
             })
             .await
             .task_id
@@ -13496,6 +13517,7 @@ mod tests {
                 recovery_authorization_id: None,
                 orchestration_binding: None,
                 assistant: None,
+                asked: None,
             })
             .await
             .task_id
@@ -15370,7 +15392,10 @@ mod tests {
             &self,
             legacy_id: i32,
         ) -> Option<crate::acp::delegation::assistants::DelegatableAssistant> {
-            self.0.iter().find(|a| a.legacy_id == Some(legacy_id)).cloned()
+            self.0
+                .iter()
+                .find(|a| a.legacy_id == Some(legacy_id))
+                .cloned()
         }
         async fn roster(&self) -> Vec<crate::acp::delegation::assistants::DelegatableAssistant> {
             self.0.clone()
@@ -15503,7 +15528,11 @@ mod tests {
     async fn a_call_by_uid_runs_as_that_assistant_whatever_else_it_names() {
         let mock = Arc::new(MockSpawner::new());
         mock.queue_spawn(Ok("child-1".into())).await;
-        mock.queue_send(Ok(42)).await;
+        mock.queue_send(Ok(crate::acp::delegation::spawner::accepted(
+            42,
+            Utc::now(),
+        )))
+        .await;
         let (listener, _tokens) = assistant_listener(mock.clone()).await;
         let ack = serve(
             listener,

@@ -5385,19 +5385,17 @@ pub async fn get_file_tree(
 ) -> Result<Vec<FileTreeNode>, AppCommandError> {
     let root = PathBuf::from(&path);
     let depth = max_depth.unwrap_or(usize::MAX);
+    let include_ignored = include_ignored.unwrap_or(false);
     // Blocking filesystem walk: keep it off the async workers. On a slow
     // network mount a single `readdir` can stall for minutes, and walking
     // inline pinned the worker awaiting it — enough of those starved the
     // runtime and codeg-server stopped accepting connections (issue #1292).
-    tokio::task::spawn_blocking(move || {
-        let mut visited = HashSet::new();
-        build_file_tree(&root, depth, &mut visited)
-    })
-    .await
-    .map_err(|e| {
-        AppCommandError::task_execution_failed("Failed to build file tree")
-            .with_detail(e.to_string())
-    })?
+    tokio::task::spawn_blocking(move || build_file_tree_sync(root, depth, include_ignored))
+        .await
+        .map_err(|e| {
+            AppCommandError::task_execution_failed("Failed to build file tree")
+                .with_detail(e.to_string())
+        })?
 }
 
 pub async fn search_workspace_files(
@@ -7137,7 +7135,7 @@ mod tests {
             })
         };
 
-        let tree = get_file_tree(dir.path().to_string_lossy().into_owned(), None)
+        let tree = get_file_tree(dir.path().to_string_lossy().into_owned(), None, None)
             .await
             .expect("tree");
         ticker.abort();

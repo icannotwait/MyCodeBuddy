@@ -377,6 +377,31 @@ export interface ConversationRuntimeSession {
    *  the time it got there). They stay on screen as before; an edit does not
    *  wait on them (`handleEditUserTurn`). */
   unsentOptimisticIds?: string[]
+
+  /** Terminal persistence failed to replace the last visible delegate reply. */
+  delegateSyncError: string | null
+
+  /**
+   * Pending user-stop cancel reconciliation fence. While non-null, automatic
+   * destructive detail commits (`FETCH_DETAIL_SUCCESS` without preserveLive /
+   * viewer + delegate terminal sync) are suppressed. Cleared on the lifecycle
+   * table paths (success, exhaustion, Manual Reload, new prompt, remove, rebind).
+   */
+  pendingCancel: CancelCompletionKey | null
+
+  /**
+   * Stop-time soft cancel fence (pre-envelope). Suppresses automatic destructive
+   * detail commits until a full `pendingCancel` key starts, age-out →
+   * `ownerPreserve`, or an explicit exit clears suppress.
+   */
+  softFence: boolean
+
+  /**
+   * Durable suppress after soft-fence age-out, missing provider id, unbound
+   * detail id, Branch B, or coordinator retry exhaustion. Cleared only on new
+   * prompt, Manual Reload, session remove, or identity reset.
+   */
+  ownerPreserve: boolean
 }
 
 interface ConversationRuntimeState {
@@ -5018,36 +5043,24 @@ function reducer(
       }))
     }
 
-      // DB data is authoritative for completed turns. Normally clear all the
-      // in-flight buffers (localTurns/optimisticTurns/liveMessage). Preserve
-      // them when the user actively sent a message and is awaiting the agent
-      // response (awaiting_persist), OR the caller asked to keep the live state
-      // via `preserveLive` (the sub-agent dialog, folding the persisted user
-      // kickoff in while the child still streams/just-finished its reply — the
-      // bridged/promoted reply must outlive the fetch so a late partial can't
-      // momentarily replace it).
-      //
-      // A detail that carries `in_flight_user_turn_id` is itself a MID-TURN
-      // snapshot (the backend only stamps it while a turn is running). Such a
-      // response must not clobber a more-complete live/promoted reply: a stale one
-      // landing just after `completeTurn` promoted the reply would otherwise clear
-      // `localTurns`, and the next live turn's in-flight suppression (keyed off the
-      // stale id) could then hide that completed reply. So treat it like
-      // `preserveLive` and keep every live buffer; a settled (non-in-flight) load
-      // replaces them authoritatively.
-      const detailIsInFlight = action.detail.in_flight_user_turn_id != null
-      const isActivelyInteracting =
-        current.syncState === "awaiting_persist" ||
-        action.preserveLive === true ||
-        detailIsInFlight
-      const keepAllLiveBuffers =
-        action.preserveLive === true || detailIsInFlight
-      // A missed edit cut's stale turns ride on whichever load lands first.
-      const dropList = [
-        ...(action.dropLiveTurnIds ?? []),
-        ...(current.pendingDropLiveTurnIds ?? []),
-      ]
-      const dropIds = dropList.length ? new Set(dropList) : null
+    case "START_CANCEL_RECONCILE": {
+      const current = state.byConversationId.get(action.conversationId)
+      if (!current) return state
+      const existing = current.pendingCancel
+      if (
+        existing &&
+        existing.connectionId === action.key.connectionId &&
+        existing.completionSeq === action.key.completionSeq &&
+        existing.providerTurnId === action.key.providerTurnId
+      ) {
+        return state
+      }
+      return updateSessionInState(state, action.conversationId, (s) => ({
+        ...s,
+        pendingCancel: action.key,
+        softFence: false,
+      }))
+    }
 
     case "RECONCILE_CANCELLED_TURN": {
       const current = state.byConversationId.get(action.conversationId)
@@ -5121,55 +5134,21 @@ function reducer(
         detail: stamped,
         detailLoading: false,
         detailError: null,
-        // This response re-parsed the transcript, so any out-of-turn content
-        // the wire dropped is either in `detail.turns` now or never persisted.
-        // Either way the pill has nothing left to offer. Deliberately NOT
-        // cleared on FETCH_DETAIL_ERROR: a failed load covered nothing, and
-        // the pill is the only way back to that content.
-        pendingOutOfTurnContent: false,
-        externalId: nextExternalId ?? current.externalId,
-        sessionStats: action.detail.session_stats ?? current.sessionStats,
-        backgroundTurns: nextBackgroundTurns,
-        ...(isActivelyInteracting
-          ? keepAllLiveBuffers
-            ? {}
-            : { localTurns: [] }
-          : { localTurns: [], optimisticTurns: [], liveMessage: null }),
-      }
-      // Applied AFTER the blanket rules above so a fork's targeted removal
-      // survives `preserveLive` (which is what a fork asks for: keep
-      // everything except the turns it just invalidated) — and filtering what
-      // those rules KEPT, so a settled load that cleared the buffers is not
-      // handed them back by a removal list (a missed edit cut's, which rides
-      // on whichever load lands first).
-      if (dropIds) {
-        nextSession.localTurns = nextSession.localTurns.filter(
-          (t) => !dropIds.has(t.id)
-        )
-        nextSession.optimisticTurns = nextSession.optimisticTurns.filter(
-          (t) => !dropIds.has(t.id)
-        )
-      }
-      // A load that drops replies the batch already held leaves the batch's
-      // anchor pointing at where THEY began, while what remains of the batch
-      // (a prompt still in flight, its reply to come) starts somewhere else:
-      // where this transcript now ends. A settled load clearing a send's
-      // earlier replies moves them into `detail`; a fork cuts the transcript
-      // back to its fork point, which may sit before the anchor, on it, or
-      // inside the batch. A sync paired from the old anchor would hand the
-      // next reply some other round's stats, so the batch is re-anchored on
-      // the transcript just loaded (`recaptureBatchStart`). A batch left with
-      // nothing at all is captured afresh by its next send anyway.
-      if (
-        nextSession.localTurns.length < current.localTurns.length ||
-        current.rebaseBatchOnNextLoad
-      ) {
-        nextSession.rebaseBatchOnNextLoad = false
-        nextSession.pendingDropLiveTurnIds = undefined
-        const capture = recaptureBatchStart(nextSession)
-        nextSession.historyAssistantBaseline = capture.baseline
-        nextSession.batchBoundaryIndex = capture.boundaryIndex
-        nextSession.batchBoundaryPrefixHash = capture.boundaryHash
+        delegateSyncError: null,
+        externalId: nextExternalId,
+        sessionStats: stamped.session_stats ?? current.sessionStats,
+        localTurns: [],
+        optimisticTurns: queuedOptimistic,
+        queuedOptimisticTurnIds: queuedOptimistic.map((turn) => turn.id),
+        liveMessage: null,
+        backgroundTurns: retainedBackground,
+        pendingBackgroundSettlements: current.pendingBackgroundSettlements,
+        pendingCleanup: current.pendingCleanup,
+        acpLoadError: current.acpLoadError,
+        pendingCancel: null,
+        softFence: false,
+        ownerPreserve: false,
+        delegationActivities,
       }
       const nextByConversationId = new Map(state.byConversationId)
       nextByConversationId.set(action.conversationId, nextSession)
@@ -5358,7 +5337,6 @@ function reducer(
           ...action.dropLiveTurnIds,
         ],
       }))
-
   }
 }
 
@@ -5590,6 +5568,218 @@ function isLatestGeneration(
   generation: number
 ): boolean {
   return fetchGeneration.get(conversationId) === generation
+}
+
+let historyPageGenerationEpoch = 0
+
+function bumpHistoryPageGeneration(conversationId: number): number {
+  historyPageGenerationEpoch += 1
+  historyPageGeneration.set(conversationId, historyPageGenerationEpoch)
+  return historyPageGenerationEpoch
+}
+
+function isLatestHistoryPageGeneration(
+  conversationId: number,
+  generation: number
+): boolean {
+  return historyPageGeneration.get(conversationId) === generation
+}
+
+function invalidateOutstandingDetailRequests(): void {
+  for (const conversationId of fetchGeneration.keys()) {
+    bumpFetchGeneration(conversationId)
+  }
+  for (const conversationId of historyPageGeneration.keys()) {
+    bumpHistoryPageGeneration(conversationId)
+  }
+}
+
+// Dedicated generation (not fetchGeneration): bumps on new prompt, remove,
+// rebind, backend identity reset, Manual Reload start, coordinator success,
+// and coordinator terminal failure (retry exhaustion).
+const cancelGenerationById = new Map<number, number>()
+// Active coordinator cancel fns (stop timers + in-flight attempt).
+const cancelReconcileCancels = new Map<number, () => void>()
+/**
+ * Live cancel-reconcile coordinator runtime (attempt budget + delay deadline).
+ * Rekeyed on runtime-key migration so the attempt index is preserved.
+ */
+interface CancelReconcileRuntime {
+  conversationId: number
+  key: CancelCompletionKey
+  /** Next attempt index to run (0..CANCEL_RECONCILE_DELAYS_MS.length-1). */
+  nextAttemptIndex: number
+  timer: ReturnType<typeof setTimeout> | null
+  /** Absolute ms deadline for the pending delay timer (null if none). */
+  timerDueAt: number | null
+  cancelled: boolean
+}
+const cancelReconcileRuntimes = new Map<number, CancelReconcileRuntime>()
+// Soft-fence age-out timers (Stop → 30s → ownerPreserve when no envelope).
+const softFenceTimers = new Map<number, ReturnType<typeof setTimeout>>()
+/** Absolute ms deadline for soft-fence age-out (preserved across migrate). */
+const softFenceDeadlineById = new Map<number, number>()
+// Idempotency for RECORD_TURN_OUTCOME: conversationId → `connectionId\0seq`.
+const recordedTurnOutcomeKeys = new Map<number, string>()
+/**
+ * Completions accepted as outcome-only / ownerPreserve (missing provider or
+ * unbound detail id). Terminal for coordinator start — redelivery after
+ * migrate/bind must not start cancel reconcile.
+ * Keyed by `connectionId\0completionSeq` (not runtime conversation id).
+ */
+const userStopNoCoordinatorCompletions = new Set<string>()
+
+interface UserStopCompletionFollowerFence {
+  runtimeConversationId: number
+  externalId: string | null
+  activeTurnToken: string | null
+  cancelGeneration: number
+}
+
+interface UserStopCompletionRegistry {
+  ownerRuntimeConversationId: number
+  connectionId: string
+  completionSeq: number
+  providerTurnId: string
+  sessionId: string | null
+  followers: Map<number, UserStopCompletionFollowerFence>
+}
+
+const userStopCompletionRegistries = new Map<
+  string,
+  UserStopCompletionRegistry
+>()
+
+function detachRuntimeFromUserStopCompletionRegistries(
+  runtimeConversationId: number,
+  transferOwner = true
+): void {
+  const transfers: Array<{
+    owner: UserStopCompletionFollowerFence
+    registry: UserStopCompletionRegistry
+    followers: number[]
+  }> = []
+  for (const [completionKey, registry] of userStopCompletionRegistries) {
+    if (registry.ownerRuntimeConversationId === runtimeConversationId) {
+      userStopCompletionRegistries.delete(completionKey)
+      if (!transferOwner) continue
+      const candidates = [...registry.followers.values()].filter((fence) => {
+        const session = useConversationRuntimeStore
+          .getState()
+          .byConversationId.get(fence.runtimeConversationId)
+        if (!session || session.externalId !== fence.externalId) return false
+        if (
+          registry.sessionId != null &&
+          session.externalId != null &&
+          session.externalId !== registry.sessionId
+        ) {
+          return false
+        }
+        if (
+          recordedTurnOutcomeKeys.get(fence.runtimeConversationId) !==
+            completionKey ||
+          getCancelGeneration(fence.runtimeConversationId) !==
+            fence.cancelGeneration
+        ) {
+          return false
+        }
+        if (
+          fence.activeTurnToken != null &&
+          session.activeTurnToken != null &&
+          session.activeTurnToken !== fence.activeTurnToken
+        ) {
+          return false
+        }
+        return (
+          resolvePersistedConversationId(session, fence.runtimeConversationId) >
+          0
+        )
+      })
+      candidates.sort((a, b) => {
+        const rank = (fence: UserStopCompletionFollowerFence) => {
+          const session = useConversationRuntimeStore
+            .getState()
+            .byConversationId.get(fence.runtimeConversationId)
+          const persistedId = resolvePersistedConversationId(
+            session,
+            fence.runtimeConversationId
+          )
+          return fence.runtimeConversationId > 0 &&
+            fence.runtimeConversationId === persistedId
+            ? 0
+            : fence.runtimeConversationId > 0
+              ? 1
+              : 2
+        }
+        return (
+          rank(a) - rank(b) || a.runtimeConversationId - b.runtimeConversationId
+        )
+      })
+      const owner = candidates[0]
+      if (owner) {
+        transfers.push({
+          owner,
+          registry,
+          followers: candidates
+            .slice(1)
+            .map((fence) => fence.runtimeConversationId),
+        })
+      }
+    } else {
+      registry.followers.delete(runtimeConversationId)
+    }
+  }
+  for (const { owner, registry, followers } of transfers) {
+    useConversationRuntimeStore.getState().actions.startCancelReconcile({
+      conversationId: owner.runtimeConversationId,
+      connectionId: registry.connectionId,
+      completionSeq: registry.completionSeq,
+      providerTurnId: registry.providerTurnId,
+      activeTurnToken: owner.activeTurnToken,
+      sessionId: registry.sessionId,
+      followerConversationIds: followers,
+    })
+  }
+}
+
+function migrateUserStopCompletionRegistries(
+  fromConversationId: number,
+  toConversationId: number
+): void {
+  for (const registry of userStopCompletionRegistries.values()) {
+    if (registry.ownerRuntimeConversationId === fromConversationId) {
+      registry.ownerRuntimeConversationId = toConversationId
+    }
+    const follower = registry.followers.get(fromConversationId)
+    registry.followers.delete(fromConversationId)
+    if (registry.ownerRuntimeConversationId === toConversationId) {
+      registry.followers.delete(toConversationId)
+      continue
+    }
+    if (!follower) continue
+    registry.followers.set(toConversationId, {
+      ...follower,
+      runtimeConversationId: toConversationId,
+      cancelGeneration: getCancelGeneration(toConversationId),
+    })
+  }
+}
+
+function userStopCompletionIdentityKey(
+  connectionId: string,
+  completionSeq: number
+): string {
+  return `${connectionId}\0${completionSeq}`
+}
+
+/** Mark a user_stop completion as terminal no-coordinator (unbound / no provider). */
+export function markUserStopNoCoordinatorCompletion(
+  connectionId: string,
+  completionSeq: number
+): void {
+  userStopNoCoordinatorCompletions.add(
+    userStopCompletionIdentityKey(connectionId, completionSeq)
+  )
 }
 
 /** Whether this completion was already accepted without starting a coordinator. */
@@ -6111,6 +6301,31 @@ function scheduleCancelReconcileAttempt(
     if (runtime.cancelled) return
     runCancelReconcileAttempt(runtime, attemptIndex)
   }, delay)
+}
+
+function finishCancelReconcileExhausted(runtime: CancelReconcileRuntime): void {
+  if (runtime.cancelled) return
+  const conversationId = runtime.conversationId
+  userStopCompletionRegistries.delete(
+    userStopCompletionIdentityKey(
+      runtime.key.connectionId,
+      runtime.key.completionSeq
+    )
+  )
+  stopCancelReconcileTimers(conversationId)
+  stopSoftFenceTimer(conversationId)
+  bumpCancelGeneration(conversationId)
+  useConversationRuntimeStore.setState((state) => {
+    let next = reducer(state, {
+      type: "CLEAR_CANCEL_RECONCILE",
+      conversationId,
+    })
+    next = reducer(next, {
+      type: "ENTER_OWNER_PRESERVE",
+      conversationId,
+    })
+    return next
+  })
 }
 
 function detailHasMatchingCancelFence(
@@ -7666,7 +7881,7 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
     // the key first). preserveLive-only callers still must not install
     // unfenced detail over a pending cancel.
     if (sessionHasPendingCancel(session)) {
-      return
+      return Promise.resolve()
     }
     const fetchId = session?.dbConversationId ?? conversationId
     const generation = bumpFetchGeneration(conversationId)
@@ -7910,7 +8125,7 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
     const fetchId = resolvePersistedConversationId(session, conversationId)
     const generation = bumpFetchGeneration(conversationId)
     dispatch({ type: "FETCH_DETAIL_START", conversationId })
-    return fetchDetailWindowed(fetchId, session?.detail ?? null)
+    void fetchDetailWindowed(fetchId, session?.detail ?? null)
       .then((detail) => {
         if (!isLatestGeneration(conversationId, generation)) return
         dispatch({

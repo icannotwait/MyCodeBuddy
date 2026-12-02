@@ -108,6 +108,25 @@ const stableTerminal = vi.hoisted(() => ({
   createTerminalInDirectory: () => {},
 }))
 
+// Task 8: capture the animation-hook wiring without running WAAPI. The spy is
+// the contract the Virtua onScroll path must call before sticky coalescing.
+const reorderAnimationCtl = vi.hoisted(() => ({
+  handleUserScroll: vi.fn(),
+  lastOptions: null as null | {
+    rows: unknown
+    activitySequence: number
+    activityConversationId: number | null
+    viewportEl: HTMLElement | null
+    dragging: boolean
+  },
+}))
+
+// Hangable children fetch so an expanded root can keep its loading placeholder
+// long enough for ownership metadata assertions.
+const apiMocks = vi.hoisted(() => ({
+  listChildConversations: vi.fn<ListChildConversations>(async () => []),
+}))
+
 // The assistants' section reads the personal agent's context and roster;
 // its own tests cover it — here it is an empty section.
 vi.mock("@/components/personal-agent/sidebar-assistants", () => ({

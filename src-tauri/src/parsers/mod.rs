@@ -2829,11 +2829,16 @@ mod tests {
     use chrono::Utc;
 
     use super::{
-        backfill_turn_durations, fold_reference_links, infer_context_window_max_tokens,
-        is_safe_subagent_id, latest_turn_total_usage_tokens, merge_context_window_stats,
-        path_eq_for_matching, subagent_transcript_paths, title_from_user_text,
+        external_transcript_sources_for_runtime_env, fold_reference_links,
+        infer_context_window_max_tokens, is_safe_subagent_id, latest_turn_total_usage_tokens,
+        merge_context_window_stats, path_eq_for_matching, sanitize_user_blocks,
+        select_unique_recovery_match, subagent_transcript_paths, title_from_user_text,
+        visible_user_text, RecoveryQuery,
     };
-    use crate::models::{MessageTurn, SessionStats, TurnRole, TurnUsage};
+    use crate::models::{
+        AgentType, ContentBlock, ConversationSummary, MessageTurn, SessionStats, TurnRole,
+        TurnUsage,
+    };
 
     #[test]
     fn folded_spend_rides_the_turn_speaking_then_matched_by_time_not_order() {
@@ -2848,6 +2853,11 @@ mod tests {
             model: None,
             completed_at: None,
             agent_message_id: None,
+            autonomous_origin: None,
+            generation_ms: None,
+            generation_tokens: None,
+            reasoning_effort: None,
+            outcome: None,
         };
         let spend = TurnUsage {
             input_tokens: 5,
@@ -2915,25 +2925,6 @@ mod tests {
         assert!(subagent_transcript_paths(&root.join("missing.jsonl")).is_empty());
 
         std::fs::remove_dir_all(&root).ok();
-    }
-
-    /// A turn that starts and ends at `start_s`/`end_s` seconds past a fixed
-    /// epoch, so a test reads as a small timeline.
-    fn at(role: TurnRole, start_s: i64, end_s: i64) -> MessageTurn {
-        let base = "2026-03-01T10:00:00Z"
-            .parse::<chrono::DateTime<Utc>>()
-            .expect("valid base timestamp");
-        MessageTurn {
-            id: format!("t-{start_s}"),
-            role,
-            blocks: Vec::new(),
-            timestamp: base + chrono::Duration::seconds(start_s),
-            usage: None,
-            duration_ms: None,
-            model: None,
-            completed_at: Some(base + chrono::Duration::seconds(end_s)),
-            agent_message_id: None,
-        }
     }
 
     #[test]
@@ -3019,6 +3010,10 @@ mod tests {
             dsh_source.root,
             std::path::PathBuf::from(absolute_dsh_root).join("sessions")
         );
+    }
+
+    fn test_terminal_context() -> String {
+        test_terminal_context_for("bash", "posix", "POSIX")
     }
 
     fn test_terminal_context_for(

@@ -63,6 +63,7 @@ vi.mock("@/lib/utils", async (importOriginal) => {
   return { ...actual, copyTextFromMenu: mocks.copyTextFromMenu }
 })
 
+import { resetHomeDirCacheForTests } from "@/lib/file-open-target"
 import {
   FileReferenceActions,
   resolveFileReferenceTarget,

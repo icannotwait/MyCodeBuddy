@@ -31,6 +31,7 @@ import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { AssistantsSync } from "@/stores/assistants-store"
 import { ConversationTagsSync } from "@/stores/conversation-tags-store"
 import { ConversationTagsManagerHost } from "@/components/conversations/conversation-tags-manager"
+import { WebPopoutWorkspaceGuard } from "@/components/conversations/web-popout-workspace-guard"
 import { TaskProvider } from "@/contexts/task-context"
 import { AlertProvider } from "@/contexts/alert-context"
 import {
@@ -139,17 +140,6 @@ function ConversationStatusEventBridge() {
   return null
 }
 
-function WorkspaceDocumentTitle() {
-  const { activeFolder } = useActiveFolder()
-
-  useEffect(() => {
-    document.title = activeFolder
-      ? `${activeFolder.name} - DrawCode`
-      : "DrawCode"
-  }, [activeFolder])
-
-  return null
-}
 const TOAST_DURATION_MS = 15000
 const WORKSPACE_PANEL_GROUP_ID = "workspace-panel-group"
 const WORKSPACE_CONVERSATION_PANEL_ID = "workspace-conversation-panel"

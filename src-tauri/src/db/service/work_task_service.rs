@@ -5070,7 +5070,7 @@ mod tests {
             .unwrap()
             .scheduled_at
             .is_none());
-        assert!(requeue_canceled(&db.conn, t.id, None, &[], false)
+        assert!(requeue_canceled(&db.conn, t.id, None, &[], false, false)
             .await
             .unwrap());
         assert!(cancel(&db.conn, t.id, None).await.unwrap());

@@ -1302,6 +1302,7 @@ fn compaction_divider(value: &Value, idx: usize, ts: DateTime<Utc>) -> Option<Un
         model: None,
         completed_at: Some(ts),
         agent_message_id: None,
+        reasoning_effort: None,
     })
 }
 

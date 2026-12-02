@@ -141,6 +141,8 @@ impl TitleConnectionDriver for ManagerTitleConnectionDriver {
                     purpose: ConnectionPurpose::InternalTitle,
                     inherited_locale: Some(locale),
                     delegation_can_spawn_child: false,
+
+                    personal_agent: false,
                 },
                 None,
                 None,

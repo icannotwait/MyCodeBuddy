@@ -180,6 +180,9 @@ pub struct ConnectionLaunchContext {
     pub purpose: ConnectionPurpose,
     pub inherited_locale: Option<AppLocale>,
     pub delegation_can_spawn_child: bool,
+    /// The personal agent's own connection: companion tools are the
+    /// personal-agent set, and the session is marked before the process starts.
+    pub personal_agent: bool,
 }
 
 impl Default for ConnectionLaunchContext {
@@ -191,6 +194,7 @@ impl Default for ConnectionLaunchContext {
             purpose: ConnectionPurpose::User,
             inherited_locale: Some(AppLocale::En),
             delegation_can_spawn_child: false,
+            personal_agent: false,
         }
     }
 }
@@ -284,6 +288,7 @@ pub async fn user_launch_context_from_db(conn: &DatabaseConnection) -> Connectio
         purpose: ConnectionPurpose::User,
         inherited_locale: Some(language),
         delegation_can_spawn_child: false,
+        personal_agent: false,
     }
 }
 

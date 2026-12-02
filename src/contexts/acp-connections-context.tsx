@@ -95,8 +95,11 @@ import {
   acpReplayStreamingPerfFixture,
   getSystemRenderingSettings,
   openSettingsWindow,
+  type AcpDisconnectLease,
+  type AcpDisconnectOrigin,
   type PromptRewindTarget,
 } from "@/lib/api"
+import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import {
   getSharedClientIdentity,
   newSharedRequestId,
@@ -204,6 +207,7 @@ import type {
   PromptEnqueueResult,
   AcpConnectOrAttachResponse,
   SharedSessionPhase,
+  AcpEventDeliverySource,
 } from "@/lib/types"
 import {
   dismissSessionFailures,
@@ -2543,6 +2547,19 @@ function ensureLiveMessage(prev: LiveMessage | null): LiveMessage {
   }
 }
 
+function rollbackLiveMessageAttempt(prev: LiveMessage): LiveMessage {
+  let boundary = -1
+  for (let index = prev.content.length - 1; index >= 0; index--) {
+    if (prev.content[index].type === "tool_call") {
+      boundary = index
+      break
+    }
+  }
+  const retainedLength = boundary + 1
+  if (retainedLength === prev.content.length) return prev
+  return { ...prev, content: prev.content.slice(0, retainedLength) }
+}
+
 /**
  * `content` without the failure account `message` a reply chunk told (see
  * `SessionFailureRecord.echoed_in_reply`): its LAST occurrence in the last
@@ -3575,7 +3592,6 @@ function reduceSingleAction(
           hasPrompted: mergedHasPrompted,
           sessionFailures: mergedSessionFailures,
           sharedSession: mergedSharedSession,
-          hasPrompted: mergedHasPrompted,
           toolApprovals: mergedToolApprovals,
           asyncTasks: mergedAsyncTasks,
         })
@@ -7443,7 +7459,10 @@ export interface AcpActionsValue {
    * reason and the agent process may still be alive. Callers that report a
    * restart to the user gate on it; fire-and-forget teardowns ignore it.
    */
-  disconnect(contextKey: string, onlyIfIdle?: boolean): Promise<boolean>
+  disconnect(
+    contextKey: string,
+    reason?: boolean | AcpDisconnectOrigin
+  ): Promise<boolean>
   /**
    * Release a connection whose SURFACE went away on its own (a preview tab
    * replaced by the next single-click in the sidebar) — never a user-intent
@@ -12245,8 +12264,10 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     },
     []
   )
-  // eslint-disable-next-line react-hooks/refs -- latest seeder for the snapshot path, which runs outside this render
-  seedDelegationsFromSnapshotRef.current = seedDelegationsFromSnapshot
+
+  useLayoutEffect(() => {
+    seedDelegationsFromSnapshotRef.current = seedDelegationsFromSnapshot
+  }, [seedDelegationsFromSnapshot])
 
   const applyAcceptedEventEffects = useCallback(
     (
@@ -12664,8 +12685,10 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       vocabularyT,
     ]
   )
-  // eslint-disable-next-line react-hooks/refs -- latest event applier for the subscription callback
-  applyAcceptedEventEffectsRef.current = applyAcceptedEventEffects
+
+  useLayoutEffect(() => {
+    applyAcceptedEventEffectsRef.current = applyAcceptedEventEffects
+  }, [applyAcceptedEventEffects])
 
   // Present a snapshot's `last_error` the way the live `error` event would
   // have been presented, before the patch hydrates the store.
@@ -12711,8 +12734,10 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     },
     [t]
   )
-  // eslint-disable-next-line react-hooks/refs -- latest snapshot presenter for the subscription callback
-  presentSnapshotPatchRef.current = presentSnapshotPatch
+
+  useLayoutEffect(() => {
+    presentSnapshotPatchRef.current = presentSnapshotPatch
+  }, [presentSnapshotPatch])
 
   // Open a Subscribe-with-Snapshot stream for `connectionId` and route its
   // frames into the store under `contextKey`. Returns the subscription
@@ -13119,8 +13144,10 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     },
     [dispatch, setupAttachSubscription]
   )
-  // eslint-disable-next-line react-hooks/refs -- latest retry for the attach timer, which fires after commit
-  retryAttachRef.current = retryAttachNow
+
+  useLayoutEffect(() => {
+    retryAttachRef.current = retryAttachNow
+  }, [retryAttachNow])
 
   const retryAttach = useCallback(
     (contextKey: string) => {
@@ -15129,6 +15156,21 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         // With any one-off selection this surface was opened with (the ask
         // composer's pick, `setConnectSelection`) laid over the default.
         const savedPrefs = getSavedPrefsForConnect(agentType, contextKey)
+        const coldOwnerOperationId =
+          ownerOperationId && ownerOperationId.trim() !== ""
+            ? ownerOperationId.trim()
+            : null
+        const coldOwnerWindowLabel =
+          coldOwnerOperationId && conversationId != null
+            ? `conversation-${conversationId}`
+            : null
+        const coldLease = coldOwnerOperationId
+          ? {
+              expectedOperationId: coldOwnerOperationId,
+              expectedOwnerWindow: coldOwnerWindowLabel,
+              expectedOwnershipGeneration: 0 as number | null,
+            }
+          : null
         const connectionId = await acpConnect(
           agentType,
           workingDir,
@@ -15388,7 +15430,12 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   )
 
   const disconnect = useCallback(
-    async (contextKey: string, onlyIfIdle = false): Promise<boolean> => {
+    async (
+      contextKey: string,
+      reason?: boolean | AcpDisconnectOrigin
+    ): Promise<boolean> => {
+      const onlyIfIdle = reason === true
+      const origin = typeof reason === "string" ? reason : undefined
       pendingConnectRequestsRef.current.delete(contextKey)
       // A snapshot fetch still in flight must settle the connect() promise
       // when this surface goes away. Otherwise the caller waits on native
@@ -15526,7 +15573,9 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       const released = await (
         onlyIfIdle
           ? acpDisconnect(conn.connectionId, true)
-          : acpDisconnect(conn.connectionId)
+          : origin
+            ? acpDisconnect(conn.connectionId, { origin })
+            : acpDisconnect(conn.connectionId)
       ).catch((error: unknown) => {
         if (isConnectionGoneError(error)) return
         console.warn("[Acp] backend teardown failed, releasing locally:", error)
@@ -15559,25 +15608,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     ]
   )
 
-  // Lifecycle release for a surface that vanished on its own — currently the
-  // preview tab replaced by the next single-click in the sidebar. `disconnect`
-  // stays unconditional because its other callers express user INTENT (agent
-  // switch, restart-to-apply, an explicit close); this one must not destroy
-  // work nobody asked to stop. Same policy as the unmount cleanup
-  // (`shouldDisconnectOnUnmount`): a busy owner keeps running and the idle
-  // sweep reclaims it once its turn / background work settles — it is no
-  // longer in `openTabKeys`, so nothing else keeps it alive.
-  const disconnectIfIdle = useCallback(
-    async (contextKey: string) => {
-      const conn = storeRef.current.connections.get(contextKey)
-      // Owners only: a viewer's disconnect just detaches (it never
-      // acpDisconnects), and leaving one attached would leak its subscription
-      // — the idle sweep skips viewers.
-      if (conn && !conn.isViewer && isConnectionBusy(conn)) return
-      await disconnect(contextKey, true)
-    },
-    [disconnect]
-  )
   const reapplyConfig = useCallback(
     async (contextKey: string): Promise<boolean> => {
       const conn = storeRef.current.connections.get(contextKey)

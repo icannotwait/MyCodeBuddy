@@ -2422,8 +2422,15 @@ impl PersonalAgentEngine {
         ) {
             return None;
         }
+        let Ok(registry) = crate::auto_title::InternalAgentSessionRegistry::empty(
+            self.db.conn.clone(),
+            &self.data_dir,
+        ) else {
+            return None;
+        };
         let (detail, _) = crate::commands::conversations::get_folder_conversation_core(
             &self.db.conn,
+            registry.as_ref(),
             conversation_id,
         )
         .await
@@ -2825,6 +2832,7 @@ impl PersonalAgentEngine {
         let outcome = self
             .manager
             .spawn_personal_agent(
+                &self.db.conn,
                 agent_type,
                 Some(workdir.to_string_lossy().to_string()),
                 None,
@@ -2909,6 +2917,7 @@ impl PersonalAgentEngine {
         let outcome = self
             .manager
             .spawn_personal_agent(
+                &self.db.conn,
                 agent_type,
                 Some(workdir.to_string_lossy().to_string()),
                 Some(session_id.to_string()),
@@ -3248,6 +3257,7 @@ impl PersonalAgentEngine {
                 }],
                 Some(session.folder_id),
                 session.segment.conversation_id,
+                None,
                 None,
                 None,
             )

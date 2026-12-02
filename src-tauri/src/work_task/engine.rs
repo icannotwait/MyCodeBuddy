@@ -1752,9 +1752,6 @@ impl TaskEngine {
                 agent_type,
                 wt.path.clone(),
                 resume_session_id.clone(),
-                runtime_env.clone(),
-                "work_task".to_string(),
-                self.emitter.clone(),
                 spawn_mode_id.clone(),
                 spawn_config_values.clone(),
             )
@@ -1775,19 +1772,14 @@ impl TaskEngine {
                 // The new conversation starts from the old one's selection
                 // (its stored one, else the task's tuple — what
                 // `resume_selection` resolved).
-                self.manager
-                    .spawn_agent(
-                        agent_type,
-                        Some(wt.path.clone()),
-                        None,
-                        runtime_env,
-                        "work_task".to_string(),
-                        self.emitter.clone(),
-                        spawn_mode_id.clone(),
-                        spawn_config_values.clone(),
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?
+                self.spawn_task_agent(
+                    agent_type,
+                    wt.path.clone(),
+                    None,
+                    spawn_mode_id.clone(),
+                    spawn_config_values.clone(),
+                )
+                .await?
             }
             Err(e) => return Err(e),
         };

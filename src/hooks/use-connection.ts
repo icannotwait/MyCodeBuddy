@@ -193,9 +193,6 @@ export interface UseConnectionReturn {
     intent?: ConnectionIntent,
     retryObserverDiscovery?: boolean
   ) => Promise<void>
-  disconnect: (
-    origin?: import("@/lib/api").AcpDisconnectOrigin
-  ) => Promise<void>
   disconnect: (onlyIfIdle?: boolean) => Promise<void>
   /** Restart the session (disconnect + resume same sessionId) so it picks up
    *  current agent/model settings. Returns `true` if it actually restarted,

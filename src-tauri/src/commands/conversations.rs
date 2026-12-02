@@ -4631,7 +4631,7 @@ mod tests {
             crate::db::service::agent_setting_service::AgentSettingsUpdate {
                 enabled: true,
                 env_json: Some(serde_json::to_string(&env).expect("serialize env")),
-                model_provider_id: None,
+                binding: crate::db::service::agent_setting_service::ProviderBindingColumns::none(),
             },
         )
         .await
@@ -4803,7 +4803,7 @@ mod tests {
             crate::db::service::agent_setting_service::AgentSettingsUpdate {
                 enabled: true,
                 env_json: Some(serde_json::to_string(&env).expect("serialize env")),
-                model_provider_id: None,
+                binding: crate::db::service::agent_setting_service::ProviderBindingColumns::none(),
             },
         )
         .await

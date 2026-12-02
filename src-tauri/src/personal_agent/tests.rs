@@ -700,6 +700,9 @@ fn turn_complete(stop_reason: &str) -> AcpEvent {
         session_id: "s".into(),
         stop_reason: stop_reason.into(),
         agent_type: "claude_code".into(),
+        mark_awaiting_reply: false,
+        provider_turn_id: None,
+        termination_source: None,
     }
 }
 
@@ -720,6 +723,7 @@ fn compaction_report(tool_call_id: &str, failed: bool) -> AcpEvent {
             serde_json::json!({ "contextCompaction": { "version": 1, "preTokens": 150000 } })
         }),
         images: None,
+        raw_input_is_model_authored: None,
     }
 }
 
@@ -1974,6 +1978,7 @@ fn tool(id: &str, title: &str) -> AcpEvent {
         locations: None,
         meta: None,
         images: None,
+        raw_input_is_model_authored: None,
     }
 }
 
@@ -7421,6 +7426,7 @@ fn question(id: &str) -> crate::acp::question::QuestionSpec {
         options: Vec::new(),
         is_secret: false,
         allow_other: true,
+        recovery: None,
     }
 }
 
@@ -10897,6 +10903,7 @@ async fn the_overview_says_how_every_assistant_is_and_what_waits_on_the_owner() 
                 options: vec![],
                 is_secret: false,
                 allow_other: true,
+                recovery: None,
             }],
             created_at: chrono::Utc::now(),
         });
@@ -11615,6 +11622,7 @@ fn ask_spec(id: &str, header: &str, options: &[&str]) -> QuestionSpec {
             .collect(),
         is_secret: false,
         allow_other: true,
+        recovery: None,
     }
 }
 
@@ -13350,6 +13358,7 @@ async fn a_secret_answer_to_the_brains_question_is_not_kept() {
         options: vec![],
         is_secret: true,
         allow_other: true,
+        recovery: None,
     };
     let _ = state;
     // Asked for real: the manager holds it, and records the answer redacted.
@@ -24471,6 +24480,7 @@ async fn a_session_waiting_on_the_owner_gets_a_card_unless_they_are_in_it() {
             options: vec![],
             is_secret: false,
             allow_other: true,
+            recovery: None,
         }],
         created_at: chrono::Utc::now() - chrono::Duration::minutes(minutes),
     };
@@ -26446,6 +26456,7 @@ async fn a_reply_names_the_memory_it_read() {
         locations: Some(json!([{ "path": dir.join("memory/release.md").to_string_lossy() }])),
         meta: None,
         images: None,
+        raw_input_is_model_authored: None,
     };
     emit(&engine, &state, "pa-28b", read, true).await;
     emit(
@@ -26861,6 +26872,9 @@ async fn parsed_session(
         user_turns_before_offset: None,
         prefix_hash: None,
         uncovered_prefix_max_ts: None,
+        continuation_failure: None,
+        history_window: None,
+        workflow_graph: None,
     };
     (c.id, detail)
 }
@@ -27135,7 +27149,7 @@ async fn time_machine_steps() {
     )
     .await;
     assert!(!store::has_source(conn, "session").await.unwrap());
-    assert!(!history::read_sessions(&host.db, &host.history, None).await);
+    assert!(!history::read_sessions(&host.db, &host.history, None, &host.data_dir).await);
     assert!(!store::has_source(conn, "session").await.unwrap());
     let st = history::status(&host.db, Some(&host.history)).await;
     assert!(!st.sessions_on && !st.tasks_on);

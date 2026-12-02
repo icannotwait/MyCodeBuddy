@@ -526,6 +526,7 @@ mod tests {
                     details: None,
                     actions: vec!["retry".into()],
                     resolved: false,
+                    echoed_in_reply: false,
                 },
             });
             state.apply_event(&AcpEvent::ToolWatchdogChanged {

@@ -14,7 +14,9 @@ use sea_orm::sqlx::pool::PoolConnection;
 use sea_orm::sqlx::query_scalar;
 use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
 use sea_orm::sqlx::Sqlite;
-use sea_orm::{ConnectOptions, Database, DatabaseConnection};
+use sea_orm::{
+    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement,
+};
 use sea_orm_migration::MigratorTrait;
 
 use error::DbError;
@@ -332,4 +334,5 @@ async fn apply_sqlite_pragmas(conn: &DatabaseConnection) -> Result<(), DbError> 
         conn.execute(Statement::from_string(DbBackend::Sqlite, pragma.to_owned()))
             .await?;
     }
+    Ok(())
 }

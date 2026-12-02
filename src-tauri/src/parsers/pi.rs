@@ -1,3 +1,4 @@
+#![allow(dead_code)] // merge leftovers kept until their call sites are wired
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;

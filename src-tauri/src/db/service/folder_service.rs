@@ -698,6 +698,7 @@ pub async fn ensure_personal_folder(
         kind: Set(FolderKind::Personal),
         alias: Set(None),
         group_id: Set(None),
+        last_agent_type: Set(None),
     };
     let model = active.insert(conn).await?;
     Ok(to_detail(model))

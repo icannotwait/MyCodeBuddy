@@ -27,6 +27,8 @@ import {
 } from "./continuation-waiting"
 import { asRewindRefusedError } from "./rewind-refused"
 import { asConversationMovedError } from "./conversation-moved"
+import { filterSessionConfigOptions } from "./session-config-filter"
+import { DEFAULT_HISTORY_USER_TURN_LIMIT } from "./history-window"
 import type { FolderThemeColor } from "./theme-presets"
 import type { FollowUpIntent } from "./task-follow-up"
 import type {
@@ -303,6 +305,11 @@ import type {
   TokenUsageSyncResult,
   TokenUsageSyncStatus,
   PromptEnqueueResult,
+  CompletionAttentionCas,
+  CompletionOutcome,
+  CompletionProjectionV2,
+  ConversationStatePatch,
+  WorkflowGraphSnapshot,
   SharedMutationContext,
   SharedPromptAdmission,
   ResolveGrokSessionImageInput,
@@ -369,6 +376,24 @@ export async function acpConnect(
     preferredModeId: preferredModeId ?? null,
     preferredConfigValues: preferredConfigValues ?? null,
     conversationId: conversationId ?? null,
+  })
+}
+
+export async function acpConnectOrAttach(
+  request: AcpConnectOrAttachRequest
+): Promise<AcpConnectOrAttachResponse> {
+  return getTransport().call("acp_connect_or_attach", {
+    conversationId: request.conversationId ?? null,
+    agentType: request.agentType,
+    workingDir: request.workingDir ?? null,
+    externalSessionId: request.externalSessionId ?? null,
+    delegationRouteOverride: request.delegationRouteOverride ?? null,
+    preferredModeId: request.preferredModeId ?? null,
+    preferredConfigValues: request.preferredConfigValues ?? {},
+    deviceId: request.deviceId,
+    clientInstanceId: request.clientInstanceId,
+    requestId: request.requestId,
+    retryFailedGeneration: request.retryFailedGeneration ?? null,
   })
 }
 
@@ -800,12 +825,27 @@ export function acpDisconnect(
 ): Promise<boolean>
 export function acpDisconnect(
   connectionId: string,
-  onlyIfIdle?: true
+  lease: AcpDisconnectLease
+): Promise<void>
+export function acpDisconnect(
+  connectionId: string,
+  leaseOrIdle?: true | AcpDisconnectLease | null
 ): Promise<void | boolean> {
-  return getTransport().call(
-    "acp_disconnect",
-    onlyIfIdle ? { connectionId, onlyIfIdle } : { connectionId }
-  )
+  if (leaseOrIdle === true) {
+    return getTransport().call("acp_disconnect", {
+      connectionId,
+      onlyIfIdle: true,
+    })
+  }
+  const lease =
+    leaseOrIdle && typeof leaseOrIdle === "object" ? leaseOrIdle : null
+  return getTransport().call("acp_disconnect", {
+    connectionId,
+    origin: lease?.origin ?? "legacy_unspecified",
+    expectedOwnerWindow: lease?.expectedOwnerWindow ?? null,
+    expectedOperationId: lease?.expectedOperationId ?? null,
+    expectedOwnershipGeneration: lease?.expectedOwnershipGeneration ?? null,
+  })
 }
 
 export async function acpTouchConnection(

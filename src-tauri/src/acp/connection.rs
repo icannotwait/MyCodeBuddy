@@ -1,3 +1,4 @@
+#![allow(dead_code)] // merge leftovers kept until their call sites are wired
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -71,11 +72,12 @@ use crate::acp::terminal_runtime::{TerminalRuntime, TerminalRuntimeError};
 use crate::acp::types::{
     AcpEvent, AsyncTaskDelta, AsyncTaskUsage, AvailableCommandInfo, ConfigStaleKind,
     ConnectionInfo, ConnectionStatus, GrokEffortSpec, GrokModelCatalog, GrokModelSpec,
-    KiroReasoning, PermissionAnswerOrigin, PermissionOptionInfo, PlanEntryInfo, PluginLoadFailure,
-    PromptCapabilitiesInfo, PromptInputBlock, RemoteControlInfo, SessionConfigBooleanInfo,
-    SessionConfigKindInfo, SessionConfigOptionInfo, SessionConfigSelectGroupInfo,
-    SessionConfigSelectInfo, SessionConfigSelectOptionInfo, SessionFailureRecord, SessionModeInfo,
-    SessionModeStateInfo, SessionNotice, ToolApprovalInfo, ToolCallImageInfo, UserMessageBlock,
+    KiroReasoning, ModelReasoningEffortsInfo, PermissionAnswerOrigin, PermissionOptionInfo,
+    PlanEntryInfo, PluginLoadFailure, PromptCapabilitiesInfo, PromptInputBlock, RemoteControlInfo,
+    SessionConfigBooleanInfo, SessionConfigKindInfo, SessionConfigOptionInfo,
+    SessionConfigSelectGroupInfo, SessionConfigSelectInfo, SessionConfigSelectOptionInfo,
+    SessionFailureRecord, SessionModeInfo, SessionModeStateInfo, SessionNotice, ToolApprovalInfo,
+    ToolCallImageInfo, UserMessageBlock,
 };
 use crate::auto_title::{ConnectionLaunchContext, ConnectionPurpose};
 use crate::logging::throttle::LeadingEdgeThrottle;
@@ -452,6 +454,52 @@ fn antigravity_launch_args(cmd_args: &mut Vec<String>, runtime_env: &BTreeMap<St
         cmd_args.push("--gemini-dir".to_string());
         cmd_args.push(dir);
     }
+}
+
+/// `--gemini-dir` for a relocated Antigravity tree. The CLI rejects
+/// `GEMINI_HOME`, so a non-empty home becomes the flag and an explicit empty
+/// value clears it.
+pub(crate) fn antigravity_gemini_dir_arg(runtime_env: &BTreeMap<String, String>) -> Option<String> {
+    antigravity_gemini_dir_arg_with_inherited(runtime_env, std::env::var_os("GEMINI_HOME"))
+}
+
+fn antigravity_gemini_dir_arg_with_inherited(
+    runtime_env: &BTreeMap<String, String>,
+    inherited: Option<std::ffi::OsString>,
+) -> Option<String> {
+    let configured = match runtime_env.get("GEMINI_HOME") {
+        Some(value) if value.trim().is_empty() => return None,
+        Some(value) => std::ffi::OsString::from(value.trim()),
+        None => inherited.filter(|value| !value.to_string_lossy().trim().is_empty())?,
+    };
+    let home = crate::acp::file_system_runtime::child_home_dir(runtime_env).or_else(dirs::home_dir);
+    let resolved =
+        crate::parsers::antigravity::resolve_gemini_home_from_value(Some(configured), home);
+    Some(resolved.to_string_lossy().into_owned())
+}
+
+/// The Gemini root this launch's `agy acp` actually uses, matching
+/// [`antigravity_gemini_dir_arg`]. An explicit directory wins; otherwise the
+/// child home's `.gemini`.
+fn resolve_antigravity_launch_gemini_home(
+    runtime_env: &BTreeMap<String, String>,
+) -> Option<PathBuf> {
+    resolve_antigravity_launch_gemini_home_with_inherited(
+        runtime_env,
+        std::env::var_os("GEMINI_HOME"),
+    )
+}
+
+fn resolve_antigravity_launch_gemini_home_with_inherited(
+    runtime_env: &BTreeMap<String, String>,
+    inherited: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if let Some(dir) = antigravity_gemini_dir_arg_with_inherited(runtime_env, inherited) {
+        return Some(PathBuf::from(dir));
+    }
+    crate::acp::file_system_runtime::child_home_dir(runtime_env)
+        .or_else(dirs::home_dir)
+        .map(|home| home.join(".gemini"))
 }
 
 /// Cursor subscription-mode launch policy. When the user picked the official
@@ -1808,6 +1856,14 @@ pub enum ConnectionCommand {
         task_id: String,
         reply: tokio::sync::oneshot::Sender<Result<bool, AcpError>>,
     },
+    /// User stop observed on the command lane (personal-agent stop). The
+    /// control lane's [`ConnectionControl::Cancel`] is what actually ends the
+    /// turn; this variant is what a command-channel observer sees.
+    Cancel,
+    /// Stop the turn and the delegated children it started.
+    StopWork,
+    /// End the connection from the command lane.
+    Disconnect,
 }
 
 pub enum ConnectionControl {
@@ -3247,7 +3303,9 @@ async fn record_turn_end(
 /// boolean — see `config_option_already_holds`).
 ///
 /// Used to carry a session's selectors across a fork.
-fn current_config_option_values(opts: &[SessionConfigOptionInfo]) -> BTreeMap<String, String> {
+pub(crate) fn current_config_option_values(
+    opts: &[SessionConfigOptionInfo],
+) -> BTreeMap<String, String> {
     opts.iter()
         .map(|opt| {
             let value = match &opt.kind {
@@ -4140,6 +4198,7 @@ pub async fn spawn_agent_connection(
     }
     // Purpose + inherited/effective locale from launch. Task 4B may pass
     // temporary English defaults; Task 4C wires real sources.
+    initial_state.personal_agent = launch_context.personal_agent;
     initial_state.purpose = launch_context.purpose;
     initial_state.effective_locale = launch_context.inherited_locale.unwrap_or(AppLocale::En);
     let is_delegation_child = launch_context.purpose == ConnectionPurpose::Delegation;
@@ -5557,6 +5616,31 @@ async fn emit_session_modes(
     }
 }
 
+async fn clear_context_restarted(state: &Arc<RwLock<SessionState>>, emitter: &EventEmitter) {
+    emit_with_state_built(state, emitter, |state| {
+        if !std::mem::take(&mut state.clear_context_restart_pending) {
+            return None;
+        }
+        state
+            .remote_control
+            .is_some()
+            .then_some(AcpEvent::RemoteControl {
+                remote_control: None,
+            })
+    })
+    .await;
+}
+
+/// Whether `option_id` approves a Claude plan with a fresh context, which
+/// replaces the session's Claude Code query.
+fn clear_context_plan_option(agent_type: AgentType, option_id: &str) -> bool {
+    agent_type == AgentType::ClaudeCode
+        && matches!(
+            option_id,
+            "exit-plan-clear-auto" | "exit-plan-clear-bypass" | "exit-plan-clear-accept-edits"
+        )
+}
+
 fn map_session_config_category(category: &SessionConfigOptionCategory) -> String {
     match category {
         SessionConfigOptionCategory::Mode => "mode".to_string(),
@@ -5570,6 +5654,41 @@ fn map_session_config_category(category: &SessionConfigOptionCategory) -> String
 /// One entry of a select option. `of_model` says the select is the agent's
 /// model selector, the only option whose entries name a model — and so the
 /// only one whose entries' AIR `reasoningEfforts` is read.
+
+fn air_model_reasoning_efforts(
+    meta: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Option<ModelReasoningEffortsInfo> {
+    let air = meta?.get("jetbrains")?.get("air")?;
+    let version = air.get("version").and_then(serde_json::Value::as_i64)?;
+    if version < 1 {
+        return None;
+    }
+    let efforts = air.get("reasoningEfforts")?;
+    let mut values: Vec<String> = Vec::new();
+    for value in efforts.get("values")?.as_array()? {
+        let level = value.as_str()?.trim();
+        if level.is_empty() {
+            return None;
+        }
+        if !values.iter().any(|known| known == level) {
+            values.push(level.to_string());
+        }
+    }
+    if values.is_empty() {
+        return None;
+    }
+    let recommended = efforts
+        .get("recommended")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|level| values.iter().any(|known| known == level))
+        .map(str::to_string);
+    Some(ModelReasoningEffortsInfo {
+        values,
+        recommended,
+    })
+}
+
 fn map_session_config_select_option(
     option: &SessionConfigSelectOption,
     of_model: bool,
@@ -5594,7 +5713,7 @@ fn map_session_config_select_group(
         options: group
             .options
             .iter()
-            .map(map_session_config_select_option)
+            .map(|option| map_session_config_select_option(option, of_model))
             .collect(),
     }
 }
@@ -5738,6 +5857,7 @@ fn ensure_codex_mode_option(options: &mut Vec<SessionConfigOptionInfo>) {
                             "Use workspace write with user-reviewed permission escalations."
                                 .to_string(),
                         ),
+                        reasoning_efforts: None,
                     },
                     SessionConfigSelectOptionInfo {
                         value: "agent".to_string(),
@@ -5745,6 +5865,7 @@ fn ensure_codex_mode_option(options: &mut Vec<SessionConfigOptionInfo>) {
                         description: Some(
                             "Use workspace write with automatic permission review.".to_string(),
                         ),
+                        reasoning_efforts: None,
                     },
                     SessionConfigSelectOptionInfo {
                         value: "agent-full-access".to_string(),
@@ -5753,6 +5874,7 @@ fn ensure_codex_mode_option(options: &mut Vec<SessionConfigOptionInfo>) {
                             "Allow edits outside the workspace and commands with network access."
                                 .to_string(),
                         ),
+                        reasoning_efforts: None,
                     },
                 ],
                 groups: vec![],
@@ -9920,6 +10042,89 @@ const TRAE_PAT_SIGN_IN_TIMEOUT: std::time::Duration = std::time::Duration::from_
 /// 0.209.1, where it attempts the token exchange). So codeg sends it when the
 /// launch carries a PAT and the server advertises the method; a server that
 /// stops advertising it gets nothing it would reject.
+
+const ANTIGRAVITY_HANDSHAKE_AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether the handshake should send Antigravity a non-interactive `authenticate`.
+fn antigravity_handshake_auth_method(
+    agent_type: AgentType,
+    requested: Option<&'static str>,
+    auth_methods: &[AuthMethod],
+) -> Option<&'static str> {
+    if agent_type != AgentType::Antigravity {
+        return None;
+    }
+    let method = requested?;
+    auth_methods
+        .iter()
+        .any(|advertised| advertised.id().0.as_ref() == method)
+        .then_some(method)
+}
+
+/// After `initialize`, authenticate Antigravity so `agy acp` activates the method
+/// the panel selected. API-key methods are always sent; a Google method is sent
+/// when the CLI's cached method disagrees with the panel (see
+/// [`antigravity_handshake_auth_method_for_env`]).
+async fn sign_in_antigravity_non_interactive(
+    cx: &ConnectionTo<Agent>,
+    handshake: &CancellationToken,
+    method_id: &'static str,
+) -> Result<(), agent_client_protocol::Error> {
+    let started = std::time::Instant::now();
+    let wait = if matches!(method_id, "oauth-personal" | "oauth-business") {
+        std::time::Duration::from_secs(crate::acp::antigravity_login::LOGIN_EXPIRES_SECS)
+    } else {
+        ANTIGRAVITY_HANDSHAKE_AUTH_TIMEOUT
+    };
+    let outcome = unless_cancelled(
+        handshake,
+        tokio::time::timeout(
+            wait,
+            cx.send_request_to(Agent, AuthenticateRequest::new(method_id))
+                .block_task(),
+        ),
+    )
+    .await?;
+    let google = matches!(method_id, "oauth-personal" | "oauth-business");
+    match outcome {
+        Ok(Ok(_)) => tracing::info!(
+            "[ACP][{}] authenticated with {method_id} in {:?}",
+            AgentType::Antigravity,
+            started.elapsed()
+        ),
+        Ok(Err(e)) if google => {
+            tracing::warn!(
+                "[ACP][{}] {method_id} authenticate failed after {:?}: {e}",
+                AgentType::Antigravity,
+                started.elapsed()
+            );
+            return Err(e);
+        }
+        Ok(Err(e)) => tracing::warn!(
+            "[ACP][{}] {method_id} authenticate failed after {:?}: {e}; continuing to session/new",
+            AgentType::Antigravity,
+            started.elapsed()
+        ),
+        Err(_) if google => {
+            tracing::warn!(
+                "[ACP][{}] {method_id} authenticate timed out after {:?}",
+                AgentType::Antigravity,
+                wait
+            );
+            return Err(agent_client_protocol::Error::internal_error().data(format!(
+                "Antigravity did not finish signing in with {method_id} within {} s",
+                wait.as_secs()
+            )));
+        }
+        Err(_) => tracing::warn!(
+            "[ACP][{}] {method_id} authenticate timed out after {:?}; continuing to session/new",
+            AgentType::Antigravity,
+            wait
+        ),
+    }
+    Ok(())
+}
+
 fn trae_pat_sign_in_method(
     agent_type: AgentType,
     pat_configured: bool,
@@ -10579,6 +10784,8 @@ fn is_executable_file(path: &Path) -> bool {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct CompanionFeatureFlags {
     delegation: bool,
+    /// Personal-agent tools, only on the personal agent's own connection.
+    personal_agent: bool,
     /// Join capability. Only meaningful with `delegation`.
     coordination_v1: bool,
     feedback: bool,
@@ -10974,6 +11181,7 @@ async fn inject_codeg_mcp(
     connection_incarnation_id: &str,
     is_delegation_child: bool,
     can_spawn_child: bool,
+    personal_agent: bool,
     binding: Option<&crate::acp::delegation::workflow::WorkflowChildMcpBinding>,
 ) -> (Option<CompanionInjection>, Option<SessionNotice>) {
     // Children keep the management surface across a settings downgrade;
@@ -11017,6 +11225,7 @@ async fn inject_codeg_mcp(
         result: result_enabled,
         automations: authoring.automations_enabled,
         taskboard: authoring.work_tasks_enabled,
+        personal_agent,
         browser: cfg!(feature = "tauri-runtime") && injection.browser.is_enabled().await,
         browser_eval: cfg!(feature = "tauri-runtime") && injection.browser.is_eval_enabled().await,
         computer: injection.computer.is_served() && injection.computer.is_enabled().await,
@@ -12227,7 +12436,7 @@ async fn run_connection(
                 steering_policy_agent(agent_type, init_resp.agent_info.as_ref());
             let antigravity_interactions =
                 speaks_antigravity_interactions(agent_type, init_resp.agent_info.as_ref());
-            let antigravity_skip_cancels_turn = antigravity_interactions
+            let _antigravity_skip_cancels_turn = antigravity_interactions
                 && antigravity_skip_cancels_turn(init_resp.agent_info.as_ref());
             tracing::info!(
                 "[ACP][{}] steering: advertised={}, agent={:?}, agent_version={:?}, policy={}{}, native={}",
@@ -12361,11 +12570,12 @@ async fn run_connection(
                         mcp_servers_before = mcp_servers.len(),
                         "[ACP] injecting codeg-mcp companion"
                     );
-                    let (tasks_enabled, result_enabled) = {
+                    let (tasks_enabled, result_enabled, personal_agent) = {
                         let s = state.read().await;
                         (
                             s.owner_window_label == "work_task",
                             s.cli_output_schema.is_some(),
+                            s.personal_agent,
                         )
                     };
                     let (injected, compatibility_notice) = inject_codeg_mcp(
@@ -12381,6 +12591,7 @@ async fn run_connection(
                         &connection_incarnation_id,
                         is_delegation_child,
                         delegation_can_spawn_child,
+                        personal_agent,
                         workflow_child_mcp_binding.as_ref(),
                     )
                     .await;
@@ -14377,6 +14588,7 @@ async fn try_bridge_antigravity_ask(
                 )
                 .await;
 
+                let skipped = option_id.is_none();
                 let response_outcome = match option_id {
                     Some(id) => {
                         RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(id))
@@ -20613,7 +20825,7 @@ async fn run_conversation_loop(
     // with the new session, so it cannot go stale in here.
     let agent_turn_session_id = session.session_id().0.to_string();
     let agy_dir = state.read().await.antigravity_sessions_dir.clone();
-    let agy_watch = match agy_dir {
+    let _agy_watch = match agy_dir {
         Some(dir) => {
             crate::parsers::antigravity::background::Watch::start(
                 dir,
@@ -20951,6 +21163,7 @@ async fn run_conversation_loop(
                 bypass_autonomous_hold,
                 turn_generation,
                 internal_suffix,
+                ..
             }) => {
                 if cancelled_prompt_generations.remove(&turn_generation) {
                     continue;
@@ -20967,6 +21180,8 @@ async fn run_conversation_loop(
                         bypass_autonomous_hold,
                         turn_generation,
                         internal_suffix,
+                        receipt: None,
+                        reply_token: None,
                     });
                     continue;
                 }
@@ -21820,7 +22035,7 @@ async fn run_conversation_loop(
                                                 let _ = reply.send(landed);
                                             }
                                         }
-                                        Err(ConnectionCommand::Steer { blocks, reply }) => {
+                                        Err(ConnectionCommand::Steer { blocks, reply, .. }) => {
                                             // Redirecting a turn declines its
                                             // parked question before the steer
                                             // can move that MCP call into the
@@ -21861,6 +22076,16 @@ async fn run_conversation_loop(
                                         | Err(ConnectionCommand::SetConfigOption { .. })
                                         | Err(ConnectionCommand::StopAsyncTask { .. }) => {
                                             unreachable!("ancillary commands always start")
+                                        }
+                                        Err(ConnectionCommand::Cancel)
+                                        | Err(ConnectionCommand::StopWork) => {
+                                            // The control lane ends the turn. This
+                                            // copy is only what a command-channel
+                                            // observer sees.
+                                        }
+                                        Err(ConnectionCommand::Disconnect) => {
+                                            disconnect_requested = true;
+                                            break;
                                         }
                                     }
                                 }
@@ -22383,7 +22608,9 @@ async fn run_conversation_loop(
                     let _ = reply.send(landed);
                 }
             }
-            ConversationInput::Command(ConnectionCommand::Steer { blocks: _, reply }) => {
+            ConversationInput::Command(ConnectionCommand::Steer {
+                blocks: _, reply, ..
+            }) => {
                 // Steering only means something for a RUNNING turn. Reply —
                 // never drop — so the manager's shielded task can't hang on
                 // the oneshot; the caller falls back to a normal prompt (the
@@ -22555,6 +22782,13 @@ async fn run_conversation_loop(
                         let _ = reply.send(Err(e));
                     }
                 }
+            }
+            ConversationInput::Command(ConnectionCommand::Cancel)
+            | ConversationInput::Command(ConnectionCommand::StopWork) => {
+                continue;
+            }
+            ConversationInput::Command(ConnectionCommand::Disconnect) => {
+                break;
             }
             ConversationInput::Control(ConnectionControl::Disconnect) => {
                 break;
@@ -29861,7 +30095,7 @@ mod kiro_ext_tests {
     /// after.
     #[test]
     fn antigravity_launch_env_carries_the_registry_env() {
-        let env = antigravity_launch_env(&BTreeMap::new());
+        let env = antigravity_launch_env(&BTreeMap::new(), None);
         let registry_env: &[(&str, &str)] =
             match registry::get_agent_meta(AgentType::Antigravity).distribution {
                 AgentDistribution::Binary { env, .. } => env,
@@ -33052,6 +33286,7 @@ fn codebuddy_compaction_divider(update: &serde_json::Value) -> Option<AcpEvent> 
         locations: None,
         meta: Some(serde_json::Value::Object(card_meta)),
         images: None,
+        raw_input_is_model_authored: None,
     })
 }
 
@@ -33900,6 +34135,63 @@ async fn emit_conversation_update(
                 cb_state
                     .air_tool_call_meta
                     .update(agent_type, &tool_call_id, tcu.meta.take());
+            // Symmetric with the `ToolCall` arm — and the arm a launch's child
+            // link arrives on: the launch's completion is the first frame its
+            // result can be on disk for.
+            let antigravity_stamps = if agent_type == AgentType::Antigravity {
+                let native = antigravity_native_tool_title(
+                    agent_type,
+                    tcu.fields.name.as_deref(),
+                    tcu.fields.title.as_deref(),
+                );
+                if let Some(input) = antigravity_canonical_raw_input(
+                    agent_type,
+                    tcu.fields.name.as_deref(),
+                    tcu.fields.title.as_deref(),
+                    tcu.fields.raw_input.as_ref(),
+                ) {
+                    tcu.fields.raw_input = Some(input);
+                }
+                if let Some(title) = native {
+                    cb_state.title_overrides.insert(tool_call_id.clone(), title);
+                }
+                let is_launch = cb_state
+                    .title_overrides
+                    .get(&tool_call_id)
+                    .map(String::as_str)
+                    == Some("agent");
+                antigravity_clean_live_output(agent_type, &mut tcu.fields.raw_output);
+                antigravity_launch_ack(
+                    state,
+                    cb_state,
+                    &tool_call_id,
+                    is_launch,
+                    matches!(
+                        tcu.fields.status,
+                        Some(agent_client_protocol::schema::v1::ToolCallStatus::Completed)
+                    ),
+                    &mut tcu.fields.raw_output,
+                )
+                .await;
+                let terminal = matches!(
+                    tcu.fields.status,
+                    Some(
+                        agent_client_protocol::schema::v1::ToolCallStatus::Completed
+                            | agent_client_protocol::schema::v1::ToolCallStatus::Failed
+                    )
+                );
+                antigravity_live_stamps(
+                    agent_type,
+                    state,
+                    cb_state,
+                    &tool_call_id,
+                    is_launch,
+                    terminal,
+                )
+                .await
+            } else {
+                None
+            };
             // Symmetric with the `ToolCall` arm: whose call this is, which tool
             // (remembered from the opening frame — OpenCode's updates name
             // none), and its input in the keys the cards read. The completion
@@ -36096,6 +36388,7 @@ mod tests {
             None,
             &mut cache,
             &mut cb,
+            None,
         )
         .await;
     }
@@ -36265,6 +36558,9 @@ mod tests {
                 session_id: "s1".into(),
                 stop_reason: "cancelled".into(),
                 agent_type: AgentType::ClaudeCode.to_string(),
+                mark_awaiting_reply: false,
+                provider_turn_id: None,
+                termination_source: None,
             });
         }
         drive_usage(&state, 0).await;
@@ -38088,6 +38384,7 @@ mod tests {
                 recovery_authorization_id: None,
                 orchestration_binding: None,
                 assistant: None,
+                asked: None,
             })
             .await;
         assert_eq!(report.status, TaskStatus::Running);
@@ -38448,6 +38745,8 @@ mod tests {
                 bypass_autonomous_hold: false,
                 turn_generation: 1,
                 internal_suffix: Vec::new(),
+                receipt: None,
+                reply_token: None,
             })
             .await
             .unwrap();
@@ -38564,6 +38863,8 @@ mod tests {
                 bypass_autonomous_hold: false,
                 turn_generation: 1,
                 internal_suffix: Vec::new(),
+                receipt: None,
+                reply_token: None,
             })
             .await
             .unwrap();
@@ -38664,6 +38965,8 @@ mod tests {
                 bypass_autonomous_hold: false,
                 turn_generation: 1,
                 internal_suffix: Vec::new(),
+                receipt: None,
+                reply_token: None,
             })
             .await
             .unwrap();
@@ -38776,6 +39079,8 @@ mod tests {
                 bypass_autonomous_hold: false,
                 turn_generation: 1,
                 internal_suffix: Vec::new(),
+                receipt: None,
+                reply_token: None,
             })
             .await
             .unwrap();
@@ -38859,6 +39164,8 @@ mod tests {
                 bypass_autonomous_hold: false,
                 turn_generation: 1,
                 internal_suffix: Vec::new(),
+                receipt: None,
+                reply_token: None,
             })
             .await
             .unwrap();
@@ -39131,6 +39438,8 @@ mod tests {
                 bypass_autonomous_hold: false,
                 turn_generation: 1,
                 internal_suffix: Vec::new(),
+                receipt: None,
+                reply_token: None,
             })
             .await
             .unwrap();
@@ -39231,6 +39540,8 @@ mod tests {
                 bypass_autonomous_hold: false,
                 turn_generation: 1,
                 internal_suffix: Vec::new(),
+                receipt: None,
+                reply_token: None,
             })
             .await
             .unwrap();
@@ -39384,6 +39695,8 @@ mod tests {
                 bypass_autonomous_hold: false,
                 turn_generation: 1,
                 internal_suffix: Vec::new(),
+                receipt: None,
+                reply_token: None,
             })
             .await
             .unwrap();
@@ -39537,6 +39850,8 @@ mod tests {
                 bypass_autonomous_hold: false,
                 turn_generation: 1,
                 internal_suffix: Vec::new(),
+                receipt: None,
+                reply_token: None,
             })
             .await
             .unwrap();
@@ -41468,6 +41783,7 @@ mod tests {
                     details: None,
                     actions: Vec::new(),
                     resolved: false,
+                    echoed_in_reply: false,
                 },
             },
         )
@@ -43100,6 +43416,7 @@ mod tests {
             None,
             &mut cache,
             cb,
+            None,
         )
         .await;
     }
@@ -52703,9 +53020,53 @@ mod tests {
                     bypass_autonomous_hold: false,
                     turn_generation,
                     internal_suffix: Vec::new(),
+                    receipt: None,
+                    reply_token: None,
                 })
                 .await
                 .expect("the connection is running");
+        }
+
+        /// As [`Self::prompt`], with a receipt riding the prompt.
+        async fn prompt_with_receipt(
+            &self,
+            text: &str,
+            receipt: crate::acp::prompt_receipt::PromptReceipt,
+        ) {
+            let turn_generation = {
+                let mut state = self.state.write().await;
+                state.turn_in_flight = true;
+                state.parent_turn_generation += 1;
+                state.active_turn_generation = Some(state.parent_turn_generation);
+                state.parent_turn_generation
+            };
+            self.cmd_tx
+                .send(ConnectionCommand::Prompt {
+                    blocks: vec![PromptInputBlock::Text { text: text.into() }],
+                    user_message: None,
+                    mark_awaiting_reply: false,
+                    bypass_autonomous_hold: false,
+                    turn_generation,
+                    internal_suffix: Vec::new(),
+                    reply_token: None,
+                    receipt: Some(receipt),
+                })
+                .await
+                .expect("the connection is running");
+        }
+
+        /// Wait for the turn in flight to end; its stop reason.
+        async fn turn_ended_as(&mut self) -> String {
+            loop {
+                let envelope =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), self.events.recv())
+                        .await
+                        .expect("the turn ends")
+                        .expect("event stream");
+                if let AcpEvent::TurnComplete { stop_reason, .. } = &envelope.payload {
+                    return stop_reason.clone();
+                }
+            }
         }
 
         /// Wait for the turn in flight to end.
@@ -52893,8 +53254,8 @@ mod tests {
                 "received pa-op-1 prompt_response".to_string()
             ]
         );
-        run.cmd_tx
-            .send(ConnectionCommand::Disconnect)
+        run.control_tx
+            .send(ConnectionControl::Disconnect)
             .await
             .expect("the connection is running");
         let (ended, _) = run.ended().await;
@@ -52924,8 +53285,8 @@ mod tests {
             *sink.log.lock().unwrap(),
             vec!["attempted pa-op-1".to_string()]
         );
-        run.cmd_tx
-            .send(ConnectionCommand::Disconnect)
+        run.control_tx
+            .send(ConnectionControl::Disconnect)
             .await
             .expect("the connection is running");
         let (ended, _) = run.ended().await;
@@ -56005,6 +56366,7 @@ mod tests {
                     Some("/w"),
                     &mut cache,
                     &mut cb,
+                    None,
                 )
                 .await;
             }
@@ -56103,6 +56465,7 @@ mod tests {
             locations: None,
             meta: None,
             images: None,
+            raw_input_is_model_authored: None,
         });
         let mut first = None;
         antigravity_launch_ack(&state, &mut cb, "call_settled", true, true, &mut first).await;
@@ -62603,6 +62966,7 @@ mod tests {
             "visual-only-incarnation",
             false,
             false,
+            false,
             None,
         )
         .await;
@@ -62647,6 +63011,7 @@ mod tests {
             HostToolsPolicy::Default,
             &plan,
             "test-incarnation",
+            false,
             false,
             false,
             None,
@@ -62696,6 +63061,7 @@ mod tests {
             "child-incarnation",
             true,
             false,
+            false,
             Some(&binding),
         )
         .await;
@@ -62711,6 +63077,7 @@ mod tests {
             HostToolsPolicy::Default,
             &plan,
             "task-incarnation",
+            false,
             false,
             false,
             None,
@@ -62974,6 +63341,7 @@ mod tests {
             HostToolsPolicy::Agent,
             &plan,
             "cli-root-incarnation",
+            false,
             false,
             false,
             None,
@@ -63267,7 +63635,7 @@ mod tests {
                 ..CompanionFeatureFlags::default()
             }),
             Some(
-                "delegation,feedback,ask,sessions,tasks,result,automations,taskboard,browser,\
+                "delegation,feedback,ask,sessions,tasks,result,automations,taskboard,personal_agent,browser,\
                  browser_eval,computer,computer_launch,computer_clipboard"
                     .to_string()
             )
@@ -65190,6 +65558,7 @@ mod tests {
                     preferred_mode_id.as_deref(),
                     &preferred,
                     initial,
+                    &FileSystemRuntime::new(PathBuf::from("/tmp")),
                 )
                 .await;
                 Ok(())
@@ -65981,6 +66350,8 @@ mod tests {
                     bypass_autonomous_hold: false,
                     turn_generation,
                     internal_suffix: Vec::new(),
+                    receipt: None,
+                    reply_token: None,
                 })
                 .await
                 .expect("the loop is running");
@@ -67285,6 +67656,8 @@ mod tests {
                     bypass_autonomous_hold: false,
                     turn_generation,
                     internal_suffix: Vec::new(),
+                    receipt: None,
+                    reply_token: None,
                 })
                 .await
                 .expect("the loop is running");
@@ -67565,6 +67938,8 @@ mod tests {
                     bypass_autonomous_hold: false,
                     turn_generation,
                     internal_suffix: Vec::new(),
+                    receipt: None,
+                    reply_token: None,
                 })
                 .await
                 .expect("the loop is running");
@@ -67990,6 +68365,8 @@ mod tests {
                     bypass_autonomous_hold: false,
                     turn_generation,
                     internal_suffix: Vec::new(),
+                    receipt: None,
+                    reply_token: None,
                 })
                 .await
                 .expect("the loop is running");
@@ -68847,6 +69224,8 @@ mod tests {
                     bypass_autonomous_hold: false,
                     turn_generation,
                     internal_suffix: Vec::new(),
+                    receipt: None,
+                    reply_token: None,
                 })
                 .await
                 .expect("the loop is running");
@@ -69181,6 +69560,8 @@ mod tests {
                         bypass_autonomous_hold: false,
                         turn_generation,
                         internal_suffix: Vec::new(),
+                        receipt: None,
+                        reply_token: None,
                     })
                     .await
                     .expect("the loop is running");
@@ -69306,6 +69687,8 @@ mod tests {
             bypass_autonomous_hold: false,
             turn_generation: 0,
             internal_suffix: Vec::new(),
+            receipt: None,
+            reply_token: None,
         }
     }
 
@@ -70313,16 +70696,17 @@ mod tests {
     async fn antigravity_interaction_round_trip_preserves_choice_and_gates() {
         use agent_client_protocol::Channel;
         // (agent, the `agentInfo.name` its adapter reported at initialize, ask
-        // feature on, user declines, bridged)
-        for (agent_type, adapter, enabled, decline, bridged) in [
-            (AgentType::Antigravity, None, true, false, true),
-            (AgentType::Antigravity, None, true, true, true),
+        // feature on, user declines, a declined question stops the turn, bridged)
+        for (agent_type, adapter, enabled, decline, skip_cancels, bridged) in [
+            (AgentType::Antigravity, None, true, false, true, true),
+            (AgentType::Antigravity, None, true, true, true, true),
             // A custom agent running antigravity-acp (a second account, say).
             (
                 AgentType::Custom("antigravity-b"),
                 Some(ANTIGRAVITY_ACP_AGENT_NAME),
                 true,
                 false,
+                true,
                 true,
             ),
             // Any other custom adapter keeps its look-alike ids on the approval
@@ -70333,12 +70717,20 @@ mod tests {
                 true,
                 false,
                 false,
+                false,
             ),
-            (AgentType::Custom("antigravity-b"), None, true, false, false),
+            (
+                AgentType::Custom("antigravity-b"),
+                None,
+                true,
+                false,
+                false,
+                false,
+            ),
             // The ask feature's kill switch keeps the approval card, as it does
             // for every other native ask bridge.
-            (AgentType::Antigravity, None, false, false, false),
-            (AgentType::Codex, None, true, false, false),
+            (AgentType::Antigravity, None, false, false, true, false),
+            (AgentType::Codex, None, true, false, false, false),
         ] {
             let (client_end, agent_end) = Channel::duplex();
             let mut session =

@@ -3775,15 +3775,15 @@ export function MessageListView({
             </div>
           )}
           <CheckableSelectionBubble
-          containerRef={selectionBoxRef}
-          isVisible={isVisible}
-          onQuote={onQuoteSelection}
-          renderAskComposer={renderAskComposer}
-          onSaveAsNote={onSaveNoteSelection}
-          resolveCheck={resolveCheck}
-        />
-      </div>
-    </SessionViewerHost>
+            containerRef={selectionBoxRef}
+            isVisible={isVisible}
+            onQuote={onQuoteSelection}
+            renderAskComposer={renderAskComposer}
+            onSaveAsNote={onSaveNoteSelection}
+            resolveCheck={resolveCheck}
+          />
+        </div>
+      </SessionViewerHost>
     </GrokConversationProvider>
   )
 

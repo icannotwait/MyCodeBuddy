@@ -5,6 +5,7 @@ import {
   type RosterEntry,
 } from "@/lib/types"
 import { getAgentLabel } from "@/lib/custom-agents"
+import { buildFileUri } from "@/lib/reference-link"
 import { formatConversationTitle } from "@/lib/conversation-title"
 
 import type { SuggestionItem } from "./types"

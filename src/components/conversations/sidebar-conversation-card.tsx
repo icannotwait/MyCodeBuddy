@@ -298,6 +298,7 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
   awaiting = null,
 }: SidebarConversationCardProps) {
   const t = useTranslations("Folder.conversationCard")
+  const tPop = useTranslations("ConversationPopout")
   const ime = useImeGuard()
   const tSidebar = useTranslations("Folder.sidebar")
   const tStatus = useTranslations("Folder.statusLabels")

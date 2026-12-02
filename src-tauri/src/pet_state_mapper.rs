@@ -665,6 +665,9 @@ mod tests {
                 session_id: "s".into(),
                 stop_reason: "cancelled".into(),
                 agent_type: "codex".into(),
+                mark_awaiting_reply: false,
+                provider_turn_id: None,
+                termination_source: None,
             },
         ));
         assert_eq!(compute_pet_state(&s), PetState::Idle);

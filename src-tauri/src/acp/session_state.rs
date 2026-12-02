@@ -3881,6 +3881,7 @@ impl SessionState {
                 })
                 .collect(),
             started_at: message.started_at,
+            turn_error: None,
         })
     }
 
@@ -5263,12 +5264,14 @@ mod tests {
         // A resolve for a DIFFERENT id must not wipe the live approval.
         s.apply_event(&AcpEvent::PlanApprovalResolved {
             approval_id: "other".into(),
+            resolution: None,
         });
         assert!(s.pending_plan_approval.is_some());
 
         // Matching resolve clears it (and the snapshot).
         s.apply_event(&AcpEvent::PlanApprovalResolved {
             approval_id: "ap-1".into(),
+            resolution: None,
         });
         assert!(s.pending_plan_approval.is_none());
         assert!(s.to_snapshot().pending_plan_approval.is_none());
@@ -6462,13 +6465,8 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_carries_remote_control_while_its_cli_runs() {
-        let on = || AcpEvent::RemoteControl {
-            remote_control: Some(RemoteControlInfo {
-                session_url: Some("https://claude.ai/code/session_01".into()),
-                at_startup: false,
-            }),
-        };
+    fn tool_watchdog_snapshot_keeps_every_grace_lease() {
+        use crate::acp::tool_watchdog::ToolWatchdogPhase;
         let mut s = fresh_state();
         const N: usize = 40;
         for i in 0..N {
@@ -6901,6 +6899,7 @@ mod tests {
         let on = || AcpEvent::RemoteControl {
             remote_control: Some(RemoteControlInfo {
                 session_url: Some("https://claude.ai/code/session_01".into()),
+                at_startup: false,
             }),
         };
         let mut s = fresh_state();
@@ -7944,6 +7943,7 @@ mod tests {
                 parent_tool_use_id: None,
             }],
             started_at: Utc::now(),
+            turn_error: None,
         });
 
         for index in 0..300 {
@@ -8072,6 +8072,7 @@ mod tests {
                 parent_tool_use_id: None,
             }],
             started_at: Utc::now(),
+            turn_error: None,
         });
         for index in 0..300 {
             let id = format!("tool-{index:03}");
@@ -8554,6 +8555,7 @@ mod tests {
                     details: None,
                     actions: vec!["retry".into()],
                     resolved: false,
+                    echoed_in_reply: false,
                 },
             );
             s.tool_watchdog_max_versions
@@ -8688,6 +8690,7 @@ mod tests {
             role: MessageRole::Assistant,
             content: refs,
             started_at: Utc::now(),
+            turn_error: None,
         });
 
         let limits = SnapshotLimits {
@@ -8765,6 +8768,7 @@ mod tests {
             role: MessageRole::Assistant,
             content: refs,
             started_at: Utc::now(),
+            turn_error: None,
         });
         let limits = SnapshotLimits {
             payload_bytes: 64 * 1024,
@@ -8890,6 +8894,7 @@ mod tests {
                 },
             ],
             started_at: Utc::now(),
+            turn_error: None,
         });
         s.active_tool_calls.insert(
             "tool-json".into(),
@@ -9762,6 +9767,7 @@ mod tests {
                 },
             ],
             started_at: Utc::now(),
+            turn_error: None,
         };
         assert_eq!(visible_assistant_text(Some(&live)), "answer");
     }
@@ -9777,6 +9783,7 @@ mod tests {
                 parent_tool_use_id: None,
             }],
             started_at: Utc::now(),
+            turn_error: None,
         };
         assert_eq!(visible_assistant_text(Some(&live)), "");
     }

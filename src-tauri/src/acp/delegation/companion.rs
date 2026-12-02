@@ -2205,7 +2205,6 @@ pub async fn dispatch_line(
     }
 }
 
-
 /// A personal assistant's `ask_user_question` takes `for`: the input of its
 /// turn the question is for, so the question also shows in the conversation
 /// that input came from. Not in the embedded schema: no other agent has
@@ -2440,7 +2439,8 @@ pub(crate) const BOT_MENTION_SENTENCE: &str = " A mention of one of the user's a
 uid) and omit `agent_type` (an older `codeg://assistant/<number>` link: pass `assistant_id`).";
 
 /// Prefix put on `agent_type`'s description once `bot` exists.
-pub(crate) const AGENT_TYPE_UNLESS_BOT: &str = "Required unless `bot` (or `assistant_id`) is given. ";
+pub(crate) const AGENT_TYPE_UNLESS_BOT: &str =
+    "Required unless `bot` (or `assistant_id`) is given. ";
 
 /// `bot`'s description, before the roster sentence.
 pub(crate) const BOT_DESCRIPTION: &str = "The uid of one of the user's assistants, from a \
@@ -3692,8 +3692,7 @@ async fn build_tools_call_spawn(
                 crate::acp::delegation::transport::client_personal_agent_round_trip(&socket, &req)
                     .await
             });
-            register_and_spawn(inflight, id, None, round_trip, render_personal_agent_result)
-                .await
+            register_and_spawn(inflight, id, None, round_trip, render_personal_agent_result).await
         }
         other => LineAction::Respond(err(id, -32602, format!("unknown tool: {other}"))),
     }
@@ -14431,6 +14430,10 @@ mod tests {
         computer: false,
         computer_launch: false,
         computer_clipboard: false,
+        compact_catalog: false,
+        completion_v2: false,
+        coordination_v1: false,
+        workflow_v2: false,
     };
 
     const PERSONAL_AGENT_TOOLS: [&str; 35] = [
@@ -14560,7 +14563,10 @@ mod tests {
             "text": "a chat dispatch takes no project_id",
         }));
         assert_eq!(out["isError"], false);
-        assert_eq!(out["content"][0]["text"], "a chat dispatch takes no project_id");
+        assert_eq!(
+            out["content"][0]["text"],
+            "a chat dispatch takes no project_id"
+        );
         assert_eq!(out["structuredContent"]["ok"], false);
     }
 

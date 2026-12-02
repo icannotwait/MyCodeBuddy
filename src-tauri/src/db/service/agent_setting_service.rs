@@ -367,7 +367,7 @@ mod tests {
             AgentSettingsUpdate {
                 enabled: false,
                 env_json: Some(r#"{"KEEP":"1"}"#.to_string()),
-                model_provider_id: None,
+                binding: crate::db::service::agent_setting_service::ProviderBindingColumns::none(),
             },
         )
         .await
@@ -436,7 +436,7 @@ mod tests {
             AgentSettingsUpdate {
                 enabled: true,
                 env_json: None,
-                model_provider_id: None,
+                binding: crate::db::service::agent_setting_service::ProviderBindingColumns::none(),
             },
         )
         .await

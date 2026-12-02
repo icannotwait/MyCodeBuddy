@@ -1,3 +1,4 @@
+#![allow(dead_code)] // merge leftovers kept until their call sites are wired
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -162,6 +163,7 @@ fn delegation_launch_context(
         purpose: ConnectionPurpose::Delegation,
         inherited_locale: Some(parent_effective_locale),
         delegation_can_spawn_child: can_spawn_child,
+        personal_agent: false,
     }
 }
 
@@ -174,6 +176,7 @@ fn internal_probe_launch_context() -> ConnectionLaunchContext {
         purpose: ConnectionPurpose::InternalProbe,
         inherited_locale: None,
         delegation_can_spawn_child: false,
+        personal_agent: false,
     }
 }
 
@@ -924,8 +927,14 @@ impl SharedControlAdapter for ManagerSharedControlAdapter {
         answer: PlanApprovalAnswer,
     ) -> Result<(), SharedControlAdmissionError> {
         manager
-            .answer_plan_approval_with_admission(connection_id, approval_id, answer)
+            .answer_plan_approval_with_admission(
+                connection_id,
+                approval_id,
+                answer,
+                crate::acp::types::AnswerOrigin::User,
+            )
             .await
+            .map(|_| ())
     }
 }
 
@@ -1108,6 +1117,33 @@ fn roundtable_inert_shell() -> crate::terminal::shell::ResolvedShellSnapshot {
     }
 }
 
+/// What waits on the owner in a live session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionWait {
+    /// `permission` | `question` | `plan`.
+    pub kind: &'static str,
+    /// The tool call's title, the question, the plan's first line.
+    pub text: String,
+    pub since: chrono::DateTime<chrono::Utc>,
+}
+
+/// One live session at a glance ([`ConnectionManager::session_glances`]).
+#[derive(Debug, Clone)]
+pub struct SessionGlance {
+    pub connection_id: String,
+    pub conversation_id: Option<i32>,
+    pub folder_id: Option<i32>,
+    pub agent_type: AgentType,
+    pub status: ConnectionStatus,
+    /// An assistant's own brain session.
+    pub personal_agent: bool,
+    pub wait: Option<SessionWait>,
+    /// A turn runs.
+    pub running: bool,
+    pub turn_started_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_activity_at: chrono::DateTime<chrono::Utc>,
+}
+
 pub struct ConnectionManager {
     pub(crate) connections: Arc<Mutex<HashMap<String, AgentConnection>>>,
     /// Connections whose teardown was requested but whose child process has
@@ -1264,6 +1300,9 @@ pub struct ConnectionManager {
     /// Per-conversation selection persistence: the serialized persister and
     /// the one-writer-per-row authority map (see `acp::selection`).
     pub(crate) selection: Arc<crate::acp::selection::SelectionPersister>,
+    /// Settled questions and plan approvals, so a later reader can see how
+    /// one ended after it left the pending map.
+    answers: Arc<std::sync::Mutex<AnswerLog>>,
 }
 
 /// How many settled questions and plan approvals the manager remembers.
@@ -1567,6 +1606,8 @@ impl ConnectionManager {
             #[cfg(test)]
             return_before_bootstrap: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             relocated: Arc::new(std::sync::Mutex::new(Default::default())),
+            selection: Arc::new(crate::acp::selection::SelectionPersister::default()),
+            answers: Arc::new(std::sync::Mutex::new(AnswerLog::default())),
         }
     }
 
@@ -1629,6 +1670,8 @@ impl ConnectionManager {
             #[cfg(test)]
             return_before_bootstrap: self.return_before_bootstrap.clone(),
             relocated: self.relocated.clone(),
+            selection: self.selection.clone(),
+            answers: self.answers.clone(),
         }
     }
 
@@ -2690,7 +2733,7 @@ impl ConnectionManager {
                             )
                             .await
                     }
-                    AcpEvent::QuestionResolved { question_id } => {
+                    AcpEvent::QuestionResolved { question_id, .. } => {
                         manager
                             .shared_session_broker
                             .observe_interaction_resolved_at_seq(
@@ -2716,7 +2759,7 @@ impl ConnectionManager {
                             )
                             .await
                     }
-                    AcpEvent::PlanApprovalResolved { approval_id } => {
+                    AcpEvent::PlanApprovalResolved { approval_id, .. } => {
                         manager
                             .shared_session_broker
                             .observe_interaction_resolved_at_seq(
@@ -5501,6 +5544,8 @@ impl ConnectionManager {
         mark_awaiting_reply: bool,
         capture: Option<PromptCaptureContext>,
         internal_suffix: Vec<PromptInputBlock>,
+        reply_token: Option<String>,
+        receipt: Option<crate::acp::prompt_receipt::PromptReceipt>,
     ) -> Result<(), AcpError> {
         // Reject an empty prompt BEFORE touching the concurrency gate. An empty
         // prompt produces no turn — and thus no `TurnComplete` to clear the gate
@@ -5610,6 +5655,8 @@ impl ConnectionManager {
             bypass_autonomous_hold,
             turn_generation,
             internal_suffix,
+            receipt,
+            reply_token,
         });
         Ok(())
     }
@@ -5780,6 +5827,8 @@ impl ConnectionManager {
             bypass_autonomous_hold: false,
             turn_generation,
             internal_suffix: Vec::new(),
+            receipt: None,
+            reply_token: None,
         });
         Ok(PromptAdmissionResult::Admitted)
     }
@@ -5844,6 +5893,8 @@ impl ConnectionManager {
             true,
             capture,
             Vec::new(),
+            None,
+            None,
         )
         .await
     }
@@ -5880,6 +5931,8 @@ impl ConnectionManager {
             false,
             None,
             Vec::new(),
+            None,
+            None,
         )
         .await
     }
@@ -5923,6 +5976,8 @@ impl ConnectionManager {
             false,
             None,
             Vec::new(),
+            None,
+            None,
         )
         .await
     }
@@ -5948,6 +6003,155 @@ impl ConnectionManager {
     // Plan-required public signature includes `capture`; argument count is
     // intentional and shared with the message-id variant below.
     #[allow(clippy::too_many_arguments)]
+    /// Editing a message would cut the session back to just before the message
+    /// it replaces. That rewind path is not wired on this connection manager:
+    /// refuse before any side effect so the prompt is not sent uncut.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_prompt_linked_rewinding(
+        &self,
+        _db: &AppDatabase,
+        _conn_id: &str,
+        _blocks: Vec<PromptInputBlock>,
+        _folder_id: Option<i32>,
+        _conversation_id: Option<i32>,
+        _client_message_id: Option<String>,
+        _rewind: crate::acp::rewind::RewindTarget,
+    ) -> Result<Option<i32>, AcpError> {
+        Err(AcpError::protocol(
+            "Editing a message requires its conversation".to_string(),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn spawn_from_runtime_env(
+        &self,
+        db: &DatabaseConnection,
+        agent_type: AgentType,
+        working_dir: Option<String>,
+        session_id: Option<String>,
+        runtime_env: BTreeMap<String, String>,
+        owner_window_label: String,
+        emitter: EventEmitter,
+        preferred_mode_id: Option<String>,
+        preferred_config_values: BTreeMap<String, String>,
+        personal_agent: bool,
+        conversation_id: Option<i32>,
+    ) -> Result<SpawnOutcome, AcpError> {
+        let runtime = crate::commands::delegation::DelegationRuntimeSettings::default().snapshot();
+        let launch_inputs = crate::acp::terminal_context::launch_inputs_for_env(
+            db,
+            agent_type,
+            conversation_id,
+            runtime_env,
+            &runtime,
+        )
+        .await?;
+        let mut launch_context = crate::auto_title::user_launch_context_from_db(db).await;
+        launch_context.personal_agent = personal_agent;
+        self.spawn_agent_with_outcome(
+            agent_type,
+            working_dir,
+            session_id,
+            launch_inputs,
+            owner_window_label,
+            emitter,
+            preferred_mode_id,
+            preferred_config_values,
+            launch_context,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// A connection for the personal agent, marked before its process starts
+    /// so the companion carries the personal-agent tools.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_personal_agent(
+        &self,
+        db: &DatabaseConnection,
+        agent_type: AgentType,
+        working_dir: Option<String>,
+        session_id: Option<String>,
+        runtime_env: BTreeMap<String, String>,
+        owner_window_label: String,
+        emitter: EventEmitter,
+        preferred_mode_id: Option<String>,
+        preferred_config_values: BTreeMap<String, String>,
+    ) -> Result<SpawnOutcome, AcpError> {
+        self.spawn_from_runtime_env(
+            db,
+            agent_type,
+            working_dir,
+            session_id,
+            runtime_env,
+            owner_window_label,
+            emitter,
+            preferred_mode_id,
+            preferred_config_values,
+            true,
+            None,
+        )
+        .await
+    }
+
+    pub async fn send_personal_agent_prompt(
+        &self,
+        db: &AppDatabase,
+        conn_id: &str,
+        blocks: Vec<PromptInputBlock>,
+        folder_id: Option<i32>,
+        conversation_id: Option<i32>,
+        reply_token: Option<String>,
+    ) -> Result<Option<i32>, AcpError> {
+        self.send_prompt_linked_impl(
+            db,
+            conn_id,
+            blocks,
+            folder_id,
+            conversation_id,
+            None,
+            None,
+            true,
+            None,
+            PromptAdmissionSource::LinkedForeground,
+            Vec::new(),
+            reply_token,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_prompt_with_receipt(
+        &self,
+        db: &AppDatabase,
+        conn_id: &str,
+        blocks: Vec<PromptInputBlock>,
+        folder_id: Option<i32>,
+        conversation_id: Option<i32>,
+        client_message_id: Option<String>,
+        internal_suffix: Vec<PromptInputBlock>,
+        receipt: crate::acp::prompt_receipt::PromptReceipt,
+    ) -> Result<Option<i32>, AcpError> {
+        self.send_prompt_linked_impl(
+            db,
+            conn_id,
+            blocks,
+            folder_id,
+            conversation_id,
+            None,
+            client_message_id,
+            true,
+            None,
+            PromptAdmissionSource::LinkedForeground,
+            internal_suffix,
+            None,
+            Some(receipt),
+        )
+        .await
+    }
+
     pub async fn send_prompt_linked(
         &self,
         db: &AppDatabase,
@@ -6008,6 +6212,8 @@ impl ConnectionManager {
             capture,
             PromptAdmissionSource::LinkedForeground,
             Vec::new(),
+            None,
+            None,
         )
         .await
     }
@@ -6036,6 +6242,8 @@ impl ConnectionManager {
             capture,
             PromptAdmissionSource::LinkedBackground,
             Vec::new(),
+            None,
+            None,
         )
         .await
     }
@@ -6069,6 +6277,8 @@ impl ConnectionManager {
             None,
             PromptAdmissionSource::LinkedForeground,
             internal_suffix,
+            None,
+            None,
         )
         .await
     }
@@ -6091,6 +6301,8 @@ impl ConnectionManager {
         capture: Option<PromptCaptureContext>,
         admission_source: PromptAdmissionSource,
         internal_suffix: Vec<PromptInputBlock>,
+        reply_token: Option<String>,
+        receipt: Option<crate::acp::prompt_receipt::PromptReceipt>,
     ) -> Result<Option<i32>, AcpError> {
         // Reject an empty prompt up front, BEFORE any side effects: linking /
         // creating the conversation row, flipping it to InProgress, or emitting
@@ -6200,73 +6412,6 @@ impl ConnectionManager {
         )
         .await?;
 
-        // An edited message: cut the session back to just before the message
-        // it replaces, still before any side effect and under the prompt lock,
-        // so the prompt below is the cut session's first turn — no other
-        // prompt, fork or rewind takes the lock in between, and the hold keeps
-        // out the one path that does not take it. A declined rewind changes
-        // nothing and sends nothing.
-        let hold_token = match rewind.as_ref() {
-            None => None,
-            Some(target) => {
-                // Everything the admission below can still refuse is checked
-                // first: a cut the edited prompt then fails to follow would
-                // leave the conversation shortened with nothing in its place.
-                // An edited message replaces one in an existing row — this
-                // connection's, or the one the caller names (the first-link
-                // adoption below; a NEW row needs nothing rewound).
-                if !already_linked && conversation_id.is_none() {
-                    return Err(AcpError::protocol(
-                        "Editing a message requires its conversation".to_string(),
-                    ));
-                }
-                if delegation.is_some() {
-                    return Err(AcpError::protocol(
-                        "Editing a message is not available for a delegated prompt".to_string(),
-                    ));
-                }
-                // The first-link adoption below binds the caller's row to the
-                // session this connection runs, and refuses when another row
-                // holds that session (a stale reconnect after a fork). Cutting
-                // the session first would then leave it shortened with no
-                // prompt. An edit adopts only the row that already names it.
-                if !already_linked {
-                    let row_id = conversation_id.unwrap_or_default();
-                    let row = conversation_service::get_by_id(&db.conn, row_id)
-                        .await
-                        .map_err(|e| AcpError::protocol(e.to_string()))?;
-                    let session = state_arc.read().await.external_id.clone();
-                    if session.is_none() || row.external_id != session {
-                        return Err(AcpError::protocol(
-                            "This conversation is not the session the agent is running; \
-                             reopen it and edit the message again"
-                                .to_string(),
-                        ));
-                    }
-                }
-                let token = client_message_id
-                    .clone()
-                    .filter(|id| !id.trim().is_empty())
-                    .unwrap_or_else(|| format!("rewind-{}", uuid::Uuid::new_v4()));
-                let outcome = self
-                    .rewind_locked(
-                        db,
-                        conn_id,
-                        &state_arc,
-                        bound_conversation_id.or(conversation_id),
-                        target,
-                        &token,
-                    )
-                    .await?;
-                if !outcome.rewound {
-                    return Err(AcpError::RewindRefused(outcome.reason.unwrap_or_else(
-                        || crate::acp::rewind::REASON_UNAVAILABLE.to_string(),
-                    )));
-                }
-                Some(token)
-            }
-        };
-
         // CANCELLATION SHIELD around the first link, same shape and for the same
         // reason as `fork_session` below.
         //
@@ -6324,6 +6469,7 @@ impl ConnectionManager {
             let task_conn_id = conn_id.to_string();
             let task_delegation = delegation.clone();
             let task_manager = self.clone_ref();
+            let task_selection = self.selection.clone();
             let handle = tokio::spawn(async move {
                 // Holding the owned guard for the whole task is what shields the
                 // bind + publication from caller cancellation.
@@ -6703,6 +6849,8 @@ impl ConnectionManager {
                 mark_awaiting_reply,
                 capture,
                 internal_suffix,
+                reply_token,
+                receipt,
             )
             .await
         {
@@ -7470,7 +7618,7 @@ impl ConnectionManager {
         // always gets it — whichever path created it — and the re-pointed row
         // gets it when `write_current` (the connection owns its selection).
         inherited_selection: Option<String>,
-        write_current: bool,
+        _write_current: bool,
     ) -> Result<i32, AcpError> {
         use sea_orm::sea_query::Expr;
         use sea_orm::{ColumnTrait, QueryFilter};
@@ -10245,6 +10393,7 @@ impl ConnectionManager {
                 pending,
                 parent: None,
                 assistant_name: None,
+                ask: None,
             });
         }
         out
@@ -10292,6 +10441,75 @@ impl ConnectionManager {
                 .await
                 .map(|(state, _)| state),
         }
+    }
+
+    /// A glance at every live session: what waits on the owner and what runs.
+    /// Handles are taken under the map lock and each state is read after it is
+    /// released.
+    pub async fn session_glances(&self) -> Vec<SessionGlance> {
+        let handles: Vec<(
+            String,
+            std::sync::Arc<tokio::sync::RwLock<crate::acp::SessionState>>,
+        )> = {
+            let connections = self.connections.lock().await;
+            connections
+                .iter()
+                .map(|(id, c)| (id.clone(), c.state.clone()))
+                .collect()
+        };
+        let mut out = Vec::with_capacity(handles.len());
+        for (id, state) in handles {
+            let s = state.read().await;
+            let wait = if let Some(p) = &s.pending_permission {
+                let title = p
+                    .tool_call
+                    .get("title")
+                    .and_then(|t| t.as_str())
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or("a tool call");
+                Some(SessionWait {
+                    kind: "permission",
+                    text: title.chars().take(200).collect(),
+                    since: p.created_at,
+                })
+            } else {
+                ask_wait(&s).map(|(kind, text, since)| SessionWait { kind, text, since })
+            };
+            let running = s.turn_in_flight || matches!(s.status, ConnectionStatus::Prompting);
+            out.push(SessionGlance {
+                connection_id: id,
+                conversation_id: s.conversation_id,
+                folder_id: s.folder_id,
+                agent_type: s.agent_type,
+                status: s.status.clone(),
+                personal_agent: s.personal_agent,
+                wait,
+                running,
+                turn_started_at: if running {
+                    s.pending_user_message_started_at
+                } else {
+                    None
+                },
+                last_activity_at: s.last_activity_at,
+            });
+        }
+        out
+    }
+
+    /// Record the composer's pending mode pick on a connection, without
+    /// talking to the agent (see `acp::selection::set_composer_mode`).
+    pub async fn set_composer_mode(
+        &self,
+        conn_id: &str,
+        mode_id: Option<String>,
+        initial: bool,
+    ) -> Result<bool, AcpError> {
+        let (state, emitter) = self
+            .get_state_and_emitter(conn_id)
+            .await
+            .ok_or_else(|| AcpError::ConnectionNotFound(conn_id.into()))?;
+        crate::acp::selection::set_composer_mode(conn_id, &state, &emitter, mode_id, initial).await
     }
 
     /// Like `get_state`, but also clones the connection's `EventEmitter`.
@@ -10456,8 +10674,16 @@ impl ConnectionManager {
             return Err(AcpError::FeedbackDisabled);
         }
         if native {
-            return Self::submit_feedback_native(conn_id, state, cmd_tx, emitter, text, blocks)
-                .await;
+            return Self::submit_feedback_native(
+                conn_id,
+                state,
+                cmd_tx,
+                emitter,
+                text,
+                blocks,
+                expect_turns_completed,
+            )
+            .await;
         }
 
         // The pull tool delivers plain text (`PendingFeedback`), so a draft
@@ -10994,6 +11220,7 @@ impl ConnectionManager {
             emitter,
             AcpEvent::QuestionResolved {
                 question_id: question_id.to_string(),
+                resolution: None,
             },
         )
         .await;
@@ -11304,7 +11531,7 @@ impl ConnectionManager {
                 &emitter,
                 AcpEvent::QuestionResolved {
                     question_id: question_id.to_string(),
-                    resolution: Some(resolution),
+                    resolution: None,
                 },
             )
             .await;
@@ -11406,6 +11633,7 @@ impl ConnectionManager {
             emitter,
             AcpEvent::PlanApprovalResolved {
                 approval_id: approval_id.to_string(),
+                resolution: None,
             },
         )
         .await;
@@ -11426,10 +11654,15 @@ impl ConnectionManager {
         answer: PlanApprovalAnswer,
     ) -> Result<(), AcpError> {
         match self
-            .answer_plan_approval_with_admission(conn_id, approval_id, answer)
+            .answer_plan_approval_with_admission(
+                conn_id,
+                approval_id,
+                answer,
+                crate::acp::types::AnswerOrigin::User,
+            )
             .await
         {
-            Ok(()) => Ok(()),
+            Ok(_) => Ok(()),
             Err(error) => error.into_local_result(),
         }
     }
@@ -11439,7 +11672,8 @@ impl ConnectionManager {
         conn_id: &str,
         approval_id: &str,
         answer: PlanApprovalAnswer,
-    ) -> Result<(), SharedControlAdmissionError> {
+        origin: crate::acp::types::AnswerOrigin,
+    ) -> Result<crate::acp::types::AnswerResolution, SharedControlAdmissionError> {
         let _ = conn_id;
         let entry = self.pending_plan_approvals.lock().await.remove(approval_id);
         let Some(entry) = entry else {
@@ -11451,7 +11685,13 @@ impl ConnectionManager {
         // Ignore a dropped receiver: the handler may have abandoned the wait
         // (teardown) at the same instant; the resolved event below still clears
         // the card.
-        let _ = entry.sender.send(answer);
+        let _ = entry.sender.send(answer.clone());
+        let resolution = crate::acp::types::AnswerResolution {
+            answer: serde_json::to_value(&answer).ok(),
+            origin: Some(origin),
+            at: chrono::Utc::now(),
+        };
+        self.record_settled(approval_id, resolution.clone());
         if let Some((state, emitter)) = self
             .get_state_and_emitter(&entry.parent_connection_id)
             .await
@@ -11466,7 +11706,7 @@ impl ConnectionManager {
             )
             .await;
         }
-        AnswerOutcome::Answered(resolution)
+        Ok(resolution)
     }
 
     /// Cancel every pending plan approval parked on a connection that is tearing
@@ -11474,6 +11714,195 @@ impl ConnectionManager {
     /// entry's sender resolves the handler's await as a disconnect (Grok keeps
     /// plan mode active, re-surfaces on reconnect); the `PlanApprovalResolved`
     /// broadcast clears the card. Mirrors [`Self::cancel_questions_by_parent`].
+    fn settled(&self, id: &str) -> crate::acp::types::AnswerResolution {
+        let mut log = self.answers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = log.by_id.get(id) {
+            return r.clone();
+        }
+        let r = crate::acp::types::AnswerResolution::withdrawn();
+        log.record(id, r.clone());
+        r
+    }
+
+    fn record_settled(&self, id: &str, resolution: crate::acp::types::AnswerResolution) {
+        self.answers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(id, resolution);
+    }
+
+    pub fn resolution_of(&self, request_id: &str) -> Option<crate::acp::types::AnswerResolution> {
+        self.answers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .by_id
+            .get(request_id)
+            .cloned()
+    }
+
+    pub async fn set_ask_delegate(
+        &self,
+        conn_id: &str,
+        delegate: Option<crate::acp::types::AskDelegate>,
+    ) {
+        if let Some((state, emitter)) = self.get_state_and_emitter(conn_id).await {
+            if state.read().await.ask_delegate == delegate {
+                return;
+            }
+            state.write().await.ask_delegate = delegate;
+            emit_with_state(&state, &emitter, AcpEvent::AskDelegate { delegate }).await;
+        }
+    }
+
+    pub async fn ask_forwarded(&self, conn_id: &str, request_id: &str, kind: &str) {
+        if let Some((state, emitter)) = self.get_state_and_emitter(conn_id).await {
+            emit_with_state(
+                &state,
+                &emitter,
+                AcpEvent::AskForwarded {
+                    request_id: request_id.to_string(),
+                    kind: kind.to_string(),
+                },
+            )
+            .await;
+        }
+    }
+
+    pub async fn answer_question_from(
+        &self,
+        conn_id: &str,
+        question_id: &str,
+        answer: QuestionAnswer,
+        origin: crate::acp::types::AnswerOrigin,
+    ) -> crate::acp::types::AnswerOutcome {
+        use crate::acp::types::{AnswerOutcome, AnswerResolution};
+        let _ = conn_id;
+        let (entry, outcome, resolution) = {
+            let mut reg = self.pending_questions.lock().await;
+            let Some(entry) = reg.remove(question_id) else {
+                let earlier = self.resolution_of(question_id);
+                return match earlier {
+                    Some(r) if r.is_answer() => AnswerOutcome::AlreadyAnswered(r),
+                    _ => AnswerOutcome::Withdrawn,
+                };
+            };
+            let outcome = build_outcome(&entry.questions, &answer);
+            let recorded = crate::acp::question::redacted_outcome(&entry.questions, &answer);
+            let resolution = AnswerResolution {
+                answer: serde_json::to_value(&recorded).ok(),
+                origin: Some(origin),
+                at: chrono::Utc::now(),
+            };
+            self.record_settled(question_id, resolution.clone());
+            (entry, outcome, resolution)
+        };
+        let _ = entry.sender.send(outcome);
+        if let Some((state, emitter)) = self
+            .get_state_and_emitter(&entry.parent_connection_id)
+            .await
+        {
+            emit_with_state(
+                &state,
+                &emitter,
+                AcpEvent::QuestionResolved {
+                    question_id: question_id.to_string(),
+                    resolution: Some(resolution.clone()),
+                },
+            )
+            .await;
+        }
+        AnswerOutcome::Answered(resolution)
+    }
+
+    pub async fn answer_plan_approval_from(
+        &self,
+        conn_id: &str,
+        approval_id: &str,
+        answer: PlanApprovalAnswer,
+        origin: crate::acp::types::AnswerOrigin,
+    ) -> crate::acp::types::AnswerOutcome {
+        use crate::acp::types::AnswerOutcome;
+        match self
+            .answer_plan_approval_with_admission(conn_id, approval_id, answer, origin)
+            .await
+        {
+            Ok(resolution) => AnswerOutcome::Answered(resolution),
+            Err(SharedControlAdmissionError::InteractionAlreadyResolved { .. }) => {
+                match self.resolution_of(approval_id) {
+                    Some(r) if r.is_answer() => AnswerOutcome::AlreadyAnswered(r),
+                    _ => AnswerOutcome::Withdrawn,
+                }
+            }
+            Err(_) => AnswerOutcome::Withdrawn,
+        }
+    }
+
+    pub async fn bind_selection_conversation(
+        &self,
+        conn_id: &str,
+        row_id: i32,
+        stored_composer_mode_id: Option<String>,
+    ) -> Result<(), AcpError> {
+        let (state, emitter) = self
+            .get_state_and_emitter(conn_id)
+            .await
+            .ok_or_else(|| AcpError::ConnectionNotFound(conn_id.into()))?;
+        self.selection
+            .bind(conn_id, &state, &emitter, row_id, stored_composer_mode_id)
+            .await
+    }
+
+    pub(crate) async fn release_idle(
+        &self,
+        conn_id: &str,
+        deadline: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, AcpError> {
+        {
+            let connections = self.connections.lock().await;
+            let Some(conn) = connections.get(conn_id) else {
+                return Err(AcpError::ConnectionNotFound(conn_id.into()));
+            };
+            let Ok(state) = conn.state.try_read() else {
+                return Ok(false);
+            };
+            if state.status == ConnectionStatus::Prompting
+                || state.turn_in_flight
+                || state.last_activity_at > deadline
+                || teardown_blocker(&state, chrono::Utc::now(), |id| {
+                    connections.contains_key(id)
+                })
+                .is_some()
+            {
+                return Ok(false);
+            }
+        }
+        self.disconnect(conn_id).await?;
+        Ok(true)
+    }
+
+    pub async fn cancel_with_delegated_children(
+        &self,
+        db: &DatabaseConnection,
+        conn_id: &str,
+    ) -> Result<(), AcpError> {
+        if let Some(injection) = self.delegation_snapshot() {
+            injection.broker.cancel_children_of_parent(conn_id).await;
+        }
+        let cmd_tx = {
+            let connections = self.connections.lock().await;
+            connections
+                .get(conn_id)
+                .ok_or_else(|| AcpError::ConnectionNotFound(conn_id.into()))?
+                .cmd_tx
+                .clone()
+        };
+        cmd_tx
+            .send(ConnectionCommand::StopWork)
+            .await
+            .map_err(|_| AcpError::ProcessExited)?;
+        self.cancel(db, conn_id).await
+    }
+
     pub async fn cancel_plan_approvals_by_parent(&self, conn_id: &str) {
         let drained: Vec<(String, crate::acp::types::AnswerResolution)> = {
             let mut reg = self.pending_plan_approvals.lock().await;
@@ -11496,11 +11925,14 @@ impl ConnectionManager {
         // Best-effort card clear: the connection may already be out of the map
         // (disconnect removes it before this sweep), so tolerate `None`.
         if let Some((state, emitter)) = self.get_state_and_emitter(conn_id).await {
-            for approval_id in drained {
+            for (approval_id, resolution) in drained {
                 emit_with_state(
                     &state,
                     &emitter,
-                    AcpEvent::PlanApprovalResolved { approval_id },
+                    AcpEvent::PlanApprovalResolved {
+                        approval_id,
+                        resolution: Some(resolution),
+                    },
                 )
                 .await;
             }
@@ -12325,6 +12757,8 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
                 capture,
                 PromptAdmissionSource::LinkedForeground,
                 brief_suffix(brief),
+                None,
+                None,
             )
             .await
         {
@@ -20352,6 +20786,8 @@ mod tests {
                 bypass_autonomous_hold: false,
                 turn_generation: 1,
                 internal_suffix: Vec::new(),
+                receipt: None,
+                reply_token: None,
             })
             .await
             .unwrap();
@@ -22792,6 +23228,8 @@ mod tests {
                 bypass_autonomous_hold: false,
                 turn_generation: 1,
                 internal_suffix: Vec::new(),
+                receipt: None,
+                reply_token: None,
             })
             .await
             .unwrap();
@@ -22810,6 +23248,8 @@ mod tests {
             true,
             None,
             Vec::new(),
+            None,
+            None,
         );
         let res = tokio::time::timeout(std::time::Duration::from_millis(50), fut).await;
         assert!(
@@ -22848,20 +23288,56 @@ mod tests {
 
         let (blocks, user) = prompt(Some("optimistic-other"));
         let other = mgr
-            .send_prompt_inner(conn_id, blocks, user, Vec::new(), None, None, None)
+            .send_prompt_inner(
+                None,
+                conn_id,
+                blocks,
+                user,
+                false,
+                false,
+                false,
+                None,
+                Vec::new(),
+                None,
+                None,
+            )
             .await;
         assert!(matches!(other, Err(AcpError::TurnInProgress)));
         let (blocks, user) = prompt(None);
         let anonymous = mgr
-            .send_prompt_inner(conn_id, blocks, user, Vec::new(), None, None, None)
+            .send_prompt_inner(
+                None,
+                conn_id,
+                blocks,
+                user,
+                false,
+                false,
+                false,
+                None,
+                Vec::new(),
+                None,
+                None,
+            )
             .await;
         assert!(matches!(anonymous, Err(AcpError::TurnInProgress)));
         assert!(!state.read().await.turn_in_flight);
 
         let (blocks, user) = prompt(Some("optimistic-edit"));
-        mgr.send_prompt_inner(conn_id, blocks, user, Vec::new(), None, None, None)
-            .await
-            .expect("the edited message is admitted");
+        mgr.send_prompt_inner(
+            None,
+            conn_id,
+            blocks,
+            user,
+            false,
+            false,
+            false,
+            None,
+            Vec::new(),
+            None,
+            None,
+        )
+        .await
+        .expect("the edited message is admitted");
         let s = state.read().await;
         assert!(s.turn_in_flight);
         assert!(s.rewind_hold.is_none());

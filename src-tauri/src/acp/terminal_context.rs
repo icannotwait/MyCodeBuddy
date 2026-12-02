@@ -455,6 +455,37 @@ pub(crate) async fn build_acp_launch_inputs(
     })
 }
 
+/// Launch inputs from a runtime env the caller already built (chat, personal
+/// agent, dispatch). Route resolution still reads the live delegation snapshot.
+pub(crate) async fn launch_inputs_for_env(
+    conn: &DatabaseConnection,
+    agent_type: AgentType,
+    conversation_id: Option<i32>,
+    runtime_env: BTreeMap<String, String>,
+    runtime: &DelegationRuntimeSnapshot,
+) -> Result<AcpLaunchInputs, AcpError> {
+    let capability = build_route_capability_snapshot(agent_type, None, &runtime_env);
+    let route_plan = resolve_connect_route_with_capability(
+        conn,
+        agent_type,
+        AcpRouteRequest::root(conversation_id, None),
+        runtime,
+        &capability,
+    )
+    .await?;
+    let terminal_settings = crate::commands::system_settings::load_system_terminal_settings(conn)
+        .await
+        .map_err(|error| AcpError::protocol(error.to_string()))?;
+    Ok(AcpLaunchInputs {
+        runtime_env,
+        terminal_settings,
+        route_plan,
+        origin: DelegationConnectionOrigin::Root,
+        route_preference: Some(runtime.route_policy),
+        route_capability: capability,
+    })
+}
+
 /// Finalize launch inputs into an immutable shell snapshot + declared env.
 ///
 /// Call only after the manager has decided a new process is required (no

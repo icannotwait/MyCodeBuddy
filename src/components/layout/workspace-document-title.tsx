@@ -20,7 +20,7 @@ export function WorkspaceDocumentTitle() {
   const count = isDesktop() ? 0 : unreadBots
 
   useEffect(() => {
-    const base = activeFolder ? `${activeFolder.name} - codeg` : "codeg"
+    const base = activeFolder ? `${activeFolder.name} - DrawCode` : "DrawCode"
     document.title = count > 0 ? `(${count}) ${base}` : base
   }, [activeFolder, count])
 

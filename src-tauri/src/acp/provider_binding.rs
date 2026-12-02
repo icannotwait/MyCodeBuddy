@@ -172,6 +172,7 @@ mod tests {
             model_provider_model: model.map(str::to_string),
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
+            show_thinking: false,
         }
     }
 

@@ -151,6 +151,143 @@ export type ParsedMeta = {
   /** The owner's assistant it ran as (its uid); with it, `assistantId` is
    *  that assistant's row, not a collaboration settings' assistant. */
   botUid: string | null
+  startedAt: string | null
+  finishedAt: string | null
+  /** Wire snake_case object when shape is valid; never throws on bad input. */
+  runtimeStats: DelegationRuntimeStats | null
+  attentionRequest: AttentionRequestSummary | null
+  textPreview: string | null
+  /** Durable run generation injected while reconstructing cold history. */
+  generation: number | null
+  /** Historical metadata is correlation seed, not fresher than a run DTO. */
+  syntheticHistorical: boolean
+}
+
+function readOptionalString(value: unknown): string | null {
+  return typeof value === "string" ? value : null
+}
+
+/** Optional string|null field. Missing → omit; wrong type → invalid. */
+function readOptionalNullableString(
+  obj: Record<string, unknown>,
+  key: string
+): { ok: true; value?: string | null } | { ok: false } {
+  if (!(key in obj)) return { ok: true }
+  const value = obj[key]
+  if (value === null) return { ok: true, value: null }
+  if (typeof value === "string") return { ok: true, value }
+  return { ok: false }
+}
+
+function readOptionalNullableCount(
+  obj: Record<string, unknown>,
+  key: string
+): { ok: true; value?: number | null } | { ok: false } {
+  if (!(key in obj)) return { ok: true }
+  const value = obj[key]
+  if (value === null) return { ok: true, value: null }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return { ok: true, value }
+  }
+  return { ok: false }
+}
+
+/**
+ * Validate a single touched-file entry. Invalid entries fail the whole
+ * runtime_stats object (never partially accept malformed rollups).
+ */
+function parseTouchedFile(value: unknown): DelegationTouchedFile | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null
+  const obj = value as Record<string, unknown>
+  if (typeof obj.path !== "string") return null
+  if (typeof obj.outside_workspace !== "boolean") return null
+  const additions = readOptionalNullableCount(obj, "additions")
+  if (!additions.ok) return null
+  const deletions = readOptionalNullableCount(obj, "deletions")
+  if (!deletions.ok) return null
+  const file: DelegationTouchedFile = {
+    path: obj.path,
+    outside_workspace: obj.outside_workspace,
+  }
+  if (additions.value !== undefined) file.additions = additions.value
+  if (deletions.value !== undefined) file.deletions = deletions.value
+  return file
+}
+
+/**
+ * Shape-guard `runtime_stats` from meta/event JSON. Missing or malformed
+ * objects become `null` (never throw; never invent zero counts).
+ */
+export function parseRuntimeStats(
+  value: unknown
+): DelegationRuntimeStats | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return null
+  }
+  const obj = value as Record<string, unknown>
+  if (typeof obj.started_at !== "string") return null
+  if (
+    typeof obj.tool_call_count !== "number" ||
+    !Number.isFinite(obj.tool_call_count)
+  ) {
+    return null
+  }
+  if (
+    typeof obj.edit_tool_call_count !== "number" ||
+    !Number.isFinite(obj.edit_tool_call_count)
+  ) {
+    return null
+  }
+  if (!Array.isArray(obj.touched_files)) return null
+  if (typeof obj.touched_files_truncated !== "boolean") return null
+  if (typeof obj.line_counts_complete !== "boolean") return null
+
+  const touchedFiles: DelegationTouchedFile[] = []
+  for (const entry of obj.touched_files) {
+    const file = parseTouchedFile(entry)
+    if (!file) return null
+    touchedFiles.push(file)
+  }
+
+  const finishedAt = readOptionalNullableString(obj, "finished_at")
+  if (!finishedAt.ok) return null
+  const additions = readOptionalNullableCount(obj, "additions")
+  if (!additions.ok) return null
+  const deletions = readOptionalNullableCount(obj, "deletions")
+  if (!deletions.ok) return null
+
+  const stats: DelegationRuntimeStats = {
+    started_at: obj.started_at,
+    tool_call_count: obj.tool_call_count,
+    edit_tool_call_count: obj.edit_tool_call_count,
+    touched_files: touchedFiles,
+    touched_files_truncated: obj.touched_files_truncated,
+    line_counts_complete: obj.line_counts_complete,
+  }
+  if (finishedAt.value !== undefined) stats.finished_at = finishedAt.value
+  if (additions.value !== undefined) stats.additions = additions.value
+  if (deletions.value !== undefined) stats.deletions = deletions.value
+  return stats
+}
+
+/**
+ * Shape-guard `attention_request` from meta/event JSON. Invalid → null.
+ */
+export function parseAttentionRequest(
+  value: unknown
+): AttentionRequestSummary | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null
+  const obj = value as Record<string, unknown>
+  if (typeof obj.request_id !== "string" || !obj.request_id) return null
+  if (typeof obj.task_id !== "string" || !obj.task_id) return null
+  if (typeof obj.message !== "string") return null
+  if (typeof obj.created_at !== "string") return null
+  return {
+    request_id: obj.request_id,
+    task_id: obj.task_id,
+    message: obj.message,
+    created_at: obj.created_at,
+  }
 }
 
 /**
@@ -209,6 +346,18 @@ export function parseDelegationMeta(
     assistantId: coerceAssistantId(obj["assistant_id"]),
     assistantName: coerceAssistantName(obj["assistant_name"]),
     botUid: coerceBotUid(obj["bot_uid"]),
+    startedAt: readOptionalString(obj["started_at"]),
+    finishedAt: readOptionalString(obj["finished_at"]),
+    runtimeStats: parseRuntimeStats(obj["runtime_stats"]),
+    attentionRequest: parseAttentionRequest(obj["attention_request"]),
+    textPreview: readOptionalString(obj["text_preview"]),
+    generation:
+      typeof generation === "number" &&
+      Number.isInteger(generation) &&
+      generation > 0
+        ? generation
+        : null,
+    syntheticHistorical: obj["synthetic_historical"] === true,
   }
 }
 
@@ -1404,6 +1553,10 @@ function parseResumeResult(
     (errorText ? parseToolOutput(errorText, true) : null) ??
     parseToolOutput(output)
   )
+}
+
+function readNonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null
 }
 
 function readChildConversationId(obj: Record<string, unknown>): number | null {

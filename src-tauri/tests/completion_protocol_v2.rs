@@ -2531,6 +2531,7 @@ const HISTORICAL_WORKFLOW_ROOT_FEATURES: CompanionFeatures = CompanionFeatures {
     result: false,
     automations: false,
     taskboard: false,
+    personal_agent: false,
     browser: false,
     browser_eval: false,
     computer: false,
@@ -2551,6 +2552,7 @@ const HISTORICAL_COMPLETION_CHILD_FEATURES: CompanionFeatures = CompanionFeature
     result: false,
     automations: false,
     taskboard: false,
+    personal_agent: false,
     browser: false,
     browser_eval: false,
     computer: false,
@@ -4727,6 +4729,7 @@ async fn v2_only_aggregate_acceptance() {
         recovery_authorization_id: None,
         orchestration_binding: None,
         assistant: None,
+        asked: None,
     };
     let dangling_report =
         with_historical_workflow_fixture_mutations(broker.start_delegation(dangling_request)).await;
@@ -4863,6 +4866,7 @@ async fn v2_only_aggregate_acceptance() {
             recovery_authorization_id: None,
             orchestration_binding: None,
             assistant: None,
+            asked: None,
         })
         .await;
     assert_eq!(

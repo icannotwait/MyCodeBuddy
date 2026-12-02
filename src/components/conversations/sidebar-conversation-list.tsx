@@ -154,6 +154,7 @@ import {
   type SidebarLayout,
   type SidebarRow,
 } from "./sidebar-conversation-grouping"
+import { useSidebarReorderAnimation } from "./use-sidebar-reorder-animation"
 import { useRemoteWorkspaceConnections } from "@/hooks/use-remote-workspace-connections"
 import { useSubsessionSync } from "@/hooks/use-subsession-sync"
 import { useConversationAttentionIndex } from "@/hooks/use-conversation-attention"

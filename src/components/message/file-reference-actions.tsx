@@ -31,6 +31,10 @@ import {
   toAbsoluteFilePath,
   toFolderRelativePath,
 } from "@/lib/file-path-display"
+import {
+  GROK_SESSION_IMAGE_MIME_BY_EXTENSION,
+  parseGrokSessionImageRef,
+} from "@/lib/markdown/grok-session-image"
 import { isLocalDesktop, openLocalFile, revealItemInDir } from "@/lib/platform"
 import { copyTextFromMenu } from "@/lib/utils"
 

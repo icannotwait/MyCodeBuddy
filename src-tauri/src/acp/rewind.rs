@@ -248,6 +248,11 @@ mod tests {
             model: None,
             completed_at: None,
             agent_message_id: agent_message_id.map(str::to_string),
+            autonomous_origin: None,
+            generation_ms: None,
+            generation_tokens: None,
+            reasoning_effort: None,
+            outcome: None,
         }
     }
 

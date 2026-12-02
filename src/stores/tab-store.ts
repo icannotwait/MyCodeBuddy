@@ -485,7 +485,6 @@ let lastSavedPayload: string | null = null
 let saveTimer: ReturnType<typeof setTimeout> | null = null
 let saveChain: Promise<unknown> = Promise.resolve()
 let activationSeqCounter = 0
-let webPopoutRefusalSeq = 0
 
 /**
  * Next monotonic activation order. Advances past both the module counter and

@@ -1,3 +1,4 @@
+#![allow(dead_code)] // merge leftovers kept until their call sites are wired
 //! Track the native task and its subsequent planner run in the same SQLite
 //! trajectory. A task is updated in place, including while the WAL is open.
 //! The stdout log can be silent for hours and is not a liveness signal.
@@ -414,6 +415,7 @@ impl Reader {
                     tool_use_id: task.tool_use_id.clone(),
                     result,
                     interim: false,
+                    wire_visible: false,
                 });
             }
             let seen = *self
@@ -488,6 +490,8 @@ impl Reader {
             settled,
             turns,
             watermark,
+            detail_refetch: false,
+            transcript_reset: false,
         }))
     }
 }
@@ -564,6 +568,7 @@ impl Watch {
                         locations: None,
                         meta: None,
                         images: None,
+                        raw_input_is_model_authored: None,
                     },
                 )
                 .await;

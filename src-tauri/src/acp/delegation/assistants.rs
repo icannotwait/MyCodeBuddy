@@ -60,6 +60,11 @@ pub trait AssistantLookup: Send + Sync {
     /// order (the primary first).
     async fn roster(&self) -> Vec<DelegatableAssistant>;
 
+    /// The assistant `id` names, when a delegation may run as it right now.
+    async fn by_id(&self, _id: i32) -> Option<DelegatableAssistant> {
+        None
+    }
+
     /// A delegation that ran as assistant `uid` came to an end: a line in
     /// its own log — who @-mentioned it, on what, how it ended — for its
     /// nightly tidy-up to learn from. Not in its conversation, and no wake
@@ -141,6 +146,11 @@ impl AssistantLookup for DbAssistantLookup {
             .await
             .into_iter()
             .find(|b| b.uid.as_deref() == Some(uid))?;
+        self.delegatable(row).await
+    }
+
+    async fn by_id(&self, id: i32) -> Option<DelegatableAssistant> {
+        let row = self.rows().await.into_iter().find(|b| b.id == id)?;
         self.delegatable(row).await
     }
 

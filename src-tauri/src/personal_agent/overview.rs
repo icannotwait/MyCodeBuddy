@@ -1698,9 +1698,17 @@ impl super::host::EngineHost {
             }),
             false => None,
         };
+        let Ok(registry) = crate::auto_title::InternalAgentSessionRegistry::empty(
+            self.db.conn.clone(),
+            &self.data_dir,
+        ) else {
+            tracing::debug!("[personal_agent] usage sync skipped: session registry unavailable");
+            return;
+        };
         match crate::commands::token_usage::token_usage_sync_core_with(
             &self.db.conn,
             &self.emitter,
+            registry.as_ref(),
             crate::commands::token_usage::TokenUsageSyncMode::Incremental,
             index
                 .as_ref()

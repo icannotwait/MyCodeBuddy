@@ -1080,13 +1080,14 @@ pub async fn token_usage_sync_core(
     registry: &crate::auto_title::InternalAgentSessionRegistry,
     mode: TokenUsageSyncMode,
 ) -> Result<TokenUsageSyncResult, AppCommandError> {
-    token_usage_sync_core_with(conn, emitter, mode, None).await
+    token_usage_sync_core_with(conn, emitter, registry, mode, None).await
 }
 
 /// [`token_usage_sync_core`], handing each conversation it parses to `also`.
 pub async fn token_usage_sync_core_with(
     conn: &sea_orm::DatabaseConnection,
     emitter: &EventEmitter,
+    registry: &crate::auto_title::InternalAgentSessionRegistry,
     mode: TokenUsageSyncMode,
     also: Option<&dyn ParsedConversation>,
 ) -> Result<TokenUsageSyncResult, AppCommandError> {
@@ -2197,6 +2198,7 @@ mod tests {
         let next = token_usage_sync_core(
             &db.conn,
             &EventEmitter::Noop,
+            empty_registry(&db).as_ref(),
             TokenUsageSyncMode::Incremental,
         )
         .await
@@ -2292,6 +2294,7 @@ mod tests {
         let second = token_usage_sync_core(
             &db.conn,
             &EventEmitter::Noop,
+            empty_registry(&db).as_ref(),
             TokenUsageSyncMode::Incremental,
         )
         .await

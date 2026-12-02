@@ -1,3 +1,4 @@
+#![allow(dead_code)] // merge leftovers kept until their call sites are wired
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -19,9 +20,9 @@ use crate::models::{
 use crate::parsers::{
     add_unplaced_usage_to_total, add_usage_to_turn_current_at, backfill_turn_durations,
     compute_session_stats, folder_name_from_path, infer_context_window_max_tokens,
-    is_safe_subagent_id, latest_turn_total_usage_tokens, merge_context_window_stats,
-    relocate_orphaned_tool_results, structurize_read_tool_output, title_from_user_text,
-    truncate_str, visible_title, visible_user_text, AgentEnv, AgentParser, ParseError,
+    merge_context_window_stats, relocate_orphaned_tool_results, structurize_read_tool_output,
+    title_from_user_text, truncate_str, visible_title, visible_user_text, AgentEnv, AgentParser,
+    ParseError,
 };
 
 /// Cap for a single tool result / tool input preview stored on a turn. Grok's

@@ -12,6 +12,7 @@ import {
   PARENT_TOOL_CALL_META_KEY,
   toolCallMovedToBackground,
 } from "./tool-call-normalization"
+import { kimiTodoWriteEntries } from "./plan-parse"
 import { resetJsonParseCacheForTests } from "./try-parse-json"
 
 afterEach(() => {

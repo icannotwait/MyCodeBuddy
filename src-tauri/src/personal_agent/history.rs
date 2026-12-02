@@ -713,6 +713,7 @@ pub(crate) async fn read_sessions(
     db: &AppDatabase,
     index: &HistoryIndex,
     budget: Option<StdDuration>,
+    data_dir: &std::path::Path,
 ) -> bool {
     let Ok(_one) = index.sessions.try_lock() else {
         return true;
@@ -737,9 +738,17 @@ pub(crate) async fn read_sessions(
     let makers = Makers::load(db).await;
     let deadline = budget.map(|b| std::time::Instant::now() + b);
     let total = stale.len();
+    let Ok(registry) =
+        crate::auto_title::InternalAgentSessionRegistry::empty(db.conn.clone(), data_dir)
+    else {
+        tracing::debug!("[personal_agent] history: session registry unavailable");
+        return true;
+    };
     let conn = &db.conn;
+    let registry = &registry;
     let mut parsed = stream::iter(stale.into_iter().map(|(id, at)| async move {
-        let detail = crate::commands::conversations::get_folder_conversation_core(conn, id).await;
+        let detail =
+            crate::commands::conversations::get_folder_conversation_core(conn, registry, id).await;
         (id, at, detail)
     }))
     .buffered(PARSE_CONCURRENCY);
@@ -807,7 +816,7 @@ impl super::host::EngineHost {
                 }
             }
             if !busy {
-                read_sessions(&self.db, &self.history, Some(SESSIONS_PASS)).await;
+                read_sessions(&self.db, &self.history, Some(SESSIONS_PASS), &self.data_dir).await;
             }
         }
     }
@@ -836,7 +845,7 @@ impl super::host::EngineHost {
                 }
             }
             read_rows(&me.db, &me.history).await;
-            read_sessions(&me.db, &me.history, None).await;
+            read_sessions(&me.db, &me.history, None, &me.data_dir).await;
         });
     }
 }

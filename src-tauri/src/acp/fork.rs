@@ -1,3 +1,4 @@
+#![allow(dead_code)] // merge leftovers kept until their call sites are wired
 //! ACP `session/fork` support.
 //!
 //! The request is the schema's typed `ForkSessionRequest` (behind
@@ -789,6 +790,7 @@ mod tests {
                 &[],
                 &ClaudeSessionOptions::new(true),
                 Some(&point),
+                Default::default(),
             ))
             .unwrap();
             let anchor = &wire["_meta"]["jetbrains"]["air"]["fork"];

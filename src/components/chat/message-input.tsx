@@ -160,6 +160,7 @@ import {
 import type { MentionUiLabels } from "@/components/chat/composer/suggestion/types"
 import { ComposerAddMenu } from "@/components/chat/composer/composer-add-menu"
 import { ComposerImageThumbnails } from "@/components/chat/composer/composer-image-thumbnails"
+import { useComposerMentionLabels } from "@/components/chat/composer/use-composer-mention-labels"
 import { useComposerAttachments } from "@/components/chat/composer/use-composer-attachments"
 import { useComposerShortcuts } from "@/components/chat/composer/use-composer-shortcuts"
 

@@ -1708,6 +1708,7 @@ impl PersonalAgentEngine {
                             agent_type,
                             Some(d.title.clone()),
                             None,
+                            None,
                         )
                         .await
                     }
@@ -1740,6 +1741,7 @@ impl PersonalAgentEngine {
                             folder_id,
                             agent_type,
                             Some(d.title.clone()),
+                            None,
                         )
                         .await
                     }
@@ -1816,7 +1818,8 @@ impl PersonalAgentEngine {
             .map_err(|e| e.to_string())?;
         let conn_id = self
             .manager
-            .spawn_agent(
+            .spawn_from_runtime_env(
+                &self.db.conn,
                 agent_type,
                 Some(cwd),
                 None,
@@ -1825,8 +1828,11 @@ impl PersonalAgentEngine {
                 self.emitter.clone(),
                 work.agent_options.mode_id.clone(),
                 work.agent_options.config_values.clone(),
+                false,
+                Some(conversation_id),
             )
             .await
+            .map(|outcome| outcome.connection_id)
             .map_err(|e| e.to_string())?;
         self.track_conn(&conn_id, d.id).await;
         let _ = svc::update_dispatch(
@@ -3920,7 +3926,8 @@ impl PersonalAgentEngine {
                 .await
                 .map_err(|e| e.to_string())?;
                 self.manager
-                    .spawn_agent(
+                    .spawn_from_runtime_env(
+                        &self.db.conn,
                         work.agent_type,
                         Some(folder.path.clone()),
                         Some(session_id),
@@ -3929,8 +3936,11 @@ impl PersonalAgentEngine {
                         self.emitter.clone(),
                         work.agent_options.mode_id.clone(),
                         work.agent_options.config_values.clone(),
+                        false,
+                        Some(conversation_id),
                     )
                     .await
+                    .map(|outcome| outcome.connection_id)
                     .map_err(|e| e.to_string())?
             }
         };

@@ -62,7 +62,6 @@ import { rehypeListDirection } from "./rehype-list-direction"
 import { markdownLocalImageComponents } from "./markdown-local-image"
 import { markdownImageComponents } from "./markdown-image-zoom"
 import { rehypeLinkedImages } from "./rehype-linked-images"
-import { MATH_FENCE_PAD, useStreamdownPlugins } from "./streamdown-plugins"
 
 export type MessageProps = HTMLAttributes<HTMLDivElement> & {
   from: UIMessage["role"]

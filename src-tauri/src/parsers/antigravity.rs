@@ -1,3 +1,4 @@
+#![allow(dead_code)] // merge leftovers kept until their call sites are wired
 //! Transcript reader for Google Antigravity — both the CLI's own `agy acp`
 //! sessions (the current backend) and the standalone `agy_acp_server` archives
 //! codeg used before.
@@ -68,7 +69,7 @@ use crate::parsers::{
     backfill_turn_durations, compute_session_stats, folder_name_from_path,
     infer_context_window_max_tokens, merge_context_window_stats, relocate_orphaned_tool_results,
     select_unique_recovery_match, structurize_read_tool_output, title_from_user_text, truncate_str,
-    visible_user_text, AgentEnv, AgentParser, ParseError, RecoveryQuery,
+    AgentEnv, AgentParser, ParseError, RecoveryQuery,
 };
 
 /// Bound a single tool output / input preview so one enormous step cannot blow
@@ -137,6 +138,11 @@ fn resolve_gemini_home_from(
         Some(value) => expand_home_prefix(&value, home_dir.as_ref()),
         None => home_dir.unwrap_or_default().join(".gemini"),
     }
+}
+
+/// `<home>/antigravity-acp` — the ACP server's private directory.
+pub(crate) fn resolve_antigravity_acp_dir() -> PathBuf {
+    resolve_gemini_home().join(ACP_SUBDIR)
 }
 
 /// `<home>/antigravity-cli/conversations` — the Antigravity CLI's session
@@ -2301,6 +2307,11 @@ fn project_steps_in(steps: &[Step], parent: Option<&str>) -> SessionParse {
                     model: None,
                     completed_at: line.completed_at,
                     agent_message_id: None,
+                    autonomous_origin: None,
+                    generation_ms: None,
+                    generation_tokens: None,
+                    reasoning_effort: None,
+                    outcome: None,
                 });
             }
             continue;

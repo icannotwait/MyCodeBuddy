@@ -121,7 +121,7 @@ pub async fn enable_agent_for_test(db: &AppDatabase, agent_type: AgentType) {
         crate::db::service::agent_setting_service::AgentSettingsUpdate {
             enabled: true,
             env_json: None,
-            model_provider_id: None,
+            binding: crate::db::service::agent_setting_service::ProviderBindingColumns::none(),
         },
     )
     .await

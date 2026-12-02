@@ -6889,6 +6889,16 @@ pub(crate) fn pi_project_trust_launch_block(
     ))
 }
 
+/// Write Antigravity's `auth.type` from the stored agent row and report what happened.
+pub(crate) async fn acp_sync_antigravity_settings_core(
+    db: &AppDatabase,
+) -> Result<crate::acp::connection::AntigravitySyncReport, AcpError> {
+    let runtime_env = antigravity_runtime_env(db).await?;
+    Ok(crate::acp::connection::sync_antigravity_settings_for_env(
+        &runtime_env,
+    ))
+}
+
 /// The environment a real Antigravity launch would compose from the STORED row.
 ///
 /// The read error is PROPAGATED, unlike the `.ok().flatten()` the pi trust path
@@ -12519,6 +12529,7 @@ pub(crate) async fn spawn_with_conversation_selection(
     working_dir: Option<String>,
     session_id: Option<String>,
     runtime_env: BTreeMap<String, String>,
+    runtime: &crate::commands::delegation::DelegationRuntimeSnapshot,
     owner_window_label: String,
     emitter: EventEmitter,
     conversation_id: Option<i32>,
@@ -12532,6 +12543,7 @@ pub(crate) async fn spawn_with_conversation_selection(
         working_dir,
         session_id,
         runtime_env,
+        runtime,
         owner_window_label,
         emitter,
         conversation_id,
@@ -12567,6 +12579,7 @@ pub(crate) async fn spawn_and_bind_conversation_selection(
     working_dir: Option<String>,
     session_id: Option<String>,
     runtime_env: BTreeMap<String, String>,
+    runtime: &crate::commands::delegation::DelegationRuntimeSnapshot,
     owner_window_label: String,
     emitter: EventEmitter,
     conversation_id: Option<i32>,
@@ -12583,16 +12596,28 @@ pub(crate) async fn spawn_and_bind_conversation_selection(
         client_config_values,
     )
     .await;
+    let launch_inputs = crate::acp::terminal_context::launch_inputs_for_env(
+        db,
+        agent_type,
+        conversation_id,
+        runtime_env,
+        runtime,
+    )
+    .await?;
+    let launch_context = crate::auto_title::user_launch_context_from_db(db).await;
     let connection_id = manager
         .spawn_agent(
             agent_type,
             working_dir,
             session_id,
-            runtime_env,
+            launch_inputs,
             owner_window_label,
             emitter,
             selection.mode_id.clone(),
             selection.config_values.clone(),
+            launch_context,
+            None,
+            None,
         )
         .await?;
     // Before returning, so a setter right after connect finds the binding.
@@ -12908,6 +12933,15 @@ pub async fn acp_set_composer_mode(
     manager
         .set_composer_mode(&connection_id, mode_id, initial.unwrap_or(false))
         .await
+}
+
+/// Project the saved Antigravity auth choice into the server's settings file.
+#[cfg(feature = "tauri-runtime")]
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn acp_sync_antigravity_settings(
+    db: tauri::State<'_, AppDatabase>,
+) -> Result<crate::acp::connection::AntigravitySyncReport, AcpError> {
+    acp_sync_antigravity_settings_core(&db).await
 }
 
 #[cfg(feature = "tauri-runtime")]

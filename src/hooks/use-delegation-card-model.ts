@@ -1167,42 +1167,27 @@ export function useDelegationCardModel(
   const childAwaitingUser = blockingPrompts(childLive) != null
   const ended = useMemo(() => taskEnding(laterReport), [laterReport])
 
-  // The assistant the task runs as: the live binding → the call's own
-  // `assistant_id` → the broker report → the historical meta. Its name comes
-  // from the same places, bar the call (which carries none).
-  const assistantId =
-    binding?.assistantId ??
-    parsed.assistantId ??
-    toolOutput?.assistantId ??
-    parsedMeta?.assistantId ??
-    null
-  const assistantName =
-    binding?.assistantName ??
-    toolOutput?.assistantName ??
-    parsedMeta?.assistantName ??
-    null
-  const botUid =
-    binding?.botUid ??
-    parsed.botUid ??
-    toolOutput?.botUid ??
-    parsedMeta?.botUid ??
-    null
-
-  // Live binding → the call's own `agent_type` argument → the broker report's
-  // `agent_type` → the historical meta injected from the child's DB row. The
-  // last two are what a `resume_delegation` card runs on: its arguments name a
-  // task, never an agent. A call that names an assistant skips its own
-  // `agent_type`: the backend ignores it (the assistant decides), so a host
-  // that fills it in anyway must not paint the wrong agent.
-  const agentType: AgentType | null =
-    binding?.agentType ??
-    (assistantId === null && botUid === null ? parsed.agentType : null) ??
-    toolOutput?.agentType ??
-    parsedMeta?.agentType ??
-    null
-  const identity = useMemo<DelegationIdentity>(
-    () => ({ agentType, assistantId, assistantName, botUid }),
-    [agentType, assistantId, assistantName, botUid]
+  const defaultWorkUnitSources = useMemo<readonly DelegationCardSource[]>(
+    () => [
+      {
+        parentToolUseId,
+        parentConversationId,
+        input,
+        output,
+        errorText,
+        state,
+        meta,
+      },
+    ],
+    [
+      parentToolUseId,
+      parentConversationId,
+      input,
+      output,
+      errorText,
+      state,
+      meta,
+    ]
   )
   const workUnitSources = options?.workUnitSources ?? defaultWorkUnitSources
   const stickyKey = options?.stickyKey ?? null
@@ -1236,34 +1221,70 @@ export function useDelegationCardModel(
   })
   const tickerEligible = isTickerEligible(previewModel)
 
-  return {
-    agentType,
-    identity,
-    // Parsed raw_input first (full text on hosts that carry it), then the
-    // live binding's preview, then the broker meta — the latter two are the
-    // only sources on hosts whose announcements never carry arguments
-    // (Cursor), covering live / refresh-mid-run / persisted respectively.
-    task: parsed.task ?? binding?.task ?? parsedMeta?.task ?? null,
-    taskId:
-      taskId ?? taskIdHint ?? binding?.taskId ?? parsedMeta?.taskId ?? null,
-    status,
-    errorCode,
-    childConversationId,
-    childConnectionId,
-    // Broker-stamped meta alone is proof enough of a delegation — the
-    // persisted Cursor shape has empty raw_input and no live binding. So is a
-    // report that named the child: a persisted `resume_delegation` result has
-    // no binding and no meta until the DB injection runs, but its
-    // `agent_type` / `child_conversation_id` already identify the sub-agent.
-    hasModel: Boolean(
-      binding ||
-      parsed.agentType ||
-      parsed.assistantId ||
-      parsed.botUid ||
-      parsed.task ||
-      parsedMeta ||
-      toolOutput?.agentType ||
-      toolOutput?.childConversationId != null
-    ),
-  }
+  useEffect(() => {
+    if (!tickerEligible) return
+    return retainRunningTicker()
+  }, [tickerEligible])
+
+  const subscribeTicker = useCallback(
+    (cb: () => void) => {
+      if (!tickerEligible) return () => {}
+      return subscribeRunningTicker(cb)
+    },
+    [tickerEligible]
+  )
+  const tickerVersion = useSyncExternalStore(
+    subscribeTicker,
+    getRunningTickerVersion,
+    () => 0
+  )
+
+  return useMemo(
+    () => {
+      // eslint-disable-next-line react-hooks/purity -- tickerVersion is the clock; this reads it when the ticker re-renders
+      const nowMs = Date.now()
+      return mergeDelegationWorkUnitModel({
+        model: buildDelegationCardModel({
+          parsedInput,
+          parsedMeta,
+          toolOutput,
+          binding,
+          runSnapshot,
+          childProjection,
+          childAwaitingPermission: childAwaitingUser,
+          childAwaitingUser,
+          ended,
+          state,
+          errorText,
+          nowMs,
+          displayTaskId,
+        }),
+        sources: workUnitSources,
+        stickyKey,
+        nowMs,
+        hasLiveBinding: hasEffectiveLiveBinding,
+        explicitUserCancel,
+      })
+    },
+    // tickerVersion forces elapsed recompute while running.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- tickerVersion is intentional
+    [
+      parsedInput,
+      parsedMeta,
+      toolOutput,
+      binding,
+      runSnapshot,
+      childProjection,
+      childAwaitingUser,
+      ended,
+      state,
+      errorText,
+      displayTaskId,
+      workUnitSources,
+      stickyKey,
+      explicitUserCancel,
+      hasEffectiveLiveBinding,
+      tickerVersion,
+    ]
+  )
 }

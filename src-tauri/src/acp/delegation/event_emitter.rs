@@ -1179,6 +1179,7 @@ mod tests {
                 stalled_since: None,
                 assistant_id: None,
                 assistant_name: None,
+                bot_uid: None,
             },
         );
         let registry = attribution.registry().clone();

@@ -450,7 +450,7 @@ fn configure_agy_command(
     command: &mut tokio::process::Command,
     runtime_env: &BTreeMap<String, String>,
 ) {
-    let env = crate::acp::connection::antigravity_launch_env(runtime_env);
+    let env = crate::acp::connection::antigravity_launch_env(runtime_env, None);
     for (key, value) in &env {
         if value.is_empty() {
             command.env_remove(key);

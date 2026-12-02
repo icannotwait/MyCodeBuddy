@@ -1259,7 +1259,8 @@ mod tests {
                 crate::db::service::agent_setting_service::AgentSettingsUpdate {
                     enabled: false,
                     env_json: None,
-                    model_provider_id: None,
+                    binding:
+                        crate::db::service::agent_setting_service::ProviderBindingColumns::none(),
                 },
             )
             .await

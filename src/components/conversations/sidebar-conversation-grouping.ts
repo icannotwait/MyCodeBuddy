@@ -12,7 +12,6 @@ import {
   type SidebarSortMode,
   type SidebarSectionKey,
   type SidebarSectionOrder,
-  type SidebarSortMode,
 } from "@/lib/sidebar-view-mode-storage"
 import {
   EMPTY_OPTIMISTIC_ACTIVITY_BY_ID,

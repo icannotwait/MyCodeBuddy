@@ -1071,6 +1071,7 @@ mod tests {
             locations: None,
             meta: None,
             images: None,
+            raw_input_is_model_authored: None,
         }
     }
 
@@ -1086,6 +1087,7 @@ mod tests {
             locations: None,
             meta: Some(serde_json::json!({ "claudeCode": { "parentToolUseId": parent } })),
             images: None,
+            raw_input_is_model_authored: None,
         }
     }
 
@@ -1101,6 +1103,7 @@ mod tests {
             locations: None,
             meta: None,
             images: None,
+            raw_input_is_model_authored: None,
         }
     }
 
@@ -1143,6 +1146,9 @@ mod tests {
             session_id: "s".into(),
             stop_reason: "end_turn".into(),
             agent_type: "claude_code".into(),
+            mark_awaiting_reply: false,
+            provider_turn_id: None,
+            termination_source: None,
         }
     }
 
@@ -1276,6 +1282,7 @@ mod tests {
             locations: None,
             meta: Some(serde_json::json!({ "contextCompaction": { "version": 1 } })),
             images: None,
+            raw_input_is_model_authored: None,
         };
         let s = run(&[text("Working on it."), compaction]);
         let (n, kind, title, _) = current_step(&s).unwrap();
@@ -1512,6 +1519,7 @@ mod tests {
             locations: Some(serde_json::json!([{ "path": "/w/src/parser.rs" }])),
             meta: None,
             images: None,
+            raw_input_is_model_authored: None,
         }
     }
 
@@ -1527,6 +1535,7 @@ mod tests {
             locations: None,
             meta: None,
             images: None,
+            raw_input_is_model_authored: None,
         }
     }
 
@@ -1634,6 +1643,7 @@ mod tests {
                 locations: Some(serde_json::json!([{ "path": "memory/hours.md" }])),
                 meta: None,
                 images: None,
+                raw_input_is_model_authored: None,
             },
             done(),
         ]);

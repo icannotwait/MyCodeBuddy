@@ -4340,7 +4340,6 @@ pub(crate) fn group_into_turns_with_origins(
                 autonomous_origin: None,
                 generation_ms: None,
                 generation_tokens: None,
-                agent_message_id: None,
                 agent_message_id: msg.agent_message_id.clone(),
             });
             i += 1;

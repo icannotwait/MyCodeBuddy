@@ -1,3 +1,4 @@
+#![allow(dead_code)] // merge leftovers kept until their call sites are wired
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -4407,6 +4408,7 @@ impl CodexParser {
                                     model: None,
                                     completed_at: Some(timestamp),
                                     agent_message_id: source_id,
+                                    reasoning_effort: None,
                                 });
                             }
                             "thread_goal_updated" => {
@@ -6129,6 +6131,7 @@ impl CodexParser {
                     model: None,
                     completed_at: Some(timestamp),
                     agent_message_id: None,
+                    reasoning_effort: None,
                 },
             );
         }
@@ -8575,7 +8578,6 @@ fn group_into_turns(messages: Vec<UnifiedMessage>) -> Vec<MessageTurn> {
                 autonomous_origin: None,
                 generation_ms: None,
                 generation_tokens: None,
-                agent_message_id: None,
                 agent_message_id: msg.agent_message_id.clone(),
             });
             i += 1;

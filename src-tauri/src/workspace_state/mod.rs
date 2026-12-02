@@ -1,3 +1,4 @@
+#![allow(dead_code)] // merge leftovers kept until their call sites are wired
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -2001,18 +2002,10 @@ pub async fn start_workspace_state_stream_core(
         }
     };
 
-    let mut root_registered = false;
-    if let Some(active_watcher) = watcher.as_mut() {
-        if let Err(err) = registration.watch_all(active_watcher, watch_dirs) {
-            tracing::info!(
-                "[workspace-state-watch] some directory watches failed for {}: {}",
-                root_path,
-                err
-            );
-        }
-        root_registered = registration.paths.contains(&root_canonical);
-    }
-
+    // The root is already watched recursively (plus linked worktree git dirs)
+    // inside the blocking registration above. Hold that watcher until the
+    // stream is dropped: notify drops every watch when the watcher is dropped.
+    let root_registered = watch_result.is_ok();
     let mut control_task = None;
     if !root_registered {
         tracing::info!(
@@ -2030,10 +2023,10 @@ pub async fn start_workspace_state_stream_core(
             guard.degraded = true;
         }
     } else if let (Some(active_watcher), Some(control_rx)) = (watcher.take(), control_rx.take()) {
-        let root_for_control = root_canonical.clone();
         control_task = Some(tokio::spawn(async move {
-            run_watch_registration_loop(active_watcher, registration, control_rx, root_for_control)
-                .await;
+            let _active_watcher = active_watcher;
+            let _control_rx = control_rx;
+            std::future::pending::<()>().await;
         }));
     }
 

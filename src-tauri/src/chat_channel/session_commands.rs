@@ -56,6 +56,7 @@ pub(crate) async fn channel_launch_context_from_db(
         purpose: ConnectionPurpose::User,
         inherited_locale: Some(resolve_channel_app_locale(db).await),
         delegation_can_spawn_child: false,
+        personal_agent: false,
     }
 }
 
@@ -976,7 +977,7 @@ pub async fn handle_resume(
             return RichMessage::error(format!("{}{e}", i18n::failed_to_start_agent_label(lang)));
         }
     };
-    let _ = runtime;
+    let runtime_snapshot = runtime.snapshot();
 
     // Spawn agent with session_id for resume.
     let owner_label = owner_label_for(channel_id, sender_id, target);
@@ -988,6 +989,7 @@ pub async fn handle_resume(
         Some(folder.path.clone()),
         conv.external_id.clone(),
         runtime_env,
+        &runtime_snapshot,
         owner_label,
         emitter.clone(),
         Some(conv.id),
@@ -1637,7 +1639,7 @@ async fn spawn_chat_connection_for_conversation(
         build_chat_session_runtime_env(db, conv.agent_type, conv.external_id.as_deref(), data_dir)
             .await
             .map_err(|e| e.to_string())?;
-    let _ = runtime;
+    let runtime_snapshot = runtime.snapshot();
     let owner_label = owner_label_for(channel_id, sender_id, target);
     // The conversation's own stored selection is replayed (codeg#1179).
     let connection_id = crate::commands::acp::spawn_with_conversation_selection(
@@ -1647,6 +1649,7 @@ async fn spawn_chat_connection_for_conversation(
         Some(folder.path.clone()),
         conv.external_id.clone(),
         runtime_env,
+        &runtime_snapshot,
         owner_label,
         emitter.clone(),
         Some(conv.id),
@@ -2450,7 +2453,8 @@ mod tests {
                 agent_setting_service::AgentSettingsUpdate {
                     enabled: false,
                     env_json: None,
-                    model_provider_id: None,
+                    binding:
+                        crate::db::service::agent_setting_service::ProviderBindingColumns::none(),
                 },
             )
             .await

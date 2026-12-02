@@ -35,7 +35,6 @@ import {
 import { toast } from "sonner"
 
 import { Button } from "@/components/ui/button"
-import { ButtonGroup } from "@/components/ui/button-group"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
@@ -45,10 +44,6 @@ import {
   SettingsSaveBar,
   SettingsSection,
 } from "@/components/shared/settings-section"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
-import { Switch } from "@/components/ui/switch"
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import {
   acpListAgents,
   type DelegationSettings,
@@ -59,7 +54,12 @@ import {
 import { toErrorMessage } from "@/lib/app-error"
 import { subscribe } from "@/lib/platform"
 import { DELEGATION_SETTINGS_CHANGED_EVENT } from "@/lib/types"
-import type { AgentDelegationDefaults, AgentType } from "@/lib/types"
+import type {
+  AgentDelegationDefaults,
+  AgentType,
+  DelegationProfile,
+  DelegationRoutePolicy,
+} from "@/lib/types"
 import { openPersonalAgentPage } from "@/lib/personal-agent-open"
 import { DelegationAgentDefaultsPanel } from "./delegation-agent-defaults"
 import { DelegationProfilesPanel } from "./delegation-profiles"
@@ -497,14 +497,27 @@ export function DelegationSettingsSection() {
         </TabsContent>
 
         <TabsContent value="assistants" className="pt-2">
-          <AssistantsPanel
-            delegationEnabled={persisted ? persisted.enabled : null}
-            unsavedTabs={unsavedTabs}
-            onShowUnsaved={() =>
-              setTab(generalDirty ? "general" : "agentDefaults")
-            }
-            onShowGeneral={() => setTab("general")}
-          />
+          <SettingCard>
+            <SettingRow
+              icon={Users}
+              title={t("assistantsMoved")}
+              description={t("assistantsMovedHint")}
+              control={
+                <Button
+                  size="sm"
+                  variant="outline"
+                  data-assistants-moved
+                  onClick={() =>
+                    void openPersonalAgentPage("assistants").catch((err) =>
+                      toast.error(toErrorMessage(err))
+                    )
+                  }
+                >
+                  {t("assistantsMovedOpen")}
+                </Button>
+              }
+            />
+          </SettingCard>
         </TabsContent>
 
         <TabsContent value="profiles" className="pt-2">

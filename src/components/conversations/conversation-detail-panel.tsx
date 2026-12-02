@@ -7,12 +7,16 @@ import {
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useShallow } from "zustand/react/shallow"
 import {
+  AlertCircle,
+  Check,
   Copy,
   Download,
   FileCode,
   FileImage,
   FileText,
   Info,
+  Loader2,
+  Plus,
   RefreshCw,
   SquarePen,
   X,
@@ -20,6 +24,8 @@ import {
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
 import {
+  extractPermissionToolCallId,
+  getCachedSelectors,
   useAcpActions,
   useAcpEvent,
   useConnectionStore,
@@ -38,13 +44,21 @@ import { FolderTabsEmptyState } from "@/components/conversations/folder-tabs-emp
 import { useTabActions, useTabStore } from "@/contexts/tab-context"
 import {
   groupOfTab,
+  isReparentUnmount,
+  reparentedViewRuntimeConversationId,
   shellGroupOfTab,
+  trackConversationView,
   useVisibleConversationLayout,
   useVisibleConversationTabs,
 } from "@/stores/tab-store"
 import { computeRects, leafIds } from "@/lib/tab-group-layout"
 import { useTaskContext } from "@/contexts/task-context"
-import { cn, copyTextToClipboard, randomUUID } from "@/lib/utils"
+import {
+  cn,
+  copyTextFromMenu,
+  copyTextToClipboard,
+  randomUUID,
+} from "@/lib/utils"
 import { buildQuotedMarkdown } from "@/lib/message-quote"
 import { useConnectionLifecycle } from "@/hooks/use-connection-lifecycle"
 import { useMessageQueue, type QueuedMessage } from "@/hooks/use-message-queue"
@@ -61,8 +75,6 @@ import { useWorkspaceView } from "@/contexts/workspace-context"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { usePlatform } from "@/hooks/use-platform"
 import { useZoomLevel } from "@/hooks/use-appearance"
-import { getFolderConversation } from "@/lib/api"
-import { isWindowedDetail } from "@/lib/turn-window"
 import { isDesktop } from "@/lib/platform"
 import { ChromeReserve } from "@/components/layout/chrome-reserve"
 import { leftChromeReserve, rightChromeReserve } from "@/lib/window-chrome"
@@ -92,14 +104,23 @@ import {
   claimRuntimeSession,
   getConversationIdByExternalIdFromStore,
   getRuntimeSession,
+  getTimelineTurns,
+  releaseRuntimeSession,
   useConversationRuntimeActions,
   useConversationRuntimeStore,
 } from "@/stores/conversation-runtime-store"
 import type { PointerEvent as ReactPointerEvent } from "react"
 import {
   type AgentType,
+  type ContentBlock,
   type ConversationStatus,
   type EventEnvelope,
+  type MessageTurn,
+  type PlanApprovalAnswer,
+  type PromptDraft,
+  type PromptInputBlock,
+  type QuestionAnswer,
+  type UserMessageBlock,
 } from "@/lib/types"
 import {
   ContextMenu,
@@ -125,6 +146,56 @@ import {
 import { AskConversationDrawer } from "./ask-conversation-drawer"
 import { ConversationDetailHeader } from "./conversation-detail-header"
 import { SessionDetailsDialog } from "./session-details-dialog"
+import { DelegationRouteMenu } from "@/components/conversations/delegation-route-menu"
+import {
+  MessageListView,
+  type LiveRunsSource,
+} from "@/components/message/message-list-view"
+import {
+  GoalControlProvider,
+  type GoalControlValue,
+} from "@/components/message/goal-control-context"
+import { useAdvertisedGoalActions } from "@/hooks/use-goal-actions"
+import { ConversationShell } from "@/components/chat/conversation-shell"
+import { SessionConfigStaleBanner } from "@/components/chat/session-config-stale-banner"
+import { PiProjectTrustBanner } from "@/components/chat/pi-project-trust-banner"
+import { FeedbackNotesDisplay } from "@/components/chat/feedback-notes-display"
+import { FeedbackDialog } from "@/components/chat/feedback-dialog"
+import { AgentDiagnosticsDialog } from "@/components/settings/agent-diagnostics-dialog"
+import { useFeedbackEnabled } from "@/hooks/use-feedback-enabled"
+import { useSessionFeedback } from "@/hooks/use-session-feedback"
+import { AgentSelector } from "@/components/chat/agent-selector"
+import { ChatInput } from "@/components/chat/chat-input"
+import { WelcomeHero, WelcomeTip } from "@/components/chat/welcome-hero"
+import { QuickActions } from "@/components/chat/quick-actions"
+import type { ComposerInjectContent } from "@/components/chat/message-input"
+import { ScrollArea } from "@/components/ui/scroll-area"
+import { useConversationDetail } from "@/hooks/use-conversation-detail"
+import { useOutOfTurnContentNotice } from "@/hooks/use-out-of-turn-content-notice"
+import {
+  buildSteerPayload,
+  extractUserImagesFromDraft,
+  getPromptDraftDisplayText,
+  promptDraftTitleSeed,
+} from "@/lib/prompt-draft"
+import {
+  lastUserPromptText,
+  type SessionFailureAction,
+} from "@/lib/session-failures"
+import { userPromptHistory } from "@/lib/composer-history"
+import { contentBlocksFromUserMessage } from "@/lib/user-message-blocks"
+import { getAgentLabel } from "@/lib/custom-agents"
+import {
+  getSavedModeId,
+  saveModePreference,
+} from "@/lib/selector-prefs-storage"
+import {
+  adoptLegacyNewConversationDraft,
+  buildConversationDraftStorageKey,
+  buildNewConversationDraftStorageKey,
+  clearMessageInputDraft,
+  saveMessageInputDraft,
+} from "@/lib/message-input-draft"
 interface ConversationTabViewProps {
   tabId: string
   conversationId: number | null

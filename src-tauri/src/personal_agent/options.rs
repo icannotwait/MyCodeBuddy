@@ -342,7 +342,13 @@ pub async fn probe(
             preferred.insert(id.to_string(), v.to_string());
         }
         crate::commands::acp::acp_describe_agent_options_core(
-            manager, db, data_dir, agent_type, None, preferred,
+            manager,
+            db,
+            data_dir,
+            agent_type,
+            None,
+            &crate::commands::delegation::DelegationRuntimeSettings::default().snapshot(),
+            preferred,
         )
         .await
         .map_err(|e| e.to_string())

@@ -1,3 +1,4 @@
+#![allow(dead_code)] // merge leftovers kept until their call sites are wired
 //! Live ACP session titles.
 //!
 //! Agents publish a session name through `session_info_update.title`. Codeg

@@ -19,6 +19,7 @@ import {
   reuseSet,
   selectChatConversationsWithReuse,
   selectPinnedWithReuse,
+  sidebarRowKey,
   classifyRecentConversation,
   selectRecentConversationsWithReuse,
   worktreeChildrenByParent,

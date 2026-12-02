@@ -1791,6 +1791,7 @@ fn completed_from_existing_report(
     let assistant = report.assistant_id.map(|id| AssistantRef {
         id,
         name: report.assistant_name.clone().unwrap_or_default(),
+        bot_uid: None,
     });
     Some(build_completed(
         parent_connection_id,
@@ -2552,6 +2553,7 @@ fn report_from_outcome(
         assistant_id: None,
         assistant_name: None,
         progress: None,
+        bot: None,
     }
 }
 
@@ -2916,6 +2918,7 @@ fn running_ack(
         assistant_id: None,
         assistant_name: None,
         progress: None,
+        bot: None,
     }
 }
 
@@ -3131,6 +3134,7 @@ fn resume_ack(
         assistant_id: None,
         assistant_name: None,
         progress: None,
+        bot: None,
     }
 }
 
@@ -3169,6 +3173,7 @@ fn not_resumable_report(
         assistant_id: None,
         assistant_name: None,
         progress: None,
+        bot: None,
     }
 }
 
@@ -3291,6 +3296,7 @@ fn running_report(task_id: &str, task: &RunningTask) -> DelegationTaskReport {
         assistant_id: None,
         assistant_name: None,
         progress: None,
+        bot: None,
     }
     .with_assistant(task.assistant.as_ref())
 }
@@ -3316,6 +3322,7 @@ fn completed_report(task_id: &str, c: &CompletedTask) -> DelegationTaskReport {
         assistant_id: None,
         assistant_name: None,
         progress: c.progress.clone(),
+        bot: None,
     }
     .with_assistant(c.assistant.as_ref())
 }
@@ -3346,6 +3353,7 @@ fn unknown_report(task_id: &str) -> DelegationTaskReport {
         assistant_id: None,
         assistant_name: None,
         progress: None,
+        bot: None,
     }
 }
 
@@ -3379,6 +3387,7 @@ fn db_report(task_id: &str, rec: &ChildStatusRecord) -> DelegationTaskReport {
         assistant_id: None,
         assistant_name: None,
         progress: None,
+        bot: None,
     }
     .with_assistant(rec.assistant.as_ref())
 }
@@ -5380,7 +5389,14 @@ impl DelegationBroker {
     /// it runs on — read now, never frozen at session launch.
     pub async fn resolve_assistant(&self, id: i32) -> Option<(AgentType, DelegationAssistant)> {
         self.assistants
-            .delegatable(id)
+            .by_id(id)
+            .await
+            .map(|a| (a.agent_type, a.into()))
+    }
+
+    pub async fn resolve_bot(&self, uid: &str) -> Option<(AgentType, DelegationAssistant)> {
+        self.assistants
+            .by_uid(uid)
             .await
             .map(|a| (a.agent_type, a.into()))
     }
@@ -7232,8 +7248,9 @@ impl DelegationBroker {
                     delegation_call_id: call_id.clone(),
                     assistant: req.assistant.as_ref().map(|a| {
                         crate::acp::delegation::spawner::AssistantLink {
-                            id: a.id,
+                            id: Some(a.id),
                             snapshot: a.run_snapshot(),
+                            bot_uid: None,
                         }
                     }),
                 }),
@@ -7804,8 +7821,9 @@ impl DelegationBroker {
             delegation_call_id: call_id.clone(),
             assistant: req.assistant.as_ref().map(|a| {
                 crate::acp::delegation::spawner::AssistantLink {
-                    id: a.id,
+                    id: Some(a.id),
                     snapshot: a.run_snapshot(),
+                    bot_uid: None,
                 }
             }),
         };
@@ -9105,6 +9123,7 @@ impl DelegationBroker {
                         .as_ref()
                         .map(|assistant| assistant.name.clone()),
                     progress: None,
+                    bot: None,
                 };
                 {
                     let mut inner = self.pending.inner.lock().await;
@@ -13884,6 +13903,7 @@ impl DelegationBroker {
                         let assistant = report.assistant_id.map(|id| AssistantRef {
                             id,
                             name: report.assistant_name.clone().unwrap_or_default(),
+                            bot_uid: None,
                         });
                         inner.insert_completed(
                             task_id,
@@ -14120,6 +14140,7 @@ impl DelegationBroker {
                                 .as_ref()
                                 .map(|assistant| assistant.name.clone()),
                             progress: completed.progress.clone(),
+                            bot: None,
                         };
                         if report.agent_type.is_none() {
                             report.agent_type = Some(agent_type);
@@ -14750,11 +14771,8 @@ impl DelegationBroker {
     pub async fn detach_parent_turn(&self, parent_connection_id: &str) {
         self.drop_tool_calls_for_parent(parent_connection_id, true)
             .await;
-        let context = ParentEndContext::legacy(
-            ParentTurnEndReason::JoinAbandoned,
-            Utc::now(),
-            true,
-        );
+        let context =
+            ParentEndContext::legacy(ParentTurnEndReason::JoinAbandoned, Utc::now(), true);
         let mut inner = self.pending.inner.lock().await;
         inner.mark_inflight_canceled_for_parent(parent_connection_id, context);
     }
@@ -16390,6 +16408,7 @@ impl DelegationBroker {
                                 .as_ref()
                                 .map(|assistant| assistant.name.clone()),
                             progress: None,
+                            bot: None,
                         }
                     }
                 }
@@ -17904,6 +17923,7 @@ impl ChildStatusLookup for DbChildStatusLookup {
             assistant: summary.assistant_id.map(|id| AssistantRef {
                 id,
                 name: summary.assistant_name.clone().unwrap_or_default(),
+                bot_uid: None,
             }),
         })
     }
@@ -17937,15 +17957,18 @@ impl ChildStatusLookup for DbChildStatusLookup {
             )
             .await
             {
-                Ok(Some((_, Some(snapshot)))) => ResumeAssistant::Snapshot(DelegationAssistant {
+                Ok(Some(Some(snapshot))) => ResumeAssistant::Snapshot(DelegationAssistant {
                     id,
                     name: snapshot.name,
                     agent_options: snapshot.agent_options,
                     instructions: snapshot.instructions,
+                    avatar: None,
+                    bot_uid: None,
                 }),
                 Ok(_) => ResumeAssistant::Unrecoverable {
                     id,
                     name: summary.assistant_name.clone(),
+                    bot_uid: None,
                 },
                 Err(e) => {
                     tracing::warn!(
@@ -17955,6 +17978,7 @@ impl ChildStatusLookup for DbChildStatusLookup {
                     ResumeAssistant::Unrecoverable {
                         id,
                         name: summary.assistant_name.clone(),
+                        bot_uid: None,
                     }
                 }
             },
@@ -18866,6 +18890,7 @@ mod tests {
             recovery_authorization_id: None,
             orchestration_binding: None,
             assistant: None,
+            asked: None,
         }
     }
 
@@ -33943,6 +33968,7 @@ mod tests {
             assistant_id: None,
             assistant_name: None,
             progress: None,
+            bot: None,
         };
         let accounting = PersistenceRetryAccounting {
             parent_connection_id: parent_conn.clone(),
@@ -35022,7 +35048,7 @@ mod tests {
         let mock = Arc::new(MockSpawner::new());
         mock.queue_spawn(Ok("c7".into())).await;
         mock.queue_send(Ok(accepted(77, Utc::now()))).await;
-        let release = mock.install_send_gate().await;
+        let _release = mock.install_send_gate().await;
         let broker =
             DelegationBroker::new(mock.clone() as Arc<dyn ConnectionSpawner>, shallow_lookup());
         enable_delegation(&broker).await;
@@ -35038,7 +35064,6 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         broker.cancel_by_parent("parent-conn").await;
-        let _ = release.send(());
 
         match driver.await.unwrap() {
             DelegationOutcome::Err { code, .. } => {
@@ -37492,6 +37517,7 @@ mod tests {
                     assistant_id: None,
                     assistant_name: None,
                     progress: None,
+                    bot: None,
                 }
             }
         }
@@ -38501,6 +38527,7 @@ mod tests {
                 assistant_id: None,
                 assistant_name: None,
                 progress: None,
+                bot: None,
             }))
             .await;
         let metrics = Arc::new(crate::acp::delegation::metrics::DelegationMetrics::default());
@@ -38739,6 +38766,7 @@ mod tests {
                 assistant_id: None,
                 assistant_name: None,
                 progress: None,
+                bot: None,
             }))
             .await;
 
@@ -38860,6 +38888,7 @@ mod tests {
                 assistant_id: None,
                 assistant_name: None,
                 progress: None,
+                bot: None,
             }))
             .await;
 
@@ -39061,6 +39090,7 @@ mod tests {
             assistant_id: None,
             assistant_name: None,
             progress: None,
+            bot: None,
         }
     }
 
@@ -43468,7 +43498,11 @@ mod tests {
     async fn turn_detach_in_spawn_window_still_tears_the_unacked_child_down() {
         let mock = Arc::new(MockSpawner::new());
         mock.queue_spawn(Ok("c-setup".into())).await;
-        mock.queue_send(Ok(99)).await; // staged but must NOT be consumed
+        mock.queue_send(Ok(crate::acp::delegation::spawner::accepted(
+            99,
+            Utc::now(),
+        )))
+        .await; // staged but must NOT be consumed
         let release = mock.install_spawn_gate().await;
         let broker =
             DelegationBroker::new(mock.clone() as Arc<dyn ConnectionSpawner>, shallow_lookup());
@@ -43510,7 +43544,8 @@ mod tests {
     async fn cancel_children_of_parent_drains_synchronously_then_tears_down_child() {
         let mock = Arc::new(MockSpawner::new());
         mock.queue_spawn(Ok("child-1".into())).await;
-        mock.queue_send(Ok(7)).await;
+        mock.queue_send(Ok(crate::acp::delegation::spawner::accepted(7, Utc::now())))
+            .await;
         let broker =
             DelegationBroker::new(mock.clone() as Arc<dyn ConnectionSpawner>, shallow_lookup());
         enable_delegation(&broker).await;
@@ -43769,7 +43804,6 @@ mod tests {
             })
             .await;
         broker.cancel_by_parent("parent-conn").await;
-        let _ = release.send(());
 
         assert!(
             report.error_code.is_none(),
@@ -48240,14 +48274,6 @@ mod tests {
             AgentType::ClaudeCode,
             Some("1485 delegate acp parent".into()),
             None,
-            Some(link(
-                "call-a",
-                Some(AssistantLink {
-                    id: Some(3),
-                    bot_uid: None,
-                    snapshot: reviewer().run_snapshot(),
-                }),
-            )),
         )
         .await
         .expect("parent");
