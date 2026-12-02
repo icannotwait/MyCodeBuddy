@@ -27,6 +27,7 @@ import {
   type PromptEnqueueResult,
 } from "@/lib/types"
 import { getAgentLabel } from "@/lib/custom-agents"
+import { getCurrentEffectiveAppLocale } from "@/lib/i18n"
 import { isDelegateViewerOnlyRejection } from "@/lib/delegate-access"
 import {
   recordFrontendTurnTrace,
@@ -560,7 +561,7 @@ export function useConnectionLifecycle({
           transientUnmount,
         })
       ) {
-        connDisconnectRef.current(true).catch(() => {})
+        connDisconnectRef.current("provider_unmount").catch(() => {})
       }
       // The active key names the view on screen, and this one is gone. Left
       // claimed, it would hold the busy owner kept running above out of both
@@ -735,7 +736,16 @@ export function useConnectionLifecycle({
           modeIdRef.current = modeId
         }
         recordFrontendTurnTrace({ phase: "send_started", ...traceBase })
-        const admitted = await sendPrompt(draft.blocks, opts)
+        const admitted = await sendPrompt(draft.blocks, {
+          folderId: opts?.folderId,
+          conversationId: opts?.conversationId,
+          clientMessageId: opts?.clientMessageId,
+          rewind: opts?.rewind,
+          promptContext: {
+            visibleText: draft.displayText ?? null,
+            locale: getCurrentEffectiveAppLocale(),
+          },
+        })
         if (admitted === null) {
           opts?.onNotSent?.()
           finish("failed")
@@ -848,7 +858,7 @@ export function useConnectionLifecycle({
       // no connection here at all.
       if (connAgentType != null && connAgentType !== agentType) return
       touchActivity(contextKey)
-      connSetConfigOption(configId, valueId).catch((e: unknown) => {
+      connSetConfigOption(configId, valueId, _opts).catch((e: unknown) => {
         if (isDelegateViewerOnlyRejection(e)) {
           onDelegateViewerOnlyRef.current?.()
           return

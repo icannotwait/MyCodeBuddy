@@ -834,6 +834,12 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
                           )}
                         >
                           {showAwaitingReply && (
+                            <span
+                              aria-hidden
+                              className="mr-1 inline-block size-1.5 shrink-0 rounded-full bg-destructive"
+                            />
+                          )}
+                          {showAwaitingReply && (
                             <span className="sr-only">
                               {tSidebar("statusAwaitingReplyBadge")}:{" "}
                             </span>

@@ -65,10 +65,10 @@ export interface ConnectionWork {
 export function isConnectionBusy(conn: ConnectionWork): boolean {
   return (
     conn.status === "prompting" ||
-    conn.backgroundOutstanding > 0 ||
-    conn.asyncTasks.some((task) => !isAsyncTaskTerminal(task)) ||
+    (conn.backgroundOutstanding ?? 0) > 0 ||
+    (conn.asyncTasks ?? []).some((task) => !isAsyncTaskTerminal(task)) ||
     (conn.remoteControl != null && !conn.remoteControl.at_startup) ||
-    conn.delegatedChildren.length > 0
+    (conn.delegatedChildren?.length ?? 0) > 0
   )
 }
 

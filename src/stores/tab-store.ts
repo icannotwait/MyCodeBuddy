@@ -54,7 +54,11 @@ import {
   pushClosedTab,
   snapshotConversationTab,
 } from "@/lib/closed-tab-stack"
-import { webPopoutConversationIdsBlockingMain } from "@/lib/conversation-popout-web-presence"
+import {
+  webPopoutConversationIdsBlockingMain,
+  webPopoutMayOwn,
+} from "@/lib/conversation-popout-web-presence"
+import { isLocalDesktop } from "@/lib/platform"
 import type {
   AgentType,
   ConversationChange,
@@ -485,6 +489,7 @@ let lastSavedPayload: string | null = null
 let saveTimer: ReturnType<typeof setTimeout> | null = null
 let saveChain: Promise<unknown> = Promise.resolve()
 let activationSeqCounter = 0
+let webPopoutRefusalSeq = 0
 
 /**
  * Next monotonic activation order. Advances past both the module counter and
@@ -1894,8 +1899,113 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
     // A preview (unpinned) tab is made permanent by a second click; a phone
     // has no such gesture — a tap on a sidebar row opens it and closes the
     // drawer — so there every opened conversation is a pinned tab rather than
-    // one the next open silently replaces.
-    const pin = pinRequested || isMobileViewport()
+    // one the next open silently replaces. Workspace `conversations` is
+    // root-only, so a listed session also stays pinned: a later preview open
+    // cannot replace the parent.
+    let pin = pinRequested || isMobileViewport()
+    if (
+      !pin &&
+      conversationId > 0 &&
+      useAppWorkspaceStore
+        .getState()
+        .conversations.some((c) => c.id === conversationId)
+    ) {
+      pin = true
+    }
+
+    // No-mirror: on local desktop, await focus of an existing detached window
+    // before adding/activating a main tab. On web, a live pop-out is the only
+    // owner — focus it or refuse, and never start a second own_or_observe.
+    const blockLiveWebPopout = async (): Promise<boolean> => {
+      const { guardMainWebPopoutReopen } =
+        await import("@/lib/conversation-popout")
+      if (typeof guardMainWebPopoutReopen !== "function") return false
+      const decision = await guardMainWebPopoutReopen({
+        conversationId,
+        agentType,
+      })
+      if (decision === "absent") return false
+      const owned = get().rawTabs.filter(
+        (tab) => tab.conversationId === conversationId
+      )
+      for (const tab of owned) get().closeTab(tab.id)
+      webPopoutRefusalSeq += 1
+      set({
+        sidebarSelection: { id: conversationId, agentType },
+        ...(decision === "refused"
+          ? {
+              webPopoutReopenRefusal: {
+                conversationId,
+                seq: webPopoutRefusalSeq,
+              },
+            }
+          : {}),
+      })
+      return true
+    }
+
+    // Desktop always fences. Web (and tests) have no detached window unless a
+    // pop-out handle or presence record already exists, so the tab can be
+    // inserted before the first await. A partial platform mock that omits
+    // `isLocalDesktop` is a test double, not a desktop window.
+    let localDesktop = false
+    try {
+      localDesktop = isLocalDesktop()
+    } catch {
+      localDesktop = false
+    }
+    const needsPopoutFence =
+      conversationId > 0 && (localDesktop || webPopoutMayOwn(conversationId))
+
+    if (needsPopoutFence) {
+      try {
+        if (await blockLiveWebPopout()) return false
+        const {
+          focusDetachedConversation,
+          isPopOutInFlight,
+          isConversationDetachedCache,
+          getTransferEpoch,
+        } = await import("@/lib/conversation-popout")
+        const { isTransferringOut } =
+          await import("@/lib/conversation-popout-acp-bridge")
+        const epochAtStart = getTransferEpoch(conversationId)
+        const shouldSkipMainTab = () =>
+          getTransferEpoch(conversationId) !== epochAtStart ||
+          isTransferringOut(conversationId) ||
+          isPopOutInFlight(conversationId) ||
+          isConversationDetachedCache(conversationId)
+        const markDetachedSidebarSelection = () => {
+          set({
+            sidebarSelection: { id: conversationId, agentType },
+          })
+        }
+
+        if (shouldSkipMainTab()) {
+          await focusDetachedConversation(conversationId).catch(() => false)
+          markDetachedSidebarSelection()
+          return false
+        }
+
+        if (await focusDetachedConversation(conversationId)) {
+          markDetachedSidebarSelection()
+          return false
+        }
+
+        if (shouldSkipMainTab()) {
+          await focusDetachedConversation(conversationId).catch(() => false)
+          markDetachedSidebarSelection()
+          return false
+        }
+      } catch {
+        /* ignore when module unavailable (SSR / tests without mock) */
+      }
+      try {
+        if (await blockLiveWebPopout()) return false
+      } catch {
+        /* ignore when module unavailable (SSR / tests without mock) */
+      }
+    }
+
     const folderId = canonicalConversationFolder(
       requestedFolderId,
       conversationId,

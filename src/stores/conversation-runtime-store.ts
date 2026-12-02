@@ -69,7 +69,7 @@ import {
 } from "@/lib/codex-command-action"
 import { COLLAB_AGENT_TOOL_NAME, mergeCollabOp } from "@/lib/collab-tool"
 import { collapseLiveCollabBlocks } from "@/lib/collab-collapse"
-import { kimiTodoWriteEntries } from "@/lib/plan-parse"
+import { antigravityStepsOfCall, kimiTodoWriteEntries } from "@/lib/plan-parse"
 import { toErrorMessage } from "@/lib/app-error"
 import {
   deriveNativeActivitiesFromToolCalls,
@@ -2459,9 +2459,13 @@ export function buildStreamingTurnsFromLiveMessage(
         }
 
         // Use explicit parent id when available, positional fallback only for
-        // in-progress agents.
-        const resolvedParent =
-          parentId && agentIds.has(parentId) ? parentId : positionalAgentId
+        // in-progress agents. Antigravity's own checklist is the parent's
+        // plan, not a call the launch made — leave it on the main timeline.
+        const resolvedParent = antigravityStepsOfCall(block.info)
+          ? null
+          : parentId && agentIds.has(parentId)
+            ? parentId
+            : positionalAgentId
 
         if (resolvedParent) {
           childToolCallIds.add(block.info.tool_call_id)
@@ -2729,6 +2733,12 @@ export function buildStreamingTurnsFromLiveMessage(
         // over. Fail-safe: if Kimi never emitted the plan, the converted plan
         // still shows (no data loss). Identity is the exact Kimi todo-write input
         //         shape because the real tool name "TodoList" is never on the live wire.
+        const agySteps = antigravityStepsOfCall(block.info)
+        if (agySteps) {
+          currentBlocks.push({ type: "plan", entries: agySteps })
+          break
+        }
+
         const kimiTodos = kimiTodosOf(block.info)
         if (kimiTodos) {
           if (!hasLivePlan) {
@@ -3395,6 +3405,46 @@ export function computeTurnMetadataPatches(params: {
     })
   })
 
+  // A user prompt's rewind point is the parser's turn for the same words,
+  // and only when this batch is the parse: the same roles in the same order,
+  // and every prompt's text (whitespace collapsed). A missing reply, an error
+  // line the tab does not hold, or a rewritten prompt names none of them.
+  if (idIsPlaceable && params.parseOpensAtBatch) {
+    const sameShape =
+      localTurns.length === sessionTurns.length &&
+      localTurns.every((turn, index) => turn.role === sessionTurns[index]?.role)
+    const promptText = (turn: MessageTurn) =>
+      turn.blocks
+        .map((block) => (block.type === "text" ? block.text : ""))
+        .join("\n")
+        .replace(/\s+/g, " ")
+        .trim()
+    const localUsers: number[] = []
+    localTurns.forEach((turn, index) => {
+      if (turn.role === "user") localUsers.push(index)
+    })
+    const parsedUsers = sessionTurns.filter((turn) => turn.role === "user")
+    if (
+      sameShape &&
+      localUsers.length === parsedUsers.length &&
+      localUsers.length > 0 &&
+      localUsers.every(
+        (index, i) =>
+          promptText(localTurns[index]!) === promptText(parsedUsers[i]!)
+      )
+    ) {
+      localUsers.forEach((index, i) => {
+        const parsed = parsedUsers[i]!
+        if (!parsed.agent_message_id) return
+        patches.push({
+          index,
+          source_turn_id: parsed.id,
+          agent_message_id: parsed.agent_message_id,
+        })
+      })
+    }
+  }
+
   return patches
 }
 
@@ -3620,6 +3670,36 @@ function applyBackgroundSettlementToTurns(
     return turnChanged ? { ...turn, blocks: nextBlocks } : turn
   })
   return { turns: changed ? nextTurns : turns, matched, changed }
+}
+
+function applyBackgroundSettlementToOverlay(
+  entries: readonly BackgroundOverlayEntry[],
+  settlement: PendingBackgroundSettlement
+): {
+  entries: BackgroundOverlayEntry[]
+  matched: boolean
+  changed: boolean
+} {
+  const settled = applyBackgroundSettlementToTurns(
+    entries.map((entry) => entry.turn),
+    settlement
+  )
+  if (!settled.changed) {
+    return {
+      entries: entries.slice(),
+      matched: settled.matched,
+      changed: false,
+    }
+  }
+  return {
+    entries: entries.map((entry, index) =>
+      entry.turn === settled.turns[index]
+        ? entry
+        : { ...entry, turn: settled.turns[index]! }
+    ),
+    matched: settled.matched,
+    changed: true,
+  }
 }
 
 /**
@@ -4309,7 +4389,24 @@ function reducer(
           next.length > BACKGROUND_OVERLAY_HARD_CAP
             ? next.slice(next.length - BACKGROUND_OVERLAY_HARD_CAP)
             : next
-        return { ...current, backgroundTurns: bounded }
+        // A settle that arrived before this overlay reply stays queued (the
+        // reply can be re-delivered with the pending marker) and is folded
+        // into the card now.
+        let overlay = bounded
+        let overlayChanged = false
+        for (const settlement of current.pendingBackgroundSettlements) {
+          const settled = applyBackgroundSettlementToOverlay(
+            overlay,
+            settlement
+          )
+          if (!settled.changed) continue
+          overlay = settled.entries
+          overlayChanged = true
+        }
+        return {
+          ...current,
+          backgroundTurns: overlayChanged ? overlay : bounded,
+        }
       })
     }
 
@@ -4340,9 +4437,16 @@ function reducer(
       const detailRes = detailTurns
         ? applyBackgroundSettlementToTurns(detailTurns, action.settlement)
         : null
+      const overlay = applyBackgroundSettlementToOverlay(
+        current.backgroundTurns,
+        action.settlement
+      )
 
       const matched =
-        opt.matched || local.matched || (detailRes?.matched ?? false)
+        opt.matched ||
+        local.matched ||
+        overlay.matched ||
+        (detailRes?.matched ?? false)
 
       if (matched) {
         // Found the card — flip it (if not already showing this result) and
@@ -4350,7 +4454,10 @@ function reducer(
         // fire independently: an idempotent re-settle is `matched` but not
         // `changed`, yet may still need to drop a queued entry.
         const changed =
-          opt.changed || local.changed || (detailRes?.changed ?? false)
+          opt.changed ||
+          local.changed ||
+          overlay.changed ||
+          (detailRes?.changed ?? false)
         const withoutDup = current.pendingBackgroundSettlements.filter(
           (p) => p.toolUseId !== action.settlement.toolUseId
         )
@@ -4361,6 +4468,9 @@ function reducer(
           ...s,
           optimisticTurns: opt.turns,
           localTurns: local.turns,
+          backgroundTurns: overlay.changed
+            ? overlay.entries
+            : s.backgroundTurns,
           detail:
             detailRes && detailRes.changed && s.detail
               ? { ...s.detail, turns: detailRes.turns }
@@ -4507,11 +4617,15 @@ function reducer(
       const remainingQueued = (current.queuedOptimisticTurnIds ?? []).filter(
         (id) => id !== action.id
       )
+      const remainingUnsent = (current.unsentOptimisticIds ?? []).filter(
+        (id) => id !== action.id
+      )
       // Not found → no-op (avoid a needless re-render / identity change).
       if (
         remaining.length === current.optimisticTurns.length &&
         remainingQueued.length ===
-          (current.queuedOptimisticTurnIds ?? []).length
+          (current.queuedOptimisticTurnIds ?? []).length &&
+        remainingUnsent.length === (current.unsentOptimisticIds ?? []).length
       ) {
         return state
       }
@@ -4524,6 +4638,7 @@ function reducer(
         ...s,
         optimisticTurns: remaining,
         queuedOptimisticTurnIds: remainingQueued,
+        unsentOptimisticIds: remainingUnsent,
         activeTurnToken: inFlightRemaining ? s.activeTurnToken : null,
         // Drop back to idle once the last in-flight optimistic turn is rolled
         // back, so the `awaiting_persist` set on append doesn't linger and
@@ -7865,8 +7980,16 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
 
   const refetchDetail = (
     conversationId: number,
-    options?: { preserveLive?: boolean; dropLiveTurnIds?: string[] }
+    options?: {
+      preserveLive?: boolean
+      dropLiveTurnIds?: string[]
+      supersedeAuthoritative?: boolean
+    }
   ): Promise<void> => {
+    if (authoritativeFetchGeneration.has(conversationId)) {
+      if (!options?.supersedeAuthoritative) return Promise.resolve()
+      authoritativeFetchGeneration.delete(conversationId)
+    }
     // The session key is not always a fetchable DB id: a conversation started
     // as a new-chat draft keeps its virtual (negative) key for the tab's whole
     // life. Fetch with the bound DB row id (see `dbConversationId`) and store
@@ -8124,8 +8247,20 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
     bumpHistoryPageGeneration(conversationId)
     const fetchId = resolvePersistedConversationId(session, conversationId)
     const generation = bumpFetchGeneration(conversationId)
-    dispatch({ type: "FETCH_DETAIL_START", conversationId })
-    void fetchDetailWindowed(fetchId, session?.detail ?? null)
+    authoritativeFetchGeneration.set(conversationId, generation)
+    dispatch({
+      type: "FETCH_DETAIL_START",
+      conversationId,
+      authoritative: true,
+    })
+    // Direct `.then`, not the async window helper: Manual Reload tests (and
+    // the panel) flush two microtasks and must already see the commit.
+    // History-window sessions keep the user-turn refetch so a stale loaded
+    // prefix is replaced instead of collapsed to a tail window.
+    void getFolderConversation(
+      fetchId,
+      runtimeRefetchHistoryFetchOptions(session)
+    )
       .then((detail) => {
         if (!isLatestGeneration(conversationId, generation)) return
         dispatch({

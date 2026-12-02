@@ -1,7 +1,8 @@
 "use client"
 
 import { useCallback, useMemo, useRef, useSyncExternalStore } from "react"
-import type { PromptRewindTarget } from "@/lib/api"
+import type { AcpDisconnectOrigin, PromptRewindTarget } from "@/lib/api"
+import type { AcpPromptContext } from "@/lib/types"
 import {
   useAcpActions,
   useConnectionStore,
@@ -192,7 +193,7 @@ export interface UseConnectionReturn {
     intent?: ConnectionIntent,
     retryObserverDiscovery?: boolean
   ) => Promise<void>
-  disconnect: (onlyIfIdle?: boolean) => Promise<void>
+  disconnect: (reason?: boolean | AcpDisconnectOrigin) => Promise<void>
   /** Restart the session (disconnect + resume same sessionId) so it picks up
    *  current agent/model settings. Returns `true` if it actually restarted,
    *  `false` on a no-op (viewer / delegation child / no connection). */
@@ -205,6 +206,7 @@ export interface UseConnectionReturn {
       folderId?: number | null
       conversationId?: number | null
       clientMessageId?: string | null
+      promptContext?: AcpPromptContext
       rewind?: PromptRewindTarget | null
     }
   ) => Promise<PromptEnqueueResult | null>
@@ -425,9 +427,9 @@ export function useConnection(contextKey: string): UseConnectionReturn {
   // are closing a surface, and only a caller that reports a restart back to the
   // user (see `reapplyConfig`) has anything to do with that answer.
   const disconnect = useCallback(
-    async (onlyIfIdle?: boolean) => {
-      if (onlyIfIdle) await actions.disconnectIfIdle(contextKey)
-      else await actions.disconnect(contextKey)
+    async (reason?: boolean | AcpDisconnectOrigin) => {
+      if (reason === true) await actions.disconnectIfIdle(contextKey)
+      else await actions.disconnect(contextKey, reason)
     },
     [actions, contextKey]
   )
@@ -439,6 +441,7 @@ export function useConnection(contextKey: string): UseConnectionReturn {
         folderId?: number | null
         conversationId?: number | null
         clientMessageId?: string | null
+        promptContext?: AcpPromptContext
         rewind?: PromptRewindTarget | null
       }
     ) => actions.sendPrompt(contextKey, blocks, opts),

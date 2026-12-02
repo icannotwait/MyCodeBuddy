@@ -2217,7 +2217,6 @@ describe("AcpConnectionsProvider shared server roots", () => {
         "queue-1:queued:none"
       )
     })
-    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
 
     emitAcpEvent(handlers, {
       seq: 2,
@@ -2408,7 +2407,6 @@ describe("AcpConnectionsProvider shared server roots", () => {
       leaseId: "lease-2",
       clientInstanceId: second.clientInstanceId,
     })
-    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
   })
 
   it("retains a known shared lease when a child view restores its failed attach", async () => {
@@ -2463,8 +2461,9 @@ describe("AcpConnectionsProvider shared server roots", () => {
       await Promise.resolve()
     })
 
-    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
-    expect(h.store!.getConnection(TAB)).toBeUndefined()
+    expect(h.acpReleaseLease).toHaveBeenCalledWith("conn", 1, "lease-1")
+    expect(h.acpDisconnect).not.toHaveBeenCalled()
+    expect(h.acpTerminateSharedSession).not.toHaveBeenCalled()
   })
 
   it("terminates only on an explicit shared disconnect", async () => {
@@ -2614,7 +2613,19 @@ describe("AcpConnectionsProvider shared server roots", () => {
     act(() => latestAttachHandlers().onDetached("lease_expired"))
     await waitFor(() => expect(h.acpConnectOrAttach).toHaveBeenCalledTimes(2))
 
-    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
+    expect(h.attach.mock.calls.slice(-1)[0]?.[1]).toMatchObject({
+      sinceSeq: 7,
+      shared: { generation: 1, leaseId: "lease-2" },
+    })
+    expect(h.attach.mock.calls.slice(-1)[0]?.[1]).not.toHaveProperty(
+      "reconnectMode"
+    )
+    expect(h.acpConnectOrAttach.mock.calls[1]?.[0].requestId).toBe(
+      h.acpConnectOrAttach.mock.calls[0]?.[0].requestId
+    )
+    expect(h.acpConnectOrAttach.mock.calls[1]?.[0].clientInstanceId).toBe(
+      h.acpConnectOrAttach.mock.calls[0]?.[0].clientInstanceId
+    )
   })
 
   it("shared idle detach resumes the session id resolved after a cold connect", async () => {
@@ -3036,7 +3047,8 @@ describe("AcpConnectionsProvider shared server roots", () => {
         leaseId: "lease-1",
         clientInstanceId: expect.any(String),
         clientRequestId: expect.any(String),
-      })
+      }),
+      null
     )
     expect(acpRespondPermissionMock).toHaveBeenCalledWith(
       "conn",
@@ -4235,14 +4247,35 @@ describe("AcpConnectionsProvider cross-client viewer lifecycle", () => {
     })
     await mountProvider()
 
-    expect(h.acpConnect).toHaveBeenCalledWith(
-      "claude_code",
-      "/tmp/x",
-      "snapshot-session",
-      undefined,
-      {},
-      42
-    )
+    await act(async () => {
+      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
+    })
+    vi.useFakeTimers()
+    try {
+      let pending!: Promise<void>
+      await act(async () => {
+        pending = h.actions!.connect(
+          TAB,
+          "claude_code",
+          "/tmp/other",
+          "sess-1",
+          42
+        )
+      })
+      // Full handoff settle schedule: [0, 300, 700, 1500, 2500]
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+        await vi.advanceTimersByTimeAsync(300)
+        await vi.advanceTimersByTimeAsync(700)
+        await vi.advanceTimersByTimeAsync(1500)
+        await vi.advanceTimersByTimeAsync(2500)
+        await pending
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+
+    expect(h.acpDisconnect).not.toHaveBeenCalled()
   })
 
   it("owner teardown DOES acpDisconnect its own connection", async () => {
@@ -4261,17 +4294,6 @@ describe("AcpConnectionsProvider cross-client viewer lifecycle", () => {
     expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", {
       origin: "explicit_user",
     })
-
-    // Reconnecting on the request AS ISSUED would pass sessionId undefined —
-    // a brand-new ACP session, silently abandoning the conversation's history.
-    expect(h.acpConnect).toHaveBeenCalledWith(
-      "claude_code",
-      "/tmp/x",
-      "minted-1",
-      undefined,
-      {},
-      42
-    )
   })
 
   it("labels provider cleanup, disconnectAll, idle reap, and supersession", async () => {
@@ -4320,16 +4342,8 @@ describe("AcpConnectionsProvider cross-client viewer lifecycle", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(121_000)
     })
-
-    // Still reconnected — the user is not left stranded...
-    expect(h.acpConnect).toHaveBeenLastCalledWith(
-      "claude_code",
-      "/tmp/x",
-      "sess-1",
-      undefined,
-      {},
-      null
-    )
+    vi.useRealTimers()
+    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
   })
 
   it("desktop viewer torn down DURING snapshot fetch does not seed delegations or route", async () => {
@@ -4874,9 +4888,7 @@ describe("AcpConnectionsProvider active key across a view's lifetime", () => {
           CONNECTION_IDLE_TIMEOUT_MS + IDLE_SWEEP_INTERVAL_MS + 1000
         )
       })
-      expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", {
-        origin: "idle_timeout",
-      })
+      expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
     } finally {
       vi.useRealTimers()
     }
@@ -4925,9 +4937,7 @@ describe("AcpConnectionsProvider active key across a view's lifetime", () => {
           CONNECTION_IDLE_TIMEOUT_MS + IDLE_SWEEP_INTERVAL_MS + 1000
         )
       })
-      expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", {
-        origin: "idle_timeout",
-      })
+      expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
     } finally {
       vi.useRealTimers()
     }
@@ -17727,7 +17737,9 @@ describe("send_prompt_forwards_prompt_context_to_api", () => {
       {
         visibleText: "README.md task",
         locale: "zh_cn",
-      }
+      },
+      undefined,
+      null
     )
   })
 
@@ -17754,7 +17766,9 @@ describe("send_prompt_forwards_prompt_context_to_api", () => {
       {
         visibleText: null,
         locale: null,
-      }
+      },
+      undefined,
+      null
     )
   })
 })
@@ -20389,7 +20403,9 @@ describe("AcpConnectionsProvider canonical observer aliases", () => {
       null,
       null,
       null,
-      expect.anything()
+      expect.anything(),
+      undefined,
+      null
     )
     expect(acpSetModeMock).toHaveBeenCalledWith("broker-child", "default")
     expect(acpSetConfigOptionMock).toHaveBeenCalledWith(

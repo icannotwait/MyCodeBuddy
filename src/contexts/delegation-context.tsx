@@ -42,7 +42,7 @@ import {
   useState,
 } from "react"
 
-import type { EventEnvelope } from "@/lib/types"
+import { emptyRuntimeStats, type EventEnvelope } from "@/lib/types"
 import {
   type DelegationBinding as ReducerDelegationBinding,
   type DelegationStatus,
@@ -156,6 +156,8 @@ export function DelegationProvider({ children }: { children: ReactNode }) {
   const [byToolUseId, setByToolUseId] = useState<
     Map<string, DelegationBinding>
   >(() => new Map())
+  const byToolUseIdRef = useRef(byToolUseId)
+  byToolUseIdRef.current = byToolUseId
 
   // Stable refs so the event-subscription effect doesn't tear down on
   // every action identity change (the actions object is memoized but
@@ -192,6 +194,37 @@ export function DelegationProvider({ children }: { children: ReactNode }) {
         useWorkflowGraphStore
           .getState()
           .applyRuntimeStats(envelope.task_id, envelope.runtime_stats)
+        setByToolUseId((prev) => {
+          const existing = prev.get(envelope.parent_tool_use_id)
+          if (!existing || existing.taskId !== envelope.task_id) return prev
+          const next = new Map(prev)
+          next.set(envelope.parent_tool_use_id, {
+            ...existing,
+            runtimeStats: envelope.runtime_stats,
+          })
+          return next
+        })
+        return
+      }
+      if (envelope.type === "delegation_observation_changed") {
+        setByToolUseId((prev) => {
+          const existing = prev.get(envelope.parent_tool_use_id)
+          if (
+            !existing ||
+            existing.status !== "running" ||
+            existing.taskId !== envelope.task_id
+          ) {
+            return prev
+          }
+          const next = new Map(prev)
+          next.set(envelope.parent_tool_use_id, {
+            ...existing,
+            observation: envelope.observation,
+            lastAgentActivityAt: envelope.last_agent_activity_at,
+            stalledSince: envelope.stalled_since ?? null,
+          })
+          return next
+        })
         return
       }
       if (envelope.type === "delegation_started") {
@@ -206,6 +239,9 @@ export function DelegationProvider({ children }: { children: ReactNode }) {
           taskId: envelope.task_id,
           startedAt: envelope.started_at,
           runtimeStats: envelope.runtime_stats,
+          observation: envelope.observation ?? "active",
+          lastAgentActivityAt: envelope.last_agent_activity_at ?? null,
+          stalledSince: envelope.stalled_since ?? null,
           assistantId: envelope.assistant_id ?? null,
           assistantName: envelope.assistant_name ?? null,
           botUid: envelope.bot_uid ?? null,
@@ -236,8 +272,13 @@ export function DelegationProvider({ children }: { children: ReactNode }) {
         return
       }
       if (envelope.type === "delegation_completed") {
+        const current = byToolUseIdRef.current.get(envelope.parent_tool_use_id)
+        // A completion for a different task must not flip this binding or
+        // schedule its detach. Read the ref: the setState updater runs later.
+        if (current && current.taskId !== envelope.task_id) return
         setByToolUseId((prev) => {
           const existing = prev.get(envelope.parent_tool_use_id)
+          if (existing && existing.taskId !== envelope.task_id) return prev
           // If we missed the start event (e.g. context mounted mid-flight,
           // reconnect, or snapshot replay that only re-delivered the
           // completion), synthesize a minimal binding so the parent UI still
@@ -254,8 +295,10 @@ export function DelegationProvider({ children }: { children: ReactNode }) {
             // label; the card recovers it from the terminal meta instead.
             task: null,
             taskId: envelope.task_id,
-            startedAt: envelope.runtime_stats.started_at,
-            runtimeStats: envelope.runtime_stats,
+            startedAt:
+              envelope.runtime_stats?.started_at ??
+              emptyRuntimeStats().started_at,
+            runtimeStats: envelope.runtime_stats ?? emptyRuntimeStats(),
             assistantId: envelope.assistant_id ?? null,
             assistantName: envelope.assistant_name ?? null,
             botUid: envelope.bot_uid ?? null,
@@ -265,14 +308,18 @@ export function DelegationProvider({ children }: { children: ReactNode }) {
               ? {
                   ...base,
                   status: "ok",
+                  completedDurationMs: envelope.result.duration_ms,
+                  observation: null,
                 }
               : {
                   ...base,
                   status: "err",
                   errorCode: envelope.result.error_code,
+                  observation: null,
                 }
           const m = new Map(prev)
           m.set(envelope.parent_tool_use_id, updated)
+          byToolUseIdRef.current = m
           return m
         })
 

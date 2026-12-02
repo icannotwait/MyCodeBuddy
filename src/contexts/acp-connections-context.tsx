@@ -5809,6 +5809,13 @@ function prepareMappedEnvelope(
         approvalId: e.approval_id,
       })
       break
+    case "ask_delegate":
+      actions.push({
+        type: "SET_ASK_DELEGATE",
+        contextKey,
+        askDelegate: e.delegate ?? null,
+      })
+      break
     case "background_activity": {
       actions.push({
         type: "SET_BACKGROUND_OUTSTANDING",
@@ -6348,7 +6355,10 @@ function prepareMappedEnvelope(
         type: "REMOTE_CONTROL",
         contextKey,
         remoteControl: e.remote_control
-          ? { session_url: e.remote_control.session_url ?? null }
+          ? {
+              session_url: e.remote_control.session_url ?? null,
+              ...(e.remote_control.at_startup ? { at_startup: true } : {}),
+            }
           : null,
       })
       break
@@ -6400,6 +6410,39 @@ function resolveContextKeyForConnection(
     if (conn.connectionId === connectionId) return key
   }
   return fallbackKey
+}
+
+function siblingSurfaceKeys(
+  connectionId: string,
+  primaryKey: string,
+  reverseMap: Map<string, ReadonlySet<string>>,
+  connections: ConnectionsMap
+): string[] {
+  const keys = new Set<string>()
+  const mapped = reverseMap.get(connectionId)
+  if (mapped) {
+    for (const key of mapped) keys.add(key)
+  }
+  for (const [key, conn] of connections) {
+    if (conn.connectionId === connectionId) keys.add(key)
+  }
+  keys.delete(primaryKey)
+  return [...keys].filter((key) => connections.has(key))
+}
+
+function mirrorsOntoSiblingSurface(action: FrameAction): boolean {
+  switch (action.type) {
+    case "PERMISSION_REQUEST":
+    case "PERMISSION_CLEARED":
+    case "SET_ASK_QUESTION":
+    case "CLEAR_ASK_QUESTION":
+    case "SET_PLAN_APPROVAL":
+    case "CLEAR_PLAN_APPROVAL":
+    case "SET_ASK_DELEGATE":
+      return true
+    default:
+      return false
+  }
 }
 
 function onlyCursorChanged(
@@ -6964,6 +7007,23 @@ function prepareEventFrame(
       const prepared = prepareMappedEnvelope(contextKey, event, snapshot, env)
       actions.push(...prepared.actions)
       afterCommit.push(...prepared.afterCommit)
+      // The desktop firehose commits to the first reverse-map key. A tab and
+      // its transcript viewer are separate rows of one connection, and a
+      // blocking prompt has to land on both or the viewer's copy never sees
+      // the permission the tab already holds.
+      for (const siblingKey of siblingSurfaceKeys(
+        connFrame.connectionId,
+        contextKey,
+        reverseMap,
+        draft
+      )) {
+        for (const item of prepared.actions) {
+          if (!mirrorsOntoSiblingSurface(item)) continue
+          const mirrored = { ...item, contextKey: siblingKey }
+          actions.push(mirrored)
+          draft = reduceSingleAction(draft, mirrored, false)
+        }
+      }
       for (const item of prepared.actions) {
         draft = reduceSingleAction(draft, item, false)
       }
@@ -8965,6 +9025,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           publishedConnectionMapsCount += 1
         }
         for (const effect of reducerEffects) effect()
+        refreshAttention()
         for (const connFrame of frame.connections) {
           const folded = next.get(connFrame.contextKey)?.cancelledTurn
           if (
@@ -12387,7 +12448,14 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           break
         }
         case "question_request":
-          if (mayNotify && conn) {
+          if (
+            mayNotify &&
+            conn &&
+            !delegatesQuestion(
+              (next.get(shadowKey) ?? conn).askDelegate,
+              event.questions
+            )
+          ) {
             void notifySession("question_request", {
               body: translate("notificationQuestion", {
                 agent: getAgentLabel(conn.agentType),
@@ -12396,7 +12464,11 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           }
           break
         case "plan_approval_request":
-          if (mayNotify && conn) {
+          if (
+            mayNotify &&
+            conn &&
+            !delegatesPlan((next.get(shadowKey) ?? conn).askDelegate)
+          ) {
             void notifySession("permission_request", {
               body: translate("notificationPlanApproval", {
                 agent: getAgentLabel(conn.agentType),
@@ -12405,7 +12477,15 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           }
           break
         case "permission_request":
-          if (mayNotify && conn) {
+          if (
+            mayNotify &&
+            conn &&
+            !delegatesPermission(
+              (next.get(shadowKey) ?? conn).askDelegate,
+              event.tool_call,
+              event.options
+            )
+          ) {
             const agentLabel = getAgentLabel(conn.agentType)
             void notifySession("permission_request", {
               body: `${agentLabel}: ${tChat("permissionDialog.subtitle")}`,
@@ -14062,7 +14142,11 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           owned = true
           if (conn && isConnectionBusy(conn)) busy = true
         }
-        if (owned && !busy) acpDisconnect(connectionId, true).catch(() => {})
+        if (owned && !busy) {
+          acpDisconnect(connectionId, {
+            origin: "provider_unmount",
+          }).catch(() => {})
+        }
       }
       for (const [, sub] of attachSubs) {
         try {
@@ -15169,16 +15253,40 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
               expectedOwnershipGeneration: 0 as number | null,
             }
           : null
-        const connectionId = await acpConnect(
-          agentType,
-          workingDir,
-          sessionId,
-          savedPrefs.modeId,
-          savedPrefs.configValues,
-          conversationId != null && conversationId > 0 ? conversationId : null,
-          request.delegationRouteOverride ?? null,
-          coldOwnerOperationId
-        )
+        let connectionId: string
+        try {
+          connectionId = await acpConnect(
+            agentType,
+            workingDir,
+            sessionId,
+            savedPrefs.modeId,
+            savedPrefs.configValues,
+            conversationId != null && conversationId > 0
+              ? conversationId
+              : null,
+            request.delegationRouteOverride,
+            coldOwnerOperationId
+          )
+        } catch (spawnErr) {
+          // Another live connection already owns this conversation under a
+          // different route. Attach as a viewer and keep its snapshot route.
+          const appErr = extractAppCommandError(spawnErr)
+          if (
+            appErr?.code === "session_route_conflict" &&
+            typeof appErr.detail === "string" &&
+            appErr.detail.length > 0
+          ) {
+            await connectAsViewer(
+              contextKey,
+              appErr.detail,
+              agentType,
+              nextWorkingDir,
+              conversationId ?? null
+            )
+            return
+          }
+          throw spawnErr
+        }
 
         // If disconnect was requested while connect was in flight,
         // tear down immediately instead of registering the connection.
@@ -15435,7 +15543,12 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       reason?: boolean | AcpDisconnectOrigin
     ): Promise<boolean> => {
       const onlyIfIdle = reason === true
-      const origin = typeof reason === "string" ? reason : undefined
+      const origin =
+        typeof reason === "string"
+          ? reason
+          : reason === true
+            ? undefined
+            : "explicit_user"
       pendingConnectRequestsRef.current.delete(contextKey)
       // A snapshot fetch still in flight must settle the connect() promise
       // when this surface goes away. Otherwise the caller waits on native
@@ -15573,9 +15686,13 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       const released = await (
         onlyIfIdle
           ? acpDisconnect(conn.connectionId, true)
-          : origin
-            ? acpDisconnect(conn.connectionId, { origin })
-            : acpDisconnect(conn.connectionId)
+          : acpDisconnect(
+              conn.connectionId,
+              disconnectLeaseWithOrigin(
+                leaseArgsForDisconnect(conn),
+                origin ?? "explicit_user"
+              )
+            )
       ).catch((error: unknown) => {
         if (isConnectionGoneError(error)) return
         console.warn("[Acp] backend teardown failed, releasing locally:", error)
@@ -16026,16 +16143,25 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   // surfaces' to write at pick time (codeg#1179).
   const setMode = useCallback(
     async (contextKey: string, modeId: string) => {
-      const conn = storeRef.current.connections.get(contextKey)
+      const key = canonicalKey(contextKey)
+      const conn = storeRef.current.connections.get(key)
       if (!conn) return
-      lastActivityRef.current.set(contextKey, Date.now())
+      lastActivityRef.current.set(key, Date.now())
+      const shared = conn.sharedSession
+        ? {
+            generation: conn.sharedSession.generation,
+            leaseId: conn.sharedSession.leaseId,
+          }
+        : null
       await trackSetter(
-        contextKey,
+        key,
         "mode",
-        acpSetMode(conn.connectionId, modeId)
+        shared
+          ? acpSetMode(conn.connectionId, modeId, shared)
+          : acpSetMode(conn.connectionId, modeId)
       )
     },
-    [trackSetter]
+    [canonicalKey, trackSetter]
   )
 
   const setConfigOption = useCallback(
@@ -16045,28 +16171,35 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       valueId: string,
       opts?: { saveAsDefault?: boolean }
     ) => {
-      const conn = storeRef.current.connections.get(contextKey)
+      const key = canonicalKey(contextKey)
+      const conn = storeRef.current.connections.get(key)
       if (!conn) return
       dispatch({
         type: "CONFIG_OPTION_CHANGED",
-        contextKey,
+        contextKey: key,
         configId,
         valueId,
       })
-      // Only an explicit pick in a draft becomes the new-conversation
-      // default; an existing conversation's pick is stored on its own row by
-      // the backend.
-      if (opts?.saveAsDefault) {
-        saveConfigPreference(conn.agentType, configId, valueId)
-      }
-      lastActivityRef.current.set(contextKey, Date.now())
+      // The pick is the new-conversation default for this agent. An existing
+      // conversation's row is updated by the backend from the same call.
+      saveConfigPreference(conn.agentType, configId, valueId)
+      void opts
+      lastActivityRef.current.set(key, Date.now())
+      const shared = conn.sharedSession
+        ? {
+            generation: conn.sharedSession.generation,
+            leaseId: conn.sharedSession.leaseId,
+          }
+        : null
       await trackSetter(
-        contextKey,
+        key,
         `config:${configId}`,
-        acpSetConfigOption(conn.connectionId, configId, valueId)
+        shared
+          ? acpSetConfigOption(conn.connectionId, configId, valueId, shared)
+          : acpSetConfigOption(conn.connectionId, configId, valueId)
       )
     },
-    [dispatch, trackSetter]
+    [canonicalKey, dispatch, trackSetter]
   )
 
   const setComposerMode = useCallback(

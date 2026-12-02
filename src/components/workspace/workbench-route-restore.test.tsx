@@ -171,7 +171,9 @@ describe("opening on the view the window was left on", () => {
     expect(active).toMatch(/^new-/)
     expect(route()).toBe("personalAgent")
     expect(localStorage.getItem(LAST_VIEW)).toBe("personalAgent")
-    act(() => tabs!.openTab(1, 7, "codex", true, "Seven"))
+    await act(async () => {
+      await tabs!.openTab(1, 7, "codex", true, "Seven")
+    })
     expect(route()).toBe("conversations")
     expect(localStorage.getItem(LAST_VIEW)).toBe("conversations")
   })
@@ -200,7 +202,9 @@ describe("opening on the view the window was left on", () => {
     expect(route()).toBe("personalAgent")
     expect(localStorage.getItem(LAST_VIEW)).toBe("personalAgent")
     // And the user's first activation after it still counts.
-    act(() => tabs!.openTab(1, 7, "codex", true, "Seven"))
+    await act(async () => {
+      await tabs!.openTab(1, 7, "codex", true, "Seven")
+    })
     expect(route()).toBe("conversations")
   })
 

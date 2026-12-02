@@ -870,7 +870,12 @@ export function inferLiveToolName(params: {
   // `Task` tool routed via `subagent_type`, OpenCode sub-agent calls, etc.)
   // keep priority. The meta-tool-name override below only kicks in when the
   // input shape is silent — i.e. synthesized events with no `rawInput`.
-  const byInput = inferFromInput(params.rawInput, params.kind, title)
+  const byInput = inferFromInput(
+    params.rawInput,
+    params.kind,
+    title,
+    params.owner
+  )
   if (byInput) return byInput
 
   // Claude-Code override: claude-agent-acp embeds the SDK tool name under

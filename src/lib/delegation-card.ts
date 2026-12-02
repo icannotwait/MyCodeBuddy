@@ -1358,7 +1358,14 @@ export function parseCancelDelegationReason(
 ): string | null {
   if (!raw || typeof raw !== "string") return null
   try {
-    const obj = findDelegationArgs(JSON.parse(raw))
+    const parsed: unknown = JSON.parse(raw)
+    // A cancel payload is often just `{ task_id, reason }`, which is not a
+    // delegation-args object (`findDelegationArgs` looks for task/agent fields).
+    const obj =
+      findDelegationArgs(parsed) ??
+      (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null)
     return obj ? readNonEmptyString(obj.reason) : null
   } catch {
     return null

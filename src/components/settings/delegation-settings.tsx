@@ -35,6 +35,7 @@ import {
 import { toast } from "sonner"
 
 import { Button } from "@/components/ui/button"
+import { ButtonGroup } from "@/components/ui/button-group"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
@@ -381,7 +382,6 @@ export function DelegationSettingsSection() {
             {t("tabAgentDefaults")}
             {defaultsDirty ? unsavedDot : null}
           </TabsTrigger>
-          <TabsTrigger value="assistants">{t("tabAssistants")}</TabsTrigger>
           <TabsTrigger value="profiles">{t("tabProfiles")}</TabsTrigger>
         </TabsList>
 
@@ -461,6 +461,42 @@ export function DelegationSettingsSection() {
               }
             />
           </SettingCard>
+          <div className="mt-3 flex items-center justify-between gap-3">
+            <div className="min-w-0 space-y-1">
+              <span className="text-sm font-medium">{t("routePolicy")}</span>
+              <p className="text-xs text-muted-foreground">
+                {t("routePolicyHint")}
+              </p>
+              {!enabled && (
+                <p className="text-xs text-muted-foreground">
+                  {t("routeEffectiveNative")}
+                </p>
+              )}
+            </div>
+            <ButtonGroup aria-label={t("routePolicy")} className="shrink-0">
+              {(["codeg", "native"] as const).map((policy) => {
+                const selected = routePolicy === policy
+                return (
+                  <Button
+                    key={policy}
+                    type="button"
+                    variant={selected ? "default" : "outline"}
+                    aria-pressed={selected}
+                    disabled={loading || !enabled}
+                    onClick={() => setRoutePolicy(policy)}
+                    size="sm"
+                    className={
+                      selected
+                        ? "relative z-10 shadow-sm ring-1 ring-primary/40"
+                        : undefined
+                    }
+                  >
+                    {t(`route.${policy}`)}
+                  </Button>
+                )
+              })}
+            </ButtonGroup>
+          </div>
           {/* The assistants @ hands work to are the owner's assistants,
               managed in the sidebar's group of them. */}
           <SettingCard className="mt-3">
@@ -494,30 +530,6 @@ export function DelegationSettingsSection() {
             delegationEnabled={loading ? null : enabled}
             onShowGeneral={() => setTab("general")}
           />
-        </TabsContent>
-
-        <TabsContent value="assistants" className="pt-2">
-          <SettingCard>
-            <SettingRow
-              icon={Users}
-              title={t("assistantsMoved")}
-              description={t("assistantsMovedHint")}
-              control={
-                <Button
-                  size="sm"
-                  variant="outline"
-                  data-assistants-moved
-                  onClick={() =>
-                    void openPersonalAgentPage("assistants").catch((err) =>
-                      toast.error(toErrorMessage(err))
-                    )
-                  }
-                >
-                  {t("assistantsMovedOpen")}
-                </Button>
-              }
-            />
-          </SettingCard>
         </TabsContent>
 
         <TabsContent value="profiles" className="pt-2">

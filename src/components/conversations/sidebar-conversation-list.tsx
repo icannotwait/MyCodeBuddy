@@ -1033,7 +1033,7 @@ export function SidebarConversationList({
   ref,
   showCompleted = true,
   showAssistant = true,
-  sortMode = "created",
+  sortMode = "updated",
   sectionOrder = DEFAULT_SECTION_ORDER,
   showWorktrees = false,
   showRecent = false,
