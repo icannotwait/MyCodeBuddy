@@ -16019,7 +16019,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       if (!conn) return
       dispatch({
         type: "CONFIG_OPTION_CHANGED",
-        contextKey: key,
+        contextKey,
         configId,
         valueId,
       })

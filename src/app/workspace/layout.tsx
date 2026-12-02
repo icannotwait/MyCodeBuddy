@@ -97,6 +97,7 @@ import {
   PetFocusBridge,
 } from "@/components/workspace/deep-link-bootstrap"
 import { HarnessLinkBootstrap } from "@/components/workspace/harness-link-bootstrap"
+import { ConversationAwaitingReplyClearer } from "@/components/conversations/conversation-awaiting-reply-clearer"
 import { WorkspaceOpenFolderListener } from "@/components/workspace/workspace-open-folder-listener"
 import { WorkbenchRouteConversationSync } from "@/components/workspace/workbench-route-conversation-sync"
 import { PersonalAgentOpenBridge } from "@/components/personal-agent/open-bridge"
@@ -1586,6 +1587,7 @@ function WorkspaceLayoutInner({ children }: { children: React.ReactNode }) {
                                       <PersonalAgentViewScope>
                                         <WorkbenchRouteProvider>
                                           <WorkbenchRouteConversationSync />
+                                          <ConversationAwaitingReplyClearer />
                                           {/* Inside WorkbenchRouteProvider: they
                                               show the conversations for the one
                                               they open, which may be the tab
