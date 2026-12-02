@@ -314,7 +314,12 @@ pub async fn send_notification(
     conversation_id: Option<i64>,
     dedupe_key: Option<String>,
 ) -> Result<(), AppCommandError> {
-    post_system_notification(&app, title, body, None)
+    if let Some(key) = dedupe_key.as_deref() {
+        if !claim_notification_dedupe(key) {
+            return Ok(());
+        }
+    }
+    post_system_notification(&app, title, body, None, action_id, conversation_id)
         .await
         .map_err(|detail| {
             AppCommandError::new(
@@ -335,7 +340,13 @@ pub async fn post_system_notification(
     title: String,
     body: String,
     image: Option<std::path::PathBuf>,
+    action_id: Option<String>,
+    conversation_id: Option<i64>,
 ) -> Result<(), String> {
+    // Linux wires the click; macOS and Windows keep the banner and do not
+    // read this. Registering still records the target where the OS can fire.
+    #[allow(unused_variables)]
+    let click_action = maybe_register_click_target(action_id.as_deref(), conversation_id);
     #[cfg(target_os = "macos")]
     {
         // Must precede the send: this is what assigns the bundle id the OS

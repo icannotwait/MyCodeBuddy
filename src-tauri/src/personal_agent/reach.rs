@@ -2591,7 +2591,7 @@ impl EngineHost {
                 let (app, title, attention) = (app.clone(), n.title.clone(), n.attention);
                 tokio::spawn(async move {
                     if let Err(e) = crate::commands::notification::post_system_notification(
-                        &app, title, body, image,
+                        &app, title, body, image, None, None,
                     )
                     .await
                     {

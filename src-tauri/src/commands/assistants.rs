@@ -1,9 +1,9 @@
-//! The collaboration settings' assistants: read only, now that each became
-//! one of the owner's personal assistants (the `m20261125` migration). The
-//! table stays for what still names a row of it — a delegation child from
-//! before, an old `codeg://assistant/<id>` link — and the writes below stay
-//! for config sync and tests; no command writes it any more. See
-//! `db::service::assistant_service` for the row rules.
+//! The collaboration settings' assistants: each became one of the owner's
+//! personal assistants (the `m20261125` migration). The table stays for what
+//! still names a row of it — a delegation child from before, an old
+//! `codeg://assistant/<id>` link — and the writes below stay for config sync,
+//! tests, and the desktop invoke list. See `db::service::assistant_service`
+//! for the row rules.
 //!
 //! Every write goes out to every window and WebSocket client on
 //! `assistant://changed`, always carrying whole rows (never a partial update),
@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 
 #[cfg(feature = "tauri-runtime")]
-use tauri::State;
+use tauri::{AppHandle, State};
 
 use crate::app_error::AppCommandError;
 use crate::db::service::assistant_service::{self, AssistantError};
@@ -196,6 +196,47 @@ pub async fn assistant_list(
     db: State<'_, AppDatabase>,
 ) -> Result<Vec<AssistantInfo>, AppCommandError> {
     assistant_list_core(&db).await
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn assistant_create(
+    app: AppHandle,
+    db: State<'_, AppDatabase>,
+    draft: AssistantDraft,
+) -> Result<AssistantInfo, AppCommandError> {
+    assistant_create_core(&EventEmitter::from_app(&app), &db, draft).await
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn assistant_update(
+    app: AppHandle,
+    db: State<'_, AppDatabase>,
+    id: i32,
+    patch: AssistantPatch,
+) -> Result<AssistantInfo, AppCommandError> {
+    assistant_update_core(&EventEmitter::from_app(&app), &db, id, patch).await
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn assistant_delete(
+    app: AppHandle,
+    db: State<'_, AppDatabase>,
+    id: i32,
+) -> Result<AssistantInfo, AppCommandError> {
+    assistant_delete_core(&EventEmitter::from_app(&app), &db, id).await
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn assistant_reorder(
+    app: AppHandle,
+    db: State<'_, AppDatabase>,
+    ids: Vec<i32>,
+) -> Result<Vec<AssistantInfo>, AppCommandError> {
+    assistant_reorder_core(&EventEmitter::from_app(&app), &db, ids).await
 }
 
 #[cfg(test)]

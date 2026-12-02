@@ -157,7 +157,9 @@ export function DelegationProvider({ children }: { children: ReactNode }) {
     Map<string, DelegationBinding>
   >(() => new Map())
   const byToolUseIdRef = useRef(byToolUseId)
-  byToolUseIdRef.current = byToolUseId
+  useEffect(() => {
+    byToolUseIdRef.current = byToolUseId
+  }, [byToolUseId])
 
   // Stable refs so the event-subscription effect doesn't tear down on
   // every action identity change (the actions object is memoized but
