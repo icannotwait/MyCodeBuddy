@@ -1,12 +1,13 @@
 "use client"
 
 import type { ReactNode } from "react"
-import { useEffect, useMemo, useState } from "react"
+import { createContext, useContext, useEffect, useMemo, useState } from "react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
 
 import { useGrokSessionImageScope } from "@/components/ai-elements/grok-session-image-context"
 import { parseLocalFileTarget } from "@/components/ai-elements/link-safety"
+import { useTranscriptRoot } from "@/components/ai-elements/markdown-local-image"
 import {
   ContextMenu,
   ContextMenuContent,
@@ -118,6 +119,25 @@ export function systemFileManagerLabelKey():
   return "openInFileManager"
 }
 
+/** What a page's own file menu is handed: the badge's target as written,
+ *  and the paths this module resolved it to (null when it could not). */
+export interface FileReferenceMenuProps {
+  target: string
+  paths: FileReferencePaths | null
+  /** The root `paths.relative` is under — where a download fetches from. */
+  downloadRoot: string | null
+}
+
+/**
+ * A page that offers its own right-click for the files its messages link —
+ * the assistants page, its output tab's document menu — puts it here; the
+ * badges under it show that menu in place of this module's. Resolution
+ * stays this module's, so both menus name the file a click opens.
+ */
+export const FileReferenceMenuContext = createContext<
+  ((props: FileReferenceMenuProps) => ReactNode) | null
+>(null)
+
 /**
  * The menu body. Mounted only while the menu is open, so a badge sitting in the
  * transcript pays for neither the active-folder subscription, the path
@@ -126,9 +146,8 @@ export function systemFileManagerLabelKey():
 function FileReferenceActionsMenu({ target }: { target: string }) {
   const t = useTranslations("Folder.chat.fileActions")
   const { activeFolder } = useActiveFolder()
-  // Resolved the way the opener resolves it, so the relative path below and
-  // the download that uses it name the file a click opens.
-  const folderPath = activeFolder?.path
+  const activeFolderPath = activeFolder?.path
+  const transcriptRoot = useTranscriptRoot()
   const scope = useGrokSessionImageScope()
   const grokRef = scope ? parseGrokSessionImageRef(target) : null
   const canonicalGrokPath = grokRef?.path ?? null
@@ -149,10 +168,27 @@ function FileReferenceActionsMenu({ target }: { target: string }) {
     status: "failed",
     paths: null,
   })
-  const genericPaths = useMemo(
-    () => (gateToken ? null : resolveFileReferenceTarget(target, folderPath)),
-    [gateToken, target, folderPath]
-  )
+  const generic = useMemo(() => {
+    if (gateToken) return { paths: null, folderPath: activeFolderPath }
+    const active = activeFolderPath
+      ? normalizeAbsPath(activeFolderPath)
+      : undefined
+    const base = transcriptRoot ? normalizeAbsPath(transcriptRoot) : active
+    const resolved = resolveFileReferenceTarget(target, base)
+    if (
+      resolved &&
+      !resolved.relative &&
+      active &&
+      active !== base &&
+      !isHomeRelativePath(resolved.absolute)
+    ) {
+      const relative = toFolderRelativePath(resolved.absolute, active)
+      if (relative && relative !== resolved.absolute) {
+        return { paths: { ...resolved, relative }, folderPath: active }
+      }
+    }
+    return { paths: resolved, folderPath: base }
+  }, [gateToken, target, transcriptRoot, activeFolderPath])
 
   useEffect(() => {
     if (
@@ -220,7 +256,16 @@ function FileReferenceActionsMenu({ target }: { target: string }) {
     ? grokResolution.token === gateToken && grokResolution.status === "ready"
       ? grokResolution.paths
       : null
-    : genericPaths
+    : generic.paths
+  const folderPath = gateToken ? activeFolderPath : generic.folderPath
+  const renderPageMenu = useContext(FileReferenceMenuContext)
+  if (renderPageMenu && !gateToken) {
+    return renderPageMenu({
+      target,
+      paths,
+      downloadRoot: folderPath ?? null,
+    })
+  }
 
   // Both system rows share this resolution, so the default app and the file
   // manager cannot end up pointing at different files (line suffixes, `~`).

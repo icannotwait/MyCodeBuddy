@@ -38,11 +38,11 @@ For an upstream Codeg `0.50.2` sync, reset the fork version in `package.json`,
 `pnpm test:release` to verify that the versions and runtime URLs remain
 consistent. A fork-only release on the same upstream base bumps only the
 suffix in those files, plus `install.ps1` and the README install examples
-(current: `0.50.2-mycodebuddy.1`). The server entrypoint stays `src-tauri/src/server_bin/main.rs`.
+(current: `0.51.1-mycodebuddy.1`). The server entrypoint stays `src-tauri/src/server_bin/main.rs`.
 Feature `server` still builds `codeg-server`; `server-bin` enables `server`.
 `codeg-mcp` requires `mcp-bin`, computer use adds `computer-helper`, and
 `codeg-cli` requires `cli-bin`.
-The 0.50.2 cookbook is `docs/UPSTREAM_0.50.2_CONFLICT_RESOLUTION.md`. Earlier
+The 0.51.1 cookbook is `docs/UPSTREAM_0.51.1_CONFLICT_RESOLUTION.md`. The 0.50.2 cookbook is `docs/UPSTREAM_0.50.2_CONFLICT_RESOLUTION.md`. Earlier
 cookbooks remain at `docs/UPSTREAM_0.47.0_CONFLICT_RESOLUTION.md`,
 `docs/UPSTREAM_0.45.0_CONFLICT_RESOLUTION.md`,
 `docs/UPSTREAM_0.31.1_CONFLICT_RESOLUTION.md`, and

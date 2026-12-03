@@ -384,6 +384,24 @@ pub fn async_task_state_is_terminal(state: &str) -> bool {
     matches!(state, "completed" | "failed" | "stopped")
 }
 
+/// The turn that produced a completion. Omitted on the wire for an
+/// ordinary prompt (also the default when reading older events).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnCompletionOrigin {
+    #[default]
+    Prompt,
+    AgentInitiated,
+    /// Codeg closed an agent-initiated turn to make room for an admitted prompt.
+    AgentInitiatedSuperseded,
+}
+
+impl TurnCompletionOrigin {
+    fn is_prompt(&self) -> bool {
+        *self == Self::Prompt
+    }
+}
+
 /// Events pushed from Rust backend to frontend via Tauri event system.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -498,6 +516,8 @@ pub enum AcpEvent {
     ToolApproval { approval: ToolApprovalInfo },
     /// Turn completed
     TurnComplete {
+        #[serde(default, skip_serializing_if = "TurnCompletionOrigin::is_prompt")]
+        origin: TurnCompletionOrigin,
         session_id: String,
         stop_reason: String,
         agent_type: String,
@@ -2869,6 +2889,7 @@ mod envelope_tests {
     #[test]
     fn turn_complete_serializes_mark_awaiting_reply() {
         let event = AcpEvent::TurnComplete {
+            origin: Default::default(),
             session_id: "session-1".into(),
             stop_reason: "end_turn".into(),
             agent_type: "codex".into(),
@@ -2886,6 +2907,7 @@ mod envelope_tests {
     #[test]
     fn turn_complete_omits_optional_user_stop_fields_when_absent() {
         let event = AcpEvent::TurnComplete {
+            origin: Default::default(),
             session_id: "session-1".into(),
             stop_reason: "end_turn".into(),
             agent_type: "codex".into(),
@@ -2923,6 +2945,7 @@ mod envelope_tests {
         use crate::models::TurnTerminationSource;
 
         let event = AcpEvent::TurnComplete {
+            origin: Default::default(),
             session_id: "session-1".into(),
             stop_reason: "cancelled".into(),
             agent_type: "codex".into(),

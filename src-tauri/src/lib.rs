@@ -66,6 +66,7 @@ pub mod pets;
 #[cfg(feature = "tauri-runtime")]
 pub mod preferences;
 pub mod process;
+pub mod process_tree;
 pub mod reference_search;
 #[cfg(all(feature = "tauri-runtime", target_os = "macos"))]
 mod relaunch;

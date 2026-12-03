@@ -276,6 +276,7 @@ fn build_events(final_text: &str, seed: u64) -> (Vec<AcpEvent>, usize, bool) {
     }
 
     events.push(AcpEvent::TurnComplete {
+        origin: Default::default(),
         session_id: "perf-grok-rich-v1".into(),
         stop_reason: "end_turn".into(),
         agent_type: "grok".into(),

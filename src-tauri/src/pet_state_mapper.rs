@@ -662,6 +662,7 @@ mod tests {
         s.apply(&env(
             "c1",
             AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s".into(),
                 stop_reason: "cancelled".into(),
                 agent_type: "codex".into(),
@@ -752,6 +753,7 @@ mod tests {
         s.apply(&env(
             "c1",
             AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -833,6 +835,7 @@ mod tests {
         s.apply(&env(
             "c1",
             AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -897,6 +900,7 @@ mod tests {
         s.apply(&env(
             "c1",
             AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -1315,6 +1319,7 @@ mod tests {
         // without ever resolving it.
         for terminal in [
             AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s".into(),
                 stop_reason: "cancelled".into(),
                 agent_type: "codex".into(),
@@ -1365,6 +1370,7 @@ mod tests {
                 origin: None,
             },
             AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -1591,6 +1597,7 @@ mod tests {
             1,
             "c1",
             AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),

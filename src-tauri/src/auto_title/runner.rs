@@ -1155,6 +1155,7 @@ mod tests {
                                 .await;
                             agent
                                 .emit(AcpEvent::TurnComplete {
+                                    origin: Default::default(),
                                     session_id: agent.external_id.clone(),
                                     stop_reason: "end_turn".into(),
                                     agent_type: "codex".into(),
@@ -1187,6 +1188,7 @@ mod tests {
                         Scenario::Refusal => {
                             agent
                                 .emit(AcpEvent::TurnComplete {
+                                    origin: Default::default(),
                                     session_id: agent.external_id.clone(),
                                     stop_reason: "refusal".into(),
                                     agent_type: "codex".into(),
@@ -1212,6 +1214,7 @@ mod tests {
                                 .await;
                             agent
                                 .emit(AcpEvent::TurnComplete {
+                                    origin: Default::default(),
                                     session_id: agent.external_id.clone(),
                                     stop_reason: "end_turn".into(),
                                     agent_type: "codex".into(),
@@ -2214,6 +2217,7 @@ mod tests {
         let _ = tx.send(make(
             3,
             AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "internal-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "codex".into(),
@@ -2270,6 +2274,7 @@ mod tests {
         tx.send(event(
             4,
             AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "internal-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "grok".into(),

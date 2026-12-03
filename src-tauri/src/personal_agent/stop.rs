@@ -301,7 +301,7 @@ impl PersonalAgentEngine {
     ) -> Result<StopOutcome, String> {
         let bot = self.bot().await;
         if d.bot_id != Some(bot) {
-            return Err(format!("dispatch #{} is not this assistant's", d.id));
+            return Err(format!("dispatch d{} is not this assistant's", d.id));
         }
         // codeg's own checks (7.5, 10.3) are told to their own progress,
         // not booked as the assistant's work.
@@ -339,7 +339,7 @@ impl PersonalAgentEngine {
         let now = svc::get_dispatch(&self.db.conn, id)
             .await
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("no dispatch #{id}"))?;
+            .ok_or_else(|| format!("no dispatch d{id}"))?;
         if let Some(by) = stopped_by_of(&now) {
             return Ok(StopOutcome::AlreadyStopped { by });
         }
@@ -407,7 +407,7 @@ impl PersonalAgentEngine {
         let mut updated = dispatch_entity::Entity::find_by_id(d.id)
             .one(txn)
             .await?
-            .ok_or_else(|| DbError::NotFound(format!("dispatch #{}", d.id)))?;
+            .ok_or_else(|| DbError::NotFound(format!("dispatch d{}", d.id)))?;
         let mut by = by;
         let mut already = false;
         let mut run = None;
@@ -655,7 +655,7 @@ pub(super) async fn book_stop(
     };
     // Its card: the result row of a stop, as every stop wrote it.
     let summary = format!(
-        "Dispatch #{} \"{}\" ({}) {}. ({note})",
+        "Dispatch d{} \"{}\" ({}) {}. ({note})",
         d.id,
         d.title,
         super::dispatch::mode_label(d.mode),
@@ -933,7 +933,7 @@ impl PersonalAgentEngine {
                 let updated = dispatch_entity::Entity::find_by_id(d.id)
                     .one(&txn)
                     .await?
-                    .ok_or_else(|| DbError::NotFound(format!("dispatch #{}", d.id)))?;
+                    .ok_or_else(|| DbError::NotFound(format!("dispatch d{}", d.id)))?;
                 let mut op = None;
                 if let Some(op_id) = updated.round_op_id.clone() {
                     if svc::op_unattempted_to_not_executed(&txn, &op_id, "stopped").await? {
@@ -966,7 +966,7 @@ impl PersonalAgentEngine {
             }
             Err(e) => {
                 tracing::warn!(
-                    "[personal_agent] the owner's cancel of dispatch #{} not booked: {e}",
+                    "[personal_agent] the owner's cancel of dispatch d{} not booked: {e}",
                     d.id
                 );
                 true
@@ -1136,8 +1136,7 @@ impl PersonalAgentEngine {
         use super::tools::ToolOutcome;
         let Some(id) = args
             .get("dispatch_id")
-            .and_then(Value::as_i64)
-            .and_then(|v| i32::try_from(v).ok())
+            .and_then(|v| super::marked_id(v, 'd'))
         else {
             return ToolOutcome::refused("`dispatch_id` is required");
         };
@@ -1154,12 +1153,12 @@ impl PersonalAgentEngine {
         }
         let d = match svc::get_dispatch(&self.db.conn, id).await {
             Ok(Some(d)) => d,
-            Ok(None) => return ToolOutcome::refused(format!("dispatch #{id} does not exist")),
+            Ok(None) => return ToolOutcome::refused(format!("dispatch d{id} does not exist")),
             Err(e) => return ToolOutcome::refused(e.to_string()),
         };
         if d.bot_id != Some(self.bot().await) {
             return ToolOutcome::refused(format!(
-                "dispatch #{id} is another assistant's: it is theirs to stop"
+                "dispatch d{id} is another assistant's: it is theirs to stop"
             ));
         }
         let outcome = match self
@@ -1168,7 +1167,7 @@ impl PersonalAgentEngine {
         {
             Ok(o) => o,
             Err(e) => {
-                return ToolOutcome::refused(format!("dispatch #{id} could not be stopped: {e}"))
+                return ToolOutcome::refused(format!("dispatch d{id} could not be stopped: {e}"))
             }
         };
         let now = svc::get_dispatch(&self.db.conn, id)
@@ -1185,7 +1184,7 @@ impl PersonalAgentEngine {
         match outcome {
             StopOutcome::Stopped { .. } => ToolOutcome::ok(
                 format!(
-                    "Stopped dispatch #{id}: its matter is given up and the owner sees you stopped \
+                    "Stopped dispatch d{id}: its matter is given up and the owner sees you stopped \
                      it and why. Nobody is woken by it.{}",
                     hint.sentence(id)
                 ),
@@ -1193,7 +1192,7 @@ impl PersonalAgentEngine {
             ),
             StopOutcome::AlreadyStopped { by } => ToolOutcome::ok(
                 format!(
-                    "Dispatch #{id} was stopped already, by {}.{}",
+                    "Dispatch d{id} was stopped already, by {}.{}",
                     by.words(),
                     hint.sentence(id)
                 ),
@@ -1201,20 +1200,20 @@ impl PersonalAgentEngine {
             ),
             StopOutcome::PastStopping { state } => ToolOutcome::refused_with(
                 format!(
-                    "Dispatch #{id} is past stopping ({}): nothing was changed.",
+                    "Dispatch d{id} is past stopping ({}): nothing was changed.",
                     super::engine::enum_str(&state)
                 ),
                 data,
             ),
             StopOutcome::BoardRefused => ToolOutcome::refused_with(
                 format!(
-                    "Dispatch #{id}'s board task cannot be canceled now (it is merging, or done): \
+                    "Dispatch d{id}'s board task cannot be canceled now (it is merging, or done): \
                      nothing was changed."
                 ),
                 data,
             ),
             StopOutcome::Changed => ToolOutcome::refused_with(
-                format!("Dispatch #{id} changed meanwhile: look at it again with item_read."),
+                format!("Dispatch d{id} changed meanwhile: look at it again with item_read."),
                 data,
             ),
         }

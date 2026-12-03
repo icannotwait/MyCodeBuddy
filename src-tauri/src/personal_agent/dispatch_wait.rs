@@ -63,14 +63,14 @@ impl PersonalAgentEngine {
         let bot = self.bot().await;
         let d = match svc::get_dispatch_of(&self.db.conn, bot, id).await {
             Ok(Some(d)) => d,
-            Ok(None) => return ToolOutcome::refused(format!("dispatch #{id} does not exist")),
+            Ok(None) => return ToolOutcome::refused(format!("dispatch d{id} does not exist")),
             Err(e) => return ToolOutcome::refused(e.to_string()),
         };
         // An acceptance check is codeg's, and its verdict is drawn on the
         // work it checks: it comes as an event, with that work.
         if d.is_check {
             return ToolOutcome::refused(format!(
-                "dispatch #{id} is the acceptance check codeg runs; its verdict comes to you as an \
+                "dispatch d{id} is the acceptance check codeg runs; its verdict comes to you as an \
                  event"
             ));
         }
@@ -83,7 +83,7 @@ impl PersonalAgentEngine {
                     return ToolOutcome::ok(
                         format!(
                             "Stopped waiting: the owner just wrote. End your reply now; news of \
-                             dispatch #{id} comes to you as an event."
+                             dispatch d{id} comes to you as an event."
                         ),
                         serde_json::json!({ "dispatch_id": id, "waiting": "stopped" }),
                     );
@@ -95,7 +95,7 @@ impl PersonalAgentEngine {
                     return ToolOutcome::ok(
                         format!(
                             "Stopped waiting: the owner just wrote. Turn to what they said if it \
-                             has reached you, or end your reply now; news of dispatch #{id} comes \
+                             has reached you, or end your reply now; news of dispatch d{id} comes \
                              to you as an event."
                         ),
                         serde_json::json!({ "dispatch_id": id, "waiting": "stopped" }),
@@ -117,7 +117,7 @@ impl PersonalAgentEngine {
                     .unwrap_or(d.state);
                 return ToolOutcome::ok(
                     format!(
-                        "Dispatch #{id} {} after {} s of waiting. Wait again with dispatch_wait if \
+                        "Dispatch d{id} {} after {} s of waiting. Wait again with dispatch_wait if \
                          the owner asked for the result in this reply and it should be done soon; \
                          otherwise end your reply saying it is under way — its result comes to \
                          you as an event.",
@@ -160,7 +160,7 @@ impl PersonalAgentEngine {
     async fn look_for_news(&self, id: i32, bot: i32, batch_id: i32) -> Look {
         let Ok(Some(d)) = svc::get_dispatch_of(&self.db.conn, bot, id).await else {
             return Look::Done(ToolOutcome::refused(format!(
-                "dispatch #{id} does not exist"
+                "dispatch d{id} does not exist"
             )));
         };
         // Stopped: said at once — a stop writes no event to wait for (4.10).
@@ -173,7 +173,7 @@ impl PersonalAgentEngine {
                 .unwrap_or_default();
             return Look::Done(ToolOutcome::ok(
                 format!(
-                    "Dispatch #{id} was stopped by {}{why}.{}",
+                    "Dispatch d{id} was stopped by {}{why}.{}",
                     by.words(),
                     hint.sentence(id)
                 ),
@@ -212,7 +212,7 @@ impl PersonalAgentEngine {
         if d.state == DispatchState::WaitingInput {
             return Look::Done(ToolOutcome::ok(
                 format!(
-                    "Dispatch #{id} {}: it goes on once that is answered. End your reply \
+                    "Dispatch d{id} {}: it goes on once that is answered. End your reply \
                      saying so; what it asks comes to you or the owner on its own.",
                     state_sentence(d.state)
                 ),
@@ -251,7 +251,7 @@ impl PersonalAgentEngine {
                 ),
             };
             return Look::Done(ToolOutcome::ok(
-                format!("Dispatch #{id} {text}"),
+                format!("Dispatch d{id} {text}"),
                 serde_json::json!({ "dispatch_id": id, "state": d.state, "waiting": waiting }),
             ));
         }
@@ -285,12 +285,35 @@ impl PersonalAgentEngine {
                     serde_json::json!({ "dispatch_id": id }),
                 ));
             };
+            // A result no check judges comes with what its work was asked.
+            // Screenshots among it ride only a delivery: then it goes out as
+            // an event; else its text comes with the news here.
+            let handed = match pending.last() {
+                Some(e) => self.unchecked_result_bundle(e).await,
+                None => None,
+            };
+            if handed.as_ref().is_some_and(|b| b.len() > 1) {
+                return Look::Done(ToolOutcome::ok(
+                    format!(
+                        "{}\nIt comes to you as an event after this turn, with what its work was \
+                         asked: judge it against that.",
+                        line.summary.trim()
+                    ),
+                    serde_json::json!({ "dispatch_id": id }),
+                ));
+            }
             if !self.note_waited(batch_id, row).await {
                 return Look::Done(ToolOutcome::refused(
                     "your turn is over; this wait ended with it",
                 ));
             }
-            let block = cards::events_block(std::slice::from_ref(&line)).unwrap_or_default();
+            let mut block = cards::events_block(std::slice::from_ref(&line)).unwrap_or_default();
+            if let Some(crate::acp::types::PromptInputBlock::Text { text }) =
+                handed.and_then(|b| b.into_iter().next())
+            {
+                block.push_str("\n\n");
+                block.push_str(&text);
+            }
             return Look::Done(ToolOutcome::ok(
                 format!(
                     "{block}\n\nThis came in while you were answering. Report it in this reply \
@@ -330,12 +353,12 @@ impl PersonalAgentEngine {
         Look::Done(ToolOutcome::ok(
             if ours {
                 format!(
-                    "Dispatch #{id} {}: its news{at} is in this turn's events already.",
+                    "Dispatch d{id} {}: its news{at} is in this turn's events already.",
                     state_sentence(d.state)
                 )
             } else {
                 format!(
-                    "Dispatch #{id} {}: its news{at} reached you earlier, nothing new since.",
+                    "Dispatch d{id} {}: its news{at} reached you earlier, nothing new since.",
                     state_sentence(d.state)
                 )
             },

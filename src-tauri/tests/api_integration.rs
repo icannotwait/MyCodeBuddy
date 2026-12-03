@@ -507,6 +507,7 @@ async fn automatic_title_root_and_delegated_child_update_once_without_updated_at
             seq: 1,
             connection_id: conn_id.into(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: format!("sess-{conv_id}"),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -913,6 +914,7 @@ async fn concurrent_auto_title_saves_hold_the_gate_through_off_cancellation() {
         seq: 1,
         connection_id: "gate-conn".into(),
         payload: AcpEvent::TurnComplete {
+            origin: Default::default(),
             session_id: "sess-gate".into(),
             stop_reason: "end_turn".into(),
             agent_type: "claude_code".into(),

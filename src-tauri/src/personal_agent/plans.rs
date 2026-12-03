@@ -59,6 +59,7 @@ use crate::db::entities::personal_agent_notice::{
 use crate::db::entities::personal_agent_plan::{self as plan_entity, PlanState};
 use crate::db::entities::personal_agent_plan_step::{self as step_entity, StepState, TargetKind};
 use crate::db::entities::personal_agent_timeline::TimelineKind;
+use crate::db::service::personal_agent_handoff_service::NewSource;
 use crate::db::service::personal_agent_message_service as msvc;
 use crate::db::service::personal_agent_plan_service::{
     self as psvc, NewPlan, NewStep, PlanWrite, StepWrite,
@@ -571,7 +572,7 @@ pub fn plan_text(v: &PlanView, full: bool) -> String {
             line.push_str(" (waits for the owner to confirm it)");
         }
         if let Some(d) = s.dispatch_id {
-            line.push_str(&format!(" · dispatch #{d}"));
+            line.push_str(&format!(" · dispatch d{d}"));
         }
         if let Some(m) = s.message_id {
             line.push_str(&format!(" · message m{m}"));
@@ -625,10 +626,8 @@ fn step_brief(
     s: &step_entity::Model,
 ) -> String {
     let mut out = s.prompt.trim().to_string();
-    if s.target_kind == TargetKind::Bot {
-        if let Some(w) = s.done_when.as_deref().filter(|w| !w.trim().is_empty()) {
-            out.push_str(&format!("\n\nDone when:\n{}", w.trim()));
-        }
+    if let Some(w) = s.done_when.as_deref().filter(|w| !w.trim().is_empty()) {
+        out.push_str(&format!("\n\nDone when:\n{}", w.trim()));
     }
     out.push_str(&format!(
         "\n\n—— Part of a plan ——\nThis is step {} of {} of the plan \"{}\"{}. codeg hands out \
@@ -887,12 +886,9 @@ impl PersonalAgentEngine {
                 let req = DispatchRequest {
                     mode: dmode,
                     title: title.clone(),
-                    prompt: prompt.clone(),
                     project_id,
                     report: deliverable.as_deref() == Some("report"),
-                    on_done: None,
-                    done_when: done_when.clone(),
-                    replaces: None,
+                    ..Default::default()
                 };
                 self.validate_dispatch(&req).await.map_err(at)?;
                 let own = self.agent_row().await;
@@ -1053,7 +1049,7 @@ impl PersonalAgentEngine {
             .iter()
             .filter(|s| s.state == StepState::Running)
             .map(|s| match (s.dispatch_id, s.message_id) {
-                (Some(d), _) => format!("step {} → dispatch #{d}", s.seq),
+                (Some(d), _) => format!("step {} → dispatch d{d}", s.seq),
                 (_, Some(m)) => format!("step {} → message m{m} to {}", s.seq, s.target_name),
                 _ => format!("step {}", s.seq),
             })
@@ -2062,7 +2058,7 @@ impl PersonalAgentEngine {
                     return Outcome::Unsent;
                 };
                 let Ok(Some(d)) = svc::get_dispatch(&self.db.conn, did).await else {
-                    return Outcome::Failed(format!("its dispatch #{did} is gone"));
+                    return Outcome::Failed("its work is gone".to_string());
                 };
                 let task = self.task_of(&d).await;
                 let pr = self.pr_facts_of(task.as_ref()).await;
@@ -2256,6 +2252,22 @@ impl PersonalAgentEngine {
             thread_id: p.thread_id,
             for_input: p.for_input.clone(),
         };
+        // What it hands over: the step as codeg's task contract, with where
+        // it came from, and the owner's words the plan was made for.
+        let author = svc::get_bot_any(&self.db.conn, p.bot_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|b| display_name(&b))
+            .unwrap_or_else(|| format!("assistant #{}", p.bot_id));
+        let mut sources: Vec<NewSource> = self.owner_words_of(&lineage).await.into_iter().collect();
+        sources.push(super::handoff::contract_source(
+            format!("plan:{}/step:{}", p.id, s.seq),
+            format!(
+                "{brief}\n\n(plan #{} step {}, written by {author})",
+                p.id, s.seq
+            ),
+        ));
         let sent: Result<(Option<i32>, Option<i32>), String> = match s.target_kind {
             TargetKind::Own => {
                 let mode = s
@@ -2266,12 +2278,10 @@ impl PersonalAgentEngine {
                 let req = DispatchRequest {
                     mode,
                     title: s.title.clone(),
-                    prompt: brief,
                     project_id: s.project_id,
                     report: s.deliverable.as_deref() == Some("report"),
-                    on_done: None,
-                    done_when: s.done_when.clone(),
-                    replaces: None,
+                    resolved: Some(sources.clone()),
+                    ..Default::default()
                 };
                 match self.validate_dispatch(&req).await {
                     Ok(mut v) => {
@@ -2288,11 +2298,15 @@ impl PersonalAgentEngine {
                     let m = ResolvedMessage {
                         to: b.id,
                         to_name: display_name(&b),
-                        body: cut(&brief, super::messages::MAX_MESSAGE_CHARS),
+                        body: format!(
+                            "Step {} of plan \"{}\" for you; what it asks is in the handoff.",
+                            s.seq, p.title
+                        ),
                         reply_to: None,
                         wants_reply: true,
                         thread: p.thread_id,
                         lineage,
+                        sources: sources.clone(),
                     };
                     self.send_resolved(m, MessageAuth::Op { op_id })
                         .await
@@ -2350,7 +2364,7 @@ impl PersonalAgentEngine {
         let waiting = steps.iter().filter(|x| x.deps().contains(&s.seq)).count();
         let retry = match s.dispatch_id {
             Some(d) => format!(
-                "retry it (dispatch_followup on dispatch #{d}, or plan_update with \
+                "retry it (dispatch_followup on dispatch d{d}, or plan_update with \
                  {{\"id\": {}, \"retry\": true}})",
                 s.seq
             ),
@@ -2947,15 +2961,18 @@ impl PersonalAgentEngine {
         if let Some(did) = s.dispatch_id {
             if let Ok(Some(d)) = svc::get_dispatch(&self.db.conn, did).await {
                 use super::stop::{StopOutcome, StoppedBy};
-                match self.stop_dispatch_as(&d, StoppedBy::Owner, Default::default()).await? {
+                match self
+                    .stop_dispatch_as(&d, StoppedBy::Owner, Default::default())
+                    .await?
+                {
                     StopOutcome::Stopped { .. } | StopOutcome::AlreadyStopped { .. } => {}
                     StopOutcome::BoardRefused => {
                         return Err(format!(
-                            "dispatch #{did}'s task cannot be canceled on the board now (merging, or done)"
+                            "step {seq}'s board task cannot be canceled now (merging, or done)"
                         ))
                     }
                     StopOutcome::PastStopping { .. } | StopOutcome::Changed => {
-                        return Err(format!("dispatch #{did} is past stopping"))
+                        return Err(format!("step {seq}'s work is past stopping"))
                     }
                 }
             }
@@ -3346,6 +3363,13 @@ mod tests {
             replaces_id: None,
             replaces_run_seq: None,
             replaced_by: None,
+            bundle_version: Some(1),
+            delivered_version: Some(1),
+            sending_version: None,
+            sending_op: None,
+            sending_run_seq: None,
+            send_failed_version: None,
+            notes: None,
         }
     }
 

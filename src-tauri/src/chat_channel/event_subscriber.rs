@@ -800,6 +800,7 @@ mod permission_push_tests {
             seq: 1,
             connection_id: connection_id.into(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -1086,6 +1087,7 @@ mod permission_push_tests {
             seq: 1,
             connection_id: "c".into(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -1137,6 +1139,7 @@ mod permission_push_tests {
             seq: 1,
             connection_id: "c".into(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),

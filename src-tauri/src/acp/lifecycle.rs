@@ -5942,6 +5942,7 @@ mod tests {
                 seq: 1,
                 connection_id: "completion-conn".into(),
                 payload: AcpEvent::TurnComplete {
+                    origin: Default::default(),
                     session_id: session_id.into(),
                     stop_reason: stop_reason.into(),
                     agent_type: "antigravity".into(),
@@ -6323,6 +6324,7 @@ mod tests {
             seq: 1,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -6374,6 +6376,7 @@ mod tests {
             seq: 1,
             connection_id: "c-grok".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "01a0902e-5e58-7330-baf5-74d8f5b9ea68".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "grok".into(),
@@ -6424,6 +6427,7 @@ mod tests {
             seq: 1,
             connection_id: "c-agy".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "agy-01a0902e-5e58-7330-baf5-74d8f5b9ea68".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "antigravity".into(),
@@ -6471,6 +6475,7 @@ mod tests {
             seq: 1,
             connection_id: "c-agy-empty".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "agy-empty-session".into(),
                 stop_reason: "empty".into(),
                 agent_type: "antigravity".into(),
@@ -6559,6 +6564,7 @@ mod tests {
             seq: 1,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -6605,6 +6611,7 @@ mod tests {
             seq: 1,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -6748,6 +6755,7 @@ mod tests {
             seq: 2,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -6803,6 +6811,7 @@ mod tests {
             seq: 1,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -6860,6 +6869,7 @@ mod tests {
             seq: 1,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "codex".into(),
@@ -6906,6 +6916,7 @@ mod tests {
             seq: 1,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -6944,6 +6955,7 @@ mod tests {
             seq,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -7009,6 +7021,7 @@ mod tests {
             seq: 4,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -7088,6 +7101,7 @@ mod tests {
                 seq: 1,
                 connection_id: "c1".to_string(),
                 payload: AcpEvent::TurnComplete {
+                    origin: Default::default(),
                     session_id: "ext-1".into(),
                     stop_reason: stop_reason.into(),
                     agent_type: "open_code".into(),
@@ -7130,6 +7144,7 @@ mod tests {
             seq: 1,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-1".into(),
                 stop_reason: "cancelled".into(),
                 agent_type: "claude_code".into(),
@@ -7168,6 +7183,7 @@ mod tests {
             seq: 1,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -7458,6 +7474,7 @@ mod tests {
                 seq,
                 connection_id: conn.into(),
                 payload: AcpEvent::TurnComplete {
+                    origin: Default::default(),
                     session_id: session_id.into(),
                     stop_reason: "end_turn".into(),
                     agent_type: "codex".into(),
@@ -7624,6 +7641,7 @@ mod tests {
             session_id: "s".into(),
         }));
         assert!(is_lifecycle_relevant(&AcpEvent::TurnComplete {
+            origin: Default::default(),
             session_id: "s".into(),
             stop_reason: "end_turn".into(),
             agent_type: "claude_code".into(),
@@ -7757,6 +7775,7 @@ mod tests {
 
         // Other event arms must never trigger teardown.
         assert!(!is_dispatcher_terminal(&AcpEvent::TurnComplete {
+            origin: Default::default(),
             session_id: "s".into(),
             stop_reason: "end_turn".into(),
             agent_type: "claude_code".into(),
@@ -7931,6 +7950,7 @@ mod tests {
                 seq: 2,
                 connection_id: "c1".to_string(),
                 payload: AcpEvent::TurnComplete {
+                    origin: Default::default(),
                     session_id: "ext-final".into(),
                     stop_reason: "end_turn".into(),
                     agent_type: "claude_code".into(),
@@ -8015,6 +8035,7 @@ mod tests {
                 seq: 201,
                 connection_id: "c1".to_string(),
                 payload: AcpEvent::TurnComplete {
+                    origin: Default::default(),
                     session_id: "ext-200".into(),
                     stop_reason: "end_turn".into(),
                     agent_type: "claude_code".into(),
@@ -8141,6 +8162,7 @@ mod tests {
                 seq: 2,
                 connection_id: "parent-stall".to_string(),
                 payload: AcpEvent::TurnComplete {
+                    origin: Default::default(),
                     session_id: "s-stall".into(),
                     stop_reason: "end_turn".into(),
                     agent_type: "claude_code".into(),
@@ -8838,6 +8860,7 @@ mod tests {
             seq: 1,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -8895,6 +8918,7 @@ mod tests {
             seq: 1,
             connection_id: "c-child".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -8943,6 +8967,7 @@ mod tests {
             seq: 1,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),

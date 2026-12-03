@@ -814,6 +814,7 @@ impl PersonalAgentEngine {
                 .into_iter()
                 .map(|d| ImpactWork {
                     dispatch_id: d.id,
+                    work_task_id: d.work_task_id,
                     title: d.title,
                     mode: d.mode,
                     state: d.state,
@@ -930,7 +931,7 @@ impl PersonalAgentEngine {
             if !live.is_empty() {
                 let list = live
                     .iter()
-                    .map(|d| format!("#{} \"{}\"", d.id, d.title))
+                    .map(|d| format!("d{} \"{}\"", d.id, d.title))
                     .collect::<Vec<_>>()
                     .join(", ");
                 let _ = svc::insert_event(
@@ -1926,7 +1927,7 @@ impl PersonalAgentEngine {
         let first = *ids.first()?;
         let list = ids
             .iter()
-            .map(|i| format!("#{i}"))
+            .map(|i| format!("d{i}"))
             .collect::<Vec<_>>()
             .join(", ");
         Some(format!(
@@ -1954,9 +1955,11 @@ impl PersonalAgentEngine {
         .ok()?;
         let mut lines: Vec<String> = Vec::new();
         for d in live.iter().filter(|d| d.folder_id == Some(folder_id)) {
+            // Where it stands, as it does: running, or waiting.
+            let state = super::dispatch::state_sentence(d.state);
             match (mode, d.mode) {
                 (DispatchMode::Session, DispatchMode::Session) => lines.push(format!(
-                    "#{} \"{}\" is running on this project's checkout, on the same branch",
+                    "d{} \"{}\" {state}, on this project's checkout (the same branch)",
                     d.id, d.title
                 )),
                 (DispatchMode::Task, DispatchMode::Task) => {
@@ -1967,12 +1970,16 @@ impl PersonalAgentEngine {
                             .and_then(|t| t.work_branch),
                         None => None,
                     };
+                    let task = d
+                        .work_task_id
+                        .map(|t| format!(" (board task #{t})"))
+                        .unwrap_or_default();
                     lines.push(match branch {
                         Some(b) => format!(
-                            "#{} \"{}\" is running in this project on branch {b}",
+                            "d{}{task} \"{}\" {state}, in this project on branch {b}",
                             d.id, d.title
                         ),
-                        None => format!("#{} \"{}\" is running in this project", d.id, d.title),
+                        None => format!("d{}{task} \"{}\" {state}, in this project", d.id, d.title),
                     });
                 }
                 _ => {}
