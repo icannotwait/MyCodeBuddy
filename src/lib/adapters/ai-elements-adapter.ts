@@ -29,7 +29,7 @@ import {
   extractPlanMarkdown,
   isPlanLikeToolName,
   isPlanModeToolName,
-  parseTodosFromJson,
+  planEntriesForToolCall,
   // plan-parse's separator-stripping form, distinct from the underscore-
   // preserving `normalizeToolName` imported above from tool-call-normalization.
   normalizeToolName as normalizePlanToolName,
@@ -39,7 +39,7 @@ import {
   unescapeReferenceLabel,
   unwrapReferenceDestination,
 } from "@/lib/reference-link"
-import { imageCardLabel } from "@/lib/image-tool-label"
+import { imageCardLabel, imageCardText } from "@/lib/image-tool-label"
 import {
   readPageHandoffBlock,
   type PageHandoffBlock,
@@ -133,6 +133,8 @@ export type AdaptedGeneratedImagePart = {
    * generation and not a URL to fetch.
    */
   previewOmitted?: boolean
+  /** Text an ordinary tool returned next to its image. */
+  outputText?: string | null
 }
 
 export type AdaptedGoalRunPart = {
@@ -1601,6 +1603,7 @@ function adaptContentBlock(
         status: block.status ?? null,
         label: block.label ?? null,
         ...(previewOmitted ? { previewOmitted: true } : {}),
+        outputText: block.output_text ?? null,
       }
     }
 
@@ -1651,6 +1654,7 @@ function deriveImageNameFromImageData(img: {
 function adaptImageToolResultParts(
   result: {
     images?: ImageData[] | null
+    output_preview?: string | null
   },
   ctx?: {
     toolName?: string | null
@@ -1664,6 +1668,10 @@ function adaptImageToolResultParts(
     title: ctx?.title,
     toolName: ctx?.toolName,
     input: ctx?.input,
+  })
+  const { revisedPrompt, outputText } = imageCardText({
+    title: ctx?.title ?? ctx?.toolName,
+    content: previewWithoutImageBytes(result.output_preview, images),
   })
   const parts: AdaptedGeneratedImagePart[] = []
   for (const img of images) {
@@ -1683,8 +1691,8 @@ function adaptImageToolResultParts(
     if (!img.data || !img.mime_type) continue
     parts.push({
       type: "generated-image",
-      // A Read has no model-revised prompt — only codex image generation does.
-      revisedPrompt: null,
+      // Null for a Read and friends — only codex image generation has one.
+      revisedPrompt,
       image: {
         name: deriveImageNameFromImageData(img),
         data: img.data,
@@ -1695,9 +1703,34 @@ function adaptImageToolResultParts(
       // irrelevant to the renderer; `null` is treated as success.
       status: null,
       label,
+      // On the first card only, as the live path does.
+      outputText: parts.length === 0 ? outputText : null,
     })
   }
   return parts.length > 0 ? parts : null
+}
+
+/** Base64 prefix long enough that no real tool text repeats it by chance. */
+const IMAGE_BYTES_PROBE = 64
+
+/**
+ * A persisted result's `output_preview` is not the live text channel: when a
+ * result has no text of its own, parsers fall back to serializing the whole
+ * result — codex's MCP `content` array, a custom agent's `rawOutput` — and that
+ * serialization carries the image's base64. Live, the card only ever gets the
+ * tool's text blocks, so such a preview is dropped rather than printed as a
+ * blob under the picture it encodes.
+ */
+function previewWithoutImageBytes(
+  preview: string | null | undefined,
+  images: ImageData[]
+): string | null {
+  if (!preview) return null
+  const carriesImage = images.some((img) => {
+    const probe = img.data?.slice(0, IMAGE_BYTES_PROBE) ?? ""
+    return probe.length === IMAGE_BYTES_PROBE && preview.includes(probe)
+  })
+  return carriesImage ? null : preview
 }
 
 /**
@@ -2614,7 +2647,7 @@ export function adaptMessageTurn(
       // falls through to the normal tool-call path below.
       const planEntries =
         !isStreaming && isPlanLikeToolName(block.tool_name)
-          ? parseTodosFromJson(block.input_preview ?? "")
+          ? planEntriesForToolCall(block.tool_name, block.input_preview)
           : []
       if (planEntries.length > 0) {
         // Consume the paired tool_result so its "Todos modified" text does not

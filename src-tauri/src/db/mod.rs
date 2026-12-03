@@ -14,7 +14,9 @@ use sea_orm::sqlx::pool::PoolConnection;
 use sea_orm::sqlx::query_scalar;
 use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
 use sea_orm::sqlx::Sqlite;
-use sea_orm::{ConnectOptions, Database, DatabaseConnection};
+use sea_orm::{
+    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement,
+};
 use sea_orm_migration::MigratorTrait;
 
 use error::DbError;
@@ -64,8 +66,13 @@ pub fn roundtable_migration_registered() -> bool {
         .any(|migration| migration.name() == ROUNDTABLE_MIGRATION_NAME)
 }
 
+/// A debug desktop build: it shares the installed app's data directory, so
+/// what it keeps there under fixed names gets names of its own — its
+/// database, and its assistants' directories.
+pub(crate) const DEV_DATA: bool = cfg!(all(debug_assertions, feature = "tauri-runtime"));
+
 pub(crate) fn database_file_name() -> &'static str {
-    if cfg!(all(debug_assertions, feature = "tauri-runtime")) {
+    if DEV_DATA {
         "codeg-dev.db"
     } else {
         "codeg.db"
@@ -96,6 +103,14 @@ pub async fn init_database(
         urlencoding::encode(&db_path.to_string_lossy())
     );
 
+    // Two processes opening one database at once (the desktop app and a
+    // server on the same data dir) can both read the same list of pending
+    // migrations before either registers what it ran: the second then fails
+    // to register one the first did, and its start aborts. One at a time —
+    // held from the read of the pending list until the last registration is
+    // written, so the one that waited finds nothing left to run.
+    let migrate_lock = migrate_lock(app_data_dir).await?;
+
     // Apply migrations on a dedicated single connection. The runtime pool below
     // keeps several connections open for read concurrency, but sea-orm spreads a
     // migration's statements across whichever pooled connections are free. A
@@ -116,6 +131,7 @@ pub async fn init_database(
         .await
         .map_err(|e| DbError::Migration(e.to_string()))?;
     migrate_conn.close().await?;
+    drop(migrate_lock);
 
     // Runtime connection pool. Migrations are already applied above, so the
     // schema is stable and spreading queries across pooled connections is safe.
@@ -288,4 +304,40 @@ fn db_error_to_rt(error: DbError) -> RtError {
             field_errors: Vec::new(),
         },
     }
+}
+
+/// `<db file>.migrate.lock` next to the database, held exclusively: waits
+/// while another process runs the migrations.
+async fn migrate_lock(app_data_dir: &Path) -> Result<std::fs::File, DbError> {
+    let path = app_data_dir.join(format!("{}.migrate.lock", database_file_name()));
+    let locked = tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        file.lock()?;
+        Ok(file)
+    })
+    .await
+    .map_err(|e| DbError::Io(std::io::Error::other(e.to_string())))?;
+    Ok(locked?)
+}
+
+/// Apply SQLite performance and reliability pragmas to a freshly opened
+/// connection. `journal_mode=WAL` persists in the database header; the rest are
+/// per-connection settings that must be re-applied every time a connection opens.
+#[allow(dead_code)]
+async fn apply_sqlite_pragmas(conn: &DatabaseConnection) -> Result<(), DbError> {
+    for pragma in [
+        "PRAGMA journal_mode=WAL;",
+        "PRAGMA busy_timeout=5000;",
+        "PRAGMA synchronous=NORMAL;",
+        "PRAGMA foreign_keys=ON;",
+        "PRAGMA cache_size=-8000;",
+    ] {
+        conn.execute(Statement::from_string(DbBackend::Sqlite, pragma.to_owned()))
+            .await?;
+    }
+    Ok(())
 }

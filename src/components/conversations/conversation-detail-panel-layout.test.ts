@@ -645,9 +645,21 @@ describe("ConversationDetailPanel send-path hardening", () => {
     )
     expect(effectWithDeps).toContain("if (queueSteerInFlight) return")
     // …and as a dependency, so releasing the hold re-runs the flush.
-    // Fork flush deps are multiline (sharedSession / waiting / lock / pause);
-    // accept either the upstream one-liner or a trailing-comma last entry.
-    expect(effectWithDeps).toMatch(/queueSteerInFlight\s*,?\s*\]\)/)
+    expect(effectWithDeps).toMatch(/queueSteerInFlight,\s*\]\)$/)
+    // An edited message between its rewind and its send holds the panel's
+    // flush the same way (`handleEditUserTurn`): nothing else may take the
+    // cut session's first turn, so the timer re-checks the ref too.
+    const editStart = panelSource.indexOf(
+      "// Flush queued messages whenever the agent"
+    )
+    const editDepsEnd = panelSource.indexOf("clearTimeout(timer)", editStart)
+    const editEffect = panelSource.slice(
+      editStart,
+      panelSource.indexOf("])", editDepsEnd) + 2
+    )
+    expect(editEffect).toContain("if (editInFlight) return")
+    expect(editEffect).toContain("if (editInFlightRef.current) return")
+    expect(editEffect).toMatch(/queueSteerInFlight,\s+editInFlight,\s+\]\)$/)
 
     const steerStart = source.indexOf("const handleQueueSteer = useCallback")
     expect(steerStart).toBeGreaterThan(-1)

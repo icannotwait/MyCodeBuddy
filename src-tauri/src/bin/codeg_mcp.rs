@@ -428,6 +428,7 @@ mod tests {
                 result: false,
                 automations: false,
                 taskboard: false,
+                personal_agent: false,
                 browser: false,
                 browser_eval: false,
                 computer: false,

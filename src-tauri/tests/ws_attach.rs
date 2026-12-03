@@ -814,6 +814,7 @@ async fn ws_cold_attach_retains_watchdog_and_does_not_touch_activity_clocks() {
                 stalled_since: None,
                 assistant_id: None,
                 assistant_name: None,
+                bot_uid: None,
             },
         );
         s.tool_watchdog_projections.insert(

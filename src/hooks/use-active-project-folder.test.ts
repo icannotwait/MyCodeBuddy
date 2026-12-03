@@ -26,6 +26,7 @@ function folder(overrides: Partial<FolderDetail>): FolderDetail {
     alias: null,
     group_id: null,
     ...overrides,
+    last_agent_type: overrides.last_agent_type ?? null,
   }
 }
 

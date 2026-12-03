@@ -3951,6 +3951,7 @@ function renderActivityPart(
           revisedPrompt={part.revisedPrompt}
           image={part.image}
           status={part.status}
+          outputText={part.outputText}
         />
       )
     case "turn-error":

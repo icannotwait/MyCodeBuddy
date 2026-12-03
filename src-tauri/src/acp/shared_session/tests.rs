@@ -4595,6 +4595,7 @@ mod tests {
                         attention_request: None,
                         assistant_id: None,
                         assistant_name: None,
+                        bot_uid: None,
                     })
                     .await;
                 }
@@ -4700,6 +4701,7 @@ mod tests {
                         card_summary: None,
                         assistant_id: None,
                         assistant_name: None,
+                        bot_uid: None,
                     })
                     .await;
                 }

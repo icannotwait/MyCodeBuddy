@@ -1,16 +1,10 @@
 import { useEffect, type ReactNode } from "react"
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react"
-import {
-  afterEach,
-  beforeEach,
-  describe,
-  expect,
-  it,
-  vi,
-  type Mock,
-} from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
   AcpConnectionsProvider,
+  modeOptionsPointedAt,
+  modesFollowingModeOption,
   STREAM_FLUSH_FRAME_MS,
   STREAM_FLUSH_MAX_MS,
   useAcpActions,
@@ -454,8 +448,16 @@ function estimatorSnapshotPatch(
     lastToolWatchdogDiagnostic: null,
     sharedSession: null,
     snapshotTruncation: null,
+    hasPrompted: false,
+    promptSuggestion: null,
+    remoteControl: null,
+    composerModeId: null,
+    supportsRewind: false,
+    backgroundTasks: [],
+    toolApprovals: [],
+    delegatedChildren: [],
     ...overrides,
-  }
+  } as SnapshotPatch
 }
 
 describe("AcpConnectionsProvider shared server roots", () => {
@@ -3045,7 +3047,8 @@ describe("AcpConnectionsProvider shared server roots", () => {
         leaseId: "lease-1",
         clientInstanceId: expect.any(String),
         clientRequestId: expect.any(String),
-      })
+      }),
+      null
     )
     expect(acpRespondPermissionMock).toHaveBeenCalledWith(
       "conn",
@@ -4095,6 +4098,7 @@ function snapshotBase() {
     snapshotTruncation: null,
   }
 }
+
 describe("AcpConnectionsProvider cross-client viewer lifecycle", () => {
   it("attaches as a viewer (no spawn) when a live connection is discovered", async () => {
     h.acpFindConnectionForConversation.mockResolvedValue({
@@ -4339,10 +4343,7 @@ describe("AcpConnectionsProvider cross-client viewer lifecycle", () => {
       await vi.advanceTimersByTimeAsync(121_000)
     })
     vi.useRealTimers()
-    expect(h.acpDisconnect).toHaveBeenCalledWith(
-      "spawned-conn",
-      expect.objectContaining({ origin: "idle_timeout" })
-    )
+    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
   })
 
   it("desktop viewer torn down DURING snapshot fetch does not seed delegations or route", async () => {
@@ -4887,9 +4888,7 @@ describe("AcpConnectionsProvider active key across a view's lifetime", () => {
           CONNECTION_IDLE_TIMEOUT_MS + IDLE_SWEEP_INTERVAL_MS + 1000
         )
       })
-      expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", {
-        origin: "idle_timeout",
-      })
+      expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
     } finally {
       vi.useRealTimers()
     }
@@ -4938,9 +4937,7 @@ describe("AcpConnectionsProvider active key across a view's lifetime", () => {
           CONNECTION_IDLE_TIMEOUT_MS + IDLE_SWEEP_INTERVAL_MS + 1000
         )
       })
-      expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", {
-        origin: "idle_timeout",
-      })
+      expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
     } finally {
       vi.useRealTimers()
     }
@@ -5203,6 +5200,7 @@ describe("AcpConnectionsProvider AIR session-failure lifecycle", () => {
           type: "turn_complete",
           session_id: "sess-1",
           stop_reason: "end_turn",
+          mark_awaiting_reply: false,
         } as EventEnvelope)
         handlers.onEvent({
           seq: 3,
@@ -5505,6 +5503,279 @@ describe("AcpConnectionsProvider AIR session-failure lifecycle", () => {
 // carries PARTIAL deltas keyed by task id, so the reducer owns a merge that has
 // to match `SessionState::apply_event` — including its refusal to invent a row
 // for a task it never saw announced.
+// A failed turn closes on one muted line in the transcript, live as on reload
+// (where the parsers read the agent's own record of the failure). Live, it is
+// a `turn_error` block the reducer appends to the turn's message: the
+// adapter's terminal record, a prompt the agent rejected, or codeg's verdict
+// that the turn failed — never a turn that merely ended early with output.
+describe("AcpConnectionsProvider failed-turn line", () => {
+  async function promptingOwner(): Promise<AttachHandlers> {
+    h.acpFindConnectionForConversation.mockResolvedValue(null)
+    await mountProvider()
+    await act(async () => {
+      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
+    })
+    const handlers = latestAttachHandlers()
+    emitAcpEvent(handlers, {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "status_changed",
+      status: "prompting",
+    })
+    return handlers
+  }
+
+  function failureRecord(revision: number, severity: string, title: string) {
+    return {
+      id: "t1:error",
+      revision,
+      category: "service",
+      severity,
+      title,
+      actions: ["retry"],
+    }
+  }
+
+  function lineOf(): unknown {
+    return h
+      .store!.getConnection(TAB)
+      ?.liveMessage?.content.filter((block) => block.type === "turn_error")
+  }
+
+  it("closes the turn on the adapter's terminal record, not on its retries", async () => {
+    const handlers = await promptingOwner()
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "session_failure",
+      record: failureRecord(1, "warning", "Reconnecting… 1/5"),
+    })
+    expect(lineOf()).toEqual([])
+
+    emitAcpEvent(handlers, {
+      seq: 3,
+      connection_id: "spawned-conn",
+      type: "session_failure",
+      record: failureRecord(
+        2,
+        "error",
+        "API Error: 503 No available accounts."
+      ),
+    })
+    expect(lineOf()).toEqual([
+      {
+        type: "turn_error",
+        message: "API Error: 503 No available accounts.",
+        fromAgent: true,
+      },
+    ])
+    const content = h.store!.getConnection(TAB)!.liveMessage!.content
+    expect(content[content.length - 1]?.type).toBe("turn_error")
+  })
+
+  it("lands text still queued for the stream before the line", async () => {
+    const handlers = await promptingOwner()
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "content_delta",
+      text: "looking",
+    })
+    emitAcpEvent(handlers, {
+      seq: 3,
+      connection_id: "spawned-conn",
+      type: "session_failure",
+      record: failureRecord(1, "error", "API Error: 503"),
+    })
+    expect(h.store!.getConnection(TAB)!.liveMessage!.content).toEqual([
+      { type: "text", text: "looking" },
+      { type: "turn_error", message: "API Error: 503", fromAgent: true },
+    ])
+  })
+
+  it("keeps the agent's own words over codeg's verdict, whichever comes first", async () => {
+    const handlers = await promptingOwner()
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "error",
+      message: "ended the turn without producing any response.",
+      agent_type: "claude_code",
+      code: "turn_failed_empty",
+      terminal: false,
+    })
+    // codeg's verdict, in its localized wording (this harness's `t` echoes
+    // the key).
+    expect(lineOf()).toEqual([
+      {
+        type: "turn_error",
+        message: "backendErrors.turnFailedEmpty(agent=Claude Code)",
+        fromAgent: false,
+      },
+    ])
+
+    emitAcpEvent(handlers, {
+      seq: 3,
+      connection_id: "spawned-conn",
+      type: "session_failure",
+      record: failureRecord(1, "error", "Upstream exploded"),
+    })
+    emitAcpEvent(handlers, {
+      seq: 4,
+      connection_id: "spawned-conn",
+      type: "error",
+      message: "needs you to sign in again.",
+      agent_type: "claude_code",
+      code: "turn_failed_auth_required",
+      terminal: false,
+    })
+    expect(lineOf()).toEqual([
+      { type: "turn_error", message: "Upstream exploded", fromAgent: true },
+    ])
+  })
+
+  // codex-acp 2.7.0 (#767) tells a hook that blocked the prompt as a warning
+  // notice, and the turn then ends with no reply. codeg's verdict restates
+  // that notice (`turn_failed_empty_hook`, its text as the message): the
+  // line is the agent's account, and the one notification is the notice's,
+  // taken over by the verdict rather than told a second time.
+  it("closes an empty turn a hook stopped on the agent's words, in one notification", async () => {
+    const handlers = await promptingOwner()
+    h.toastWarning.mockClear()
+    h.toastError.mockClear()
+    h.recordAlert.mockClear()
+    h.notifyDesktop.mockClear()
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "session_notice",
+      notice: {
+        severity: "warning",
+        title: "UserPromptSubmit hook blocked the prompt",
+        description: "blocked by probe policy",
+      },
+    })
+    const noticeKey =
+      "acp-notice:spawned-conn:warning:UserPromptSubmit hook blocked the prompt"
+    expect(h.toastWarning).toHaveBeenCalledWith(
+      "noticeTitle(agent=Claude Code,title=UserPromptSubmit hook blocked the prompt)",
+      expect.objectContaining({ id: noticeKey })
+    )
+
+    const agentWords =
+      "UserPromptSubmit hook blocked the prompt: blocked by probe policy"
+    emitAcpEvent(handlers, {
+      seq: 3,
+      connection_id: "spawned-conn",
+      type: "error",
+      message: agentWords,
+      agent_type: "codex",
+      code: "turn_failed_empty_hook",
+      terminal: false,
+    })
+    expect(lineOf()).toEqual([
+      { type: "turn_error", message: agentWords, fromAgent: true },
+    ])
+    // The session's standing error is the localized line alone.
+    expect(h.store!.getConnection(TAB)!.error).toBe(
+      "backendErrors.turnFailedEmptyHook(agent=Claude Code)"
+    )
+    // Same key: the warning's toast and list entry become the error.
+    expect(h.toastError).toHaveBeenCalledWith(
+      "backendErrors.turnFailedEmptyHook(agent=Claude Code)",
+      expect.objectContaining({ id: noticeKey, description: agentWords })
+    )
+    const keys = h.recordAlert.mock.calls.map(([alert]) => alert.key)
+    expect(new Set(keys)).toEqual(new Set([noticeKey]))
+    // The OS notification never carries the agent's (the hook's) words.
+    expect(JSON.stringify(h.notifyDesktop.mock.calls)).not.toContain(
+      "blocked by probe policy"
+    )
+  })
+
+  it("leaves a notice that did not explain the empty turn alone", async () => {
+    const handlers = await promptingOwner()
+    h.toastError.mockClear()
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "session_notice",
+      notice: { severity: "warning", title: "Fast mode turned off" },
+    })
+    emitAcpEvent(handlers, {
+      seq: 3,
+      connection_id: "spawned-conn",
+      type: "error",
+      message: "PreToolUse hook blocked the tool call",
+      agent_type: "codex",
+      code: "turn_failed_empty_hook",
+      terminal: false,
+    })
+    expect(h.toastError).toHaveBeenCalledWith(
+      "backendErrors.turnFailedEmptyHook(agent=Claude Code)",
+      expect.objectContaining({
+        id: expect.stringMatching(/^acp-turn-failure:spawned-conn:/),
+      })
+    )
+  })
+
+  it("reads a rejected prompt's own message, without the backend's prefix", async () => {
+    const handlers = await promptingOwner()
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "error",
+      message: "ACP protocol error: API key expired.",
+      agent_type: "cline",
+      code: null,
+      terminal: false,
+    })
+    expect(lineOf()).toEqual([
+      { type: "turn_error", message: "API key expired.", fromAgent: true },
+    ])
+  })
+
+  it("adds nothing for a turn that ended early with output", async () => {
+    const handlers = await promptingOwner()
+    for (const [seq, code] of [
+      [2, "turn_failed_refusal"],
+      [3, "turn_failed_max_tokens"],
+      [4, "turn_failed_max_turn_requests"],
+    ] as const) {
+      emitAcpEvent(handlers, {
+        seq,
+        connection_id: "spawned-conn",
+        type: "error",
+        message: "ended early",
+        agent_type: "claude_code",
+        code,
+        terminal: false,
+      })
+    }
+    expect(lineOf()).toEqual([])
+  })
+
+  it("adds nothing outside a turn", async () => {
+    const handlers = await promptingOwner()
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "turn_complete",
+      session_id: "sess-1",
+      stop_reason: "end_turn",
+      mark_awaiting_reply: false,
+    })
+    const before = h.store!.getConnection(TAB)!.liveMessage
+    emitAcpEvent(handlers, {
+      seq: 3,
+      connection_id: "spawned-conn",
+      type: "session_failure",
+      record: failureRecord(1, "error", "Session-scoped failure"),
+    })
+    expect(h.store!.getConnection(TAB)!.liveMessage).toBe(before)
+  })
+})
+
 describe("AcpConnectionsProvider AIR async tasks", () => {
   async function connectOwner(): Promise<AttachHandlers> {
     h.acpFindConnectionForConversation.mockResolvedValue(null)
@@ -6227,7 +6498,6 @@ describe("AcpConnectionsProvider retained tool output", () => {
     "replacement",
     "append",
     "unannounced update",
-    "out-of-turn opening",
   ])("bounds a large plain-text %s frame", async (route) => {
     const originalRaf = globalThis.requestAnimationFrame
     const originalCancelRaf = globalThis.cancelAnimationFrame
@@ -6259,19 +6529,13 @@ describe("AcpConnectionsProvider retained tool output", () => {
           raw_input: '{"command":"build"}',
           raw_output: rawOutput,
         })
-      if (route !== "out-of-turn opening") {
-        emitAcpEvent(handlers, {
-          seq: ++seq,
-          connection_id: "spawned-conn",
-          type: "status_changed",
-          status: "prompting",
-        })
-      }
-      if (
-        route === "opening" ||
-        route === "out-of-turn opening" ||
-        route === "repeated opening"
-      ) {
+      emitAcpEvent(handlers, {
+        seq: ++seq,
+        connection_id: "spawned-conn",
+        type: "status_changed",
+        status: "prompting",
+      })
+      if (route === "opening" || route === "repeated opening") {
         if (route === "repeated opening") opening("small")
         opening(large)
       } else {
@@ -6299,12 +6563,7 @@ describe("AcpConnectionsProvider retained tool output", () => {
         (item) =>
           item.type === "tool_call" && item.info.tool_call_id === "large-call"
       )
-      const info =
-        route === "out-of-turn opening"
-          ? connection.outOfTurnToolCalls?.get("large-call")
-          : block?.type === "tool_call"
-            ? block.info
-            : null
+      const info = block?.type === "tool_call" ? block.info : null
       expect(info).toBeTruthy()
       expect(info?.raw_output_total_bytes).toBe(200_000)
       expect(info?.raw_output_chunks.join("")).toBe(large.slice(-200_000))
@@ -6318,6 +6577,101 @@ describe("AcpConnectionsProvider retained tool output", () => {
 })
 
 describe("AcpConnectionsProvider permission request details", () => {
+  it("keeps permission details without retaining out-of-turn tool output", async () => {
+    await mountProvider()
+    await act(async () => {
+      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
+    })
+    const handlers = latestAttachHandlers()
+    const rawInput = JSON.stringify({ command: "pnpm test", cwd: "/tmp/x" })
+    emitAcpEvent(handlers, {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "tool_call",
+      tool_call_id: "background-call",
+      title: "Bash",
+      kind: "execute",
+      status: "pending",
+      content: "tool output text",
+      raw_input: rawInput,
+      raw_output: JSON.stringify({ result: "reply".repeat(50_000) }),
+    })
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "permission_request",
+      request_id: "background-permission",
+      tool_call: { toolCallId: "background-call" },
+      options: [],
+    })
+    const connection = h.store!.getConnection(TAB)!
+    expect(
+      parsePermissionToolCall(connection.pendingPermission?.tool_call)
+    ).toMatchObject({ title: "Bash", command: "pnpm test", cwd: "/tmp/x" })
+    const cached = connection.outOfTurnToolCalls?.get("background-call")
+    expect(cached?.raw_input).toBe(rawInput)
+    for (const field of ["content", "raw_output_chunks", "images"]) {
+      expect(cached).not.toHaveProperty(field)
+    }
+  })
+
+  it("keeps only permission details from out-of-turn tool updates", async () => {
+    await mountProvider()
+    await act(async () => {
+      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
+    })
+    const handlers = latestAttachHandlers()
+    const rawInput = JSON.stringify({ command: "pnpm lint", cwd: "/tmp/x" })
+    const image = { data: "aW1n".repeat(10_000), mime_type: "image/png" }
+    // An update for a call never announced creates the entry from the
+    // fallbacks; a later update merges into it, keeping the earlier input
+    // when it carries none. Neither keeps output, content or images.
+    emitAcpEvent(handlers, {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "tool_call_update",
+      tool_call_id: "background-update",
+      title: null,
+      status: "in_progress",
+      content: "partial output",
+      raw_input: rawInput,
+      raw_output: "x".repeat(100_000),
+      meta: { claudeCode: { toolName: "Bash" } },
+      images: [image],
+    })
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "tool_call_update",
+      tool_call_id: "background-update",
+      title: "Run lint",
+      status: "completed",
+      content: "final output",
+      raw_input: null,
+      raw_output: JSON.stringify({ result: "done".repeat(50_000) }),
+      images: [image],
+    })
+    emitAcpEvent(handlers, {
+      seq: 3,
+      connection_id: "spawned-conn",
+      type: "permission_request",
+      request_id: "background-update-permission",
+      tool_call: { toolCallId: "background-update" },
+      options: [],
+    })
+    const connection = h.store!.getConnection(TAB)!
+    expect(
+      parsePermissionToolCall(connection.pendingPermission?.tool_call)
+    ).toMatchObject({ title: "Run lint", command: "pnpm lint", cwd: "/tmp/x" })
+    expect(connection.outOfTurnToolCalls?.get("background-update")).toEqual({
+      tool_call_id: "background-update",
+      title: "Run lint",
+      kind: "tool",
+      raw_input: rawInput,
+      meta: { claudeCode: { toolName: "Bash" } },
+    })
+  })
+
   it("hydrates a permission request from an existing live tool call input", async () => {
     await mountProvider()
 
@@ -8347,6 +8701,7 @@ describe("a turn that ended while this client was not listening", () => {
       type: "turn_complete",
       session_id: SESSION,
       stop_reason: "end_turn",
+      mark_awaiting_reply: false,
     })
     emitAcpEvent(handlers, {
       seq: 5,
@@ -9409,6 +9764,7 @@ describe("out-of-turn wire guard + background activity", () => {
           type: "turn_complete",
           session_id: "sess-1",
           stop_reason: stopReason,
+          mark_awaiting_reply: false,
         })
         // The panel's promotion on the prompting→idle edge.
         runtime.setLiveMessage(
@@ -11144,6 +11500,7 @@ describe("empty-turn error diagnostics", () => {
       ["turn_failed_empty", "backendErrors.turnFailedEmpty"],
       ["turn_failed_empty_protocol", "backendErrors.turnFailedEmptyProtocol"],
       ["turn_failed_empty_metadata", "backendErrors.turnFailedEmptyMetadata"],
+      ["turn_failed_empty_hook", "backendErrors.turnFailedEmptyHook"],
     ] as const
 
     // Sequence numbers must advance — the store's seq guard drops replays.
@@ -11706,6 +12063,14 @@ describe("HYDRATE_FROM_SNAPSHOT live message identity", () => {
         embedded_context: false,
       },
       supportsFork: false,
+      supportsRewind: false,
+      promptSuggestion: null,
+      remoteControl: null,
+      toolApprovals: {},
+      backgroundTasks: [],
+      delegatedChildren: [],
+      hasPrompted: false,
+      cancelledTurn: null,
       selectorsReady: true,
       sessionId: "sess-1",
       modes: null,
@@ -16735,6 +17100,14 @@ describe("APPLY_EVENT_FRAME reducer parity", () => {
         embedded_context: false,
       },
       supportsFork: false,
+      supportsRewind: false,
+      promptSuggestion: null,
+      remoteControl: null,
+      toolApprovals: {},
+      backgroundTasks: [],
+      delegatedChildren: [],
+      hasPrompted: false,
+      cancelledTurn: null,
       selectorsReady: false,
       sessionId: "s1",
       modes: {
@@ -17182,6 +17555,7 @@ describe("APPLY_EVENT_FRAME reducer parity", () => {
         outstanding: 2,
         outOfTurnSettleCount: 0,
         turnsCount: 0,
+        tasks: [],
       },
     },
     {
@@ -17363,7 +17737,9 @@ describe("send_prompt_forwards_prompt_context_to_api", () => {
       {
         visibleText: "README.md task",
         locale: "zh_cn",
-      }
+      },
+      undefined,
+      null
     )
   })
 
@@ -17390,7 +17766,9 @@ describe("send_prompt_forwards_prompt_context_to_api", () => {
       {
         visibleText: null,
         locale: null,
-      }
+      },
+      undefined,
+      null
     )
   })
 })
@@ -18155,6 +18533,14 @@ describe("tool_watchdog_changed reduction and desktop notification", () => {
         embedded_context: false,
       },
       supportsFork: false,
+      supportsRewind: false,
+      promptSuggestion: null,
+      remoteControl: null,
+      toolApprovals: {},
+      backgroundTasks: [],
+      delegatedChildren: [],
+      hasPrompted: false,
+      cancelledTurn: null,
       selectorsReady: false,
       sessionId: "s1",
       modes: null,
@@ -18229,6 +18615,14 @@ describe("tool_watchdog_changed reduction and desktop notification", () => {
         embedded_context: false,
       },
       supportsFork: false,
+      supportsRewind: false,
+      promptSuggestion: null,
+      remoteControl: null,
+      toolApprovals: {},
+      backgroundTasks: [],
+      delegatedChildren: [],
+      hasPrompted: false,
+      cancelledTurn: null,
       selectorsReady: false,
       sessionId: null,
       modes: null,
@@ -18321,6 +18715,14 @@ describe("tool_watchdog_changed reduction and desktop notification", () => {
         embedded_context: false,
       },
       supportsFork: false,
+      supportsRewind: false,
+      promptSuggestion: null,
+      remoteControl: null,
+      toolApprovals: {},
+      backgroundTasks: [],
+      delegatedChildren: [],
+      hasPrompted: false,
+      cancelledTurn: null,
       selectorsReady: false,
       sessionId: null,
       modes: null,
@@ -18416,6 +18818,14 @@ describe("tool_watchdog_changed reduction and desktop notification", () => {
         embedded_context: false,
       },
       supportsFork: false,
+      supportsRewind: false,
+      promptSuggestion: null,
+      remoteControl: null,
+      toolApprovals: {},
+      backgroundTasks: [],
+      delegatedChildren: [],
+      hasPrompted: false,
+      cancelledTurn: null,
       selectorsReady: false,
       sessionId: null,
       modes: null,
@@ -18534,6 +18944,14 @@ describe("tool_watchdog_changed reduction and desktop notification", () => {
         embedded_context: false,
       },
       supportsFork: false,
+      supportsRewind: false,
+      promptSuggestion: null,
+      remoteControl: null,
+      toolApprovals: {},
+      backgroundTasks: [],
+      delegatedChildren: [],
+      hasPrompted: false,
+      cancelledTurn: null,
       selectorsReady: false,
       sessionId: null,
       modes: null,
@@ -18646,6 +19064,14 @@ describe("tool_watchdog_changed reduction and desktop notification", () => {
         embedded_context: false,
       },
       supportsFork: false,
+      supportsRewind: false,
+      promptSuggestion: null,
+      remoteControl: null,
+      toolApprovals: {},
+      backgroundTasks: [],
+      delegatedChildren: [],
+      hasPrompted: false,
+      cancelledTurn: null,
       selectorsReady: false,
       sessionId: null,
       modes: null,
@@ -19977,7 +20403,9 @@ describe("AcpConnectionsProvider canonical observer aliases", () => {
       null,
       null,
       null,
-      expect.anything()
+      expect.anything(),
+      undefined,
+      null
     )
     expect(acpSetModeMock).toHaveBeenCalledWith("broker-child", "default")
     expect(acpSetConfigOptionMock).toHaveBeenCalledWith(
@@ -20561,8 +20989,10 @@ describe("AcpConnectionsProvider canonical observer aliases", () => {
       text: "gap-skip",
     })
     await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
+      // A draft's pick: it is also the new-conversation default.
+      await h.actions!.setConfigOption(TAB, "model", "grok-composer-2.5-fast", {
+        saveAsDefault: true,
+      })
     })
 
     // Replace A with B under the same tab key while recovery is in flight.
@@ -21205,17 +21635,9 @@ describe("AcpConnectionsProvider observe_existing intent", () => {
     await mountProvider()
     let pending!: Promise<void>
     await act(async () => {
-      pending = h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        true
-      )
+      await h.actions!.setConfigOption(TAB, "auto_approve", "true", {
+        saveAsDefault: true,
+      })
     })
     // After first (delay 0) lookup, disconnect cancels remaining delays.
     await act(async () => {
@@ -22607,6 +23029,7 @@ describe("predicted follow-up prompt (claude-agent-acp 0.92.0)", () => {
       type: "turn_complete",
       session_id: "sess-1",
       stop_reason: "end_turn",
+      mark_awaiting_reply: false,
     })
     emitAcpEvent(handlers, {
       seq: 8,
@@ -22712,6 +23135,7 @@ describe("Claude Code's Remote Control (claude-agent-acp 0.93.0)", () => {
       type: "turn_complete",
       session_id: "sess-1",
       stop_reason: "end_turn",
+      mark_awaiting_reply: false,
     })
     expect(remoteControl()).toEqual({ session_url: SESSION_URL })
 
@@ -22792,6 +23216,7 @@ describe("Claude Code's Remote Control (claude-agent-acp 0.93.0)", () => {
         connection_id: "spawned-conn",
         type: "turn_complete",
         stop_reason: "end_turn",
+        mark_awaiting_reply: false,
       } as EventEnvelope)
       emitAcpEvent(handlers, {
         seq: 2,
@@ -22820,9 +23245,64 @@ describe("Claude Code's Remote Control (claude-agent-acp 0.93.0)", () => {
           CONNECTION_IDLE_TIMEOUT_MS + IDLE_SWEEP_INTERVAL_MS + 1000
         )
       })
-      expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", {
-        origin: "idle_timeout",
+      expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("lets the idle sweep take Remote Control that started with the session, until the user's own /remote-control", async () => {
+    vi.useFakeTimers()
+    try {
+      const handlers = await connectOwner()
+      emitAcpEvent(handlers, {
+        seq: 1,
+        connection_id: "spawned-conn",
+        type: "turn_complete",
+        stop_reason: "end_turn",
+        mark_awaiting_reply: false,
+      } as EventEnvelope)
+      emitAcpEvent(handlers, {
+        seq: 2,
+        connection_id: "spawned-conn",
+        type: "remote_control",
+        remote_control: { session_url: SESSION_URL, at_startup: true },
       })
+      expect(remoteControl()).toEqual({
+        session_url: SESSION_URL,
+        at_startup: true,
+      })
+      // The user's `/remote-control` hands the same remote session over.
+      emitAcpEvent(handlers, {
+        seq: 3,
+        connection_id: "spawned-conn",
+        type: "remote_control",
+        remote_control: { session_url: SESSION_URL },
+      })
+      expect(remoteControl()).toEqual({ session_url: SESSION_URL })
+      h.actions!.setActiveKey("some-other-surface")
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(
+          CONNECTION_IDLE_TIMEOUT_MS + IDLE_SWEEP_INTERVAL_MS + 1000
+        )
+      })
+      expect(h.acpDisconnect).not.toHaveBeenCalled()
+
+      // Reported as started with the session again, the reducer follows the
+      // flag (the backend keeps a handed-over one off): an idle connection
+      // like any other.
+      emitAcpEvent(handlers, {
+        seq: 4,
+        connection_id: "spawned-conn",
+        type: "remote_control",
+        remote_control: { session_url: SESSION_URL, at_startup: true },
+      })
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(
+          CONNECTION_IDLE_TIMEOUT_MS + IDLE_SWEEP_INTERVAL_MS + 1000
+        )
+      })
+      expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
     } finally {
       vi.useRealTimers()
     }
@@ -22837,7 +23317,6 @@ describe("global acp://event listener is mount-once", () => {
   // async IPC, so that churn leaves two listeners live at once and each
   // envelope is delivered twice. The handler must be reached through a
   // latest-ref instead, so the subscription is registered exactly once.
-  let unlisten: Mock
 
   function mountDesktop() {
     return render(
@@ -23729,7 +24208,6 @@ describe("desktop: hydrating a connection another surface already routes", () =>
 describe("routing survives every surface watching one connection", () => {
   const CHILD_VIEW = "task-conn-1" // transcript viewer: contextKey === connId
   const CONN = "task-conn-1"
-  let unlisten: Mock
 
   function mountDesktop() {
     return render(
@@ -23829,6 +24307,7 @@ describe("routing survives every surface watching one connection", () => {
         connection_id: CONN,
         type: "turn_complete",
         stop_reason: "end_turn",
+        mark_awaiting_reply: false,
       } as EventEnvelope)
     })
     expect(h.store!.getConnection(TAB)!.status).toBe("connected")
@@ -23927,6 +24406,7 @@ describe("routing survives every surface watching one connection", () => {
         connection_id: CONN,
         type: "turn_complete",
         stop_reason: "end_turn",
+        mark_awaiting_reply: false,
       } as EventEnvelope)
     })
 
@@ -23942,8 +24422,6 @@ describe("routing survives every surface watching one connection", () => {
 })
 
 describe("a `prompting` state whose connection is gone can always recover", () => {
-  let unlisten: Mock
-
   function mountDesktop() {
     return render(
       <AcpConnectionsProvider>
@@ -24018,6 +24496,86 @@ describe("a `prompting` state whose connection is gone can always recover", () =
     expect(h.store!.getConnection(TAB)!.status).toBe("prompting")
   })
 
+  it("does not stack keepalive probes while the same connection is pending", async () => {
+    // Only the keepalive interval is faked. Connect and desktop delivery use
+    // setTimeout and animation frames, which must keep running while the tab
+    // is seeded into `prompting`.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] })
+    try {
+      await seedPromptingTab()
+      act(() => h.actions!.registerLiveSurfaceKeys("canvas", new Set([TAB])))
+      h.acpTouchConnection.mockClear()
+      let resolveProbe: (live: boolean) => void = () => {}
+      h.acpTouchConnection.mockImplementationOnce(
+        () =>
+          new Promise<boolean>((resolve) => {
+            resolveProbe = resolve
+          })
+      )
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3 * CONNECTION_KEEPALIVE_INTERVAL_MS)
+      })
+      expect(h.acpTouchConnection.mock.calls).toEqual([["spawned-conn"]])
+
+      await act(async () => resolveProbe(true))
+      h.acpTouchConnection.mockResolvedValue(false)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CONNECTION_KEEPALIVE_INTERVAL_MS)
+      })
+      expect(h.acpTouchConnection.mock.calls).toEqual([
+        ["spawned-conn"],
+        ["spawned-conn"],
+      ])
+      expect(h.store!.getConnection(TAB)?.status).toBe("disconnected")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("probes a replacement connection while the old probe is still pending", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] })
+    try {
+      await seedPromptingTab()
+      act(() => h.actions!.registerLiveSurfaceKeys("canvas", new Set([TAB])))
+      h.acpTouchConnection.mockClear()
+      let resolveOldProbe: (live: boolean) => void = () => {}
+      h.acpTouchConnection.mockImplementationOnce(
+        () =>
+          new Promise<boolean>((resolve) => {
+            resolveOldProbe = resolve
+          })
+      )
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CONNECTION_KEEPALIVE_INTERVAL_MS)
+      })
+      expect(h.acpTouchConnection.mock.calls).toEqual([["spawned-conn"]])
+
+      // connect()'s own liveness check finds the old connection gone and
+      // re-spawns while the keepalive probe for it is still in flight.
+      h.acpTouchConnection.mockResolvedValueOnce(false)
+      h.acpConnect.mockResolvedValue("respawned-conn")
+      await act(async () => {
+        await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
+      })
+      expect(h.store!.getConnection(TAB)!.connectionId).toBe("respawned-conn")
+
+      h.acpTouchConnection.mockResolvedValue(true)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CONNECTION_KEEPALIVE_INTERVAL_MS)
+      })
+      expect(h.acpTouchConnection).toHaveBeenLastCalledWith("respawned-conn")
+
+      // The stale answer for the old id must not settle the replacement.
+      await act(async () => resolveOldProbe(false))
+      const conn = h.store!.getConnection(TAB)!
+      expect(conn.connectionId).toBe("respawned-conn")
+      expect(conn.status).not.toBe("disconnected")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it("Stop settles the state when the backend disowns the connection", async () => {
     await seedPromptingTab()
     h.acpCancel.mockRejectedValue(new Error("Connection not found: x"))
@@ -24074,7 +24632,6 @@ describe("connect() teardown races", () => {
   // A second contextKey for the same session — what a tab close + sidebar
   // reopen produces, and what orphan rescue exists to reconcile.
   const RESCUE_TAB = "conv-1-claude_code-42-reopened"
-  let unlisten: Mock
 
   function mountDesktop() {
     return render(
@@ -24712,10 +25269,23 @@ describe("live surfaces that are not tabs", () => {
       await connectOwner()
       h.actions!.setActiveKey("some-other-surface")
       await sweepPastIdleTimeout()
-      expect(h.acpTouchConnection).not.toHaveBeenCalled()
-      expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", {
-        origin: "idle_timeout",
-      })
+      expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("retains the route when the backend found work after the client's last frame", async () => {
+    vi.useFakeTimers()
+    try {
+      await connectOwner()
+      h.actions!.setActiveKey("some-other-surface")
+      h.acpDisconnect.mockResolvedValue(false)
+      await sweepPastIdleTimeout()
+      expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
+      h.acpDisconnect.mockClear()
+      await sweepPastIdleTimeout()
+      expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
     } finally {
       vi.useRealTimers()
     }
@@ -24735,9 +25305,7 @@ describe("live surfaces that are not tabs", () => {
       // the connection goes back to being sweepable.
       h.actions!.registerLiveSurfaceKeys("canvas", new Set())
       await sweepPastIdleTimeout()
-      expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", {
-        origin: "idle_timeout",
-      })
+      expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
     } finally {
       vi.useRealTimers()
     }
@@ -25421,6 +25989,7 @@ describe("AIR session failures are told as notifications", () => {
       agent_type: "claude_code",
       code: "turn_failed_auth_required",
       details: null,
+      terminal: false,
     })
 
     expect(h.toastError).toHaveBeenCalledTimes(1)
@@ -25446,6 +26015,7 @@ describe("AIR session failures are told as notifications", () => {
       agent_type: "claude_code",
       code: "turn_failed_empty",
       details: null,
+      terminal: false,
     })
     expect(toastOptions(h.toastError.mock.calls[0]).action).toBeUndefined()
   })
@@ -25576,6 +26146,7 @@ describe("AIR session failures are told as notifications", () => {
       agent_type: "claude_code",
       code: "turn_failed_auth_required",
       details: "stderr (this turn, last 1 lines):\n  401",
+      terminal: false,
     })
 
     // One toast: the typed account, with its button.
@@ -25606,6 +26177,7 @@ describe("AIR session failures are told as notifications", () => {
       agent_type: "claude_code",
       code: "turn_failed_empty",
       details: "stderr tail",
+      terminal: false,
     })
     emit(handlers, { type: "session_failure", record: failure() })
 
@@ -25647,6 +26219,7 @@ describe("AIR session failures are told as notifications", () => {
       agent_type: "claude_code",
       code: "turn_failed_auth_required",
       details: "stderr tail",
+      terminal: false,
     })
     // The verdict raises nothing new; it lends its evidence to the latest.
     expect(h.toastError).toHaveBeenCalledTimes(2)
@@ -25706,6 +26279,7 @@ describe("AIR session failures are told as notifications", () => {
       agent_type: "claude_code",
       code: "turn_failed_auth_required",
       details: "stderr tail",
+      terminal: false,
     })
 
     expect(h.toastError).toHaveBeenCalledTimes(1)
@@ -25859,6 +26433,7 @@ describe("AIR session failures are told as notifications", () => {
         agent_type: "claude_code",
         code: "turn_failed_auth_required",
         details: "stderr (this turn, last 1 lines):\n  401",
+        terminal: false,
       })
       expect(h.toastError).not.toHaveBeenCalled()
       act(() => {
@@ -26179,6 +26754,7 @@ describe("taskbar / Dock attention rides along with every desktop alert", () => 
       type: "turn_complete",
       session_id: "sess-1",
       stop_reason: "cancelled",
+      mark_awaiting_reply: false,
     })
     expect(h.requestWindowAttention).not.toHaveBeenCalled()
 
@@ -26189,6 +26765,7 @@ describe("taskbar / Dock attention rides along with every desktop alert", () => 
       type: "turn_complete",
       session_id: "sess-1",
       stop_reason: "end_turn",
+      mark_awaiting_reply: false,
     })
     expect(h.requestWindowAttention).toHaveBeenCalledTimes(1)
     expect(h.requestWindowAttention).toHaveBeenCalledWith("turn_complete")
@@ -26218,6 +26795,7 @@ describe("taskbar / Dock attention rides along with every desktop alert", () => 
       type: "turn_complete",
       session_id: "sess-1",
       stop_reason: "end_turn",
+      mark_awaiting_reply: false,
     })
 
     expect(h.requestWindowAttention).toHaveBeenCalledTimes(1)
@@ -26233,6 +26811,7 @@ describe("taskbar / Dock attention rides along with every desktop alert", () => 
       message: "raw english fallback",
       agent_type: "claude_code",
       code: "turn_failed_empty_protocol",
+      terminal: false,
     })
 
     expect(h.notifyDesktop).toHaveBeenCalledWith("error", expect.anything())
@@ -26426,5 +27005,508 @@ describe("hasPrompted: whether a turn has run on the connection", () => {
     })
     expect(h.store!.getConnection(TAB)!.connectionId).toBe("respawned-conn")
     expect(hasPrompted()).toBe(false)
+  })
+})
+
+describe("AcpConnectionsProvider conversation attention index", () => {
+  async function connectOwner(): Promise<AttachHandlers> {
+    h.acpFindConnectionForConversation.mockResolvedValue(null)
+    await mountProvider()
+    await act(async () => {
+      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
+    })
+    return latestAttachHandlers()
+  }
+
+  const index = () => h.store!.getAttention()
+
+  it("marks the conversation a question is holding open", async () => {
+    const handlers = await connectOwner()
+    expect(index().size).toBe(0)
+
+    emitAcpEvent(handlers, {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "question_request",
+      question_id: "q-1",
+      questions: [
+        {
+          id: "q",
+          question: "Which DB?",
+          header: "DB",
+          multi_select: false,
+          options: [],
+        },
+      ],
+    })
+    expect(index().get(42)).toBe("question")
+  })
+
+  it("clears the mark when the question is answered", async () => {
+    const handlers = await connectOwner()
+    emitAcpEvent(handlers, {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "question_request",
+      question_id: "q-1",
+      questions: [
+        {
+          id: "q",
+          question: "Which DB?",
+          header: "DB",
+          multi_select: false,
+          options: [],
+        },
+      ],
+    })
+    expect(index().get(42)).toBe("question")
+
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "question_resolved",
+      question_id: "q-1",
+    })
+    expect(index().size).toBe(0)
+  })
+
+  it("marks a permission request too, not only a question", async () => {
+    const handlers = await connectOwner()
+    emitAcpEvent(handlers, {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "permission_request",
+      request_id: "req-1",
+      tool_call: {},
+      options: [],
+    })
+    expect(index().get(42)).toBe("permission")
+  })
+
+  it("never marks a connection that serves no conversation row", async () => {
+    // A draft's first turn has no row the sidebar lists, so there is nothing to
+    // mark even though the agent really is blocked.
+    await mountProvider()
+    await act(async () => {
+      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
+    })
+    const handlers = latestAttachHandlers()
+    emitAcpEvent(handlers, {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "question_request",
+      question_id: "q-1",
+      questions: [
+        {
+          id: "q",
+          question: "Which DB?",
+          header: "DB",
+          multi_select: false,
+          options: [],
+        },
+      ],
+    })
+    expect(index().size).toBe(0)
+  })
+
+  it("wakes whole-list subscribers only when the marks change", async () => {
+    const handlers = await connectOwner()
+    const woke = vi.fn()
+    const off = h.store!.subscribeAttention(woke)
+
+    emitAcpEvent(handlers, {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "question_request",
+      question_id: "q-1",
+      questions: [
+        {
+          id: "q",
+          question: "Which DB?",
+          header: "DB",
+          multi_select: false,
+          options: [],
+        },
+      ],
+    })
+    expect(woke).toHaveBeenCalledTimes(1)
+
+    // Prose streaming moves no prompt: the sidebar must not re-render per token.
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "content_delta",
+      text: "thinking…",
+    } as unknown as EventEnvelope)
+    expect(woke).toHaveBeenCalledTimes(1)
+
+    off()
+  })
+
+  it("marks the PARENT conversation when its delegated sub-agent asks", async () => {
+    // The user answers a sub-agent's prompt from the parent's delegation card,
+    // so the parent's row is the one waiting on them.
+    await connectOwner()
+    act(() => {
+      h.actions!.attachDelegationChild({
+        connectionId: "child-conn",
+        parentConnectionId: "spawned-conn",
+        parentToolUseId: "tool-1",
+        agentType: "claude_code",
+        hydrate: false,
+      })
+    })
+    const child = latestAttachHandlers()
+    emitAcpEvent(child, {
+      seq: 1,
+      connection_id: "child-conn",
+      type: "permission_request",
+      request_id: "req-child",
+      tool_call: {},
+      options: [],
+    })
+    expect(index().get(42)).toBe("permission")
+
+    emitAcpEvent(child, {
+      seq: 2,
+      connection_id: "child-conn",
+      type: "permission_resolved",
+      request_id: "req-child",
+    } as unknown as EventEnvelope)
+    expect(index().size).toBe(0)
+  })
+
+  for (const order of ["tab first", "transcript viewer first"] as const) {
+    it(`keeps the parent's mark when a transcript viewer shares its connection (${order})`, async () => {
+      // A work-task transcript dialog attaches as a self-parented child under
+      // the SAME connection id as the tab; a real sub-agent's walk up must
+      // still land on the tab's row, whichever entry was added last.
+      const attachViewer = () =>
+        act(() => {
+          h.actions!.attachDelegationChild({
+            connectionId: "spawned-conn",
+            parentConnectionId: "spawned-conn",
+            parentToolUseId: "",
+            agentType: "claude_code",
+            hydrate: false,
+          })
+        })
+      h.acpFindConnectionForConversation.mockResolvedValue(null)
+      await mountProvider()
+      if (order === "transcript viewer first") attachViewer()
+      await act(async () => {
+        await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
+      })
+      if (order === "tab first") attachViewer()
+
+      act(() => {
+        h.actions!.attachDelegationChild({
+          connectionId: "child-conn",
+          parentConnectionId: "spawned-conn",
+          parentToolUseId: "tool-1",
+          agentType: "claude_code",
+          hydrate: false,
+        })
+      })
+      emitAcpEvent(latestAttachHandlers(), {
+        seq: 1,
+        connection_id: "child-conn",
+        type: "permission_request",
+        request_id: "req-child",
+        tool_call: {},
+        options: [],
+      })
+      expect(index().get(42)).toBe("permission")
+    })
+  }
+
+  it("drops the mark once the connection holding the prompt is gone", async () => {
+    // Leaving a turn clears question and plan cards, but a permission survives
+    // the settle to `disconnected`; a dead prompt must not keep the row marked.
+    const handlers = await connectOwner()
+    emitAcpEvent(handlers, {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "permission_request",
+      request_id: "req-1",
+      tool_call: {},
+      options: [],
+    })
+    expect(index().get(42)).toBe("permission")
+
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "status_changed",
+      status: "disconnected",
+    })
+    expect(h.store!.getConnection(TAB)?.pendingPermission).not.toBeNull()
+    expect(index().size).toBe(0)
+  })
+
+  it("does not revive a dead tab's mark through its transcript viewer", async () => {
+    // The tab and the task's transcript dialog share one connection, so both
+    // hold the permission. The liveness settle flips only the tab (it skips
+    // delegation children); the viewer's retained copy must not re-mark it.
+    const tab = await connectOwner()
+    act(() => {
+      h.actions!.attachDelegationChild({
+        connectionId: "spawned-conn",
+        parentConnectionId: "spawned-conn",
+        parentToolUseId: "",
+        agentType: "claude_code",
+        hydrate: false,
+      })
+    })
+    const viewer = latestAttachHandlers()
+    const permission: EventEnvelope = {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "permission_request",
+      request_id: "req-1",
+      tool_call: {},
+      options: [],
+    }
+    emitAcpEvent(tab, permission)
+    emitAcpEvent(viewer, permission)
+    expect(index().get(42)).toBe("permission")
+
+    emitAcpEvent(tab, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "status_changed",
+      status: "disconnected",
+    })
+    expect(h.store!.getConnection(TAB)?.status).toBe("disconnected")
+    expect(
+      h.store!.getConnection("spawned-conn")?.pendingPermission
+    ).not.toBeNull()
+    expect(index().size).toBe(0)
+  })
+
+  it("leaves a self-parented work-task viewer unmarked (and does not spin)", async () => {
+    // A work-task transcript viewer attaches as a child whose parent is
+    // itself: there is no parent row to attribute the prompt to.
+    await mountProvider()
+    act(() => {
+      h.actions!.attachDelegationChild({
+        connectionId: "task-conn-1",
+        parentConnectionId: "task-conn-1",
+        parentToolUseId: "work-task-9",
+        agentType: "claude_code",
+        hydrate: false,
+      })
+    })
+    emitAcpEvent(latestAttachHandlers(), {
+      seq: 1,
+      connection_id: "task-conn-1",
+      type: "permission_request",
+      request_id: "req-task",
+      tool_call: {},
+      options: [],
+    })
+    expect(h.store!.getConnection("task-conn-1")?.pendingPermission).not.toBe(
+      null
+    )
+    expect(index().size).toBe(0)
+  })
+})
+
+describe("a dispatching assistant answers for the owner (personal agent 7.3.1)", () => {
+  async function connectOwner(): Promise<AttachHandlers> {
+    h.acpFindConnectionForConversation.mockResolvedValue(null)
+    await mountProvider()
+    await act(async () => {
+      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
+    })
+    return latestAttachHandlers()
+  }
+
+  async function delegated(): Promise<AttachHandlers> {
+    const handlers = await connectOwner()
+    emitAcpEvent(handlers, {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "ask_delegate",
+      delegate: { bot_id: 3, questions: true, plans: true },
+    })
+    h.notifyDesktop.mockClear()
+    h.requestWindowAttention.mockClear()
+    return handlers
+  }
+
+  it("holds back a question and a plan approval the assistant answers, not a command's permission", async () => {
+    const handlers = await delegated()
+    expect(h.store!.getConnection(TAB)!.askDelegate).toEqual({
+      bot_id: 3,
+      questions: true,
+      plans: true,
+    })
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "question_request",
+      question_id: "q-1",
+      questions: [],
+    })
+    emitAcpEvent(handlers, {
+      seq: 3,
+      connection_id: "spawned-conn",
+      type: "permission_request",
+      request_id: "req-plan",
+      tool_call: { kind: "switch_mode", toolCallId: "call_plan" },
+      options: [
+        { option_id: "exit-plan-default", name: "Yes", kind: "allow_once" },
+        { option_id: "reject", name: "No", kind: "reject_once" },
+      ],
+    })
+    // The card still shows: only the notification waits.
+    expect(h.store!.getConnection(TAB)!.pendingAskQuestion?.question_id).toBe(
+      "q-1"
+    )
+    expect(h.notifyDesktop).not.toHaveBeenCalled()
+    expect(h.requestWindowAttention).not.toHaveBeenCalled()
+
+    emitAcpEvent(handlers, {
+      seq: 4,
+      connection_id: "spawned-conn",
+      type: "permission_request",
+      request_id: "req-cmd",
+      tool_call: { kind: "execute", toolCallId: "call_cmd" },
+      options: [{ option_id: "allow", name: "Allow", kind: "allow_once" }],
+    })
+    expect(h.requestWindowAttention).toHaveBeenCalledWith("permission_request")
+  })
+
+  it("notifies a question asking for a secret at once", async () => {
+    const handlers = await delegated()
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "question_request",
+      question_id: "q-secret",
+      questions: [
+        {
+          id: "k",
+          question: "API key?",
+          header: "",
+          multi_select: false,
+          options: [],
+          is_secret: true,
+        },
+      ],
+    })
+    expect(h.requestWindowAttention).toHaveBeenCalledWith("question_request")
+  })
+
+  it("leaves a forwarded one to the assistant's own notification", async () => {
+    const handlers = await delegated()
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "ask_forwarded",
+      request_id: "q-1",
+      kind: "question",
+    })
+    emitAcpEvent(handlers, {
+      seq: 3,
+      connection_id: "spawned-conn",
+      type: "ask_forwarded",
+      request_id: "ap-1",
+      kind: "plan",
+    })
+    // The backend tells the owner under the assistant's name (1.13).
+    expect(h.notifyDesktop).not.toHaveBeenCalled()
+    expect(h.requestWindowAttention).not.toHaveBeenCalled()
+  })
+
+  it("notifies as always once nobody answers for the owner", async () => {
+    const handlers = await delegated()
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "ask_delegate",
+      delegate: null,
+    })
+    emitAcpEvent(handlers, {
+      seq: 3,
+      connection_id: "spawned-conn",
+      type: "plan_approval_request",
+      approval_id: "ap-1",
+      tool_call_id: "call_plan",
+      plan_markdown: "# Plan",
+    })
+    expect(h.requestWindowAttention).toHaveBeenCalledWith("permission_request")
+  })
+})
+
+describe("modesFollowingModeOption (#1309)", () => {
+  const modes = {
+    current_mode_id: "default",
+    available_modes: ["default", "auto_edit", "yolo"].map((id) => ({
+      id,
+      name: id,
+      description: null,
+    })),
+  }
+  const select = (id: string, category: string | null, value: string) => ({
+    id,
+    name: id,
+    category,
+    kind: {
+      type: "select" as const,
+      current_value: value,
+      options: [],
+      groups: [],
+    },
+  })
+
+  it("moves the session mode to the mode selector's value", () => {
+    expect(
+      modesFollowingModeOption(modes, [select("mode", "mode", "yolo")])
+        ?.current_mode_id
+    ).toBe("yolo")
+  })
+
+  it("leaves modes alone for a mode-category value that is no mode", () => {
+    expect(
+      modesFollowingModeOption(modes, [
+        select("reasoning_effort", "mode", "high"),
+      ])
+    ).toBe(modes)
+    expect(
+      modesFollowingModeOption(modes, [select("mode", "mode", "default")])
+    ).toBe(modes)
+    expect(
+      modesFollowingModeOption(null, [select("mode", "mode", "yolo")])
+    ).toBeNull()
+  })
+})
+
+describe("modeOptionsPointedAt (#1309)", () => {
+  const listing = (id: string, current: string, values: string[]) => ({
+    id,
+    name: id,
+    category: "mode",
+    kind: {
+      type: "select" as const,
+      current_value: current,
+      options: values.map((value) => ({ value, name: value })),
+      groups: [],
+    },
+  })
+
+  it("points the mode selector at a mode it lists, and nothing else", () => {
+    const options = [
+      listing("mode", "default", ["default", "yolo"]),
+      listing("reasoning_effort", "high", ["low", "high"]),
+    ]
+    const next = modeOptionsPointedAt(options, "yolo")
+    expect(
+      next.map((o) => (o.kind.type === "select" ? o.kind.current_value : null))
+    ).toEqual(["yolo", "high"])
+    expect(next[1]).toBe(options[1])
+    expect(modeOptionsPointedAt(options, "default")).toBe(options)
+    expect(modeOptionsPointedAt(options, "plan")).toBe(options)
   })
 })

@@ -176,9 +176,9 @@ vi.mock("@/lib/api", () => ({
   acpFindConnectionForConversation: vi.fn(),
   acpConnect: vi.fn(),
   acpConnectOrAttach: vi.fn(),
-  acpDisconnect: vi.fn(),
-  acpReleaseLease: vi.fn(),
-  acpTerminateSharedSession: vi.fn(),
+  acpDisconnect: vi.fn(async () => {}),
+  acpReleaseLease: vi.fn(async () => {}),
+  acpTerminateSharedSession: vi.fn(async () => {}),
   acpGetSessionSnapshot: vi.fn(),
   acpTouchConnection: vi.fn(),
   getHomeDirectory: vi.fn(),
@@ -7932,7 +7932,7 @@ describe("Folder-tabs shared file buffers and selections", () => {
         resolveHome = resolve
       })
     )
-    let opening!: Promise<string | null>
+    let opening!: ReturnType<typeof scopedWorkspace.openFilePreview>
     act(() => {
       opening = scopedWorkspace.openFilePreview("~/late.ts")
     })

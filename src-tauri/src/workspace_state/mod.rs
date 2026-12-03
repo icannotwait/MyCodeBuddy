@@ -1,3 +1,4 @@
+#![allow(dead_code)] // merge leftovers kept until their call sites are wired
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -1948,32 +1949,63 @@ pub async fn start_workspace_state_stream_core(
         })?,
     );
 
-    let mut registration = WorkspaceWatchRegistration::new();
-    let watch_dirs = match collect_watch_directories(&root_canonical) {
-        Ok(dirs) if !dirs.is_empty() => dirs,
-        Ok(_) => vec![root_canonical.clone()],
+    // Registering a recursive watch is blocking I/O: on Linux `notify`
+    // walks the whole tree to add one inotify watch per directory, and
+    // `watch()` waits for that walk to finish. On a large network mount
+    // (SSHFS) that takes minutes or never ends, so it must not run on an
+    // async worker — doing so starved the runtime and codeg-server stopped
+    // accepting connections (issue #1292).
+    let mut created_watcher = watcher
+        .take()
+        .ok_or_else(|| AppCommandError::task_execution_failed("Failed to create watcher"))?;
+    let watch_root = root_canonical.clone();
+    let watch_git_dirs = git_watch_dirs.clone();
+    let watch_root_display = root_path.clone();
+    let registered = tokio::task::spawn_blocking(move || {
+        let watch_result = created_watcher.watch(&watch_root, RecursiveMode::Recursive);
+        if watch_result.is_ok() {
+            // Root watch is live; also watch the linked worktree's external
+            // git metadata dirs (private index/HEAD + shared refs) so commit /
+            // stage / checkout / ref-move refresh git status. Best-effort per
+            // dir: a failure only loses that refresh path (working-tree edits
+            // still update), so we log and keep the stream healthy rather
+            // than degrading it. Cleanup rides on the watcher's Drop, which
+            // unwatches every registered path — no separate bookkeeping
+            // needed.
+            for dir in &watch_git_dirs {
+                if let Err(err) = created_watcher.watch(&dir.path, RecursiveMode::Recursive) {
+                    tracing::info!(
+                        "[workspace-state-watch] worktree git-dir watch failed for {} ({}): {}",
+                        watch_root_display,
+                        dir.path.display(),
+                        err
+                    );
+                }
+            }
+        }
+        (created_watcher, watch_result)
+    })
+    .await;
+    let watch_result = match registered {
+        Ok((created_watcher, watch_result)) => {
+            watcher = Some(created_watcher);
+            watch_result
+        }
         Err(err) => {
-            tracing::info!(
-                "[workspace-state-watch] collect watch directories failed for {}: {}",
-                root_path,
-                err
-            );
-            vec![root_canonical.clone()]
+            if let Some(created_task) = task.take() {
+                created_task.abort();
+            }
+            return Err(AppCommandError::task_execution_failed(
+                "Failed to register workspace watcher",
+            )
+            .with_detail(err.to_string()));
         }
     };
 
-    let mut root_registered = false;
-    if let Some(active_watcher) = watcher.as_mut() {
-        if let Err(err) = registration.watch_all(active_watcher, watch_dirs) {
-            tracing::info!(
-                "[workspace-state-watch] some directory watches failed for {}: {}",
-                root_path,
-                err
-            );
-        }
-        root_registered = registration.paths.contains(&root_canonical);
-    }
-
+    // The root is already watched recursively (plus linked worktree git dirs)
+    // inside the blocking registration above. Hold that watcher until the
+    // stream is dropped: notify drops every watch when the watcher is dropped.
+    let root_registered = watch_result.is_ok();
     let mut control_task = None;
     if !root_registered {
         tracing::info!(
@@ -1991,10 +2023,10 @@ pub async fn start_workspace_state_stream_core(
             guard.degraded = true;
         }
     } else if let (Some(active_watcher), Some(control_rx)) = (watcher.take(), control_rx.take()) {
-        let root_for_control = root_canonical.clone();
         control_task = Some(tokio::spawn(async move {
-            run_watch_registration_loop(active_watcher, registration, control_rx, root_for_control)
-                .await;
+            let _active_watcher = active_watcher;
+            let _control_rx = control_rx;
+            std::future::pending::<()>().await;
         }));
     }
 

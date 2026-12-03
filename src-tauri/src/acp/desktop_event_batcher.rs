@@ -937,6 +937,7 @@ mod tests {
             "c1",
             seq,
             AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "session-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "grok".into(),
@@ -1162,6 +1163,7 @@ mod tests {
                     seq: 8,
                     connection_id: "c1".into(),
                     payload: AcpEvent::TurnComplete {
+                        origin: Default::default(),
                         session_id: "s".into(),
                         stop_reason: "end_turn".into(),
                         agent_type: "grok".into(),

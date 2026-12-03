@@ -46,6 +46,7 @@ export function buildDelegationSeedEnvelopes(
       stalled_since: d.stalled_since ?? null,
       assistant_id: d.assistant_id ?? null,
       assistant_name: d.assistant_name ?? null,
+      bot_uid: d.bot_uid ?? null,
     })
   }
   return out

@@ -1,6 +1,8 @@
 "use client"
 
 import { useCallback, useMemo, useRef, useSyncExternalStore } from "react"
+import type { AcpDisconnectOrigin, PromptRewindTarget } from "@/lib/api"
+import type { AcpPromptContext } from "@/lib/types"
 import {
   useAcpActions,
   useConnectionStore,
@@ -15,7 +17,6 @@ import {
   type SharedConnectionState,
 } from "@/contexts/acp-connections-context"
 import type {
-  AcpPromptContext,
   AgentType,
   AvailableCommandInfo,
   ConfigStaleKind,
@@ -82,7 +83,14 @@ export interface UseConnectionReturn {
   connectError: ConnectErrorInfo | null
   promptCapabilities: PromptCapabilitiesInfo
   supportsFork: boolean
+  /** See `ConnectionState.supportsRewind`. */
+  supportsRewind: boolean
   selectorsReady: boolean
+  /** The composer's pending mode pick recorded on this connection (see
+   *  `ConnectionState.composerModeId`), or `null`. */
+  composerModeId: string | null
+  /** True while a draft's first send is being admitted: selectors disabled. */
+  selectorsLocked: boolean
   hasCachedSelectors: boolean
   sessionId: string | null
   /** The working directory the live connection was established with (null when
@@ -185,9 +193,7 @@ export interface UseConnectionReturn {
     intent?: ConnectionIntent,
     retryObserverDiscovery?: boolean
   ) => Promise<void>
-  disconnect: (
-    origin?: import("@/lib/api").AcpDisconnectOrigin
-  ) => Promise<void>
+  disconnect: (reason?: boolean | AcpDisconnectOrigin) => Promise<void>
   /** Restart the session (disconnect + resume same sessionId) so it picks up
    *  current agent/model settings. Returns `true` if it actually restarted,
    *  `false` on a no-op (viewer / delegation child / no connection). */
@@ -201,10 +207,21 @@ export interface UseConnectionReturn {
       conversationId?: number | null
       clientMessageId?: string | null
       promptContext?: AcpPromptContext
+      rewind?: PromptRewindTarget | null
     }
   ) => Promise<PromptEnqueueResult | null>
   setMode: (modeId: string) => Promise<void>
-  setConfigOption: (configId: string, valueId: string) => Promise<void>
+  setConfigOption: (
+    configId: string,
+    valueId: string,
+    opts?: { saveAsDefault?: boolean }
+  ) => Promise<void>
+  setComposerMode: (
+    modeId: string | null,
+    opts?: { initial?: boolean }
+  ) => Promise<boolean>
+  beginFirstSend: () => number
+  releaseFirstSend: (token: number) => void
   cancel: () => Promise<void>
   respondPermission: (requestId: string, optionId: string) => Promise<void>
   answerQuestion: (questionId: string, answer: QuestionAnswer) => Promise<void>
@@ -335,7 +352,10 @@ export function useConnection(contextKey: string): UseConnectionReturn {
   const promptCapabilities =
     connection?.promptCapabilities ?? DEFAULT_PROMPT_CAPABILITIES
   const supportsFork = connection?.supportsFork ?? false
+  const supportsRewind = connection?.supportsRewind ?? false
   const selectorsReady = connection?.selectorsReady ?? false
+  const composerModeId = connection?.composerModeId ?? null
+  const selectorsLocked = connection?.selectorsLocked ?? false
   const sessionId = connection?.sessionId ?? null
   const cached = connection?.agentType
     ? getCachedSelectors(connection.agentType)
@@ -407,8 +427,9 @@ export function useConnection(contextKey: string): UseConnectionReturn {
   // are closing a surface, and only a caller that reports a restart back to the
   // user (see `reapplyConfig`) has anything to do with that answer.
   const disconnect = useCallback(
-    async (origin?: import("@/lib/api").AcpDisconnectOrigin) => {
-      await actions.disconnect(contextKey, origin)
+    async (reason?: boolean | AcpDisconnectOrigin) => {
+      if (reason === true) await actions.disconnectIfIdle(contextKey)
+      else await actions.disconnect(contextKey, reason)
     },
     [actions, contextKey]
   )
@@ -420,6 +441,8 @@ export function useConnection(contextKey: string): UseConnectionReturn {
         folderId?: number | null
         conversationId?: number | null
         clientMessageId?: string | null
+        promptContext?: AcpPromptContext
+        rewind?: PromptRewindTarget | null
       }
     ) => actions.sendPrompt(contextKey, blocks, opts),
     [actions, contextKey]
@@ -431,8 +454,24 @@ export function useConnection(contextKey: string): UseConnectionReturn {
   )
 
   const setConfigOption = useCallback(
-    (configId: string, valueId: string) =>
-      actions.setConfigOption(contextKey, configId, valueId),
+    (configId: string, valueId: string, opts?: { saveAsDefault?: boolean }) =>
+      actions.setConfigOption(contextKey, configId, valueId, opts),
+    [actions, contextKey]
+  )
+
+  const setComposerMode = useCallback(
+    (modeId: string | null, opts?: { initial?: boolean }) =>
+      actions.setComposerMode(contextKey, modeId, opts),
+    [actions, contextKey]
+  )
+
+  const beginFirstSend = useCallback(
+    () => actions.beginFirstSend(contextKey),
+    [actions, contextKey]
+  )
+
+  const releaseFirstSend = useCallback(
+    (token: number) => actions.releaseFirstSend(contextKey, token),
     [actions, contextKey]
   )
 
@@ -473,7 +512,10 @@ export function useConnection(contextKey: string): UseConnectionReturn {
       connectError,
       promptCapabilities,
       supportsFork,
+      supportsRewind,
       selectorsReady,
+      composerModeId,
+      selectorsLocked,
       hasCachedSelectors,
       sessionId,
       connectedWorkingDir,
@@ -515,6 +557,9 @@ export function useConnection(contextKey: string): UseConnectionReturn {
       sendPrompt,
       setMode,
       setConfigOption,
+      setComposerMode,
+      beginFirstSend,
+      releaseFirstSend,
       cancel,
       respondPermission,
       answerQuestion,
@@ -528,7 +573,10 @@ export function useConnection(contextKey: string): UseConnectionReturn {
       connectError,
       promptCapabilities,
       supportsFork,
+      supportsRewind,
       selectorsReady,
+      composerModeId,
+      selectorsLocked,
       hasCachedSelectors,
       sessionId,
       connectedWorkingDir,
@@ -570,6 +618,9 @@ export function useConnection(contextKey: string): UseConnectionReturn {
       sendPrompt,
       setMode,
       setConfigOption,
+      setComposerMode,
+      beginFirstSend,
+      releaseFirstSend,
       cancel,
       respondPermission,
       answerQuestion,

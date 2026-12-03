@@ -1057,14 +1057,22 @@ pub async fn update_folder_alias_core(
 }
 
 pub async fn update_folder_default_agent_core(
+    emitter: &EventEmitter,
     db: &AppDatabase,
     folder_id: i32,
     default_agent_type: Option<crate::models::agent::AgentType>,
 ) -> Result<FolderDetail, AppCommandError> {
-    folder_service::update_folder_default_agent(&db.conn, folder_id, default_agent_type)
-        .await
-        .map_err(AppCommandError::from)?
-        .ok_or_else(|| AppCommandError::not_found("Folder not found"))
+    let detail =
+        folder_service::update_folder_default_agent(&db.conn, folder_id, default_agent_type)
+            .await
+            .map_err(AppCommandError::from)?
+            .ok_or_else(|| AppCommandError::not_found("Folder not found"))?;
+    crate::web::event_bridge::emit_event(
+        emitter,
+        crate::web::event_bridge::WORK_TASK_CHANGED_EVENT,
+        crate::web::event_bridge::WorkTaskChange::Settings { folder_id },
+    );
+    Ok(detail)
 }
 
 // ---------------------------------------------------------------------------
@@ -1130,7 +1138,7 @@ pub async fn open_folder(
     path: String,
 ) -> Result<FolderDetail, AppCommandError> {
     let detail = open_folder_core(&db, path).await?;
-    emit_folder_upsert(&EventEmitter::Tauri(app), detail.clone());
+    emit_folder_upsert(&EventEmitter::from_app(&app), detail.clone());
     Ok(detail)
 }
 
@@ -1143,7 +1151,7 @@ pub async fn open_worktree_folder(
     source_folder_id: i32,
 ) -> Result<FolderDetail, AppCommandError> {
     let detail = open_worktree_folder_core(&db, path, source_folder_id).await?;
-    emit_folder_upsert(&EventEmitter::Tauri(app), detail.clone());
+    emit_folder_upsert(&EventEmitter::from_app(&app), detail.clone());
     Ok(detail)
 }
 
@@ -1154,7 +1162,7 @@ pub async fn open_folder_in_workspace(
     db: tauri::State<'_, AppDatabase>,
     path: String,
 ) -> Result<FolderDetail, AppCommandError> {
-    let emitter = EventEmitter::Tauri(app);
+    let emitter = EventEmitter::from_app(&app);
     open_folder_in_workspace_core(&emitter, &db, path).await
 }
 
@@ -1166,7 +1174,7 @@ pub async fn open_folder_by_id(
     folder_id: i32,
 ) -> Result<FolderDetail, AppCommandError> {
     let detail = open_folder_by_id_core(&db, folder_id).await?;
-    emit_folder_upsert(&EventEmitter::Tauri(app), detail.clone());
+    emit_folder_upsert(&EventEmitter::from_app(&app), detail.clone());
     Ok(detail)
 }
 
@@ -1177,7 +1185,7 @@ pub async fn remove_folder_from_workspace(
     db: tauri::State<'_, AppDatabase>,
     folder_id: i32,
 ) -> Result<(), AppCommandError> {
-    remove_folder_from_workspace_core(&EventEmitter::Tauri(app), &db, folder_id).await
+    remove_folder_from_workspace_core(&EventEmitter::from_app(&app), &db, folder_id).await
 }
 
 /// Visibility-only conditional close for draft-leave / empty auto-close.
@@ -1189,7 +1197,7 @@ pub async fn close_folder_if_empty(
     db: tauri::State<'_, AppDatabase>,
     folder_id: i32,
 ) -> Result<CloseFolderIfEmptyResult, AppCommandError> {
-    let closed = close_folder_if_empty_core(&db, &EventEmitter::Tauri(app), folder_id).await?;
+    let closed = close_folder_if_empty_core(&db, &EventEmitter::from_app(&app), folder_id).await?;
     Ok(CloseFolderIfEmptyResult { closed })
 }
 
@@ -1209,7 +1217,7 @@ pub async fn create_folder_group(
     name: String,
     color: Option<String>,
 ) -> Result<FolderGroupDetail, AppCommandError> {
-    create_folder_group_core(&EventEmitter::Tauri(app), &db, name, color).await
+    create_folder_group_core(&EventEmitter::from_app(&app), &db, name, color).await
 }
 
 #[cfg(feature = "tauri-runtime")]
@@ -1221,7 +1229,7 @@ pub async fn update_folder_group(
     name: Option<String>,
     color: Option<String>,
 ) -> Result<FolderGroupDetail, AppCommandError> {
-    update_folder_group_core(&EventEmitter::Tauri(app), &db, group_id, name, color).await
+    update_folder_group_core(&EventEmitter::from_app(&app), &db, group_id, name, color).await
 }
 
 #[cfg(feature = "tauri-runtime")]
@@ -1231,7 +1239,7 @@ pub async fn delete_folder_group(
     db: tauri::State<'_, AppDatabase>,
     group_id: i32,
 ) -> Result<(), AppCommandError> {
-    delete_folder_group_core(&EventEmitter::Tauri(app), &db, group_id).await
+    delete_folder_group_core(&EventEmitter::from_app(&app), &db, group_id).await
 }
 
 #[cfg(feature = "tauri-runtime")]
@@ -1241,7 +1249,7 @@ pub async fn apply_sidebar_layout(
     db: tauri::State<'_, AppDatabase>,
     entries: Vec<SidebarLayoutEntry>,
 ) -> Result<(), AppCommandError> {
-    apply_sidebar_layout_core(&EventEmitter::Tauri(app), &db, entries).await
+    apply_sidebar_layout_core(&EventEmitter::from_app(&app), &db, entries).await
 }
 
 #[cfg(feature = "tauri-runtime")]
@@ -1252,7 +1260,7 @@ pub async fn set_folder_group(
     folder_id: i32,
     group_id: Option<i32>,
 ) -> Result<(), AppCommandError> {
-    set_folder_group_core(&EventEmitter::Tauri(app), &db, folder_id, group_id).await
+    set_folder_group_core(&EventEmitter::from_app(&app), &db, folder_id, group_id).await
 }
 
 #[cfg(feature = "tauri-runtime")]
@@ -1278,11 +1286,18 @@ pub async fn update_folder_alias(
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
 pub async fn update_folder_default_agent(
+    app: tauri::AppHandle,
     db: tauri::State<'_, AppDatabase>,
     folder_id: i32,
     default_agent_type: Option<crate::models::agent::AgentType>,
 ) -> Result<FolderDetail, AppCommandError> {
-    update_folder_default_agent_core(&db, folder_id, default_agent_type).await
+    update_folder_default_agent_core(
+        &EventEmitter::from_app(&app),
+        &db,
+        folder_id,
+        default_agent_type,
+    )
+    .await
 }
 
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
@@ -2260,7 +2275,7 @@ pub async fn git_push(
     // `CODEG_DATA_DIR` reaches the git credential helper invoked by
     // this subprocess.
     let data_dir = crate::paths::resolve_effective_data_dir(&data_dir);
-    let emitter = EventEmitter::Tauri(app.clone());
+    let emitter = EventEmitter::from_app(&app);
     git_push_core(
         &data_dir,
         &emitter,
@@ -3251,7 +3266,7 @@ pub async fn git_commit(
             .strip_prefix("commit-")
             .and_then(|value| value.parse::<i32>().ok())
     });
-    let emitter = EventEmitter::Tauri(app.clone());
+    let emitter = EventEmitter::from_app(&app);
     git_commit_core(&emitter, folder_id, &db.conn, &path, &message, &files).await
 }
 
@@ -3741,7 +3756,7 @@ pub async fn git_remove_worktree(
     force: bool,
 ) -> Result<GitWorktreeRemoval, AppCommandError> {
     git_remove_worktree_core(
-        &EventEmitter::Tauri(app),
+        &EventEmitter::from_app(&app),
         &db,
         path,
         branch_name,
@@ -5371,12 +5386,15 @@ pub async fn get_file_tree(
     let root = PathBuf::from(&path);
     let depth = max_depth.unwrap_or(usize::MAX);
     let include_ignored = include_ignored.unwrap_or(false);
-    // Walk + ignore matching is CPU/IO heavy on large repos; keep it off the
-    // async runtime so concurrent IPC/WebSocket work stays responsive.
+    // Blocking filesystem walk: keep it off the async workers. On a slow
+    // network mount a single `readdir` can stall for minutes, and walking
+    // inline pinned the worker awaiting it — enough of those starved the
+    // runtime and codeg-server stopped accepting connections (issue #1292).
     tokio::task::spawn_blocking(move || build_file_tree_sync(root, depth, include_ignored))
         .await
         .map_err(|e| {
-            AppCommandError::io_error("File tree walk task failed").with_detail(e.to_string())
+            AppCommandError::task_execution_failed("Failed to build file tree")
+                .with_detail(e.to_string())
         })?
 }
 
@@ -7085,6 +7103,54 @@ mod tests {
         out
     }
 
+    /// Issue #1292: the tree walk is blocking filesystem I/O, and on a slow
+    /// network mount (SSHFS) one `getdents64` can stall for minutes. Run
+    /// inline it pinned the async worker that awaited it, and a few of those
+    /// starved the whole runtime — codeg-server stopped accepting
+    /// connections. On this single-threaded runtime an inline walk finishes
+    /// without ever yielding, so the ticker never gets a turn (verified
+    /// before the fix: `ticks == 0`); off-loaded, awaiting it yields.
+    #[tokio::test]
+    async fn get_file_tree_does_not_walk_on_the_async_worker() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        for i in 0..40 {
+            let sub = dir.path().join(format!("d{i:02}"));
+            std::fs::create_dir(&sub).expect("mkdir");
+            for j in 0..50 {
+                std::fs::write(sub.join(format!("f{j:02}.txt")), b"x").expect("write");
+            }
+        }
+
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticker = {
+            let ticks = Arc::clone(&ticks);
+            tokio::spawn(async move {
+                loop {
+                    ticks.fetch_add(1, Ordering::Relaxed);
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+
+        let tree = get_file_tree(dir.path().to_string_lossy().into_owned(), None, None)
+            .await
+            .expect("tree");
+        ticker.abort();
+
+        assert_eq!(tree.len(), 40, "the walk itself still completes");
+        assert!(
+            ticks.load(Ordering::Relaxed) > 0,
+            "the runtime thread must stay free while the tree is walked"
+        );
+    }
+
+    /// The frontend reads `symlink` as an optional boolean, and the tree
+    /// snapshot is rebroadcast over the WebSocket on every filesystem change —
+    /// so the flag must be present when true and *absent* (not `false`) on the
+    /// overwhelming majority of directories.
     #[test]
     fn decode_text_file_bytes_accepts_utf16_le_bom() {
         // Unreal material exports on Windows are often UTF-16 LE with BOM.
@@ -9896,13 +9962,27 @@ branch refs/heads/main";
         let entry = add_folder_to_history_core(&db, "/tmp/codeg-agent-test".into())
             .await
             .expect("add");
-        let set = update_folder_default_agent_core(&db, entry.id, Some(AgentType::ClaudeCode))
-            .await
-            .expect("set agent");
+        let set = update_folder_default_agent_core(
+            &EventEmitter::test_web_only(std::sync::Arc::new(
+                crate::web::event_bridge::WebEventBroadcaster::new(),
+            )),
+            &db,
+            entry.id,
+            Some(AgentType::ClaudeCode),
+        )
+        .await
+        .expect("set agent");
         assert_eq!(set.default_agent_type, Some(AgentType::ClaudeCode));
-        let cleared = update_folder_default_agent_core(&db, entry.id, None)
-            .await
-            .expect("clear agent");
+        let cleared = update_folder_default_agent_core(
+            &EventEmitter::test_web_only(std::sync::Arc::new(
+                crate::web::event_bridge::WebEventBroadcaster::new(),
+            )),
+            &db,
+            entry.id,
+            None,
+        )
+        .await
+        .expect("clear agent");
         assert_eq!(cleared.default_agent_type, None);
     }
 

@@ -501,6 +501,7 @@ impl DelegationEventEmitter for ConnectionManagerEventEmitter {
                 attention_request,
                 assistant_id: assistant.map(|a| a.id),
                 assistant_name: assistant.map(|a| a.name.clone()),
+                bot_uid: assistant.and_then(|a| a.bot_uid.clone()),
             },
         )
         .await;
@@ -541,6 +542,7 @@ impl DelegationEventEmitter for ConnectionManagerEventEmitter {
                 card_summary,
                 assistant_id: assistant.map(|a| a.id),
                 assistant_name: assistant.map(|a| a.name.clone()),
+                bot_uid: assistant.and_then(|a| a.bot_uid.clone()),
             },
         )
         .await;
@@ -1177,6 +1179,7 @@ mod tests {
                 stalled_since: None,
                 assistant_id: None,
                 assistant_name: None,
+                bot_uid: None,
             },
         );
         let registry = attribution.registry().clone();

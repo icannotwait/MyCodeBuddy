@@ -1434,6 +1434,7 @@ async fn concurrent_prompts_dispatch_once_in_exact_enqueue_sequence_order() {
                 .emit_test_shared_driver_event(
                     &attached.connection_id,
                     AcpEvent::TurnComplete {
+                        origin: Default::default(),
                         session_id: "dispatch-session".into(),
                         stop_reason: "end_turn".into(),
                         agent_type: "codex".into(),
@@ -2308,6 +2309,7 @@ async fn exact_turn_concurrent_stops_call_cancel_once_and_preserve_the_queue_tai
             .emit_test_shared_driver_event(
                 &first.connection_id,
                 AcpEvent::TurnComplete {
+                    origin: Default::default(),
                     session_id: "stop-session".into(),
                     stop_reason: "user_stop".into(),
                     agent_type: "codex".into(),
@@ -2464,6 +2466,7 @@ async fn dispatch_racing_queue_cancel_has_exactly_one_terminal_owner() {
                 .emit_test_shared_driver_event(
                     &attached.connection_id,
                     AcpEvent::TurnComplete {
+                        origin: Default::default(),
                         session_id: "dispatch-cancel-session".into(),
                         stop_reason: "end_turn".into(),
                         agent_type: "codex".into(),

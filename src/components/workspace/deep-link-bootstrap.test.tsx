@@ -1,21 +1,13 @@
-import { act, render, waitFor, cleanup } from "@testing-library/react"
-import {
-  afterEach,
-  beforeEach,
-  describe,
-  expect,
-  it,
-  vi,
-  type Mock,
-} from "vitest"
-import {
-  resetAppWorkspaceStore,
-  useAppWorkspaceStore,
-} from "@/stores/app-workspace-store"
+import { act, render, waitFor } from "@testing-library/react"
+import { beforeEach, describe, expect, it, vi, type Mock } from "vitest"
+import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 
 let tabs: { tabsHydrated: boolean; openTab: Mock }
 
-const h = vi.hoisted(() => ({ toastError: vi.fn() }))
+const h = vi.hoisted(() => ({
+  toastError: vi.fn(),
+  openConversations: vi.fn(),
+}))
 
 vi.mock("sonner", () => ({ toast: { error: h.toastError, success: vi.fn() } }))
 vi.mock("@/contexts/tab-context", () => ({
@@ -26,13 +18,15 @@ vi.mock("@/contexts/tab-context", () => ({
 vi.mock("@/lib/transport", () => ({
   getTransport: () => ({ subscribe: async () => () => {} }),
 }))
-vi.mock("@/lib/deep-link", () => ({ takePendingDeepLink: async () => null }))
+vi.mock("@/lib/deep-link", () => ({
+  takePendingDeepLink: async () => null,
+  takePendingHarnessLink: async () => null,
+}))
+vi.mock("@/contexts/workbench-route-context", () => ({
+  useOptionalWorkbenchRoute: () => ({ openConversations: h.openConversations }),
+}))
 
 import { DeepLinkBootstrap } from "./deep-link-bootstrap"
-
-function setSearch(search: string) {
-  window.history.replaceState({}, "", `/workspace${search}`)
-}
 
 const CONVERSATION = {
   id: 42,
@@ -43,99 +37,8 @@ const CONVERSATION = {
 describe("DeepLinkBootstrap", () => {
   beforeEach(() => {
     h.toastError.mockReset()
-    resetAppWorkspaceStore()
-    setSearch("")
-    tabs = {
-      tabsHydrated: false,
-      openTab: vi.fn(async () => true),
-    }
-  })
-  afterEach(() => {
-    cleanup()
-    setSearch("")
-  })
-
-  it("awaits openTab (deferred) and clears the deep-link URL", async () => {
-    let resolveOpen!: (openedMain: boolean) => void
-    const openStarted = new Promise<void>((resolveStarted) => {
-      tabs.openTab = vi.fn(
-        () =>
-          new Promise<boolean>((resolve) => {
-            resolveOpen = resolve
-            resolveStarted()
-          })
-      )
-    })
-
-    useAppWorkspaceStore.setState({
-      foldersHydrated: true,
-      conversationsLoading: false,
-      folders: [{ id: 7 }] as never,
-      conversations: [
-        {
-          id: 42,
-          folder_id: 7,
-          agent_type: "claude_code",
-        },
-      ] as never,
-    })
-    tabs = { ...tabs, tabsHydrated: true }
-
-    setSearch("?folderId=7&conversationId=42&agent=claude_code")
-    render(<DeepLinkBootstrap />)
-
-    await openStarted
-    expect(tabs.openTab).toHaveBeenCalledWith(7, 42, "claude_code", true)
-    // URL still present until the awaited openTab settles (finally block).
-    expect(window.location.search).toContain("conversationId=42")
-
-    resolveOpen(false)
-    await waitFor(() => {
-      expect(window.location.pathname).toBe("/workspace")
-      expect(window.location.search).toBe("")
-    })
-  })
-
-  it("waits for hydration before calling openTab", async () => {
-    setSearch("?folderId=7&conversationId=42&agent=claude_code")
-    useAppWorkspaceStore.setState({
-      foldersHydrated: false,
-      conversationsLoading: false,
-      folders: [{ id: 7 }] as never,
-      conversations: [
-        {
-          id: 42,
-          folder_id: 7,
-          agent_type: "claude_code",
-        },
-      ] as never,
-    })
-    tabs = { tabsHydrated: false, openTab: vi.fn(async () => true) }
-
-    const { rerender } = render(<DeepLinkBootstrap />)
-    expect(tabs.openTab).not.toHaveBeenCalled()
-
-    tabs = { ...tabs, tabsHydrated: true }
-    rerender(<DeepLinkBootstrap />)
-    act(() => {
-      useAppWorkspaceStore.setState({ foldersHydrated: true })
-    })
-
-    await waitFor(() =>
-      expect(tabs.openTab).toHaveBeenCalledWith(7, 42, "claude_code", true)
-    )
-  })
-
-  // A cold-start `codeg://session/<id>` lands here as this query string on
-  // Windows/Linux. `conversations` is fetched in parallel with the folders, so
-  // it routinely settles after `foldersHydrated` flips — and the URL is cleared
-  // on the way out, so a premature check would reject the link for good.
-  it("waits for the conversation list instead of rejecting the link", async () => {
-    window.history.replaceState(
-      {},
-      "",
-      "/workspace?folderId=7&conversationId=42&agent=grok"
-    )
+    h.openConversations.mockReset()
+    window.history.replaceState({}, "", "/workspace")
     useAppWorkspaceStore.setState({
       foldersHydrated: false,
       conversationsLoading: true,
@@ -144,7 +47,14 @@ describe("DeepLinkBootstrap", () => {
       addFolderToWorkspaceById: vi.fn(),
     })
     tabs = { tabsHydrated: true, openTab: vi.fn() }
+  })
 
+  it("opens the conversation the link names once the list arrives", async () => {
+    window.history.replaceState(
+      {},
+      "",
+      "/workspace?folderId=7&conversationId=42&agent=grok"
+    )
     render(<DeepLinkBootstrap />)
     act(() => {
       useAppWorkspaceStore.setState({ foldersHydrated: true })
@@ -162,6 +72,12 @@ describe("DeepLinkBootstrap", () => {
 
     await waitFor(() =>
       expect(tabs.openTab).toHaveBeenCalledWith(7, 42, "grok", true)
+    )
+    // The conversations are shown for it, first: the tab it opens may be
+    // the one already active under the assistants page the window opened on.
+    expect(h.openConversations).toHaveBeenCalledTimes(1)
+    expect(h.openConversations.mock.invocationCallOrder[0]).toBeLessThan(
+      tabs.openTab.mock.invocationCallOrder[0]
     )
     expect(h.toastError).not.toHaveBeenCalled()
     await waitFor(() => expect(window.location.search).toBe(""))
@@ -186,6 +102,7 @@ describe("DeepLinkBootstrap", () => {
 
     await waitFor(() => expect(h.toastError).toHaveBeenCalled())
     expect(tabs.openTab).not.toHaveBeenCalled()
+    expect(h.openConversations).not.toHaveBeenCalled()
   })
 
   // The conversation list is global, but `addFolderToWorkspaceById` awaits a

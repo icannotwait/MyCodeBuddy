@@ -145,6 +145,7 @@ mod tests {
                 .timestamp_opt(started_secs, 0)
                 .single()
                 .expect("valid timestamp"),
+            turn_error: None,
         }
     }
 

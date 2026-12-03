@@ -181,6 +181,7 @@ fn delegate_req_bound(
         recovery_authorization_id: None,
         orchestration_binding,
         assistant: None,
+        asked: None,
     }
 }
 

@@ -60,6 +60,8 @@ import { remarkRestoreWindowsPaths } from "./remark-windows-paths"
 import { remarkLocalImages } from "./remark-local-images"
 import { rehypeListDirection } from "./rehype-list-direction"
 import { markdownLocalImageComponents } from "./markdown-local-image"
+import { markdownImageComponents } from "./markdown-image-zoom"
+import { rehypeLinkedImages } from "./rehype-linked-images"
 
 export type MessageProps = HTMLAttributes<HTMLDivElement> & {
   from: UIMessage["role"]
@@ -541,6 +543,8 @@ const remarkPluginsForGrokSessionImagesWithLocalPaths = [
 const rehypePlugins = [
   ...rehypePluginsAllowingCodeg(withRelativeFileLinks(defaultRehypePlugins)),
   rehypeListDirection,
+  // Last, so it sees the links sanitize and harden kept.
+  rehypeLinkedImages,
 ]
 const grokSessionImageRehypePlugins = [
   ...rehypePluginsAllowingCodeg(withRelativeFileLinks(defaultRehypePlugins), {
@@ -692,6 +696,7 @@ function MessageResponseImpl({
   const components = useMemo(
     () => ({
       ...markdownLocalImageComponents,
+      ...markdownImageComponents,
       ...props.components,
       ...selectedAppComponents,
       ...scrollportComponents,
@@ -722,8 +727,9 @@ function MessageResponseImpl({
   )
 
   return (
-    <div ref={ref} className="min-w-0">
+    <div ref={ref}>
       <Streamdown
+        key={pipelineKey}
         className={cn(
           // `chat-markdown`: while it streams, its blocks keep the spacing they
           // settle with (globals.css).
@@ -761,8 +767,10 @@ function MessageResponseImpl({
         // in the Arabic interface reads left-to-right with its full stop at the
         // end, and an Arabic one in an English interface the other way.
         dir="auto"
-        key={pipelineKey}
         {...props}
+        // Merge after spreading props so a caller can still override other
+        // elements, but the link icon + safety routing on `a`, the diagram and
+        // json-render blocks on `pre` and the table's scrollbars always win.
         components={components}
       >
         {normalized}

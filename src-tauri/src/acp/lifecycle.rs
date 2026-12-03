@@ -1,3 +1,4 @@
+#![allow(dead_code)] // merge leftovers kept until their call sites are wired
 //! Background subscriber that watches the in-process `InternalEventBus` for
 //! ACP events that need cross-connection DB persistence (e.g. binding the
 //! agent's external session id onto a conversation row when SessionStarted
@@ -158,6 +159,22 @@ struct CachedConn {
     conversation_id: i32,
     state: Arc<RwLock<SessionState>>,
     emitter: EventEmitter,
+}
+
+/// A connection's `(state, emitter)`, as the manager hands them out.
+type ConnHandle = (Arc<RwLock<SessionState>>, EventEmitter);
+
+/// The connection's handle from the manager while it is still registered
+/// (`true`), else the one its worker kept from an earlier event (`false`).
+async fn live_or_known(
+    manager: &ConnectionManager,
+    connection_id: &str,
+    known: Option<&ConnHandle>,
+) -> Option<(ConnHandle, bool)> {
+    match manager.get_state_and_emitter(connection_id).await {
+        Some(handle) => Some((handle, true)),
+        None => known.cloned().map(|handle| (handle, false)),
+    }
 }
 
 /// Backoff schedule for `handle_event` DB writes. Most transient
@@ -1591,6 +1608,7 @@ fn find_delegation_args(
     // `assistant_id` counts whether a host sent it as a number or a string.
     if obj.get("task").and_then(|v| v.as_str()).is_some()
         || obj.get("agent_type").and_then(|v| v.as_str()).is_some()
+        || obj.get("bot").and_then(|v| v.as_str()).is_some()
         || obj.get("working_dir").and_then(|v| v.as_str()).is_some()
         || obj
             .get("assistant_id")
@@ -2253,16 +2271,28 @@ fn extract_code_mode_match_key(raw_input: Option<&str>) -> Option<DelegationMatc
     if !code_mode_args_transparent(code, region) {
         return None;
     }
-    // Mixed-shape guard: a present `assistant_id` resolves to Assistant(id)
-    // on the MCP side and wins over `agent_type`; guessing Agent(…) from the
-    // code text would mint a keyed entry no round-trip can ever claim.
-    // Quoted spellings (`"assistant_id": 3`) are keys too — see
+    // `bot` — one of the owner's assistants — wins over `assistant_id` and
+    // `agent_type`, as on the MCP side (`delegation_target_from_args`):
+    // keyed by it when its value can be read, never guessed.
+    let bot = match code_mode_find_key(code, region, b"bot") {
+        Some(at) => Some(object_string_value(code, at)?),
+        None => None,
+    };
+    // Mixed-shape guard: with no `bot`, a present `assistant_id` resolves to
+    // Assistant(id) on the MCP side and wins over `agent_type`; guessing
+    // Agent(…) from the code text would mint a keyed entry no round-trip can
+    // ever claim. Quoted spellings (`"assistant_id": 3`) are keys too — see
     // [`code_mode_find_key`].
-    if code_mode_find_key(code, region, b"assistant_id").is_some() {
+    if bot.is_none() && code_mode_find_key(code, region, b"assistant_id").is_some() {
         return None;
     }
-    let agent_type_at = code_mode_find_key(code, region, b"agent_type")?;
-    let agent_type = object_string_value(code, agent_type_at)?;
+    let agent_type = match bot {
+        Some(_) => None,
+        None => {
+            let at = code_mode_find_key(code, region, b"agent_type")?;
+            Some(object_string_value(code, at)?)
+        }
+    };
     // `working_dir` is OPTIONAL in the key: ABSENT yields `working_dir:
     // None`, but present-and-unreadable (backslash path, template, variable,
     // concatenation) must bail the WHOLE key — the MCP side sees Some(…),
@@ -2283,7 +2313,9 @@ fn extract_code_mode_match_key(raw_input: Option<&str>) -> Option<DelegationMatc
         None => None,
     };
     let mut args = serde_json::Map::new();
-    args.insert("agent_type".into(), serde_json::Value::String(agent_type));
+    if let Some(agent_type) = agent_type {
+        args.insert("agent_type".into(), serde_json::Value::String(agent_type));
+    }
     args.insert("task".into(), serde_json::Value::String(task));
     args.insert(
         "correlation_id".into(),
@@ -5910,6 +5942,7 @@ mod tests {
                 seq: 1,
                 connection_id: "completion-conn".into(),
                 payload: AcpEvent::TurnComplete {
+                    origin: Default::default(),
                     session_id: session_id.into(),
                     stop_reason: stop_reason.into(),
                     agent_type: "antigravity".into(),
@@ -6291,6 +6324,7 @@ mod tests {
             seq: 1,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -6342,6 +6376,7 @@ mod tests {
             seq: 1,
             connection_id: "c-grok".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "01a0902e-5e58-7330-baf5-74d8f5b9ea68".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "grok".into(),
@@ -6392,6 +6427,7 @@ mod tests {
             seq: 1,
             connection_id: "c-agy".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "agy-01a0902e-5e58-7330-baf5-74d8f5b9ea68".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "antigravity".into(),
@@ -6439,6 +6475,7 @@ mod tests {
             seq: 1,
             connection_id: "c-agy-empty".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "agy-empty-session".into(),
                 stop_reason: "empty".into(),
                 agent_type: "antigravity".into(),
@@ -6527,6 +6564,7 @@ mod tests {
             seq: 1,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -6573,6 +6611,7 @@ mod tests {
             seq: 1,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -6716,6 +6755,7 @@ mod tests {
             seq: 2,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -6771,6 +6811,7 @@ mod tests {
             seq: 1,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -6828,6 +6869,7 @@ mod tests {
             seq: 1,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "codex".into(),
@@ -6874,6 +6916,7 @@ mod tests {
             seq: 1,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -6912,6 +6955,7 @@ mod tests {
             seq,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -6977,6 +7021,7 @@ mod tests {
             seq: 4,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -7056,6 +7101,7 @@ mod tests {
                 seq: 1,
                 connection_id: "c1".to_string(),
                 payload: AcpEvent::TurnComplete {
+                    origin: Default::default(),
                     session_id: "ext-1".into(),
                     stop_reason: stop_reason.into(),
                     agent_type: "open_code".into(),
@@ -7098,6 +7144,7 @@ mod tests {
             seq: 1,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-1".into(),
                 stop_reason: "cancelled".into(),
                 agent_type: "claude_code".into(),
@@ -7136,6 +7183,7 @@ mod tests {
             seq: 1,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "ext-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -7426,6 +7474,7 @@ mod tests {
                 seq,
                 connection_id: conn.into(),
                 payload: AcpEvent::TurnComplete {
+                    origin: Default::default(),
                     session_id: session_id.into(),
                     stop_reason: "end_turn".into(),
                     agent_type: "codex".into(),
@@ -7592,6 +7641,7 @@ mod tests {
             session_id: "s".into(),
         }));
         assert!(is_lifecycle_relevant(&AcpEvent::TurnComplete {
+            origin: Default::default(),
             session_id: "s".into(),
             stop_reason: "end_turn".into(),
             agent_type: "claude_code".into(),
@@ -7624,6 +7674,18 @@ mod tests {
             code: None,
             details: None,
             terminal: true,
+        }));
+        // The conversation's stored selection follows these.
+        assert!(is_lifecycle_relevant(&AcpEvent::ModeChanged {
+            mode_id: "plan".into(),
+        }));
+        assert!(is_lifecycle_relevant(&AcpEvent::SessionConfigOptions {
+            config_options: Vec::new(),
+        }));
+        assert!(is_lifecycle_relevant(&AcpEvent::SelectorsReady));
+        assert!(is_lifecycle_relevant(&AcpEvent::ComposerModeChanged {
+            mode_id: None,
+            explicit: false,
         }));
 
         // Rejected (worker no-ops on these — must not enter the queue):
@@ -7713,6 +7775,7 @@ mod tests {
 
         // Other event arms must never trigger teardown.
         assert!(!is_dispatcher_terminal(&AcpEvent::TurnComplete {
+            origin: Default::default(),
             session_id: "s".into(),
             stop_reason: "end_turn".into(),
             agent_type: "claude_code".into(),
@@ -7887,6 +7950,7 @@ mod tests {
                 seq: 2,
                 connection_id: "c1".to_string(),
                 payload: AcpEvent::TurnComplete {
+                    origin: Default::default(),
                     session_id: "ext-final".into(),
                     stop_reason: "end_turn".into(),
                     agent_type: "claude_code".into(),
@@ -7971,6 +8035,7 @@ mod tests {
                 seq: 201,
                 connection_id: "c1".to_string(),
                 payload: AcpEvent::TurnComplete {
+                    origin: Default::default(),
                     session_id: "ext-200".into(),
                     stop_reason: "end_turn".into(),
                     agent_type: "claude_code".into(),
@@ -8097,6 +8162,7 @@ mod tests {
                 seq: 2,
                 connection_id: "parent-stall".to_string(),
                 payload: AcpEvent::TurnComplete {
+                    origin: Default::default(),
                     session_id: "s-stall".into(),
                     stop_reason: "end_turn".into(),
                     agent_type: "claude_code".into(),
@@ -8201,6 +8267,7 @@ mod tests {
             recovery_authorization_id: None,
             orchestration_binding: None,
             assistant: None,
+            asked: None,
         }
     }
 
@@ -8793,6 +8860,7 @@ mod tests {
             seq: 1,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -8850,6 +8918,7 @@ mod tests {
             seq: 1,
             connection_id: "c-child".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
@@ -8898,6 +8967,7 @@ mod tests {
             seq: 1,
             connection_id: "c1".to_string(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),

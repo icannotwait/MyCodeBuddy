@@ -259,6 +259,7 @@ impl PersistedTask {
             assistant_id: None,
             assistant_name: None,
             progress: None,
+            bot: None,
         }
     }
 }
@@ -894,6 +895,7 @@ fn report_from_terminal(
         assistant_id: None,
         assistant_name: None,
         progress: None,
+        bot: None,
     }
 }
 

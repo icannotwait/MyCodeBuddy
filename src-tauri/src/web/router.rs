@@ -38,6 +38,27 @@ pub fn build_router_with_proxy_auth(
     static_dir: std::path::PathBuf,
     shutdown_signal: Arc<ShutdownSignal>,
 ) -> Router {
+    build_router_with_srn(
+        state,
+        token,
+        proxy_auth,
+        static_dir,
+        shutdown_signal,
+        crate::srn::web::installed(),
+    )
+}
+
+/// [`build_router_with_proxy_auth`] with Codeg Web's SRN sign-in given
+/// rather than the one this process set up (`srn::web::installed`); `None`
+/// answers "not enabled".
+pub fn build_router_with_srn(
+    state: Arc<AppState>,
+    token: String,
+    proxy_auth: Option<Arc<super::proxy_auth::ProxyJwtAuth>>,
+    static_dir: std::path::PathBuf,
+    shutdown_signal: Arc<ShutdownSignal>,
+    srn_web: Option<Arc<crate::srn::web::SrnWeb>>,
+) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
@@ -51,6 +72,7 @@ pub fn build_router_with_proxy_auth(
         proxy: proxy_auth,
     };
     let web_auth_for_ws = web_auth.clone();
+    let web_auth_for_srn = web_auth.clone();
     let token_for_cli_hello = token.clone();
 
     let api =
@@ -135,62 +157,6 @@ pub fn build_router_with_proxy_auth(
             .route(
                 "/set_feedback_settings",
                 post(handlers::feedback::set_feedback_settings),
-            )
-            .route(
-                "/get_chat_authoring_settings",
-                post(handlers::chat_authoring::get_chat_authoring_settings),
-            )
-            .route(
-                "/set_chat_authoring_settings",
-                post(handlers::chat_authoring::set_chat_authoring_settings),
-            )
-            .route(
-                "/get_conversation_experience_settings",
-                post(handlers::conversation_experience::get_conversation_experience_settings),
-            )
-            .route(
-                "/set_auto_title_api_config",
-                post(handlers::conversation_experience::set_auto_title_api_config),
-            )
-            .route(
-                "/set_document_translate_agent",
-                post(handlers::conversation_experience::set_document_translate_agent),
-            )
-            .route(
-                "/set_reference_search_limit",
-                post(handlers::conversation_experience::set_reference_search_limit),
-            )
-            .route(
-                "/translate_document",
-                post(handlers::document_translate::translate_document),
-            )
-            .route(
-                "/save_translation_as",
-                post(handlers::document_translate::save_translation_as),
-            )
-            .route(
-                "/start_reference_search",
-                post(handlers::reference_search::start_reference_search),
-            )
-            .route(
-                "/next_reference_search_page",
-                post(handlers::reference_search::next_reference_search_page),
-            )
-            .route(
-                "/cancel_reference_search",
-                post(handlers::reference_search::cancel_reference_search),
-            )
-            .route(
-                "/validate_reference_candidate",
-                post(handlers::reference_search::validate_reference_candidate),
-            )
-            .route(
-                "/match_reference_regex",
-                post(handlers::reference_search::match_reference_regex).layer(
-                    DefaultBodyLimit::max(
-                        handlers::reference_search::MAX_REFERENCE_REGEX_HTTP_BODY_BYTES,
-                    ),
-                ),
             )
             .route(
                 "/submit_session_feedback",
@@ -308,6 +274,62 @@ pub fn build_router_with_proxy_auth(
                 post(handlers::computer::computer_driver_uninstall),
             )
             .route(
+                "/get_chat_authoring_settings",
+                post(handlers::chat_authoring::get_chat_authoring_settings),
+            )
+            .route(
+                "/set_chat_authoring_settings",
+                post(handlers::chat_authoring::set_chat_authoring_settings),
+            )
+            .route(
+                "/get_conversation_experience_settings",
+                post(handlers::conversation_experience::get_conversation_experience_settings),
+            )
+            .route(
+                "/set_auto_title_api_config",
+                post(handlers::conversation_experience::set_auto_title_api_config),
+            )
+            .route(
+                "/set_document_translate_agent",
+                post(handlers::conversation_experience::set_document_translate_agent),
+            )
+            .route(
+                "/set_reference_search_limit",
+                post(handlers::conversation_experience::set_reference_search_limit),
+            )
+            .route(
+                "/translate_document",
+                post(handlers::document_translate::translate_document),
+            )
+            .route(
+                "/save_translation_as",
+                post(handlers::document_translate::save_translation_as),
+            )
+            .route(
+                "/start_reference_search",
+                post(handlers::reference_search::start_reference_search),
+            )
+            .route(
+                "/next_reference_search_page",
+                post(handlers::reference_search::next_reference_search_page),
+            )
+            .route(
+                "/cancel_reference_search",
+                post(handlers::reference_search::cancel_reference_search),
+            )
+            .route(
+                "/validate_reference_candidate",
+                post(handlers::reference_search::validate_reference_candidate),
+            )
+            .route(
+                "/match_reference_regex",
+                post(handlers::reference_search::match_reference_regex).layer(
+                    DefaultBodyLimit::max(
+                        handlers::reference_search::MAX_REFERENCE_REGEX_HTTP_BODY_BYTES,
+                    ),
+                ),
+            )
+            .route(
                 "/get_folder_conversation",
                 post(handlers::conversations::get_folder_conversation),
             )
@@ -368,6 +390,22 @@ pub fn build_router_with_proxy_auth(
             .route(
                 "/create_conversation",
                 post(handlers::conversations::create_conversation),
+            )
+            .route(
+                "/create_ask_conversation",
+                post(handlers::conversations::create_ask_conversation),
+            )
+            .route(
+                "/list_ask_conversations",
+                post(handlers::conversations::list_ask_conversations),
+            )
+            .route(
+                "/list_check_conversations",
+                post(handlers::conversations::list_check_conversations),
+            )
+            .route(
+                "/detach_ask_conversation",
+                post(handlers::conversations::detach_ask_conversation),
             )
             .route(
                 "/create_chat_conversation",
@@ -502,6 +540,294 @@ pub fn build_router_with_proxy_auth(
                 post(handlers::assistants::assistant_reorder),
             )
             .route(
+                "/personal_agent_get",
+                post(handlers::personal_agent::personal_agent_get),
+            )
+            .route(
+                "/personal_agent_timeline",
+                post(handlers::personal_agent::personal_agent_timeline),
+            )
+            .route(
+                "/personal_agent_timeline_rows",
+                post(handlers::personal_agent::personal_agent_timeline_rows),
+            )
+            .route(
+                "/personal_agent_timeline_updated_since",
+                post(handlers::personal_agent::personal_agent_timeline_updated_since),
+            )
+            .route(
+                "/personal_agent_items",
+                post(handlers::personal_agent::personal_agent_items),
+            )
+            .route(
+                "/personal_agent_dispatches",
+                post(handlers::personal_agent::personal_agent_dispatches),
+            )
+            .route(
+                "/personal_agent_files",
+                post(handlers::personal_agent::personal_agent_files),
+            )
+            .route(
+                "/personal_agent_stats",
+                post(handlers::personal_agent::personal_agent_stats),
+            )
+            .route(
+                "/personal_agent_save",
+                post(handlers::personal_agent::personal_agent_save),
+            )
+            .route(
+                "/personal_agent_send",
+                post(handlers::personal_agent::personal_agent_send),
+            )
+            .route(
+                "/personal_agent_cancel",
+                post(handlers::personal_agent::personal_agent_cancel),
+            )
+            .route(
+                "/personal_agent_message_nudge",
+                post(handlers::personal_agent::personal_agent_message_nudge),
+            )
+            .route(
+                "/personal_agent_pr_merge",
+                post(handlers::personal_agent::personal_agent_pr_merge),
+            )
+            .route(
+                "/personal_agent_dispatch_hand",
+                post(handlers::personal_agent::personal_agent_dispatch_hand),
+            )
+            .route(
+                "/personal_agent_work_retry",
+                post(handlers::personal_agent::personal_agent_work_retry),
+            )
+            .route(
+                "/personal_agent_cancel_turn",
+                post(handlers::personal_agent::personal_agent_cancel_turn),
+            )
+            .route(
+                "/personal_agent_stop_all",
+                post(handlers::personal_agent::personal_agent_stop_all),
+            )
+            .route(
+                "/personal_agent_bots",
+                post(handlers::personal_agent::personal_agent_bots),
+            )
+            .route(
+                "/personal_agent_outputs",
+                post(handlers::personal_agent::personal_agent_outputs),
+            )
+            .route(
+                "/personal_agent_output_read",
+                post(handlers::personal_agent::personal_agent_output_read),
+            )
+            .route(
+                "/personal_agent_roster_act",
+                post(handlers::personal_agent::personal_agent_roster_act),
+            )
+            .route(
+                "/personal_agent_turn_steps",
+                post(handlers::personal_agent::personal_agent_turn_steps),
+            )
+            .route(
+                "/personal_agent_item_act",
+                post(handlers::personal_agent::personal_agent_item_act),
+            )
+            .route(
+                "/personal_agent_item_undo",
+                post(handlers::personal_agent::personal_agent_item_undo),
+            )
+            .route(
+                "/personal_agent_presence",
+                post(handlers::personal_agent::personal_agent_presence),
+            )
+            .route(
+                "/personal_agent_profile",
+                post(handlers::personal_agent::personal_agent_profile),
+            )
+            .route(
+                "/personal_agent_profile_update",
+                post(handlers::personal_agent::personal_agent_profile_update),
+            )
+            .route(
+                "/personal_agent_grades",
+                post(handlers::personal_agent::personal_agent_grades),
+            )
+            .route(
+                "/personal_agent_history_search",
+                post(handlers::personal_agent::personal_agent_history_search),
+            )
+            .route(
+                "/personal_agent_history_status",
+                post(handlers::personal_agent::personal_agent_history_status),
+            )
+            .route(
+                "/personal_agent_history_rebuild",
+                post(handlers::personal_agent::personal_agent_history_rebuild),
+            )
+            .route(
+                "/personal_agent_today",
+                post(handlers::personal_agent::personal_agent_today),
+            )
+            .route(
+                "/personal_agent_activity",
+                post(handlers::personal_agent::personal_agent_activity),
+            )
+            .route(
+                "/personal_agent_activity_dismiss",
+                post(handlers::personal_agent::personal_agent_activity_dismiss),
+            )
+            .route(
+                "/personal_agent_notice_ignore",
+                post(handlers::personal_agent::personal_agent_notice_ignore),
+            )
+            .route(
+                "/notification_prefs_sync",
+                post(handlers::personal_agent::notification_prefs_sync),
+            )
+            .route(
+                "/personal_agent_avatar_png",
+                post(handlers::personal_agent::personal_agent_avatar_png),
+            )
+            .route(
+                "/personal_agent_card_act",
+                post(handlers::personal_agent::personal_agent_card_act),
+            )
+            .route(
+                "/personal_agent_dispatch_stop",
+                post(handlers::personal_agent::personal_agent_dispatch_stop),
+            )
+            .route(
+                "/personal_agent_ask_answer",
+                post(handlers::personal_agent::personal_agent_ask_answer),
+            )
+            .route(
+                "/personal_agent_conversation_target",
+                post(handlers::personal_agent::personal_agent_conversation_target),
+            )
+            .route(
+                "/personal_agent_settings_patch",
+                post(handlers::personal_agent::personal_agent_settings_patch),
+            )
+            .route(
+                "/personal_agent_bot_create",
+                post(handlers::personal_agent::personal_agent_bot_create),
+            )
+            .route(
+                "/personal_agent_bot_copy",
+                post(handlers::personal_agent::personal_agent_bot_copy),
+            )
+            .route(
+                "/personal_agent_bot_impact",
+                post(handlers::personal_agent::personal_agent_bot_impact),
+            )
+            .route(
+                "/personal_agent_bot_delete",
+                post(handlers::personal_agent::personal_agent_bot_delete),
+            )
+            .route(
+                "/personal_agent_choice_answer",
+                post(handlers::personal_agent::personal_agent_choice_answer),
+            )
+            .route(
+                "/personal_agent_meet_projects",
+                post(handlers::personal_agent::personal_agent_meet_projects),
+            )
+            .route(
+                "/personal_agent_starter",
+                post(handlers::personal_agent::personal_agent_starter),
+            )
+            .route(
+                "/personal_agent_thread",
+                post(handlers::personal_agent::personal_agent_thread),
+            )
+            .route(
+                "/personal_agent_compact",
+                post(handlers::personal_agent::personal_agent_compact),
+            )
+            .route(
+                "/personal_agent_new_session",
+                post(handlers::personal_agent::personal_agent_new_session),
+            )
+            .route(
+                "/personal_agent_resume_auto_compact",
+                post(handlers::personal_agent::personal_agent_resume_auto_compact),
+            )
+            .route(
+                "/personal_agent_keepalive",
+                post(handlers::personal_agent::personal_agent_keepalive),
+            )
+            .route(
+                "/personal_agent_resend",
+                post(handlers::personal_agent::personal_agent_resend),
+            )
+            .route(
+                "/personal_agent_mark_seen",
+                post(handlers::personal_agent::personal_agent_mark_seen),
+            )
+            .route(
+                "/personal_agent_notice_act",
+                post(handlers::personal_agent::personal_agent_notice_act),
+            )
+            .route(
+                "/personal_agent_routines",
+                post(handlers::personal_agent::personal_agent_routines),
+            )
+            .route(
+                "/personal_agent_routine_runs",
+                post(handlers::personal_agent::personal_agent_routine_runs),
+            )
+            .route(
+                "/personal_agent_routine_save",
+                post(handlers::personal_agent::personal_agent_routine_save),
+            )
+            .route(
+                "/personal_agent_routine_act",
+                post(handlers::personal_agent::personal_agent_routine_act),
+            )
+            .route(
+                "/personal_agent_rules",
+                post(handlers::personal_agent::personal_agent_rules),
+            )
+            .route(
+                "/personal_agent_rule_reset",
+                post(handlers::personal_agent::personal_agent_rule_reset),
+            )
+            .route(
+                "/personal_agent_answer_question",
+                post(handlers::personal_agent::personal_agent_answer_question),
+            )
+            .route(
+                "/personal_agent_answer_plan",
+                post(handlers::personal_agent::personal_agent_answer_plan),
+            )
+            .route(
+                "/personal_agent_respond_permission",
+                post(handlers::personal_agent::personal_agent_respond_permission),
+            )
+            .route(
+                "/personal_agent_file_save",
+                post(handlers::personal_agent::personal_agent_file_save),
+            )
+            .route(
+                "/personal_agent_file_delete",
+                post(handlers::personal_agent::personal_agent_file_delete),
+            )
+            .route(
+                "/personal_agent_skill_switch",
+                post(handlers::personal_agent::personal_agent_skill_switch),
+            )
+            .route(
+                "/personal_agent_check_message",
+                post(handlers::personal_agent::personal_agent_check_message),
+            )
+            .route(
+                "/personal_agent_checks",
+                post(handlers::personal_agent::personal_agent_checks),
+            )
+            .route(
+                "/personal_agent_set_workdir",
+                post(handlers::personal_agent::personal_agent_set_workdir),
+            )
+            .route(
                 "/list_conversation_tags",
                 post(handlers::conversation_tags::list_conversation_tags),
             )
@@ -544,6 +870,30 @@ pub fn build_router_with_proxy_auth(
             .route(
                 "/update_folder_default_agent",
                 post(handlers::folders::update_folder_default_agent),
+            )
+            .route(
+                "/list_folder_links",
+                post(handlers::folder_links::list_folder_links),
+            )
+            .route(
+                "/preview_folder_links",
+                post(handlers::folder_links::preview_folder_links),
+            )
+            .route(
+                "/create_folder_links",
+                post(handlers::folder_links::create_folder_links),
+            )
+            .route(
+                "/rename_folder_link",
+                post(handlers::folder_links::rename_folder_link),
+            )
+            .route(
+                "/repair_folder_link",
+                post(handlers::folder_links::repair_folder_link),
+            )
+            .route(
+                "/remove_folder_link",
+                post(handlers::folder_links::remove_folder_link),
             )
             // ─── Canvas ───
             .route(
@@ -626,16 +976,16 @@ pub fn build_router_with_proxy_auth(
             )
             .route("/get_file_tree", post(handlers::folders::get_file_tree))
             .route(
+                "/list_workspace_files",
+                post(handlers::folders::list_workspace_files),
+            )
+            .route(
                 "/search_workspace_files",
                 post(handlers::folders::search_workspace_files),
             )
             .route(
                 "/cancel_workspace_file_search",
                 post(handlers::folders::cancel_workspace_file_search),
-            )
-            .route(
-                "/list_workspace_files",
-                post(handlers::folders::list_workspace_files),
             )
             .route(
                 "/prepare_workspace_file_search",
@@ -1003,30 +1353,6 @@ pub fn build_router_with_proxy_auth(
                 "/bootstrap_folder_commands_from_package_json",
                 post(handlers::folder_commands::bootstrap_folder_commands_from_package_json),
             )
-            .route(
-                "/list_folder_links",
-                post(handlers::folder_links::list_folder_links),
-            )
-            .route(
-                "/preview_folder_links",
-                post(handlers::folder_links::preview_folder_links),
-            )
-            .route(
-                "/create_folder_links",
-                post(handlers::folder_links::create_folder_links),
-            )
-            .route(
-                "/rename_folder_link",
-                post(handlers::folder_links::rename_folder_link),
-            )
-            .route(
-                "/repair_folder_link",
-                post(handlers::folder_links::repair_folder_link),
-            )
-            .route(
-                "/remove_folder_link",
-                post(handlers::folder_links::remove_folder_link),
-            )
             // ─── MCP ───
             .route("/mcp_scan_local", post(handlers::mcp::mcp_scan_local))
             .route(
@@ -1054,6 +1380,127 @@ pub fn build_router_with_proxy_auth(
                 post(handlers::mcp::mcp_set_server_apps),
             )
             .route("/mcp_remove_server", post(handlers::mcp::mcp_remove_server))
+            // The MCP engine behind the Harness page. The eight routes above
+            // stay one release longer, for older clients of this server.
+            .route("/mcp_inventory", post(handlers::mcp::mcp_inventory))
+            .route("/mcp_apply", post(handlers::mcp::mcp_apply))
+            .route("/mcp_parse_snippet", post(handlers::mcp::mcp_parse_snippet))
+            // ─── Harness catalog (Discover) and the SpaceRing image proxy ───
+            .route("/harness_status", post(handlers::harness::harness_status))
+            .route("/harness_config", post(handlers::harness::harness_config))
+            .route("/harness_list", post(handlers::harness::harness_list))
+            .route("/harness_item", post(handlers::harness::harness_item))
+            .route(
+                "/harness_versions",
+                post(handlers::harness::harness_versions),
+            )
+            .route(
+                "/harness_releases",
+                post(handlers::harness::harness_releases),
+            )
+            .route("/harness_readme", post(handlers::harness::harness_readme))
+            .route("/harness_prompt", post(handlers::harness::harness_prompt))
+            .route("/harness_blob", post(handlers::harness::harness_blob))
+            .route("/srn_asset", post(handlers::harness::srn_asset))
+            // ─── Harness MCP installs and the record of what was installed ───
+            .route(
+                "/harness_mcp_plan",
+                post(handlers::harness_mcp::harness_mcp_plan),
+            )
+            .route(
+                "/harness_mcp_install",
+                post(handlers::harness_mcp::harness_mcp_install),
+            )
+            .route(
+                "/harness_installed",
+                post(handlers::harness_mcp::harness_installed),
+            )
+            .route(
+                "/harness_mcp_uninstall",
+                post(handlers::harness_mcp::harness_mcp_uninstall),
+            )
+            // ─── Harness skill installs ───
+            .route(
+                "/harness_skill_plan",
+                post(handlers::harness_skills::harness_skill_plan),
+            )
+            .route(
+                "/harness_skill_install",
+                post(handlers::harness_skills::harness_skill_install),
+            )
+            .route(
+                "/harness_skill_uninstall",
+                post(handlers::harness_skills::harness_skill_uninstall),
+            )
+            // ─── Harness plugin installs, updates, switches and repairs ───
+            .route(
+                "/harness_plugin_plan",
+                post(handlers::harness_plugins::harness_plugin_plan),
+            )
+            .route(
+                "/harness_plugin_install",
+                post(handlers::harness_plugins::harness_plugin_install),
+            )
+            .route(
+                "/harness_plugin_uninstall",
+                post(handlers::harness_plugins::harness_plugin_uninstall),
+            )
+            .route(
+                "/harness_plugin_plan_update",
+                post(handlers::harness_plugins::harness_plugin_plan_update),
+            )
+            .route(
+                "/harness_plugin_update",
+                post(handlers::harness_plugins::harness_plugin_update),
+            )
+            .route(
+                "/harness_plugin_set_host",
+                post(handlers::harness_plugins::harness_plugin_set_host),
+            )
+            .route(
+                "/harness_plugin_set_enabled",
+                post(handlers::harness_plugins::harness_plugin_set_enabled),
+            )
+            .route(
+                "/harness_plugin_repair",
+                post(handlers::harness_plugins::harness_plugin_repair),
+            )
+            .route(
+                "/harness_plugin_hook_trust",
+                post(handlers::harness_plugins::harness_plugin_hook_trust),
+            )
+            // ─── The update check of what was installed from Harness ───
+            .route(
+                "/harness_updates",
+                post(handlers::harness_updates::harness_updates),
+            )
+            .route(
+                "/harness_check_updates",
+                post(handlers::harness_updates::harness_check_updates),
+            )
+            // ─── Skills engine (Harness page: skills and skill packs) ───
+            .route(
+                "/skills_inventory",
+                post(handlers::skills::skills_inventory),
+            )
+            .route(
+                "/skills_apply_links",
+                post(handlers::skills::skills_apply_links),
+            )
+            .route("/skills_adopt", post(handlers::skills::skills_adopt))
+            .route(
+                "/skills_repair_link",
+                post(handlers::skills::skills_repair_link),
+            )
+            .route("/skills_backups", post(handlers::skills::skills_backups))
+            .route(
+                "/skills_backup_restore",
+                post(handlers::skills::skills_backup_restore),
+            )
+            .route(
+                "/skills_backup_delete",
+                post(handlers::skills::skills_backup_delete),
+            )
             // ─── Version control settings ───
             .route("/detect_git", post(handlers::version_control::detect_git))
             .route(
@@ -1138,6 +1585,7 @@ pub fn build_router_with_proxy_auth(
                 "/record_frontend_turn_trace",
                 post(handlers::logging::record_frontend_turn_trace),
             )
+            // ─── Logging ───
             .route(
                 "/get_log_settings",
                 post(handlers::logging::get_log_settings),
@@ -1189,6 +1637,10 @@ pub fn build_router_with_proxy_auth(
             .route(
                 "/acp_set_config_option",
                 post(handlers::acp::acp_set_config_option),
+            )
+            .route(
+                "/acp_set_composer_mode",
+                post(handlers::acp::acp_set_composer_mode),
             )
             .route("/acp_goal_control", post(handlers::acp::acp_goal_control))
             .route(
@@ -1254,14 +1706,6 @@ pub fn build_router_with_proxy_auth(
                 post(handlers::acp::acp_clear_binary_cache),
             )
             .route(
-                "/acp_scan_leaked_temp",
-                post(handlers::acp::acp_scan_leaked_temp),
-            )
-            .route(
-                "/acp_reclaim_leaked_temp",
-                post(handlers::acp::acp_reclaim_leaked_temp),
-            )
-            .route(
                 "/acp_update_agent_preferences",
                 post(handlers::acp::acp_update_agent_preferences),
             )
@@ -1320,6 +1764,14 @@ pub fn build_router_with_proxy_auth(
             .route(
                 "/acp_update_deepseek_model_catalog",
                 post(handlers::acp::acp_update_deepseek_model_catalog),
+            )
+            .route(
+                "/acp_load_deepseek_provider_routes",
+                post(handlers::acp::acp_load_deepseek_provider_routes),
+            )
+            .route(
+                "/acp_update_deepseek_provider_routes",
+                post(handlers::acp::acp_update_deepseek_provider_routes),
             )
             .route(
                 "/acp_validate_pi_command",
@@ -1512,24 +1964,12 @@ pub fn build_router_with_proxy_auth(
             // ─── Experts ───
             .route("/experts_list", post(handlers::experts::experts_list))
             .route(
-                "/experts_get_install_status",
-                post(handlers::experts::experts_get_install_status),
-            )
-            .route(
                 "/experts_list_all_install_statuses",
                 post(handlers::experts::experts_list_all_install_statuses),
             )
             .route(
-                "/experts_link_to_agent",
-                post(handlers::experts::experts_link_to_agent),
-            )
-            .route(
                 "/experts_apply_links",
                 post(handlers::experts::experts_apply_links),
-            )
-            .route(
-                "/experts_unlink_from_agent",
-                post(handlers::experts::experts_unlink_from_agent),
             )
             .route(
                 "/experts_read_content",
@@ -1559,32 +1999,16 @@ pub fn build_router_with_proxy_auth(
             // ─── Science ───
             .route("/science_list", post(handlers::science::science_list))
             .route(
-                "/science_get_install_status",
-                post(handlers::science::science_get_install_status),
-            )
-            .route(
                 "/science_list_all_install_statuses",
                 post(handlers::science::science_list_all_install_statuses),
-            )
-            .route(
-                "/science_link_to_agent",
-                post(handlers::science::science_link_to_agent),
             )
             .route(
                 "/science_apply_links",
                 post(handlers::science::science_apply_links),
             )
             .route(
-                "/science_unlink_from_agent",
-                post(handlers::science::science_unlink_from_agent),
-            )
-            .route(
                 "/science_read_content",
                 post(handlers::science::science_read_content),
-            )
-            .route(
-                "/science_open_central_dir",
-                post(handlers::science::science_open_central_dir),
             )
             // ─── Custom skills ───
             .route("/custom_list", post(handlers::custom_skills::custom_list))
@@ -1657,18 +2081,6 @@ pub fn build_router_with_proxy_auth(
             .route(
                 "/officecli_sync_skills",
                 post(handlers::office_tools::officecli_sync_skills),
-            )
-            .route(
-                "/officecli_skill_link_to_agent",
-                post(handlers::office_tools::officecli_skill_link_to_agent),
-            )
-            .route(
-                "/officecli_skill_unlink_from_agent",
-                post(handlers::office_tools::officecli_skill_unlink_from_agent),
-            )
-            .route(
-                "/officecli_skill_get_install_status",
-                post(handlers::office_tools::officecli_skill_get_install_status),
             )
             .route(
                 "/officecli_skill_list_all_install_statuses",
@@ -1946,6 +2358,7 @@ pub fn build_router_with_proxy_auth(
                 "/automation_cancel_run",
                 post(handlers::automation::automation_cancel_run),
             )
+            // ─── Token usage dashboard ───
             .route(
                 "/token_usage_report",
                 post(handlers::token_usage::token_usage_report),
@@ -1962,6 +2375,7 @@ pub fn build_router_with_proxy_auth(
                 "/token_usage_sync",
                 post(handlers::token_usage::token_usage_sync),
             )
+            // ─── Work tasks ───
             .route("/work_task_list", post(handlers::work_task::work_task_list))
             .route("/work_task_get", post(handlers::work_task::work_task_get))
             .route(
@@ -2520,12 +2934,19 @@ pub fn build_router_with_proxy_auth(
         }
     });
 
+    // Codeg Web's SRN sign-in (`srn::web::routes`): its own instance-access
+    // check on three routes, none on the callback. Merged after the layers
+    // above so the wildcard CORS (meant for Bearer clients) does not cover
+    // it, and matched ahead of the static pages and the API's catch-all.
+    let srn_routes = crate::srn::web::routes::router(srn_web, web_auth_for_srn);
+
     Router::new()
         .nest("/api", api)
         .merge(ws_route)
         .fallback_service(static_files)
         .layer(html_rewrite)
         .layer(cors)
+        .merge(srn_routes)
         .layer(Extension(state))
         .layer(Extension(shutdown_signal))
         // Compress API JSON and static text assets. Allowlist predicate —

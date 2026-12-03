@@ -36,6 +36,9 @@ function binding(
     status: "running",
     task: null,
     taskId: "task-1",
+    assistantId: null,
+    assistantName: null,
+    botUid: null,
     startedAt: "2026-07-19T00:00:00.000Z",
     runtimeStats: emptyRuntimeStats("2026-07-19T00:00:00.000Z"),
     observation: "active",
@@ -102,6 +105,7 @@ describe("parseDelegationMeta", () => {
       syntheticHistorical: false,
       assistantId: null,
       assistantName: null,
+      botUid: null,
     })
   })
 
@@ -674,6 +678,7 @@ describe("parseToolOutput — durationMs retention", () => {
       errorCode: null,
       assistantId: null,
       assistantName: null,
+      botUid: null,
     })
   })
 
@@ -746,6 +751,7 @@ describe("parseToolOutput — durationMs retention", () => {
       errorCode: null,
       assistantId: null,
       assistantName: null,
+      botUid: null,
     })
   })
 
@@ -765,6 +771,7 @@ describe("parseToolOutput — durationMs retention", () => {
       errorCode: null,
       assistantId: null,
       assistantName: null,
+      botUid: null,
     })
   })
 })
@@ -789,6 +796,7 @@ describe("parseToolOutput — correlation / provisional error codes", () => {
       errorCode: "delegation_correlation_missing",
       assistantId: null,
       assistantName: null,
+      botUid: null,
     })
   })
 
@@ -867,6 +875,7 @@ describe("parseInput — correlation_id is transport-only", () => {
       workingDir: null,
       workUnitKey: null,
       assistantId: null,
+      botUid: null,
       targetTaskId: null,
       replacesTaskId: null,
     })
@@ -1079,6 +1088,7 @@ describe("codex live-wire result envelope", () => {
       // A plain agent delegation names no assistant.
       assistantId: null,
       assistantName: null,
+      botUid: null,
     })
   })
 
@@ -1255,6 +1265,31 @@ describe("assistant identity", () => {
         })
       ).assistantId
     ).toBe(4)
+  })
+
+  it("reads the owner's assistant by its uid, over an assistant_id or agent", () => {
+    expect(
+      parseInput(
+        JSON.stringify({
+          bot: "u-7",
+          assistant_id: 3,
+          agent_type: "codex",
+          task: "x",
+        })
+      )
+    ).toMatchObject({ botUid: "u-7", assistantId: null, agentType: null })
+    // One the backend refuses names nobody — never whoever else is named.
+    expect(
+      parseInput(
+        JSON.stringify({ bot: "Not A Uid", assistant_id: 3, task: "x" })
+      )
+    ).toMatchObject({ botUid: null, assistantId: null })
+    // Off the meta and the report too.
+    expect(
+      parseDelegationMeta({
+        "codeg.delegation": { status: "running", bot_uid: "u-7" },
+      })?.botUid
+    ).toBe("u-7")
   })
 
   it("ignores an id the backend would refuse", () => {
@@ -1573,6 +1608,7 @@ describe("opencode code-mode execute payloads", () => {
       agentType: "zcode",
       profileLabel: null,
       assistantId: null,
+      botUid: null,
       task: null,
       workingDir: null,
       workUnitKey: null,
@@ -1767,6 +1803,7 @@ describe("opencode code-mode execute payloads", () => {
         agentType: null,
         profileLabel: null,
         assistantId: null,
+        botUid: null,
         task: null,
         workingDir: null,
         workUnitKey: null,
@@ -1820,6 +1857,7 @@ describe("opencode code-mode execute payloads", () => {
         agentType: null,
         profileLabel: null,
         assistantId: null,
+        botUid: null,
         task: null,
         workingDir: null,
         workUnitKey: null,
@@ -1834,6 +1872,7 @@ describe("opencode code-mode execute payloads", () => {
       agentType: null,
       profileLabel: null,
       assistantId: null,
+      botUid: null,
       task: null,
       workingDir: null,
       workUnitKey: null,

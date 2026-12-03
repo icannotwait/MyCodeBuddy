@@ -511,6 +511,7 @@ fn estimate_envelope_size(envelope: &EventEnvelope) -> usize {
             attention_request,
             assistant_id: _,
             assistant_name,
+            bot_uid,
         } => {
             256 + json_str_len(parent_connection_id)
                 + json_str_len(parent_tool_use_id)
@@ -523,6 +524,7 @@ fn estimate_envelope_size(envelope: &EventEnvelope) -> usize {
                     .map(attention_summary_size)
                     .unwrap_or(0)
                 + opt_str_size(assistant_name)
+                + opt_str_size(bot_uid)
         }
         AcpEvent::DelegationRuntimeStatsChanged {
             parent_tool_use_id,
@@ -557,6 +559,7 @@ fn estimate_envelope_size(envelope: &EventEnvelope) -> usize {
             card_summary: _,
             assistant_id: _,
             assistant_name,
+            bot_uid,
         } => {
             256 + json_str_len(parent_connection_id)
                 + json_str_len(parent_tool_use_id)
@@ -564,6 +567,7 @@ fn estimate_envelope_size(envelope: &EventEnvelope) -> usize {
                 + json_str_len(task_id)
                 + runtime_stats_size(runtime_stats)
                 + opt_str_size(assistant_name)
+                + opt_str_size(bot_uid)
                 + match result {
                     crate::acp::types::DelegationResultSummary::Ok {
                         duration_ms: _,
@@ -1545,6 +1549,7 @@ mod tests {
                     attention_request: Some(attention.clone()),
                     assistant_id: None,
                     assistant_name: None,
+                    bot_uid: None,
                 },
             }),
             Arc::new(EventEnvelope {
@@ -1592,6 +1597,7 @@ mod tests {
                     card_summary: None,
                     assistant_id: None,
                     assistant_name: None,
+                    bot_uid: None,
                 },
             }),
         ];

@@ -158,14 +158,14 @@ export function AutomationEditor({
   // config snapshot scoped to the right folder.
   const folderPathResolving = folderId != null && folderPath == null
 
-  const { groupLabels, uiLabels } = useComposerMentionLabels()
-  // Independent-source @ panel. Folder + path scope commit identity / files;
-  // agents and global sessions still resolve when folderId is null.
+  const { groupLabels, uiLabels, primaryAssistantName } =
+    useComposerMentionLabels()
   const referenceController = useReferenceSearchController({
     folderId,
     defaultPath: folderPath,
     enabled: true,
     labels: groupLabels,
+    primaryAssistantName,
   })
 
   // One transient probe feeds both the config selectors and the `/` command menu
@@ -189,6 +189,7 @@ export function AutomationEditor({
   // uses, so the previewed time can never diverge from the actual fire.
   useEffect(() => {
     if (trigger !== "schedule" || !cron.trim()) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- clears the preview owned by the debounced backend query below
       setNextRun(null)
       return
     }
@@ -221,6 +222,7 @@ export function AutomationEditor({
       automation?.root_folder_id == null &&
       selectableFolders.length > 0
     ) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- one-shot backfill once folders hydrate, including on mount
       setFolderId(selectableFolders[0].id)
     }
   }, [selectableFolders, folderId, automation])

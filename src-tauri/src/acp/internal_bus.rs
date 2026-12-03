@@ -631,6 +631,7 @@ mod tests {
             seq: 9,
             connection_id: "c-crit".into(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "codex".into(),
@@ -784,6 +785,7 @@ mod tests {
                 seq,
                 connection_id: conn.into(),
                 payload: AcpEvent::TurnComplete {
+                    origin: Default::default(),
                     session_id: session_id.into(),
                     stop_reason: "end_turn".into(),
                     agent_type: "codex".into(),
@@ -920,6 +922,7 @@ mod tests {
             seq: 1,
             connection_id: "c-sync".into(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "sync".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "codex".into(),

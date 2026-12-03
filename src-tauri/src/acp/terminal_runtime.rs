@@ -327,14 +327,14 @@ async fn signal_tree(pid: Option<u32>, signal: &str) -> Vec<u32> {
     // snapshots the tree and uses TerminateProcess. Call that path directly so
     // correctness never depends on a signal string the backend ignores.
     #[cfg(windows)]
-    let kill_result = kill_tree::tokio::kill_tree(pid).await;
+    let kill_result = crate::process_tree::tokio::kill_tree(pid).await;
     #[cfg(not(windows))]
     let kill_result = {
         let config = kill_tree::Config {
             signal: signal.to_string(),
             include_target: true,
         };
-        kill_tree::tokio::kill_tree_with_config(pid, &config).await
+        crate::process_tree::tokio::kill_tree_with_config(pid, &config).await
     };
 
     match kill_result {

@@ -1,6 +1,8 @@
 //! The skills an OpenCode 2 session can load, for the composer's `/` menu.
 //!
-//! OpenCode 2 advertises no skill over ACP, so codeg finds them on disk. The
+//! OpenCode 2 advertised no skill over ACP until 2.4.3, which lists each skill
+//! a session loads as a command once connected, so codeg finds them on disk:
+//! they fill the menu before that and drop out as duplicates after. The
 //! Skills settings page manages OpenCode's own skill folders
 //! (`commands::acp::skill_storage_spec`); the menu reads every folder OpenCode
 //! loads skills from, so it offers each skill a session has. In OpenCode's load
@@ -70,8 +72,11 @@ impl SkillSources {
         Self {
             home: dirs::home_dir(),
             config_dir: opencode_config::config_dir_for_env(env),
-            // `cli/src/server-process.ts`: ".claude is only read for skills,
-            // so both flags gate the same roots."
+            // `cli/src/server-process.ts` through 2.3.0: ".claude is only read
+            // for skills, so both flags gate the same roots." Since 2.3.1 it
+            // also supplies `CLAUDE.md` instructions, behind
+            // `OPENCODE_DISABLE_CLAUDE_CODE` or `…_PROMPT`; the skill roots
+            // keep this pair.
             claude: !set("OPENCODE_DISABLE_CLAUDE_CODE")
                 && !set("OPENCODE_DISABLE_CLAUDE_CODE_SKILLS"),
             // `OPENCODE_CONFIG_PROJECT_DISABLE ?? OPENCODE_DISABLE_PROJECT_CONFIG`:

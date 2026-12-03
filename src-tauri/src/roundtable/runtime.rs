@@ -249,6 +249,8 @@ pub fn try_enqueue(prepared: PreparedPrompt) -> Result<TurnGeneration, QueueReje
         bypass_autonomous_hold: false,
         turn_generation,
         internal_suffix: Vec::new(),
+        receipt: None,
+        reply_token: None,
     });
     Ok(TurnGeneration(turn_generation))
 }
