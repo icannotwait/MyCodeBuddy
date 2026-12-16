@@ -88,7 +88,7 @@ impl StopKey {
                     status.active = Some(wanted.to_string());
                 }
                 Err(detail) => {
-                    tracing::warn!(target: "codeg_lib::computer::stop_key", 
+                    tracing::warn!(target: "codeg_lib::computer::stop_key",
                         "[computer] the stop shortcut {wanted} is not in force: {detail}"
                     );
                     status.failed = Some(wanted.to_string());

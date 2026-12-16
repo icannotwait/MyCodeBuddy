@@ -1962,7 +1962,7 @@ mod tests {
                 "PRAGMA busy_timeout=5000;",
                 "PRAGMA foreign_keys=ON;",
             ] {
-                conn.execute(Statement::from_string(DbBackend::Sqlite, pragma.to_owned()))
+                conn.execute_raw(Statement::from_string(DbBackend::Sqlite, pragma.to_owned()))
                     .await
                     .expect("pragma");
             }
@@ -2941,7 +2941,7 @@ mod tests {
                 "PRAGMA busy_timeout=5000;",
                 "PRAGMA foreign_keys=ON;",
             ] {
-                conn.execute(Statement::from_string(DbBackend::Sqlite, pragma.to_owned()))
+                conn.execute_raw(Statement::from_string(DbBackend::Sqlite, pragma.to_owned()))
                     .await
                     .expect("pragma");
             }
@@ -3118,7 +3118,7 @@ mod tests {
                 "PRAGMA busy_timeout=5000;",
                 "PRAGMA foreign_keys=ON;",
             ] {
-                conn.execute(Statement::from_string(DbBackend::Sqlite, pragma.to_owned()))
+                conn.execute_raw(Statement::from_string(DbBackend::Sqlite, pragma.to_owned()))
                     .await
                     .expect("pragma");
             }
@@ -3498,7 +3498,7 @@ mod tests {
                 "PRAGMA busy_timeout=5000;",
                 "PRAGMA foreign_keys=ON;",
             ] {
-                conn.execute(Statement::from_string(DbBackend::Sqlite, pragma.to_owned()))
+                conn.execute_raw(Statement::from_string(DbBackend::Sqlite, pragma.to_owned()))
                     .await
                     .expect("pragma");
             }

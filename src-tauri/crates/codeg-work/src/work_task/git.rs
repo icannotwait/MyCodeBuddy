@@ -219,7 +219,7 @@ pub async fn merge_base_into_worktree(
     }
     let abort = run_git(worktree_path, &["merge", "--abort"]).await?;
     if !abort.status.success() {
-        tracing::warn!(target: "codeg_lib::work_task::git", 
+        tracing::warn!(target: "codeg_lib::work_task::git",
             "[work_task] merge --abort failed in {worktree_path}: {}",
             String::from_utf8_lossy(&abort.stderr)
         );
@@ -530,10 +530,7 @@ impl ScratchIndex {
     /// for why a copy). With no index to copy, `anchor` seeds it with
     /// `read-tree`; without an anchor either it is left EMPTY, which is what a
     /// repository nothing was ever staged in has.
-    pub async fn copy_of(
-        wt_path: &str,
-        anchor: Option<&str>,
-    ) -> Result<Self, AppCommandError> {
+    pub async fn copy_of(wt_path: &str, anchor: Option<&str>) -> Result<Self, AppCommandError> {
         // Inside the worktree's own git directory: never visible to
         // `git status`, never committable, and on the same filesystem as the
         // index it copies. The name carries the process id and a counter

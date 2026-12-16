@@ -76,7 +76,7 @@ impl Environment {
             None => RELEASE_CLIENT_ID.to_string(),
             Some(value) if is_development_client(value) => value.to_string(),
             Some(_) => {
-                tracing::warn!(target: "codeg_lib::srn::environment", 
+                tracing::warn!(target: "codeg_lib::srn::environment",
                     "[srn] {CLIENT_ID_ENV} is ignored (not {DEVELOPMENT_PREFIX}<1-24 lowercase \
                      letters or digits>); using {RELEASE_CLIENT_ID}"
                 );

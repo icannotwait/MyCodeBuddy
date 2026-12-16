@@ -161,7 +161,14 @@ mod tests {
             &id,
             &answer,
             |preview| {
-                write_preview(preview, false, false, "en", &mut std::io::sink(), &mut shown);
+                write_preview(
+                    preview,
+                    false,
+                    false,
+                    "en",
+                    &mut std::io::sink(),
+                    &mut shown,
+                );
                 ask_consent_with(preview, true, false, &mut std::io::empty(), &mut prompt)
             },
             false,

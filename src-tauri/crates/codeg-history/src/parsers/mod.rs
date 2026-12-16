@@ -6,9 +6,9 @@ mod claude_rewind;
 pub mod cline;
 pub mod codebuddy;
 pub mod codex;
+mod codex_async_questions;
 pub mod codex_code_mode;
 mod codex_desktop_attachments;
-mod codex_async_questions;
 mod codex_file_citations;
 mod codex_heartbeat;
 pub mod cursor;
@@ -424,7 +424,9 @@ impl AgentParser for RemovedOpenClawParser {
     }
 
     fn get_conversation(&self, conversation_id: &str) -> Result<ConversationDetail, ParseError> {
-        Err(ParseError::ConversationNotFound(conversation_id.to_string()))
+        Err(ParseError::ConversationNotFound(
+            conversation_id.to_string(),
+        ))
     }
 }
 
@@ -495,9 +497,7 @@ pub fn build_agent_parser_with_text(
         | AgentType::ZCode
         | AgentType::Trae
         | AgentType::CommandCode
-        | AgentType::MiniMaxCode => {
-            Box::new(acp_native::AcpNativeParser::for_env(agent_type, env))
-        }
+        | AgentType::MiniMaxCode => Box::new(acp_native::AcpNativeParser::for_env(agent_type, env)),
     };
     Box::new(RouteSanitized(inner))
 }
@@ -747,7 +747,10 @@ pub fn expand_home_prefix(value: &str, home_dir: Option<&PathBuf>) -> PathBuf {
     if value == "~" {
         return home.clone();
     }
-    if let Some(rest) = value.strip_prefix("~/").or_else(|| value.strip_prefix("~\\")) {
+    if let Some(rest) = value
+        .strip_prefix("~/")
+        .or_else(|| value.strip_prefix("~\\"))
+    {
         return home.join(rest);
     }
     PathBuf::from(value)
@@ -999,7 +1002,10 @@ fn is_markdown_whitespace(c: char) -> bool {
 /// lets a backslash escape whitespace, so `\` + whitespace ENDS (not extends) a
 /// label/destination scan — only `\` + a non-whitespace char is a real escape.
 fn reference_escapes_next(chars: &[char], k: usize) -> bool {
-    chars.get(k) == Some(&'\\') && chars.get(k + 1).is_some_and(|c| !is_markdown_whitespace(*c))
+    chars.get(k) == Some(&'\\')
+        && chars
+            .get(k + 1)
+            .is_some_and(|c| !is_markdown_whitespace(*c))
 }
 
 /// If a well-formed `(destination)` begins at `start`, return the index just
@@ -2177,13 +2183,22 @@ mod route_sanitizer_tests {
         // Claude Code: <projects>/<project>/<session>.jsonl.
         let projects = dir.path().join("projects");
         std::fs::create_dir_all(projects.join("-repo")).unwrap();
-        std::fs::write(projects.join("-repo").join("s-1.jsonl"), format!("{line}\n")).unwrap();
+        std::fs::write(
+            projects.join("-repo").join("s-1.jsonl"),
+            format!("{line}\n"),
+        )
+        .unwrap();
         let claude = super::sanitized(super::claude::ClaudeParser::with_base_dir(projects));
         assert_eq!(claude.own_record_contains("s-1", "pa-abc123"), Some(true));
         assert_eq!(claude.own_record_contains("s-1", "pa-other"), Some(false));
         assert_eq!(claude.own_record_contains("s-missing", "pa-abc123"), None);
         // Codex: every rollout of the thread, a revert's new file included.
-        let day = dir.path().join("sessions").join("2026").join("11").join("07");
+        let day = dir
+            .path()
+            .join("sessions")
+            .join("2026")
+            .join("11")
+            .join("07");
         std::fs::create_dir_all(&day).unwrap();
         let thread = "0199a1b2-0000-7000-8000-000000000001";
         std::fs::write(
@@ -2198,7 +2213,9 @@ mod route_sanitizer_tests {
             format!("{line}\n"),
         )
         .unwrap();
-        let codex = super::sanitized(super::codex::CodexParser::with_base_dir(dir.path().join("sessions")));
+        let codex = super::sanitized(super::codex::CodexParser::with_base_dir(
+            dir.path().join("sessions"),
+        ));
         assert_eq!(codex.own_record_contains(thread, "pa-abc123"), Some(true));
         assert_eq!(codex.own_record_contains(thread, "pa-other"), Some(false));
         assert_eq!(
@@ -2235,7 +2252,7 @@ mod route_sanitizer_tests {
             duration_ms: None,
             model: None,
             completed_at: None,
-        agent_message_id: None,
+            agent_message_id: None,
         }
     }
 
@@ -2390,7 +2407,10 @@ mod route_sanitizer_tests {
         let frame = routing_frame("antigravity");
         // ` ` block join + each separator rewritten to ` `.
         let persisted = format!("{visible} {}", frame.replace('\u{001e}', " "));
-        assert!(!persisted.contains('\u{001e}'), "fixture must lose its separators");
+        assert!(
+            !persisted.contains('\u{001e}'),
+            "fixture must lose its separators"
+        );
 
         // The title the parser hands over: folded, then capped mid-frame — the
         // cap is 100 chars and the body alone runs past 500.
@@ -2417,7 +2437,10 @@ mod route_sanitizer_tests {
     /// exists for the agents that rewrite the separators away.
     #[test]
     fn a_title_capped_halfway_through_the_marker_still_leaks_nothing() {
-        let prose = format!("{} ask [@A](codeg://agent/antigravity) to help", "x".repeat(66));
+        let prose = format!(
+            "{} ask [@A](codeg://agent/antigravity) to help",
+            "x".repeat(66)
+        );
         let frame = routing_frame("antigravity");
         let persisted = format!("{prose} {}", frame.replace('\u{001e}', " "));
 
@@ -2682,8 +2705,12 @@ mod route_sanitizer_tests {
         let send_ref = render_send_ref_frame("sr-0123abc").unwrap();
         // One block per frame (claude's `extract_user_content`, acp_native).
         let mut own_blocks = turn(TurnRole::User, "fix the login");
-        own_blocks.blocks.push(ContentBlock::Text { text: context.clone() });
-        own_blocks.blocks.push(ContentBlock::Text { text: send_ref.clone() });
+        own_blocks.blocks.push(ContentBlock::Text {
+            text: context.clone(),
+        });
+        own_blocks.blocks.push(ContentBlock::Text {
+            text: send_ref.clone(),
+        });
         // Everything in one record, as most agents join the text blocks.
         let joined = turn(
             TurnRole::User,
@@ -2709,7 +2736,10 @@ mod route_sanitizer_tests {
             ));
         }
         for turn in &detail.turns[..2] {
-            assert!(turn.extension_appended.is_empty(), "an intact frame is stripped silently");
+            assert!(
+                turn.extension_appended.is_empty(),
+                "an intact frame is stripped silently"
+            );
         }
         // Its separators lost, the context is shown as added by an extension.
         let appended: Vec<(&str, &str)> = detail.turns[2]
@@ -2730,7 +2760,8 @@ mod route_sanitizer_tests {
         use crate::acp::agent_mentions::{render_extension_context_frame, render_send_ref_frame};
         let flatten = |frame: String| frame.trim_matches('\u{1e}').replace('\n', " ");
         let first = flatten(render_extension_context_frame("acme.board", "PROJ-1").unwrap());
-        let second = flatten(render_extension_context_frame("dev:acme.jira", "line one\nline two").unwrap());
+        let second =
+            flatten(render_extension_context_frame("dev:acme.jira", "line one\nline two").unwrap());
         let send_ref = flatten(render_send_ref_frame("sr-7").unwrap());
         let detail = sanitized(Fixture {
             summary: summary(Some("t"), 1),
@@ -2751,7 +2782,10 @@ mod route_sanitizer_tests {
             .collect();
         assert_eq!(
             appended,
-            vec![("acme.board", "PROJ-1"), ("dev:acme.jira", "line one\nline two")]
+            vec![
+                ("acme.board", "PROJ-1"),
+                ("dev:acme.jira", "line one\nline two")
+            ]
         );
         assert_eq!(parsed.send_id.as_deref(), Some("sr-7"));
 
@@ -2881,7 +2915,7 @@ mod tests {
             duration_ms: None,
             model: None,
             completed_at: Some(base + chrono::Duration::seconds(end_s)),
-        agent_message_id: None,
+            agent_message_id: None,
         }
     }
 
@@ -3292,7 +3326,7 @@ mod tests {
                 duration_ms: None,
                 model: None,
                 completed_at: None,
-            agent_message_id: None,
+                agent_message_id: None,
             },
             MessageTurn {
                 send_id: None,
@@ -3310,7 +3344,7 @@ mod tests {
                 duration_ms: None,
                 model: None,
                 completed_at: None,
-            agent_message_id: None,
+                agent_message_id: None,
             },
         ];
 

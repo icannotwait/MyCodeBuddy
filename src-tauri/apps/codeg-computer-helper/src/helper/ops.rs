@@ -189,9 +189,11 @@ pub async fn find_app(
             Some(b) if b.contains(['/', '\\']) => (None, Some(b)),
             other => (
                 other,
-                launch_path
-                    .as_deref()
-                    .and_then(|l| codeg_protocol::computer::agent::command_words(l).into_iter().next()),
+                launch_path.as_deref().and_then(|l| {
+                    codeg_protocol::computer::agent::command_words(l)
+                        .into_iter()
+                        .next()
+                }),
             ),
         };
         Some((
@@ -268,11 +270,13 @@ pub async fn launch_app(driver: &DriverProc, app: &InstalledApp) -> Result<RawLa
         codeg_protocol::computer::keys::Platform::Mac => {
             json!({ "bundle_id": app.app.bundle_id.as_deref().ok_or_else(missing)? })
         }
-        codeg_protocol::computer::keys::Platform::Windows => match (&app.launch_path, &app.app.bundle_id) {
-            (Some(path), _) => json!({ "launch_path": path }),
-            (None, Some(id)) => json!({ "bundle_id": id }),
-            (None, None) => return Err(missing()),
-        },
+        codeg_protocol::computer::keys::Platform::Windows => {
+            match (&app.launch_path, &app.app.bundle_id) {
+                (Some(path), _) => json!({ "launch_path": path }),
+                (None, Some(id)) => json!({ "bundle_id": id }),
+                (None, None) => return Err(missing()),
+            }
+        }
         codeg_protocol::computer::keys::Platform::Linux => {
             json!({ "launch_path": app.launch_path.as_deref().ok_or_else(missing)? })
         }

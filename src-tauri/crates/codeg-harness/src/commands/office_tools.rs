@@ -19,9 +19,9 @@ use std::time::Duration;
 use serde::Serialize;
 use tokio::sync::Mutex;
 
+use crate::app_error::AppCommandError;
 use crate::commands::acp::{skill_storage_spec, validate_skill_id};
 use crate::commands::experts::{central_experts_dir, ExpertInstallStatus, LinkOp, LinkOpResult};
-use crate::app_error::AppCommandError;
 use crate::commands::folders::resolve_tree_path;
 use crate::models::agent::AgentType;
 use crate::process::{collect_lines_lossy, tokio_command};
@@ -396,7 +396,7 @@ async fn probe_officecli(binary: &Path) -> OfficecliProbe {
         }
         Ok(output) => {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            tracing::warn!(target: "codeg_lib::commands::office_tools", 
+            tracing::warn!(target: "codeg_lib::commands::office_tools",
                 "[office] `officecli --version` exited unsuccessfully ({}): {}",
                 output.status,
                 stderr.trim()
@@ -638,7 +638,12 @@ pub async fn officecli_install_core(
         Some(version) => format!("OfficeCLI {version} installed successfully"),
         None => "OfficeCLI installed successfully".to_string(),
     };
-    emit_officecli_install_event(emitter, &task_id, OfficecliInstallEventKind::Completed, done);
+    emit_officecli_install_event(
+        emitter,
+        &task_id,
+        OfficecliInstallEventKind::Completed,
+        done,
+    );
     Ok(info)
 }
 
@@ -898,7 +903,9 @@ pub async fn officecli_uninstall_core(
 
     let ctx = SkillsCtx::user();
     let skills_guard = ctx.lock().await.map_err(|e| {
-        OfficeToolsError::Io(format!("binary removed but its skills were left in place: {e}"))
+        OfficeToolsError::Io(format!(
+            "binary removed but its skills were left in place: {e}"
+        ))
     })?;
     let task_ctx = ctx.clone();
     let (agents, cleanup_errors) = tokio::task::spawn_blocking(move || {
@@ -992,7 +999,7 @@ pub async fn officecli_sync_skills_core(
             Ok(out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 let stderr = stderr.trim();
-                tracing::warn!(target: "codeg_lib::commands::office_tools", 
+                tracing::warn!(target: "codeg_lib::commands::office_tools",
                     "[office] load_skill {} exited unsuccessfully ({}): {stderr}",
                     def.load_id,
                     out.status
@@ -1098,7 +1105,9 @@ pub async fn officecli_sync_skills_core(
 
 #[cfg(feature = "tauri-runtime")]
 #[tauri::command]
-pub async fn officecli_sync_skills(app: tauri::AppHandle) -> Result<SkillSyncReport, OfficeToolsError> {
+pub async fn officecli_sync_skills(
+    app: tauri::AppHandle,
+) -> Result<SkillSyncReport, OfficeToolsError> {
     officecli_sync_skills_core(&EventEmitter::from_app(&app)).await
 }
 
@@ -1428,7 +1437,10 @@ mod tests {
         .expect("batch returns Ok");
         assert_eq!(results.len(), 2);
         // Unknown skills fail their own op without aborting the batch.
-        assert!(results.iter().all(|r| !r.ok && r.error.is_some()), "{results:?}");
+        assert!(
+            results.iter().all(|r| !r.ok && r.error.is_some()),
+            "{results:?}"
+        );
     }
 
     #[cfg(not(windows))] // a home of its own: `skills::tests::with_hermetic_home`
@@ -1547,7 +1559,10 @@ mod tests {
         let msg = officecli_run_failure_message("   ");
         assert!(!msg.is_empty());
         // No dangling "officecli error:" with nothing after it.
-        assert!(!msg.contains("officecli error:"), "no empty raw tail: {msg}");
+        assert!(
+            !msg.contains("officecli error:"),
+            "no empty raw tail: {msg}"
+        );
     }
 
     #[test]
@@ -1578,7 +1593,10 @@ mod tests {
             let github = script
                 .find("raw.githubusercontent.com")
                 .expect("github URL present");
-            assert!(mirror < github, "mirror must precede github for {os:?}: {script}");
+            assert!(
+                mirror < github,
+                "mirror must precede github for {os:?}: {script}"
+            );
         }
     }
 
@@ -1601,9 +1619,7 @@ mod tests {
 
         // The hardening preamble must run before the first network fetch, and
         // `$ProgressPreference` must also reach the vendor script run via `iex`.
-        let tls = win
-            .find("SecurityProtocol")
-            .expect("sets SecurityProtocol");
+        let tls = win.find("SecurityProtocol").expect("sets SecurityProtocol");
         let progress = win
             .find("$ProgressPreference")
             .expect("sets $ProgressPreference");
@@ -1651,17 +1667,24 @@ mod tests {
         // and `wait`s — so the tree outlives our short timeout.
         let child = tokio_command("sh")
             .arg("-c")
-            .arg(format!("sleep 30 & echo $! > '{}'; wait", pidfile.display()))
+            .arg(format!(
+                "sleep 30 & echo $! > '{}'; wait",
+                pidfile.display()
+            ))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn sh");
 
-        let (status, _stdout, _stderr) =
-            stream_install_or_kill_tree(child, Duration::from_millis(300), "test", &EventEmitter::Noop)
-                .await
-                .expect("no io error");
+        let (status, _stdout, _stderr) = stream_install_or_kill_tree(
+            child,
+            Duration::from_millis(300),
+            "test",
+            &EventEmitter::Noop,
+        )
+        .await
+        .expect("no io error");
         assert!(status.is_none(), "expected a timeout (no exit status)");
 
         // Grandchild pid is written almost immediately; poll briefly for it.
@@ -1709,5 +1732,4 @@ mod tests {
         assert!(tail.starts_with('…'));
         assert!(tail.chars().skip(1).all(|c| c == 'あ'));
     }
-
 }

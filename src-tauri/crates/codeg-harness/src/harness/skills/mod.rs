@@ -161,10 +161,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-pub async fn latest_revision(
-    harness: &Harness,
-    item_ref: &ItemRef,
-) -> Result<u64, HarnessError> {
+pub async fn latest_revision(harness: &Harness, item_ref: &ItemRef) -> Result<u64, HarnessError> {
     let item = harness.item(&item_ref.to_string()).await?;
     item.get("latest")
         .and_then(|latest| latest.get("revision"))
@@ -342,9 +339,7 @@ pub fn installed_skills_in(ctx: &SkillsCtx) -> Result<Vec<InstalledSkill>, AppCo
 }
 
 /// The listing behind `harness_installed`'s `skills`.
-pub async fn installed_skills(
-    ctx: SkillsCtx,
-) -> Result<Vec<InstalledSkill>, AppCommandError> {
+pub async fn installed_skills(ctx: SkillsCtx) -> Result<Vec<InstalledSkill>, AppCommandError> {
     off_thread(move || installed_skills_in(&ctx)).await?
 }
 
@@ -882,7 +877,7 @@ pub async fn install(
         })
         .await?;
         if let Err(failure) = &undone {
-            tracing::warn!(target: "codeg_lib::harness::skills", 
+            tracing::warn!(target: "codeg_lib::harness::skills",
                 "[Harness skills] the staged install could not be cleared ({}); kept: {:?}",
                 failure.error,
                 failure.kept

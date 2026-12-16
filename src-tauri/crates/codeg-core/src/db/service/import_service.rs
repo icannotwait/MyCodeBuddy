@@ -194,7 +194,15 @@ pub async fn import_summaries(
         }
     }
 
-    Ok((ImportResult { imported, updated, skipped, restored }, updated_ids))
+    Ok((
+        ImportResult {
+            imported,
+            updated,
+            skipped,
+            restored,
+        },
+        updated_ids,
+    ))
 }
 
 /// Like [`import_summaries`] but resilient — a single row's DB error is logged
@@ -239,7 +247,7 @@ pub async fn import_summaries_resilient(
             Ok(ImportOutcome::Skipped) => skipped += 1,
             Err(e) => {
                 failed += 1;
-                tracing::error!(target: "codeg_lib::db::service::import_service", 
+                tracing::error!(target: "codeg_lib::db::service::import_service",
                     "Failed to import session {} ({}): {}",
                     summary.id,
                     agent_type,
@@ -250,7 +258,12 @@ pub async fn import_summaries_resilient(
     }
 
     (
-        ImportResult { imported, updated, skipped, restored },
+        ImportResult {
+            imported,
+            updated,
+            skipped,
+            restored,
+        },
         updated_ids,
         failed,
     )
@@ -506,7 +519,7 @@ pub async fn sync_imported_sessions(
         match refresh_existing(conn, row, summary).await {
             Ok(true) => refreshed.push(row.id),
             Ok(false) => {}
-            Err(e) => tracing::error!(target: "codeg_lib::db::service::import_service", 
+            Err(e) => tracing::error!(target: "codeg_lib::db::service::import_service",
                 "Failed to refresh imported session {} ({}): {}",
                 external_id,
                 row.agent_type,
@@ -604,7 +617,7 @@ async fn import_one(
         if let Err(e) =
             crate::db::service::token_usage_service::mark_stale_for_reparse(conn, existing.id).await
         {
-            tracing::warn!(target: "codeg_lib::db::service::import_service", 
+            tracing::warn!(target: "codeg_lib::db::service::import_service",
                 conversation_id = existing.id,
                 error = %e,
                 "import: failed to invalidate the token-usage stamp"
@@ -770,9 +783,14 @@ mod tests {
         let folder = seed_folder(&db, "/tmp/codeg-import").await;
         let at = AgentType::ClaudeCode;
 
-        let first = import_one_skip(&db.conn, folder, &at, &summary("ext-1", Some("first prompt")))
-            .await
-            .expect("import");
+        let first = import_one_skip(
+            &db.conn,
+            folder,
+            &at,
+            &summary("ext-1", Some("first prompt")),
+        )
+        .await
+        .expect("import");
         assert_eq!(first, ImportOutcome::Imported);
 
         let id = find_id(&db.conn, "ext-1").await;
@@ -855,9 +873,14 @@ mod tests {
         let at = AgentType::ClaudeCode;
 
         assert_eq!(
-            import_one_skip(&db.conn, folder, &at, &summary("ext-1", Some("first prompt")))
-                .await
-                .expect("import"),
+            import_one_skip(
+                &db.conn,
+                folder,
+                &at,
+                &summary("ext-1", Some("first prompt"))
+            )
+            .await
+            .expect("import"),
             ImportOutcome::Imported
         );
 
@@ -880,7 +903,9 @@ mod tests {
         let s = summary("ext-1", Some("same title"));
 
         assert_eq!(
-            import_one_skip(&db.conn, folder, &at, &s).await.expect("import"),
+            import_one_skip(&db.conn, folder, &at, &s)
+                .await
+                .expect("import"),
             ImportOutcome::Imported
         );
         assert_eq!(
@@ -897,9 +922,14 @@ mod tests {
         let folder = seed_folder(&db, "/tmp/codeg-import-lock").await;
         let at = AgentType::ClaudeCode;
 
-        import_one_skip(&db.conn, folder, &at, &summary("ext-1", Some("first prompt")))
-            .await
-            .expect("import");
+        import_one_skip(
+            &db.conn,
+            folder,
+            &at,
+            &summary("ext-1", Some("first prompt")),
+        )
+        .await
+        .expect("import");
         let id = find_id(&db.conn, "ext-1").await;
         conversation_service::update_title(&db.conn, id, "User Pick".into())
             .await
@@ -1434,9 +1464,14 @@ mod tests {
             .to_string();
 
         // A root conversation to parent the child.
-        import_one_skip(&db.conn, folder, &at, &summary("parent-ext", Some("parent")))
-            .await
-            .expect("import parent");
+        import_one_skip(
+            &db.conn,
+            folder,
+            &at,
+            &summary("parent-ext", Some("parent")),
+        )
+        .await
+        .expect("import parent");
         let parent_id = find_id(&db.conn, "parent-ext").await;
 
         // A delegation child carrying its own external_id, as a parser would
@@ -1488,9 +1523,14 @@ mod tests {
         .await
         .expect("insert child");
 
-        let outcome = import_one_skip(&db.conn, folder, &at, &summary("child-ext", Some("AI Summary")))
-            .await
-            .expect("re-import child");
+        let outcome = import_one_skip(
+            &db.conn,
+            folder,
+            &at,
+            &summary("child-ext", Some("AI Summary")),
+        )
+        .await
+        .expect("re-import child");
         assert_eq!(
             outcome,
             ImportOutcome::Skipped,

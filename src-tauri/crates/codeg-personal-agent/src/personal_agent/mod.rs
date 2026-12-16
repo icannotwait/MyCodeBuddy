@@ -31,16 +31,16 @@ pub mod activity_view;
 pub mod asks;
 pub mod assistant_lookup;
 pub mod awake;
+pub mod bots;
+pub mod bridge;
 pub mod brief;
+pub mod card_acts;
+pub mod cards;
 pub mod ladder;
 pub mod overview;
 pub mod retry;
 pub mod spec_text;
 pub mod stop;
-pub mod bots;
-pub mod bridge;
-pub mod card_acts;
-pub mod cards;
 pub use codeg_core::personal_agent::clock;
 pub mod compaction;
 pub mod dispatch;
@@ -50,9 +50,9 @@ pub mod engine;
 pub mod fact_check;
 pub mod forge_acts;
 pub use codeg_core::personal_agent::gist;
+pub mod guide;
 pub mod handoff;
 pub mod handoff_send;
-pub mod guide;
 pub use codeg_core::personal_agent::read_check;
 pub mod history;
 pub mod host;
@@ -106,7 +106,10 @@ pub fn marked_id(v: &serde_json::Value, mark: char) -> Option<i32> {
         Some(n) => n,
         None => {
             let s = v.as_str()?.trim();
-            let s = s.strip_prefix(mark).or_else(|| s.strip_prefix('#')).unwrap_or(s);
+            let s = s
+                .strip_prefix(mark)
+                .or_else(|| s.strip_prefix('#'))
+                .unwrap_or(s);
             if !s.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }

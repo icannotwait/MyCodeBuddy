@@ -333,10 +333,7 @@ pub fn listed_item(
 }
 
 /// Every recorded item, as the listing shows it.
-pub fn listing(
-    record: &Record,
-    reads: &BTreeMap<McpAppType, AgentRead>,
-) -> Vec<InstalledItem> {
+pub fn listing(record: &Record, reads: &BTreeMap<McpAppType, AgentRead>) -> Vec<InstalledItem> {
     record
         .items
         .iter()

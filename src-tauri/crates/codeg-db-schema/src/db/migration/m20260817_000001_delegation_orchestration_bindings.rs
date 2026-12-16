@@ -76,13 +76,13 @@ impl MigrationTrait for Migration {
 /// does not apply it twice when those fixtures advance.
 #[cfg(any(test, feature = "test-utils"))]
 pub(crate) async fn install_for_historical_completion_fixture(
-    db: &crate::db::AppDatabase,
+    conn: &sea_orm::DatabaseConnection,
 ) -> Result<(), DbErr> {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use sea_orm::{ConnectionTrait, DbBackend, Statement};
 
-    let manager = SchemaManager::new(&db.conn);
+    let manager = SchemaManager::new(conn);
     if !manager
         .has_column("delegation_task_runs", "orchestration_schema_version")
         .await?
@@ -94,16 +94,15 @@ pub(crate) async fn install_for_historical_completion_fixture(
         .duration_since(UNIX_EPOCH)
         .expect("system time after Unix epoch")
         .as_secs() as i64;
-    db.conn
-        .execute(Statement::from_sql_and_values(
-            DbBackend::Sqlite,
-            "INSERT OR IGNORE INTO seaql_migrations (version, applied_at) VALUES (?, ?)",
-            vec![
-                "m20260817_000001_delegation_orchestration_bindings".into(),
-                applied_at.into(),
-            ],
-        ))
-        .await?;
+    conn.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "INSERT OR IGNORE INTO seaql_migrations (version, applied_at) VALUES (?, ?)",
+        vec![
+            "m20260817_000001_delegation_orchestration_bindings".into(),
+            applied_at.into(),
+        ],
+    ))
+    .await?;
     Ok(())
 }
 
@@ -169,7 +168,7 @@ mod tests {
         } else {
             format!(", {binding_values}")
         };
-        db.execute(sql(format!(
+        db.execute_raw(sql(format!(
             "INSERT INTO delegation_task_runs (\
              task_id, root_task_id, generation, parent_conversation_id, \
              child_conversation_id, agent_type, admission_class, \
@@ -188,7 +187,7 @@ mod tests {
         task_id: &str,
     ) -> (Option<i64>, Option<String>, Option<i64>, Option<String>) {
         let row = db
-            .query_one(sql(format!(
+            .query_one_raw(sql(format!(
                 "SELECT orchestration_schema_version, orchestration_namespace, \
                  orchestration_generation, orchestration_route_fingerprint \
                  FROM delegation_task_runs WHERE task_id = '{task_id}'"
@@ -254,7 +253,7 @@ mod tests {
     async fn delegation_orchestration_bindings_have_exact_columns_and_index_order() {
         let db = open_with_binding_migration().await;
         let columns = db
-            .query_all(sql("PRAGMA table_info('delegation_task_runs')"))
+            .query_all_raw(sql("PRAGMA table_info('delegation_task_runs')"))
             .await
             .expect("table info")
             .into_iter()
@@ -294,7 +293,7 @@ mod tests {
         );
 
         let index_columns = db
-            .query_all(sql(
+            .query_all_raw(sql(
                 "PRAGMA index_info('idx_dtr_parent_orchestration_created_task')",
             ))
             .await
@@ -336,7 +335,7 @@ mod tests {
         assert_trigger(partial, "trg_dtr_orchestration_binding_shape");
 
         let add = db
-            .execute(sql(format!(
+            .execute_raw(sql(format!(
                 "UPDATE delegation_task_runs SET \
                  orchestration_schema_version = 1, \
                  orchestration_namespace = 'brainstorm-to-delivery', \
@@ -349,7 +348,7 @@ mod tests {
         assert_trigger(add, "trg_dtr_orchestration_binding_immutable");
 
         let change = db
-            .execute(sql(
+            .execute_raw(sql(
                 "UPDATE delegation_task_runs SET orchestration_generation = 2 \
                  WHERE task_id = 'bound'",
             ))
@@ -358,7 +357,7 @@ mod tests {
         assert_trigger(change, "trg_dtr_orchestration_binding_immutable");
 
         let clear = db
-            .execute(sql("UPDATE delegation_task_runs SET \
+            .execute_raw(sql("UPDATE delegation_task_runs SET \
                  orchestration_schema_version = NULL, \
                  orchestration_namespace = NULL, \
                  orchestration_generation = NULL, \
@@ -368,7 +367,7 @@ mod tests {
             .expect_err("clearing a binding after insert must fail");
         assert_trigger(clear, "trg_dtr_orchestration_binding_immutable");
 
-        db.execute(sql(
+        db.execute_raw(sql(
             "UPDATE delegation_task_runs SET status = 'running' WHERE task_id = 'bound'",
         ))
         .await

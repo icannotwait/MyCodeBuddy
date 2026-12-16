@@ -28,12 +28,7 @@ struct AcpSide;
 
 #[async_trait]
 impl PersonalAgentBridge for AcpSide {
-    async fn call_tool(
-        &self,
-        parent_connection_id: &str,
-        tool: &str,
-        args: Value,
-    ) -> ToolOutcome {
+    async fn call_tool(&self, parent_connection_id: &str, tool: &str, args: Value) -> ToolOutcome {
         super::tools::call(parent_connection_id, tool, args).await
     }
 

@@ -1264,10 +1264,7 @@ fn has_next_link(headers: &reqwest::header::HeaderMap) -> bool {
         })
 }
 
-pub async fn api_get(
-    auth: &ResolvedAuth,
-    url: &str,
-) -> Result<reqwest::Response, ForgeError> {
+pub async fn api_get(auth: &ResolvedAuth, url: &str) -> Result<reqwest::Response, ForgeError> {
     let response = super::http_client()?
         .get(url)
         .header("Authorization", format!("token {}", auth.token))

@@ -1483,7 +1483,7 @@ impl PersonalAgentEngine {
                         match detail.head_sha.as_deref() {
                             Some(h) if h.eq_ignore_ascii_case(want) => {}
                             Some(h) => {
-                                tracing::info!(target: "codeg_lib::personal_agent::forge_acts", 
+                                tracing::info!(target: "codeg_lib::personal_agent::forge_acts",
                                     "[personal-agent] {} was merged at {h}, not at {want}",
                                     call.target.label()
                                 );

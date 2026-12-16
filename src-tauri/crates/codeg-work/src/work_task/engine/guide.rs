@@ -851,7 +851,7 @@ impl TaskEngine {
             }
         };
         if stop_reason != "end_turn" && !ours {
-            tracing::info!(target: "codeg_lib::work_task::engine::guide", 
+            tracing::info!(target: "codeg_lib::work_task::engine::guide",
                 "[work_task] task {task_id}: turn ended ({stop_reason}) with {} guidance \
                  unsent; settling",
                 owed.len()
@@ -890,7 +890,7 @@ impl TaskEngine {
         // to go to then.
         let task_lock = self.task_lock(task_id).await;
         let Ok(_task_guard) = tokio::time::timeout(TASK_LOCK_WAIT, task_lock.lock()).await else {
-            tracing::info!(target: "codeg_lib::work_task::engine::guide", 
+            tracing::info!(target: "codeg_lib::work_task::engine::guide",
                 "[work_task] task {task_id}: its run is being torn down; guidance not sent"
             );
             fail(&mut owed, NOT_RUNNING.to_string());
@@ -946,7 +946,7 @@ impl TaskEngine {
                 GuidePass::Sent
             }
             Err(e) => {
-                tracing::warn!(target: "codeg_lib::work_task::engine::guide", 
+                tracing::warn!(target: "codeg_lib::work_task::engine::guide",
                     "[work_task] task {task_id}: could not send guidance at the turn's end: {e}"
                 );
                 if let Some(verdict) = verdict {

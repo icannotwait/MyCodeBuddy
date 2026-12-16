@@ -133,7 +133,7 @@ pub async fn historical_completion_protocol_db_before_v2_only() -> AppDatabase {
     let conn = Database::connect("sqlite::memory:")
         .await
         .expect("open historical in-memory sqlite");
-    conn.execute(Statement::from_string(
+    conn.execute_raw(Statement::from_string(
         DbBackend::Sqlite,
         "PRAGMA foreign_keys=ON;".to_owned(),
     ))
@@ -143,7 +143,7 @@ pub async fn historical_completion_protocol_db_before_v2_only() -> AppDatabase {
         .await
         .expect("run predecessor migrations");
     let db = AppDatabase { conn };
-    crate::db::migration::install_for_historical_completion_fixture(&db)
+    crate::db::migration::install_for_historical_completion_fixture(&db.conn)
         .await
         .expect("install historical fixture compatibility migrations");
     db
@@ -162,7 +162,7 @@ pub async fn historical_completion_protocol_db(seeds: &[HistoricalWorkflowSeed])
     let db = historical_completion_protocol_db_before_v2_only().await;
 
     db.conn
-        .execute(Statement::from_string(
+        .execute_raw(Statement::from_string(
             DbBackend::Sqlite,
             "INSERT INTO folder \
          (id,name,path,last_opened_at,created_at,updated_at,is_open,sort_order,color,kind) \
@@ -179,7 +179,7 @@ pub async fn historical_completion_protocol_db(seeds: &[HistoricalWorkflowSeed])
         .collect::<BTreeSet<_>>();
     for parent_conversation_id in parent_conversation_ids {
         db.conn
-            .execute(Statement::from_sql_and_values(
+            .execute_raw(Statement::from_sql_and_values(
                 DbBackend::Sqlite,
                 "INSERT INTO conversation (\
                id,folder_id,agent_type,status,kind,message_count,title_locked,\

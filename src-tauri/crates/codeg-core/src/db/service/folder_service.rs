@@ -1,6 +1,6 @@
 use chrono::Utc;
-use sea_orm::ExprTrait;
 use sea_orm::DatabaseConnection;
+use sea_orm::ExprTrait;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, ConnectionTrait, DbBackend, EntityTrait,
     IntoActiveModel, QueryFilter, QueryOrder, Set, Statement,
@@ -676,7 +676,10 @@ pub async fn retire_folder_if_unused(
 /// scratch directory again (an ask conversation started there while its main
 /// conversation was being moved out). Only chat folders, and a no-op for a
 /// live one. Returns whether the folder was revived.
-pub async fn revive_chat_folder(conn: &DatabaseConnection, folder_id: i32) -> Result<bool, DbError> {
+pub async fn revive_chat_folder(
+    conn: &DatabaseConnection,
+    folder_id: i32,
+) -> Result<bool, DbError> {
     use sea_orm::sea_query::Expr;
     let res = folder::Entity::update_many()
         .col_expr(

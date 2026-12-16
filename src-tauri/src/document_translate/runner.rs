@@ -625,56 +625,6 @@ mod tests {
 
     use crate::web::event_bridge::emit_with_state;
 
-    #[tokio::test]
-    async fn collect_translate_output_discards_retried_attempt_text() {
-        let (tx, mut rx) = broadcast::channel::<Arc<EventEnvelope>>(8);
-        let event = |seq: u64, payload: AcpEvent| {
-            Arc::new(EventEnvelope {
-                seq,
-                connection_id: "translate-retry".into(),
-                payload,
-            })
-        };
-
-        tx.send(event(
-            1,
-            AcpEvent::ContentDelta {
-                text: "old".into(),
-                parent_tool_use_id: None,
-            },
-        ))
-        .unwrap();
-        tx.send(event(2, AcpEvent::TurnAttemptRollback { attempt: 1 }))
-            .unwrap();
-        tx.send(event(
-            3,
-            AcpEvent::ContentDelta {
-                text: "accepted".into(),
-                parent_tool_use_id: None,
-            },
-        ))
-        .unwrap();
-        tx.send(event(
-            4,
-            AcpEvent::TurnComplete {
-                origin: Default::default(),
-                session_id: "translate-session-1".into(),
-                stop_reason: "end_turn".into(),
-                agent_type: "grok".into(),
-                mark_awaiting_reply: false,
-                termination_source: None,
-                provider_turn_id: None,
-            },
-        ))
-        .unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        assert_eq!(
-            collect_translate_output(deadline, &mut rx).await.unwrap(),
-            "accepted"
-        );
-    }
-
     /// Simple async gate for spawn/timeout tests (enter → wait → release).
     #[derive(Default)]
     struct Gate {
@@ -869,9 +819,6 @@ mod tests {
                             session_id: agent.external_id.clone(),
                             stop_reason: "end_turn".into(),
                             agent_type: "codex".into(),
-                            mark_awaiting_reply: false,
-                            termination_source: None,
-                            provider_turn_id: None,
                         })
                         .await;
                 });

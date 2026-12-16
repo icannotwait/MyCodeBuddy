@@ -17,9 +17,9 @@ use crate::acp::preflight::{self, PreflightResult};
 use crate::acp::registry;
 use crate::acp::types::{
     AcpAgentInfo, AgentDiagnosticsReport, AgentSkillItem, AgentSkillLayout, AgentSkillScope,
-    CodexGranularApproval, CodexSandboxSettings, CodexSandboxStructuredConfig,
-    CodexWorkspaceWrite, ConfigStaleKind, ConnectionStatus, DiagCheck, DiagLevel, DiagSection,
-    DiagnosticsVerdict, GrokSettings, GrokStructuredConfig,
+    CodexGranularApproval, CodexSandboxSettings, CodexSandboxStructuredConfig, CodexWorkspaceWrite,
+    ConfigStaleKind, ConnectionStatus, DiagCheck, DiagLevel, DiagSection, DiagnosticsVerdict,
+    GrokSettings, GrokStructuredConfig,
 };
 #[cfg(feature = "tauri-runtime")]
 use crate::acp::types::{ConnectionInfo, ForkResultInfo, PromptInputBlock};
@@ -353,7 +353,10 @@ pub fn resolve_uvx_command() -> Option<PathBuf> {
     }
     let exe = if cfg!(windows) { "uvx.exe" } else { "uvx" };
     let home = home_dir_or_default();
-    for dir in [home.join(".local").join("bin"), home.join(".cargo").join("bin")] {
+    for dir in [
+        home.join(".local").join("bin"),
+        home.join(".cargo").join("bin"),
+    ] {
         let cand = dir.join(exe);
         if cand.is_file() {
             return Some(cand);
@@ -842,7 +845,9 @@ pub async fn verify_agent_installed(agent_type: AgentType) -> Result<(), AcpErro
                 )))
             }
         }
-        registry::AgentDistribution::Bundled { cmd, override_env, .. } => {
+        registry::AgentDistribution::Bundled {
+            cmd, override_env, ..
+        } => {
             if crate::acp::bundled_agent::locate_bundled_executable(cmd, override_env)
                 .ok()
                 .flatten()
@@ -1017,9 +1022,17 @@ const DIAG_SAFE_ENV_KEYS: &[&str] = &[
 /// `models::model_provider::mask_api_key`) so it never panics on a UTF-8 value.
 fn redact_secret(key: &str, value: &str) -> String {
     let lower = key.to_ascii_lowercase();
-    let secretish = ["key", "token", "secret", "password", "passwd", "auth", "credential"]
-        .iter()
-        .any(|needle| lower.contains(needle));
+    let secretish = [
+        "key",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "auth",
+        "credential",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
     if !secretish {
         return value.to_string();
     }
@@ -1172,7 +1185,12 @@ async fn diag_cmd_probe(cmd: &str, version_args: &[&str]) -> CmdProbe {
 
 /// Major version from `v20.11.1` / `20.11.1`.
 fn parse_node_major(v: &str) -> Option<u64> {
-    v.trim().trim_start_matches('v').split('.').next()?.parse().ok()
+    v.trim()
+        .trim_start_matches('v')
+        .split('.')
+        .next()?
+        .parse()
+        .ok()
 }
 
 /// Whether the active Node.js `current` (`v20.11.1` / `20.11.1`) meets an
@@ -1229,7 +1247,8 @@ async fn diag_terminal_probe(cmd: &str, app_path: &[String]) -> TerminalProbe {
         }
     }
     if let Some(tp) = term_path {
-        let app_set: std::collections::HashSet<&str> = app_path.iter().map(String::as_str).collect();
+        let app_set: std::collections::HashSet<&str> =
+            app_path.iter().map(String::as_str).collect();
         let mut seen = std::collections::HashSet::new();
         probe.extra_dirs = tp
             .split(':')
@@ -1310,31 +1329,29 @@ async fn collect_agent_diag(
                 cand.is_file().then(|| cand.to_string_lossy().to_string())
             });
             diag.homebrew_bin = if cfg!(target_os = "macos") {
-                ["/opt/homebrew/bin", "/usr/local/bin"].iter().find_map(|d| {
-                    let cand = Path::new(d).join(diag_exe_name(cmd));
-                    cand.is_file().then(|| cand.to_string_lossy().to_string())
-                })
+                ["/opt/homebrew/bin", "/usr/local/bin"]
+                    .iter()
+                    .find_map(|d| {
+                        let cand = Path::new(d).join(diag_exe_name(cmd));
+                        cand.is_file().then(|| cand.to_string_lossy().to_string())
+                    })
             } else {
                 None
             };
             // `npm list` can hang on a stalled global prefix; bound it (the child
             // is killed on drop via `npm_list_version`'s `kill_on_drop`).
-            diag.detected_version = tokio::time::timeout(
-                DIAG_PROBE_TIMEOUT,
-                async {
-                    if diag.direct_version_probe {
-                        match diag.resolve_npx.as_deref() {
-                            Some(path) => {
-                                system_probed_version(agent_type, Path::new(path), Some(package))
-                                    .await
-                            }
-                            None => None,
+            diag.detected_version = tokio::time::timeout(DIAG_PROBE_TIMEOUT, async {
+                if diag.direct_version_probe {
+                    match diag.resolve_npx.as_deref() {
+                        Some(path) => {
+                            system_probed_version(agent_type, Path::new(path), Some(package)).await
                         }
-                    } else {
-                        detect_npm_global_version(&package_name_from_spec(package)).await
+                        None => None,
                     }
-                },
-            )
+                } else {
+                    detect_npm_global_version(&package_name_from_spec(package)).await
+                }
+            })
             .await
             .ok()
             .flatten();
@@ -1344,7 +1361,8 @@ async fn collect_agent_diag(
             // open) this report is on demand, so it can afford `--version` —
             // naming the exact build is what makes "we DID see your CLI" land.
             if let Some(relation) = registry::acp_adapter_relation(agent_type) {
-                let native_path = resolve_vendor_cli(relation.native_cmd, relation.extra_dirs).await;
+                let native_path =
+                    resolve_vendor_cli(relation.native_cmd, relation.extra_dirs).await;
                 let native_version = match &native_path {
                     Some(p) => diag_run(p, &["--version"]).await,
                     None => None,
@@ -1401,10 +1419,11 @@ async fn collect_agent_diag(
         } => {
             diag.cmd = cmd.to_string();
             diag.distribution = "bundled";
-            diag.launchable = crate::acp::bundled_agent::locate_bundled_executable(cmd, override_env)
-                .ok()
-                .flatten()
-                .map(|path| path.to_string_lossy().to_string());
+            diag.launchable =
+                crate::acp::bundled_agent::locate_bundled_executable(cmd, override_env)
+                    .ok()
+                    .flatten()
+                    .map(|path| path.to_string_lossy().to_string());
         }
         registry::AgentDistribution::System { cmd, .. } => {
             diag.cmd = cmd.to_string();
@@ -1468,7 +1487,8 @@ async fn collect_diag_inputs(db: &AppDatabase, agent_type: Option<AgentType>) ->
     for &key in DIAG_SAFE_ENV_KEYS {
         if let Ok(val) = std::env::var(key) {
             if !val.trim().is_empty() {
-                inp.safe_env.push((key.to_string(), redact_secret(key, &val)));
+                inp.safe_env
+                    .push((key.to_string(), redact_secret(key, &val)));
             }
         }
     }
@@ -1681,14 +1701,30 @@ fn build_report(
 
     // 1. Runtime
     let mut runtime = vec![
-        diag_check("os / arch", &format!("{} / {}", inp.os, inp.arch), DiagLevel::Info, None),
+        diag_check(
+            "os / arch",
+            &format!("{} / {}", inp.os, inp.arch),
+            DiagLevel::Info,
+            None,
+        ),
         diag_check("app version", &inp.app_version, DiagLevel::Info, None),
     ];
-    let fix_failed = inp.path_logs.iter().any(|l| l.contains("fix_path_env failed"));
+    let fix_failed = inp
+        .path_logs
+        .iter()
+        .any(|l| l.contains("fix_path_env failed"));
     runtime.push(diag_check(
         "fix_path_env",
-        if fix_failed { "failed at startup" } else { "no failure logged" },
-        if fix_failed { DiagLevel::Warn } else { DiagLevel::Info },
+        if fix_failed {
+            "failed at startup"
+        } else {
+            "no failure logged"
+        },
+        if fix_failed {
+            DiagLevel::Warn
+        } else {
+            DiagLevel::Info
+        },
         Some("app imports the login-shell PATH at startup; a failure leaves a narrow GUI PATH"),
     ));
     for (k, v) in &inp.safe_env {
@@ -1700,10 +1736,19 @@ fn build_report(
         DiagLevel::Info,
         None,
     ));
-    sections.push(DiagSection { title: "Runtime".to_string(), checks: runtime });
+    sections.push(DiagSection {
+        title: "Runtime".to_string(),
+        checks: runtime,
+    });
 
     // 2. Node / npm / npx
-    let node_status = |p: &CmdProbe| if p.path.is_some() { DiagLevel::Ok } else { DiagLevel::Fail };
+    let node_status = |p: &CmdProbe| {
+        if p.path.is_some() {
+            DiagLevel::Ok
+        } else {
+            DiagLevel::Fail
+        }
+    };
     let cmd_value = |p: &CmdProbe| match (&p.path, &p.version) {
         (Some(path), Some(ver)) => format!("{ver}  ({path})"),
         (Some(path), None) => path.clone(),
@@ -1730,17 +1775,31 @@ fn build_report(
                     inp.npm_prefix_g.as_deref().unwrap_or("N/A"),
                     inp.npm_prefix_g_ms
                 ),
-                if prefix_slow { DiagLevel::Warn } else { DiagLevel::Info },
+                if prefix_slow {
+                    DiagLevel::Warn
+                } else {
+                    DiagLevel::Info
+                },
                 prefix_slow.then_some("exceeds the 1.5s gate used at detection time"),
             ),
-            diag_check("npm root -g", inp.npm_root_g.as_deref().unwrap_or("N/A"), DiagLevel::Info, None),
+            diag_check(
+                "npm root -g",
+                inp.npm_root_g.as_deref().unwrap_or("N/A"),
+                DiagLevel::Info,
+                None,
+            ),
             diag_check(
                 "npm config get prefix",
                 inp.npm_config_prefix.as_deref().unwrap_or("N/A"),
                 DiagLevel::Info,
                 None,
             ),
-            diag_check("cached prefix", inp.cached_prefix.as_deref().unwrap_or("N/A"), DiagLevel::Info, None),
+            diag_check(
+                "cached prefix",
+                inp.cached_prefix.as_deref().unwrap_or("N/A"),
+                DiagLevel::Info,
+                None,
+            ),
         ],
     });
 
@@ -1755,7 +1814,11 @@ fn build_report(
         let mut checks = vec![diag_check(
             &launch_label,
             a.launchable.as_deref().unwrap_or("NOT RESOLVED"),
-            if a.launchable.is_some() { DiagLevel::Ok } else { DiagLevel::Fail },
+            if a.launchable.is_some() {
+                DiagLevel::Ok
+            } else {
+                DiagLevel::Fail
+            },
             (a.distribution == "npx").then_some("this is exactly what the new-session page checks"),
         )];
         if let Some(direct) = &a.direct_launch {
@@ -1782,20 +1845,34 @@ fn build_report(
             checks.push(diag_check(
                 "<npm prefix -g>/bin/<cmd>",
                 a.system_prefix_bin.as_deref().unwrap_or("absent"),
-                if a.system_prefix_bin.is_some() { DiagLevel::Ok } else { DiagLevel::Info },
+                if a.system_prefix_bin.is_some() {
+                    DiagLevel::Ok
+                } else {
+                    DiagLevel::Info
+                },
                 None,
             ));
             checks.push(diag_check(
                 "~/.codeg/npm-global/bin/<cmd>",
                 a.user_prefix_bin.as_deref().unwrap_or("absent"),
-                if a.user_prefix_bin.is_some() { DiagLevel::Warn } else { DiagLevel::Info },
-                a.user_prefix_bin.as_ref().map(|_| "EACCES fallback dir — reached by the connect gate only if it's on PATH"),
+                if a.user_prefix_bin.is_some() {
+                    DiagLevel::Warn
+                } else {
+                    DiagLevel::Info
+                },
+                a.user_prefix_bin.as_ref().map(|_| {
+                    "EACCES fallback dir — reached by the connect gate only if it's on PATH"
+                }),
             ));
             if cfg!(target_os = "macos") {
                 checks.push(diag_check(
                     "homebrew bin/<cmd>",
                     a.homebrew_bin.as_deref().unwrap_or("absent"),
-                    if a.homebrew_bin.is_some() { DiagLevel::Warn } else { DiagLevel::Info },
+                    if a.homebrew_bin.is_some() {
+                        DiagLevel::Warn
+                    } else {
+                        DiagLevel::Info
+                    },
                     None,
                 ));
             }
@@ -1901,7 +1978,11 @@ fn build_report(
                 } else {
                     format!("{} (see copied text)", inp.terminal.extra_dirs.len())
                 },
-                if inp.terminal.extra_dirs.is_empty() { DiagLevel::Ok } else { DiagLevel::Warn },
+                if inp.terminal.extra_dirs.is_empty() {
+                    DiagLevel::Ok
+                } else {
+                    DiagLevel::Warn
+                },
                 (!inp.terminal.extra_dirs.is_empty())
                     .then_some("the app can't see these dirs — the likely GUI PATH gap"),
             ),
@@ -1914,7 +1995,10 @@ fn build_report(
             None,
         )]
     };
-    sections.push(DiagSection { title: "Terminal comparison".to_string(), checks: term_checks });
+    sections.push(DiagSection {
+        title: "Terminal comparison".to_string(),
+        checks: term_checks,
+    });
 
     let plain_text = render_plain_text(inp, &verdict, &sections, &generated_at, agent_type);
 
@@ -1948,11 +2032,19 @@ fn render_plain_text(
     if let Some(at) = agent_type {
         out.push_str(&format!("agent: {at:?}\n"));
     }
-    out.push_str(&format!("verdict [{}]: {}\n", verdict.code, verdict.summary));
+    out.push_str(&format!(
+        "verdict [{}]: {}\n",
+        verdict.code, verdict.summary
+    ));
     for sec in sections {
         out.push_str(&format!("\n## {}\n", sec.title));
         for c in &sec.checks {
-            out.push_str(&format!("  [{}] {}: {}\n", glyph(c.status), c.label, c.value));
+            out.push_str(&format!(
+                "  [{}] {}: {}\n",
+                glyph(c.status),
+                c.label,
+                c.value
+            ));
             if let Some(h) = &c.hint {
                 out.push_str(&format!("        ↳ {h}\n"));
             }
@@ -1987,7 +2079,9 @@ pub async fn acp_env_diagnostics_core(
     agent_type: Option<AgentType>,
 ) -> Result<AgentDiagnosticsReport, AcpError> {
     let inputs = collect_diag_inputs(db, agent_type).await;
-    let generated_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S %z").to_string();
+    let generated_at = chrono::Local::now()
+        .format("%Y-%m-%d %H:%M:%S %z")
+        .to_string();
     Ok(build_report(&inputs, generated_at, agent_type))
 }
 
@@ -2076,7 +2170,8 @@ mod diagnostics_tests {
         let mut a = agent_installed_unresolved();
         a.detected_version = Some("1.1.2".to_string());
         inp.agent = Some(a);
-        inp.terminal.cmd_resolved = Some("/Users/u/.nvm/versions/node/v20/bin/codex-acp".to_string());
+        inp.terminal.cmd_resolved =
+            Some("/Users/u/.nvm/versions/node/v20/bin/codex-acp".to_string());
         assert_eq!(compute_verdict(&inp).code, "terminal_only_path");
     }
 
@@ -2268,7 +2363,9 @@ mod diagnostics_tests {
     #[test]
     fn verdict_adapter_missing_while_vendor_cli_present() {
         let mut inp = base_inputs();
-        inp.agent = Some(adapter_agent_never_installed(Some("/opt/homebrew/bin/codex")));
+        inp.agent = Some(adapter_agent_never_installed(Some(
+            "/opt/homebrew/bin/codex",
+        )));
         let v = compute_verdict(&inp);
         assert_eq!(v.code, "adapter_missing_native_present");
         assert_eq!(v.level, DiagLevel::Info);
@@ -2320,12 +2417,16 @@ mod diagnostics_tests {
     #[test]
     fn report_names_the_vendor_cli_and_shared_config_dir() {
         let mut inp = base_inputs();
-        inp.agent = Some(adapter_agent_never_installed(Some("/opt/homebrew/bin/codex")));
+        inp.agent = Some(adapter_agent_never_installed(Some(
+            "/opt/homebrew/bin/codex",
+        )));
         let r = build_report(&inp, "FIXED-TS".to_string(), Some(AgentType::Codex));
         assert!(r.plain_text.contains("codex (your own CLI)"));
         assert!(r.plain_text.contains("/opt/homebrew/bin/codex"));
         assert!(r.plain_text.contains("~/.codex"));
-        assert!(r.plain_text.contains("verdict [adapter_missing_native_present]"));
+        assert!(r
+            .plain_text
+            .contains("verdict [adapter_missing_native_present]"));
     }
 
     // Non-adapter agents keep the old shape exactly — no stray rows.
@@ -2484,10 +2585,7 @@ fn extract_version_token(text: &str) -> Option<String> {
             .strip_prefix('v')
             .or_else(|| piece.strip_prefix('V'))
             .unwrap_or(piece);
-        let starts_digit = candidate
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_digit());
+        let starts_digit = candidate.chars().next().is_some_and(|c| c.is_ascii_digit());
         (starts_digit
             && candidate.contains('.')
             && candidate
@@ -3595,7 +3693,12 @@ async fn install_npm_global_package_streaming_inner(
         format!("$ npm install -g {NPM_INCLUDE_OPTIONAL} {package}"),
     );
 
-    let mut args = vec!["install", "-g", NPM_INCLUDE_OPTIONAL, NPM_FOREGROUND_SCRIPTS];
+    let mut args = vec![
+        "install",
+        "-g",
+        NPM_INCLUDE_OPTIONAL,
+        NPM_FOREGROUND_SCRIPTS,
+    ];
     args.extend(script_args.iter().map(String::as_str));
     args.push(&registry_arg);
     args.push(package);
@@ -3710,7 +3813,12 @@ async fn install_npm_to_user_prefix_streaming(
         ),
     );
 
-    let mut args = vec!["install", "-g", NPM_INCLUDE_OPTIONAL, NPM_FOREGROUND_SCRIPTS];
+    let mut args = vec![
+        "install",
+        "-g",
+        NPM_INCLUDE_OPTIONAL,
+        NPM_FOREGROUND_SCRIPTS,
+    ];
     args.extend(script_args.iter().map(String::as_str));
     args.push(&prefix_arg);
     args.push(registry_arg);
@@ -4175,7 +4283,9 @@ fn cline_model_id_keys_for_provider(provider: &str) -> (&'static str, &'static s
 /// written by `cline auth` reads back correctly. With several entries and no
 /// usable `lastUsedProvider` there is no defensible "current" provider, so this
 /// reports none rather than guessing one and overwriting it on the next save.
-fn load_cline_provider_settings_at(path: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
+fn load_cline_provider_settings_at(
+    path: &Path,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
     let root = fs::read_to_string(path)
         .ok()
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())?;
@@ -4198,14 +4308,21 @@ fn load_cline_provider_settings_at(path: &Path) -> Option<serde_json::Map<String
         "apiProvider".to_string(),
         serde_json::Value::String(normalize_cline_provider_id(&selected)),
     );
-    for (source, target) in [("apiKey", "apiKey"), ("model", "model"), ("baseUrl", "apiBaseUrl")] {
+    for (source, target) in [
+        ("apiKey", "apiKey"),
+        ("model", "model"),
+        ("baseUrl", "apiBaseUrl"),
+    ] {
         if let Some(value) = settings
             .get(source)
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|v| !v.is_empty())
         {
-            merged.insert(target.to_string(), serde_json::Value::String(value.to_string()));
+            merged.insert(
+                target.to_string(),
+                serde_json::Value::String(value.to_string()),
+            );
         }
     }
     // The models a session can pick for the provider whose ids are the user's
@@ -4225,7 +4342,12 @@ fn load_cline_provider_settings_at(path: &Path) -> Option<serde_json::Map<String
 fn cline_model_table_ids(models_path: &Path, provider: &str) -> Vec<String> {
     read_json_object(models_path)
         .as_ref()
-        .and_then(|root| root.get("providers")?.get(provider)?.get("models")?.as_object())
+        .and_then(|root| {
+            root.get("providers")?
+                .get(provider)?
+                .get("models")?
+                .as_object()
+        })
         .map(|models| models.keys().cloned().collect())
         .unwrap_or_default()
 }
@@ -4404,7 +4526,10 @@ fn persist_cline_provider_settings_at(
         .ok_or_else(|| AcpError::protocol("cline providers.json root must be an object"))?;
     // `version` is a zod literal — anything else and cline reads the file as empty.
     root_obj.insert("version".to_string(), serde_json::json!(1));
-    if !root_obj.get("modes").is_some_and(serde_json::Value::is_object) {
+    if !root_obj
+        .get("modes")
+        .is_some_and(serde_json::Value::is_object)
+    {
         root_obj.insert("modes".to_string(), serde_json::json!({}));
     }
     root_obj.insert(
@@ -4449,18 +4574,17 @@ fn persist_cline_provider_settings_at(
     // not otherwise recognize, and is honoured for the same reason.
     let agent_managed_credential =
         cline_provider_is_agent_managed(provider) || token_source == "oauth";
-    for (key, value) in [
-        ("apiKey", api_key),
-        ("model", model),
-        ("baseUrl", base_url),
-    ] {
+    for (key, value) in [("apiKey", api_key), ("model", model), ("baseUrl", base_url)] {
         let credential = key != "model";
         match value {
             Some(value) => {
                 if credential && agent_managed_credential {
                     continue;
                 }
-                settings.insert(key.to_string(), serde_json::Value::String(value.to_string()));
+                settings.insert(
+                    key.to_string(),
+                    serde_json::Value::String(value.to_string()),
+                );
             }
             None => {
                 if credential && agent_managed_credential {
@@ -5685,8 +5809,16 @@ fn apply_grok_custom_model(
                 let tbl = grok_model_table_mut(doc, id)?;
                 // `model` is the id sent to the API; always kept in sync with <id>.
                 grok_tbl_set_str(tbl, "model", Some(id));
-                grok_tbl_set_str(tbl, "base_url", trimmed_opt(settings.custom_base_url.as_deref()));
-                grok_tbl_set_str(tbl, "api_key", trimmed_opt(settings.custom_api_key.as_deref()));
+                grok_tbl_set_str(
+                    tbl,
+                    "base_url",
+                    trimmed_opt(settings.custom_base_url.as_deref()),
+                );
+                grok_tbl_set_str(
+                    tbl,
+                    "api_key",
+                    trimmed_opt(settings.custom_api_key.as_deref()),
+                );
                 grok_tbl_set_str(
                     tbl,
                     "api_backend",
@@ -5791,8 +5923,16 @@ fn apply_grok_extra_models(
     }
     {
         let provider = grok_codeg_provider_table_mut(doc)?;
-        grok_tbl_set_str(provider, "base_url", trimmed_opt(settings.custom_base_url.as_deref()));
-        grok_tbl_set_str(provider, "api_key", trimmed_opt(settings.custom_api_key.as_deref()));
+        grok_tbl_set_str(
+            provider,
+            "base_url",
+            trimmed_opt(settings.custom_base_url.as_deref()),
+        );
+        grok_tbl_set_str(
+            provider,
+            "api_key",
+            trimmed_opt(settings.custom_api_key.as_deref()),
+        );
         grok_tbl_set_str(
             provider,
             "api_backend",
@@ -5830,7 +5970,10 @@ fn grok_codeg_provider_table_mut(
         AcpError::protocol("cannot write [model_providers.codeg]: [model_providers] is not a table")
     })?;
     if parent.get(GROK_CODEG_PROVIDER).is_none() {
-        parent.insert(GROK_CODEG_PROVIDER, toml_edit::Item::Table(toml_edit::Table::new()));
+        parent.insert(
+            GROK_CODEG_PROVIDER,
+            toml_edit::Item::Table(toml_edit::Table::new()),
+        );
     }
     parent
         .get_mut(GROK_CODEG_PROVIDER)
@@ -6080,7 +6223,9 @@ fn set_or_remove_grok_key(
             }
         }
         None => {
-            if let Some(table) = doc.get_mut(section).and_then(|item| item.as_table_like_mut())
+            if let Some(table) = doc
+                .get_mut(section)
+                .and_then(|item| item.as_table_like_mut())
             {
                 table.remove(key);
             }
@@ -6114,7 +6259,9 @@ fn set_or_remove_grok_number(
             }
         }
         None => {
-            if let Some(table) = doc.get_mut(section).and_then(|item| item.as_table_like_mut())
+            if let Some(table) = doc
+                .get_mut(section)
+                .and_then(|item| item.as_table_like_mut())
             {
                 table.remove(key);
             }
@@ -6122,7 +6269,6 @@ fn set_or_remove_grok_number(
     }
     Ok(())
 }
-
 
 // ---------------------------------------------------------------------------
 // Kimi Code config helpers
@@ -6285,10 +6431,20 @@ fn apply_kimi_managed_block(
                 "type".to_string(),
                 toml::Value::String(spec.interface_type.clone()),
             );
-            if let Some(url) = spec.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(url) = spec
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 provider_table.insert("base_url".to_string(), toml::Value::String(url.to_string()));
             }
-            if let Some(key) = spec.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(key) = spec
+                .api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 provider_table.insert("api_key".to_string(), toml::Value::String(key.to_string()));
             }
             if !spec.env.is_empty() {
@@ -6373,8 +6529,9 @@ fn apply_kimi_managed_block(
             );
         }
         None => {
-            let providers_empty = if let Some(providers) =
-                table.get_mut("providers").and_then(toml::Value::as_table_mut)
+            let providers_empty = if let Some(providers) = table
+                .get_mut("providers")
+                .and_then(toml::Value::as_table_mut)
             {
                 providers.remove(KIMI_MANAGED_PROVIDER);
                 providers.is_empty()
@@ -6384,18 +6541,18 @@ fn apply_kimi_managed_block(
             if providers_empty {
                 table.remove("providers");
             }
-            let models_empty = if let Some(models) =
-                table.get_mut("models").and_then(toml::Value::as_table_mut)
-            {
-                models.remove(KIMI_MANAGED_MODEL_ALIAS);
-                models.is_empty()
-            } else {
-                false
-            };
+            let models_empty =
+                if let Some(models) = table.get_mut("models").and_then(toml::Value::as_table_mut) {
+                    models.remove(KIMI_MANAGED_MODEL_ALIAS);
+                    models.is_empty()
+                } else {
+                    false
+                };
             if models_empty {
                 table.remove("models");
             }
-            if table.get("default_model").and_then(toml::Value::as_str) == Some(KIMI_MANAGED_MODEL_ALIAS)
+            if table.get("default_model").and_then(toml::Value::as_str)
+                == Some(KIMI_MANAGED_MODEL_ALIAS)
             {
                 table.remove("default_model");
             }
@@ -6453,7 +6610,9 @@ fn kimi_token_is_synthetic(token: &serde_json::Value) -> bool {
         .get("_codeg_synthetic")
         .and_then(serde_json::Value::as_bool)
         == Some(true)
-        || token.get("access_token").and_then(serde_json::Value::as_str)
+        || token
+            .get("access_token")
+            .and_then(serde_json::Value::as_str)
             == Some(KIMI_SYNTHETIC_TOKEN_ACCESS)
 }
 
@@ -6469,7 +6628,9 @@ fn kimi_token_has_access(token: &serde_json::Value) -> bool {
 
 /// Whether any usable credential (real or synthetic) is present.
 fn kimi_credential_present() -> bool {
-    read_kimi_token().map(|t| kimi_token_has_access(&t)).unwrap_or(false)
+    read_kimi_token()
+        .map(|t| kimi_token_has_access(&t))
+        .unwrap_or(false)
 }
 
 /// Whether the present credential is codeg's synthetic gate token.
@@ -6567,33 +6728,48 @@ fn project_kimi_managed_config(value: &toml::Value) -> serde_json::Map<String, s
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            merged.insert("key".to_string(), serde_json::Value::String(key.to_string()));
+            merged.insert(
+                "key".to_string(),
+                serde_json::Value::String(key.to_string()),
+            );
             merged.insert(
                 "authType".to_string(),
                 serde_json::Value::String("api_key".to_string()),
             );
         }
         if let Some(env) = provider.get("env").and_then(toml::Value::as_table) {
-            if let Some(project) = env.get("GOOGLE_CLOUD_PROJECT").and_then(toml::Value::as_str) {
+            if let Some(project) = env
+                .get("GOOGLE_CLOUD_PROJECT")
+                .and_then(toml::Value::as_str)
+            {
                 merged.insert(
                     "vertexProject".to_string(),
                     serde_json::Value::String(project.to_string()),
                 );
             }
-            if let Some(location) = env.get("GOOGLE_CLOUD_LOCATION").and_then(toml::Value::as_str) {
+            if let Some(location) = env
+                .get("GOOGLE_CLOUD_LOCATION")
+                .and_then(toml::Value::as_str)
+            {
                 merged.insert(
                     "vertexLocation".to_string(),
                     serde_json::Value::String(location.to_string()),
                 );
             }
-            if let Some(var) = interface_type.as_deref().and_then(kimi_provider_key_env_var) {
+            if let Some(var) = interface_type
+                .as_deref()
+                .and_then(kimi_provider_key_env_var)
+            {
                 if let Some(key) = env
                     .get(var)
                     .and_then(toml::Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    merged.insert("key".to_string(), serde_json::Value::String(key.to_string()));
+                    merged.insert(
+                        "key".to_string(),
+                        serde_json::Value::String(key.to_string()),
+                    );
                     merged.insert(
                         "authType".to_string(),
                         serde_json::Value::String("env".to_string()),
@@ -6618,7 +6794,10 @@ fn project_kimi_managed_config(value: &toml::Value) -> serde_json::Map<String, s
                 serde_json::Value::String(model_id.to_string()),
             );
         }
-        if let Some(ctx) = model.get("max_context_size").and_then(toml::Value::as_integer) {
+        if let Some(ctx) = model
+            .get("max_context_size")
+            .and_then(toml::Value::as_integer)
+        {
             merged.insert(
                 "maxContextSize".to_string(),
                 serde_json::Value::Number(ctx.into()),
@@ -6663,17 +6842,26 @@ fn project_kimi_managed_config(value: &toml::Value) -> serde_json::Map<String, s
     }
 
     let has_managed = merged.contains_key("interfaceType");
-    merged.insert("hasManagedBlock".to_string(), serde_json::Value::Bool(has_managed));
+    merged.insert(
+        "hasManagedBlock".to_string(),
+        serde_json::Value::Bool(has_managed),
+    );
     merged
 }
 
 fn load_kimi_code_config_json() -> Option<String> {
     let raw = fs::read_to_string(kimi_code_config_toml_path()).ok();
-    let mut merged = match raw.as_deref().and_then(|text| text.parse::<toml::Value>().ok()) {
+    let mut merged = match raw
+        .as_deref()
+        .and_then(|text| text.parse::<toml::Value>().ok())
+    {
         Some(value) => project_kimi_managed_config(&value),
         None => {
             let mut m = serde_json::Map::new();
-            m.insert("hasManagedBlock".to_string(), serde_json::Value::Bool(false));
+            m.insert(
+                "hasManagedBlock".to_string(),
+                serde_json::Value::Bool(false),
+            );
             m
         }
     };
@@ -6728,7 +6916,11 @@ pub struct KimiCodeConfigUpdate {
 
 /// Validate + resolve a `native`-mode update into the managed block to write.
 fn build_kimi_managed_spec(update: &KimiCodeConfigUpdate) -> Result<KimiManagedSpec, AcpError> {
-    let interface_type = update.interface_type.as_deref().map(str::trim).unwrap_or("");
+    let interface_type = update
+        .interface_type
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
     if !KIMI_INTERFACE_TYPES.contains(&interface_type) {
         return Err(AcpError::protocol(format!(
             "unknown kimi interface type: '{interface_type}'"
@@ -6749,7 +6941,9 @@ fn build_kimi_managed_spec(update: &KimiCodeConfigUpdate) -> Result<KimiManagedS
         .map(str::to_string);
     if let Some(url) = &base_url {
         if url.contains(['\n', '\r']) {
-            return Err(AcpError::protocol("kimi base url must not contain newlines"));
+            return Err(AcpError::protocol(
+                "kimi base url must not contain newlines",
+            ));
         }
     }
 
@@ -6943,7 +7137,9 @@ pub async fn acp_update_kimi_code_config_core(
             (FileAction::Raw(raw.to_string()), CredentialAction::Seed)
         }
         other => {
-            return Err(AcpError::protocol(format!("unknown kimi config mode: '{other}'")));
+            return Err(AcpError::protocol(format!(
+                "unknown kimi config mode: '{other}'"
+            )));
         }
     };
 
@@ -9355,7 +9551,10 @@ fn write_hermes_codeg_provider(
     let key = |k: &str| Value::String(k.to_string());
     // What an inline (pre-named-provider) custom config carried.
     let mut legacy = Mapping::new();
-    if let Some(model_map) = root_map.get_mut(key("model")).and_then(Value::as_mapping_mut) {
+    if let Some(model_map) = root_map
+        .get_mut(key("model"))
+        .and_then(Value::as_mapping_mut)
+    {
         for field in ["base_url", "api_key", "api_mode"] {
             if let Some(value) = model_map.remove(key(field)) {
                 legacy.insert(key(field), value);
@@ -9403,7 +9602,10 @@ fn write_hermes_codeg_provider(
         BaseUrlWrite::Preserve => {}
     }
     match inline_api_key {
-        InlineApiKeyWrite::Set { key: api_key, scrub_mode } => {
+        InlineApiKeyWrite::Set {
+            key: api_key,
+            scrub_mode,
+        } => {
             if api_key.trim().is_empty() {
                 entry.remove(key("api_key"));
             } else {
@@ -9487,8 +9689,10 @@ fn shell_quote_arg_for(arg: &str, windows: bool) -> String {
     } else {
         "[](){}'\"$&;|<>*?`\\!#~"
     };
-    let needs_quoting =
-        arg.is_empty() || arg.chars().any(|c| c.is_whitespace() || special.contains(c));
+    let needs_quoting = arg.is_empty()
+        || arg
+            .chars()
+            .any(|c| c.is_whitespace() || special.contains(c));
     if !needs_quoting {
         return arg.to_string();
     }
@@ -9790,11 +9994,7 @@ pub fn ensure_hermes_home_secure(home: &Path) -> Result<(), AcpError> {
 /// is a Windows no-op; file chmod is Unix-only) and the prior baseline. A crash
 /// during the brief write window is recoverable by re-saving. `label` names the
 /// file for error messages.
-pub fn write_hermes_secret_file(
-    path: &Path,
-    contents: &str,
-    label: &str,
-) -> Result<(), AcpError> {
+pub fn write_hermes_secret_file(path: &Path, contents: &str, label: &str) -> Result<(), AcpError> {
     #[cfg(unix)]
     {
         use std::io::Write;
@@ -10180,9 +10380,9 @@ fn agent_local_config_path(agent_type: AgentType) -> Option<PathBuf> {
         // `<GEMINI_HOME>/antigravity-cli/settings.json`（与 Gemini CLI 的
         // `~/.gemini/settings.json` 及旧版 `antigravity-acp/settings.json` 不同）。
         // 暴露路径供设置页展示与打开，codeg 本身不再向其写入 `auth.type`。
-        AgentType::Antigravity => Some(
-            crate::parsers::antigravity::resolve_antigravity_cli_dir().join("settings.json"),
-        ),
+        AgentType::Antigravity => {
+            Some(crate::parsers::antigravity::resolve_antigravity_cli_dir().join("settings.json"))
+        }
         AgentType::OpenCode => Some(resolve_opencode_config_path()),
         // The CLI's live credential store, NOT the legacy `globalState.json`
         // it migrates from once and then ignores — so "open config file" shows
@@ -10216,7 +10416,6 @@ fn agent_local_config_path(agent_type: AgentType) -> Option<PathBuf> {
 fn qoder_settings_json_path() -> PathBuf {
     crate::parsers::qoder::resolve_qoder_config_dir().join("settings.json")
 }
-
 
 /// The user-global instructions file the agent itself loads at session start,
 /// or `None` when it has no such file codeg can edit safely.
@@ -10298,8 +10497,13 @@ pub fn agent_system_instructions_path(agent_type: AgentType) -> Option<PathBuf> 
 }
 
 const CODEX_INSTRUCTIONS_FILES: &[&str] = &["AGENTS.override.md", "AGENTS.md"];
-const PI_INSTRUCTIONS_FILES: &[&str] =
-    &["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"];
+const PI_INSTRUCTIONS_FILES: &[&str] = &[
+    "AGENTS.override.md",
+    "AGENTS.md",
+    "AGENTS.MD",
+    "CLAUDE.md",
+    "CLAUDE.MD",
+];
 const CODEBUDDY_INSTRUCTIONS_FILES: &[&str] = &["CODEBUDDY.md", "CODEBUDDY.mdc"];
 
 /// Every file [`agent_system_instructions_path`] may resolve to for the agent,
@@ -10346,9 +10550,7 @@ fn first_existing_file(dir: &Path, names: &[&str]) -> PathBuf {
 /// The agent's global instructions file as `(path, content)` for the settings
 /// panel; the content is `None` when the file does not exist or cannot be read
 /// as UTF-8 text.
-pub fn load_agent_system_instructions(
-    agent_type: AgentType,
-) -> (Option<String>, Option<String>) {
+pub fn load_agent_system_instructions(agent_type: AgentType) -> (Option<String>, Option<String>) {
     let path = agent_system_instructions_path(agent_type);
     let path_str = path.as_ref().map(|p| p.display().to_string());
     let content = path.and_then(|p| fs::read_to_string(p).ok());
@@ -10429,7 +10631,6 @@ fn write_instructions_file(path: &Path, content: &str) -> Result<(), AcpError> {
         ))
     })
 }
-
 
 pub fn load_agent_local_config_json(agent_type: AgentType) -> Option<String> {
     if agent_type == AgentType::Codex {
@@ -10827,8 +11028,7 @@ pub fn skill_storage_spec(agent_type: AgentType) -> Option<SkillStorageSpec> {
             kind: SkillStorageKind::SkillDirectoryOnly,
             global_dirs: vec![
                 crate::parsers::antigravity::resolve_antigravity_cli_dir().join("skills"),
-                crate::parsers::antigravity::resolve_antigravity_shared_config_dir()
-                    .join("skills"),
+                crate::parsers::antigravity::resolve_antigravity_shared_config_dir().join("skills"),
                 home_dir_or_default().join(".agents").join("skills"),
             ],
             project_rel_dirs: vec![".agents/skills", ".agent/skills"],
@@ -11613,7 +11813,10 @@ async fn resolve_qoder_binary() -> Option<PathBuf> {
 /// `PAT` is always materialized (empty when unset) so `run_qoder_probe` makes
 /// an explicit set-or-remove decision — an inherited token from the user's dev
 /// shell must not make the card claim an account that a launch would not use.
-async fn qoder_probe_env(db: &AppDatabase, personal_access_token: Option<&str>) -> BTreeMap<String, String> {
+async fn qoder_probe_env(
+    db: &AppDatabase,
+    personal_access_token: Option<&str>,
+) -> BTreeMap<String, String> {
     let mut env: BTreeMap<String, String> =
         agent_setting_service::get_by_agent_type(&db.conn, AgentType::Qoder)
             .await
@@ -11660,7 +11863,11 @@ async fn run_qoder_probe(
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     if !output.status.success() && stdout.trim().is_empty() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("qoder {} failed: {}", args.join(" "), stderr.trim()));
+        return Err(format!(
+            "qoder {} failed: {}",
+            args.join(" "),
+            stderr.trim()
+        ));
     }
     Ok(stdout)
 }
@@ -11731,9 +11938,7 @@ pub async fn acp_qoder_auth_status_core(
                         // The CLI emits 0/1 here rather than a JSON boolean.
                         allow_byok: v
                             .get("allow_byok")
-                            .and_then(|b| {
-                                b.as_bool().or_else(|| b.as_i64().map(|n| n != 0))
-                            }),
+                            .and_then(|b| b.as_bool().or_else(|| b.as_i64().map(|n| n != 0))),
                         error: None,
                         binary_path: binary_path.clone(),
                     }
@@ -11816,13 +12021,10 @@ async fn run_cursor_probe(
             cmd.env(key, value);
         }
     }
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(timeout_secs),
-        cmd.output(),
-    )
-    .await
-    .map_err(|_| format!("cursor-agent {} timed out", args.join(" ")))?
-    .map_err(|e| format!("failed to run cursor-agent: {e}"))?;
+    let output = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), cmd.output())
+        .await
+        .map_err(|_| format!("cursor-agent {} timed out", args.join(" ")))?
+        .map_err(|e| format!("failed to run cursor-agent: {e}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     if !output.status.success() && stdout.trim().is_empty() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -12044,7 +12246,15 @@ fn strip_ansi(input: &str) -> String {
 fn truncate_probe_output(s: &str) -> String {
     let t = s.trim();
     if t.len() > 400 {
-        format!("{}…", &t[..t.char_indices().take_while(|(i, _)| *i < 400).last().map(|(i, c)| i + c.len_utf8()).unwrap_or(400)])
+        format!(
+            "{}…",
+            &t[..t
+                .char_indices()
+                .take_while(|(i, _)| *i < 400)
+                .last()
+                .map(|(i, c)| i + c.len_utf8())
+                .unwrap_or(400)]
+        )
     } else {
         t.to_string()
     }
@@ -12090,7 +12300,11 @@ fn agent_env_keys(agent_type: AgentType) -> (&'static str, &'static str, &'stati
         // Kimi Code does NOT read shell KIMI_API_KEY/OPENAI_API_KEY; the only
         // non-interactive credential path is the `KIMI_MODEL_*` family, which
         // also takes priority over `~/.kimi-code/config.toml`.
-        AgentType::KimiCode => ("KIMI_MODEL_BASE_URL", "KIMI_MODEL_API_KEY", "KIMI_MODEL_NAME"),
+        AgentType::KimiCode => (
+            "KIMI_MODEL_BASE_URL",
+            "KIMI_MODEL_API_KEY",
+            "KIMI_MODEL_NAME",
+        ),
         // Grok's non-interactive credential is `XAI_API_KEY`. Model + endpoint
         // also have working env overrides (verified against the 0.2.94 binary):
         // `GROK_DEFAULT_MODEL` selects the default model and `GROK_XAI_API_BASE_URL`
@@ -12233,7 +12447,8 @@ fn agent_env_keys(agent_type: AgentType) -> (&'static str, &'static str, &'stati
 /// [`build_runtime_env_from_setting`] (see [`agent_env_keys`]); this only fills
 /// what is still missing, so an explicit `env_json` row keeps winning.
 fn apply_cline_launch_env(config_json: Option<&str>, merged: &mut BTreeMap<String, String>) {
-    let Some(config) = config_json.and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+    let Some(config) =
+        config_json.and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
     else {
         return;
     };
@@ -12421,12 +12636,13 @@ async fn apply_claude_model_picker_env(
         return;
     }
     let ids = match setting.and_then(|s| s.model_provider_id) {
-        Some(_) => match crate::acp::provider_binding::resolve(conn, AgentType::ClaudeCode, setting)
-            .await
-        {
-            Some(binding) => picker::provider_ids(binding.model.as_deref()),
-            None => Vec::new(),
-        },
+        Some(_) => {
+            match crate::acp::provider_binding::resolve(conn, AgentType::ClaudeCode, setting).await
+            {
+                Some(binding) => picker::provider_ids(binding.model.as_deref()),
+                None => Vec::new(),
+            }
+        }
         None => crate::db::service::app_metadata_service::get_value(conn, picker::METADATA_KEY)
             .await
             .ok()
@@ -12560,10 +12776,7 @@ pub enum CodexModelAction {
     Clear,
 }
 
-pub fn provider_codex_model_action(
-    agent_type: AgentType,
-    raw: Option<&str>,
-) -> CodexModelAction {
+pub fn provider_codex_model_action(agent_type: AgentType, raw: Option<&str>) -> CodexModelAction {
     if agent_type != AgentType::Codex {
         return CodexModelAction::NoOp;
     }
@@ -12827,7 +13040,7 @@ pub async fn cascade_update_model_provider(
         } else if let Err(e) =
             cascade_update_agent_config(agent_type, &binding.base_url, &binding.api_key, &model_env)
         {
-            tracing::warn!(target: "codeg_lib::commands::acp", 
+            tracing::warn!(target: "codeg_lib::commands::acp",
                 "[ModelProvider] cascade_update_agent_config({agent_type}) failed: {e}, skipping config update"
             );
         }
@@ -12982,10 +13195,7 @@ fn is_volatile_fingerprint_key(key: &str) -> bool {
 /// the wire (only the resulting `stale` bool reaches the frontend) — so a
 /// non-cryptographic hash would do; SHA-256 keeps it deterministic and matches
 /// the rest of the codebase.
-pub fn fingerprint_config(
-    agent_type: AgentType,
-    runtime_env: &BTreeMap<String, String>,
-) -> String {
+pub fn fingerprint_config(agent_type: AgentType, runtime_env: &BTreeMap<String, String>) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     // BTreeMap iterates in sorted key order → deterministic across calls.
@@ -13009,9 +13219,7 @@ pub fn fingerprint_config(
     // session started before a change reads as restart-required.
     if agent_type == AgentType::OpenCode {
         hasher.update(b"\x01opencode_credentials\x01");
-        hasher.update(
-            crate::commands::opencode_credentials::credential_epoch().to_le_bytes(),
-        );
+        hasher.update(crate::commands::opencode_credentials::credential_epoch().to_le_bytes());
     }
     // Grok's native config (~/.grok/config.toml) is not exposed via
     // `agent_local_config_path` — it's edited through the Grok settings panel
@@ -13099,7 +13307,14 @@ pub async fn acp_update_agent_env_and_refresh(
     emitter: &EventEmitter,
 ) -> Result<usize, AcpError> {
     acp_update_agent_env_core(agent_type, enabled, env, binding, db, emitter).await?;
-    Ok(refresh_config_staleness(manager, db, data_dir, &[agent_type], ConfigStaleKind::AgentConfig).await)
+    Ok(refresh_config_staleness(
+        manager,
+        db,
+        data_dir,
+        &[agent_type],
+        ConfigStaleKind::AgentConfig,
+    )
+    .await)
 }
 
 /// `acp_update_agent_preferences_core` followed by a staleness refresh. Shared
@@ -13130,7 +13345,14 @@ pub async fn acp_update_agent_preferences_and_refresh(
         emitter,
     )
     .await?;
-    Ok(refresh_config_staleness(manager, db, data_dir, &[agent_type], ConfigStaleKind::AgentConfig).await)
+    Ok(refresh_config_staleness(
+        manager,
+        db,
+        data_dir,
+        &[agent_type],
+        ConfigStaleKind::AgentConfig,
+    )
+    .await)
 }
 
 /// What a connect replays on the session, and which conversation row the
@@ -13183,8 +13405,7 @@ pub async fn resolve_connect_selection(
         composer_mode_id: None,
     };
     let _guard = manager.selection.lock().await;
-    match resolve_connect_selection_tx(db, agent_type, conversation_id, session_id, &client).await
-    {
+    match resolve_connect_selection_tx(db, agent_type, conversation_id, session_id, &client).await {
         Ok(sel) => sel,
         Err(e) => {
             tracing::warn!(target: "codeg_lib::commands::acp", "[ACP] resolve_connect_selection failed, using the client's: {e}");
@@ -13230,8 +13451,7 @@ async fn resolve_connect_selection_tx(
         txn.commit().await?;
         return Ok(client.clone());
     };
-    if let Some(stored) =
-        crate::models::ConversationSelection::parse(row.selector_state.as_deref())
+    if let Some(stored) = crate::models::ConversationSelection::parse(row.selector_state.as_deref())
     {
         txn.commit().await?;
         return Ok(ConnectSelection {
@@ -13567,7 +13787,10 @@ mod connect_selection_tests {
             use sea_orm::sea_query::Expr;
             use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
             work_task::Entity::update_many()
-                .col_expr(work_task::Column::ConversationId, Expr::value(Some(conv.id)))
+                .col_expr(
+                    work_task::Column::ConversationId,
+                    Expr::value(Some(conv.id)),
+                )
                 .filter(work_task::Column::Id.eq(task.id))
                 .exec(&db.conn)
                 .await
@@ -13641,7 +13864,7 @@ pub async fn acp_connect(
     if let Err(e) = spawned.bound {
         // Ended during its handshake: the webview replays the connection's
         // buffered events once it routes this id, which say why.
-        tracing::info!(target: "codeg_lib::commands::acp", 
+        tracing::info!(target: "codeg_lib::commands::acp",
             "[ACP] connection {} ended before its conversation could be bound: {e}",
             spawned.connection_id
         );
@@ -13752,9 +13975,10 @@ pub async fn acp_get_prompt_original_core(
     conversation_id: i32,
     send_id: &str,
 ) -> Result<Option<crate::acp::types::PromptOriginal>, AcpError> {
-    let record = crate::acp::prompt_admission::load_prompt_rewrite(&db.conn, conversation_id, send_id)
-        .await
-        .map_err(AcpError::from)?;
+    let record =
+        crate::acp::prompt_admission::load_prompt_rewrite(&db.conn, conversation_id, send_id)
+            .await
+            .map_err(AcpError::from)?;
     Ok(record.map(|record| crate::acp::types::PromptOriginal {
         original: record.original_text,
         extensions: record
@@ -13806,9 +14030,7 @@ pub async fn acp_goal_control(
     db: State<'_, AppDatabase>,
     manager: State<'_, ConnectionManager>,
 ) -> Result<(), AcpError> {
-    manager
-        .goal_control(&db.conn, &connection_id, action)
-        .await
+    manager.goal_control(&db.conn, &connection_id, action).await
 }
 
 /// Spawn a transient ACP connection for `agent_type` with a silent emitter,
@@ -14209,7 +14431,9 @@ pub async fn acp_get_agent_status_core(
         // A system agent runs on every platform its vendor ships for; whether
         // THIS machine has it is `installed_version`, probed from the one
         // install there can be.
-        registry::AgentDistribution::Bundled { cmd, override_env, .. } => {
+        registry::AgentDistribution::Bundled {
+            cmd, override_env, ..
+        } => {
             let located = crate::acp::bundled_agent::locate_bundled_executable(cmd, override_env)
                 .ok()
                 .flatten();
@@ -14323,7 +14547,9 @@ pub async fn acp_list_agents_core(db: &AppDatabase) -> Result<Vec<AcpAgentInfo>,
                 (uvx_agent_launchable(*system_cmd), "uvx", version)
             }
             // Mirror the status path.
-            registry::AgentDistribution::Bundled { cmd, override_env, .. } => {
+            registry::AgentDistribution::Bundled {
+                cmd, override_env, ..
+            } => {
                 let located =
                     crate::acp::bundled_agent::locate_bundled_executable(cmd, override_env)
                         .ok()
@@ -15147,7 +15373,14 @@ pub async fn acp_update_agent_config_and_refresh(
         emitter,
     )
     .await?;
-    Ok(refresh_config_staleness(manager, db, data_dir, &[agent_type], ConfigStaleKind::AgentConfig).await)
+    Ok(refresh_config_staleness(
+        manager,
+        db,
+        data_dir,
+        &[agent_type],
+        ConfigStaleKind::AgentConfig,
+    )
+    .await)
 }
 
 #[cfg(feature = "tauri-runtime")]
@@ -15334,7 +15567,9 @@ pub async fn acp_update_pi_config(
 /// directory resolution.
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
-pub async fn acp_load_pi_config(db: State<'_, AppDatabase>) -> Result<PiConfigProjection, AcpError> {
+pub async fn acp_load_pi_config(
+    db: State<'_, AppDatabase>,
+) -> Result<PiConfigProjection, AcpError> {
     load_pi_config_for_db(&db).await
 }
 
@@ -15504,9 +15739,8 @@ fn open_external_terminal_impl(command: &str, cwd: Option<&str>) -> Result<(), A
         // literal (backslashes first, then double-quotes).
         let shell_cmd = format!("cd {} && {}", shell_single_quote(&dir), command);
         let escaped = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
-        let osa = format!(
-            "tell application \"Terminal\"\nactivate\ndo script \"{escaped}\"\nend tell"
-        );
+        let osa =
+            format!("tell application \"Terminal\"\nactivate\ndo script \"{escaped}\"\nend tell");
         Command::new("osascript")
             .arg("-e")
             .arg(osa)
@@ -15555,7 +15789,9 @@ fn open_external_terminal_impl(command: &str, cwd: Option<&str>) -> Result<(), A
     }
 
     #[allow(unreachable_code)]
-    Err(AcpError::protocol("unsupported platform for terminal launch"))
+    Err(AcpError::protocol(
+        "unsupported platform for terminal launch",
+    ))
 }
 
 /// Quote a string for a single-quoted POSIX shell argument.
@@ -15762,7 +15998,12 @@ async fn run_streaming_command(
             match reader {
                 Some(reader) => {
                     crate::process::collect_lines_lossy(BufReader::new(reader), |line| {
-                        emit_agent_install_event(&emitter, &task_id, AgentInstallEventKind::Log, line);
+                        emit_agent_install_event(
+                            &emitter,
+                            &task_id,
+                            AgentInstallEventKind::Log,
+                            line,
+                        );
                     })
                     .await
                 }
@@ -15948,10 +16189,7 @@ pub async fn acp_install_uv_tool_core(
 
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
-pub async fn acp_install_uv_tool(
-    task_id: String,
-    app: tauri::AppHandle,
-) -> Result<(), AcpError> {
+pub async fn acp_install_uv_tool(task_id: String, app: tauri::AppHandle) -> Result<(), AcpError> {
     let emitter = EventEmitter::from_app(&app);
     acp_install_uv_tool_core(task_id, &emitter).await
 }
@@ -16009,9 +16247,7 @@ pub async fn acp_detect_agent_local_version_core(
         // one install either resolves or does not exist.
         registry::AgentDistribution::Binary { .. }
         | registry::AgentDistribution::System { .. }
-        | registry::AgentDistribution::Bundled { .. } => {
-            true
-        }
+        | registry::AgentDistribution::Bundled { .. } => true,
         // An npx agent whose command does not resolve cannot be launched: it is
         // the very check `verify_agent_installed` refuses a connect on. The
         // package was removed outside codeg, or the npm global prefix moved (a
@@ -16092,11 +16328,13 @@ async fn refresh_codex_catalog_after_install(
         "Refreshing the Codex model catalog...",
     );
     match refresh.await {
-        Ok(report) => tracing::info!(target: "codeg_lib::commands::acp", 
+        Ok(report) => tracing::info!(target: "codeg_lib::commands::acp",
             "[acp] codex model catalog after install: {:?}",
             report.outcome
         ),
-        Err(e) => tracing::warn!(target: "codeg_lib::commands::acp", "[acp] codex model catalog refresh failed: {e}"),
+        Err(e) => {
+            tracing::warn!(target: "codeg_lib::commands::acp", "[acp] codex model catalog refresh failed: {e}")
+        }
     }
 }
 
@@ -16329,7 +16567,7 @@ pub async fn acp_prepare_npx_agent_core(
                     agent_setting_service::set_installed_version(&db.conn, agent_type, detected)
                         .await
                 {
-                    tracing::error!(target: "codeg_lib::commands::acp", 
+                    tracing::error!(target: "codeg_lib::commands::acp",
                         "[acp] failed to resync installed_version after clean upgrade failure: {sync_err}"
                     );
                 }
@@ -16529,10 +16767,7 @@ pub async fn acp_install_pi_binary_core(
 
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
-pub async fn acp_install_pi_binary(
-    task_id: String,
-    app: tauri::AppHandle,
-) -> Result<(), AcpError> {
+pub async fn acp_install_pi_binary(task_id: String, app: tauri::AppHandle) -> Result<(), AcpError> {
     let emitter = EventEmitter::from_app(&app);
     acp_install_pi_binary_core(task_id, &emitter).await
 }
@@ -17221,7 +17456,10 @@ mod tests {
         )
         .await
         .expect_err("codex is not a system agent");
-        assert!(err.to_string().contains("not updated through its own CLI"), "{err}");
+        assert!(
+            err.to_string().contains("not updated through its own CLI"),
+            "{err}"
+        );
     }
 
     #[cfg(unix)]
@@ -17233,8 +17471,7 @@ mod tests {
         // Unregistered custom id → no declared probe → the auto `--version`
         // path, exactly what a hand-added agent without a probe gets. The
         // same path serves built-ins, which can never declare a probe.
-        let version =
-            system_probed_version(AgentType::Custom("probe-e2e-test"), &bin, None).await;
+        let version = system_probed_version(AgentType::Custom("probe-e2e-test"), &bin, None).await;
         assert_eq!(version.as_deref(), Some("1.2.3"));
     }
 
@@ -17255,7 +17492,10 @@ mod tests {
             kind: QoderInstallKind::NpmPackage,
         };
         for _ in 0..2 {
-            assert_eq!(qoder_probed_version(&launch).await.as_deref(), Some("1.2.3"));
+            assert_eq!(
+                qoder_probed_version(&launch).await.as_deref(),
+                Some("1.2.3")
+            );
         }
         assert_eq!(std::fs::read(dir.path().join("probes")).unwrap(), b"x");
         // A different file length makes invalidation deterministic even on a
@@ -17265,12 +17505,18 @@ mod tests {
             "printf x >> \"${0%/*}/probes\"\nprintf '10.20.30\\n'\n",
         )
         .unwrap();
-        assert_eq!(qoder_probed_version(&launch).await.as_deref(), Some("10.20.30"));
+        assert_eq!(
+            qoder_probed_version(&launch).await.as_deref(),
+            Some("10.20.30")
+        );
         assert_eq!(std::fs::read(dir.path().join("probes")).unwrap(), b"xx");
         let other = dir.path().join("other.sh");
         std::fs::write(&other, "printf '4.5.6\\n'\n").unwrap();
         launch.prefix_args = vec![other.into_os_string()];
-        assert_eq!(qoder_probed_version(&launch).await.as_deref(), Some("4.5.6"));
+        assert_eq!(
+            qoder_probed_version(&launch).await.as_deref(),
+            Some("4.5.6")
+        );
     }
 
     #[cfg(unix)]
@@ -17355,12 +17601,9 @@ mod tests {
 
         // The declared probe's program doesn't exist, so the probe yields
         // nothing; the convention path must still read the real install.
-        let version = system_probed_version_with(
-            Some("codeg-missing-probe-cmd-e2e --version"),
-            &bin,
-            None,
-        )
-        .await;
+        let version =
+            system_probed_version_with(Some("codeg-missing-probe-cmd-e2e --version"), &bin, None)
+                .await;
         assert_eq!(version.as_deref(), Some("3.2.1"));
     }
 
@@ -17513,7 +17756,10 @@ mod tests {
         // codeg's old codeg-invented markers map onto grok's real enum so the
         // dropdown, launch flag, and grok's TUI agree.
         let approve = parse_grok_settings("[ui]\npermission_mode = \"always-approve\"\n");
-        assert_eq!(approve.permission_mode.as_deref(), Some("bypassPermissions"));
+        assert_eq!(
+            approve.permission_mode.as_deref(),
+            Some("bypassPermissions")
+        );
         let ask = parse_grok_settings("[ui]\npermission_mode = \"ask\"\n");
         assert_eq!(ask.permission_mode.as_deref(), Some("default"));
         // A real grok mode is preserved untouched.
@@ -17587,10 +17833,15 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(merged.contains("session_summary"), "inline sibling preserved");
+        assert!(
+            merged.contains("session_summary"),
+            "inline sibling preserved"
+        );
         assert!(merged.contains("grok-4.5"), "inline default preserved");
         assert_eq!(
-            parse_grok_settings(&merged).default_reasoning_effort.as_deref(),
+            parse_grok_settings(&merged)
+                .default_reasoning_effort
+                .as_deref(),
             Some("high")
         );
     }
@@ -17599,8 +17850,7 @@ mod tests {
     fn apply_grok_structured_config_removes_on_none() {
         let base = "[ui]\npermission_mode = \"ask\"\n\n\
                     [models]\ndefault_reasoning_effort = \"high\"\n";
-        let merged =
-            apply_grok_structured_config(base, &GrokStructuredConfig::default()).unwrap();
+        let merged = apply_grok_structured_config(base, &GrokStructuredConfig::default()).unwrap();
         let back = parse_grok_settings(&merged);
         assert!(back.permission_mode.is_none(), "unset removes the key");
         assert!(back.default_reasoning_effort.is_none());
@@ -17719,9 +17969,7 @@ mod tests {
         // No approvals wanted: no preset says exactly that without widening the
         // sandbox, and the model-screened default is the nearest.
         assert_eq!(
-            initial_mode_for(
-                "approval_policy = \"never\"\nsandbox_mode = \"workspace-write\"\n"
-            ),
+            initial_mode_for("approval_policy = \"never\"\nsandbox_mode = \"workspace-write\"\n"),
             Some("agent")
         );
     }
@@ -18241,9 +18489,8 @@ mod tests {
 
         // Other `[features]` keys are not projected, and must not be mistaken
         // for this one.
-        let other = codex_config_projection_from_toml(
-            "model = \"gpt-5\"\n\n[features]\nskills = true\n",
-        );
+        let other =
+            codex_config_projection_from_toml("model = \"gpt-5\"\n\n[features]\nskills = true\n");
         assert_eq!(plain, other);
     }
 
@@ -18277,7 +18524,10 @@ mod tests {
         let user_own = "[model.mine]\nmodel = \"mine\"\nbase_url = \"https://own/v1\"\n";
         let merged = apply_grok_structured_config(
             user_own,
-            &custom(Some(vec!["glm-5.2", "main", "mine", "kimi-k3"]), "https://gw/v1"),
+            &custom(
+                Some(vec!["glm-5.2", "main", "mine", "kimi-k3"]),
+                "https://gw/v1",
+            ),
         )
         .unwrap();
         let back = parse_grok_settings(&merged);
@@ -18286,7 +18536,10 @@ mod tests {
         assert_eq!(back.custom_extra_models, ["glm-5.2", "kimi-k3"]);
         let doc: toml::Table = toml::from_str(&merged).unwrap();
         assert_eq!(doc["model"]["glm-5.2"]["model"].as_str(), Some("glm-5.2"));
-        assert_eq!(doc["model"]["mine"]["base_url"].as_str(), Some("https://own/v1"));
+        assert_eq!(
+            doc["model"]["mine"]["base_url"].as_str(),
+            Some("https://own/v1")
+        );
         assert!(doc["model"]["mine"].get("model_provider").is_none());
         let provider = &doc["model_providers"]["codeg"];
         assert_eq!(provider["base_url"].as_str(), Some("https://gw/v1"));
@@ -18298,20 +18551,29 @@ mod tests {
         let back = parse_grok_settings(&moved);
         assert_eq!(back.custom_extra_models, ["glm-5.2", "kimi-k3"]);
         let doc: toml::Table = toml::from_str(&moved).unwrap();
-        assert_eq!(doc["model_providers"]["codeg"]["base_url"].as_str(), Some("https://gw2/v1"));
+        assert_eq!(
+            doc["model_providers"]["codeg"]["base_url"].as_str(),
+            Some("https://gw2/v1")
+        );
 
         // Unpicked ones go; an emptied list takes the provider with it.
-        let fewer = apply_grok_structured_config(&moved, &custom(Some(vec!["kimi-k3"]), "https://gw2/v1"))
-            .unwrap();
+        let fewer =
+            apply_grok_structured_config(&moved, &custom(Some(vec!["kimi-k3"]), "https://gw2/v1"))
+                .unwrap();
         assert_eq!(parse_grok_settings(&fewer).custom_extra_models, ["kimi-k3"]);
-        let none = apply_grok_structured_config(&fewer, &custom(Some(vec![]), "https://gw2/v1")).unwrap();
+        let none =
+            apply_grok_structured_config(&fewer, &custom(Some(vec![]), "https://gw2/v1")).unwrap();
         let doc: toml::Table = toml::from_str(&none).unwrap();
         assert!(doc.get("model_providers").is_none(), "{none}");
         assert!(doc["model"].get("kimi-k3").is_none());
-        assert_eq!(doc["model"]["mine"]["base_url"].as_str(), Some("https://own/v1"));
+        assert_eq!(
+            doc["model"]["mine"]["base_url"].as_str(),
+            Some("https://own/v1")
+        );
 
         // Clearing the managed model clears codeg's extras too.
-        let cleared = apply_grok_structured_config(&fewer, &GrokStructuredConfig::default()).unwrap();
+        let cleared =
+            apply_grok_structured_config(&fewer, &GrokStructuredConfig::default()).unwrap();
         let doc: toml::Table = toml::from_str(&cleared).unwrap();
         assert!(doc.get("model_providers").is_none(), "{cleared}");
         assert!(doc["model"].get("kimi-k3").is_none());
@@ -18323,7 +18585,8 @@ mod tests {
     /// endpoint and key, and the next extras ride the user's key again.
     #[test]
     fn a_grok_codeg_provider_with_a_key_of_the_users_own_stays() {
-        let own = "[model_providers.codeg]\nbase_url = \"https://gw/v1\"\nmax_request_bytes = 25000000\n";
+        let own =
+            "[model_providers.codeg]\nbase_url = \"https://gw/v1\"\nmax_request_bytes = 25000000\n";
         let settings = |extras: Vec<&str>| GrokStructuredConfig {
             custom_model_id: Some("main".into()),
             custom_base_url: Some("https://gw2/v1".into()),
@@ -18334,8 +18597,14 @@ mod tests {
         let with = apply_grok_structured_config(own, &settings(vec!["x"])).unwrap();
         let doc: toml::Table = toml::from_str(&with).unwrap();
         // The endpoint codeg's extras ride follows the panel; the user's key stays.
-        assert_eq!(doc["model_providers"]["codeg"]["base_url"].as_str(), Some("https://gw2/v1"));
-        assert_eq!(doc["model_providers"]["codeg"]["max_request_bytes"].as_integer(), Some(25000000));
+        assert_eq!(
+            doc["model_providers"]["codeg"]["base_url"].as_str(),
+            Some("https://gw2/v1")
+        );
+        assert_eq!(
+            doc["model_providers"]["codeg"]["max_request_bytes"].as_integer(),
+            Some(25000000)
+        );
         for after in [
             apply_grok_structured_config(&with, &settings(vec![])).unwrap(),
             apply_grok_structured_config(&with, &GrokStructuredConfig::default()).unwrap(),
@@ -18392,8 +18661,14 @@ mod tests {
         )
         .unwrap();
         let doc: toml::Table = toml::from_str(&renamed).unwrap();
-        assert!(doc["model"]["next"].get("model_provider").is_none(), "{renamed}");
-        assert_eq!(doc["model"]["next"]["base_url"].as_str(), Some("https://gw/v1"));
+        assert!(
+            doc["model"]["next"].get("model_provider").is_none(),
+            "{renamed}"
+        );
+        assert_eq!(
+            doc["model"]["next"]["base_url"].as_str(),
+            Some("https://gw/v1")
+        );
         assert!(parse_grok_settings(&renamed).custom_extra_models.is_empty());
     }
 
@@ -18446,7 +18721,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(!merged.contains("base_url"), "empty base_url must omit the key");
+        assert!(
+            !merged.contains("base_url"),
+            "empty base_url must omit the key"
+        );
         let back = parse_grok_settings(&merged);
         assert_eq!(back.custom_model_id.as_deref(), Some("foo"));
         assert!(back.custom_base_url.is_none());
@@ -18480,7 +18758,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(!merged.contains("old"), "the stale block + default must be gone");
+        assert!(
+            !merged.contains("old"),
+            "the stale block + default must be gone"
+        );
         let back = parse_grok_settings(&merged);
         assert_eq!(back.custom_model_id.as_deref(), Some("new"));
         assert_eq!(back.custom_base_url.as_deref(), Some("https://new/v1"));
@@ -18489,7 +18770,8 @@ mod tests {
     #[test]
     fn apply_grok_custom_model_update_preserves_unmanaged_block_keys() {
         // Editing a managed block keeps keys codeg doesn't own (e.g. temperature).
-        let base = "[model.foo]\nmodel = \"foo\"\ntemperature = 0.7\nbase_url = \"https://old/v1\"\n\n\
+        let base =
+            "[model.foo]\nmodel = \"foo\"\ntemperature = 0.7\nbase_url = \"https://old/v1\"\n\n\
                     [models]\ndefault = \"foo\"\n";
         let merged = apply_grok_structured_config(
             base,
@@ -18509,8 +18791,7 @@ mod tests {
     fn apply_grok_custom_model_clear_removes_managed_block_and_default() {
         let base = "[model.foo]\nmodel = \"foo\"\nbase_url = \"https://x/v1\"\n\n\
                     [models]\ndefault = \"foo\"\n";
-        let merged =
-            apply_grok_structured_config(base, &GrokStructuredConfig::default()).unwrap();
+        let merged = apply_grok_structured_config(base, &GrokStructuredConfig::default()).unwrap();
         assert!(!merged.contains("[model."), "managed block removed");
         let back = parse_grok_settings(&merged);
         assert!(back.custom_model_id.is_none());
@@ -18773,8 +19054,7 @@ mod tests {
         // Clearing the (empty) custom form must NOT delete a hand-set stock
         // `[models].default` that was never codeg-managed.
         let base = "[models]\ndefault = \"grok-4.5\"\n";
-        let merged =
-            apply_grok_structured_config(base, &GrokStructuredConfig::default()).unwrap();
+        let merged = apply_grok_structured_config(base, &GrokStructuredConfig::default()).unwrap();
         assert!(merged.contains("default = \"grok-4.5\""));
     }
 
@@ -18795,8 +19075,7 @@ mod tests {
         );
         // `None` removes an existing key.
         let base = "[session]\nauto_compact_threshold_percent = 70\n";
-        let cleared =
-            apply_grok_structured_config(base, &GrokStructuredConfig::default()).unwrap();
+        let cleared = apply_grok_structured_config(base, &GrokStructuredConfig::default()).unwrap();
         assert!(parse_grok_settings(&cleared)
             .auto_compact_threshold_percent
             .is_none());
@@ -19085,7 +19364,10 @@ mod tests {
 
         let after = read_json_object_or_empty(&trust);
         assert_eq!(after.get(&canonical_key(&ws)), None);
-        assert_eq!(after.get("/some/other"), Some(&serde_json::Value::Bool(true)));
+        assert_eq!(
+            after.get("/some/other"),
+            Some(&serde_json::Value::Bool(true))
+        );
         assert_eq!(after.get("/denied"), Some(&serde_json::Value::Bool(false)));
     }
 
@@ -19427,10 +19709,7 @@ mod tests {
     // composer sends is clamped straight back and the picker looks broken. These
     // pin the shape pi actually reads.
 
-    fn pi_reasoning_spec(
-        reasoning: bool,
-        map: &[(&str, Option<&str>)],
-    ) -> PiModelReasoningSpec {
+    fn pi_reasoning_spec(reasoning: bool, map: &[(&str, Option<&str>)]) -> PiModelReasoningSpec {
         PiModelReasoningSpec {
             reasoning,
             thinking_level_map: map
@@ -19457,7 +19736,11 @@ mod tests {
             "gpt-5.6-sol",
             Some(&pi_reasoning_spec(
                 true,
-                &[("off", Some("none")), ("minimal", None), ("xhigh", Some("xhigh"))],
+                &[
+                    ("off", Some("none")),
+                    ("minimal", None),
+                    ("xhigh", Some("xhigh")),
+                ],
             )),
         );
 
@@ -19481,7 +19764,11 @@ mod tests {
             "reasoning-model",
             Some(&pi_reasoning_spec(
                 true,
-                &[("minimal", Some("minimal")), ("max", Some("max")), ("ultra", Some("ultra"))],
+                &[
+                    ("minimal", Some("minimal")),
+                    ("max", Some("max")),
+                    ("ultra", Some("ultra")),
+                ],
             )),
         );
 
@@ -19737,8 +20024,16 @@ mod tests {
     fn pi_config_projection_reads_selected_agent_directory() {
         let default = tempfile::tempdir().unwrap();
         let custom = tempfile::tempdir().unwrap();
-        fs::write(default.path().join("settings.json"), r#"{"defaultModel":"wrong"}"#).unwrap();
-        fs::write(custom.path().join("settings.json"), r#"{"defaultModel":"right","defaultThinkingLevel":"max"}"#).unwrap();
+        fs::write(
+            default.path().join("settings.json"),
+            r#"{"defaultModel":"wrong"}"#,
+        )
+        .unwrap();
+        fs::write(
+            custom.path().join("settings.json"),
+            r#"{"defaultModel":"right","defaultThinkingLevel":"max"}"#,
+        )
+        .unwrap();
         let loaded = load_pi_config_at(custom.path());
         assert_eq!(loaded.default_model.as_deref(), Some("right"));
         assert_eq!(loaded.default_thinking_level.as_deref(), Some("max"));
@@ -19778,8 +20073,14 @@ esac
 "#,
         );
         let mut env = BTreeMap::new();
-        env.insert("PI_ACP_PI_COMMAND".into(), script.to_string_lossy().into_owned());
-        env.insert("PI_CODING_AGENT_DIR".into(), temp.path().to_string_lossy().into_owned());
+        env.insert(
+            "PI_ACP_PI_COMMAND".into(),
+            script.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "PI_CODING_AGENT_DIR".into(),
+            temp.path().to_string_lossy().into_owned(),
+        );
         let catalog = query_pi_model_catalog(&env, PI_ANSWER_DEADLINE).await;
         assert_eq!(catalog.status, PiCatalogStatus::Ok);
         assert_eq!(catalog.models.len(), 1);
@@ -19887,7 +20188,10 @@ echo {"id":"codeg-models","type":"response","command":"get_available_models","su
 "#.replace('\n', "\r\n"),
         ).unwrap();
         let mut env = BTreeMap::new();
-        env.insert("PI_ACP_PI_COMMAND".into(), script.to_string_lossy().into_owned());
+        env.insert(
+            "PI_ACP_PI_COMMAND".into(),
+            script.to_string_lossy().into_owned(),
+        );
         let catalog = query_pi_model_catalog(&env, PI_ANSWER_DEADLINE).await;
         assert_eq!(catalog.status, PiCatalogStatus::Ok);
         assert_eq!(catalog.models.len(), 1);
@@ -19950,7 +20254,11 @@ echo {"id":"codeg-models","type":"response","command":"get_available_models","su
         );
         set_pi_custom_models(
             &mut entry,
-            &[" kept ".to_string(), "fresh".to_string(), "kept".to_string()],
+            &[
+                " kept ".to_string(),
+                "fresh".to_string(),
+                "kept".to_string(),
+            ],
             "chosen",
         );
         assert_eq!(
@@ -20073,7 +20381,11 @@ echo {"id":"codeg-models","type":"response","command":"get_available_models","su
             "gpt-5.6-sol",
             Some(&pi_reasoning_spec(
                 true,
-                &[("off", Some("none")), ("minimal", None), ("low", Some("LOW"))],
+                &[
+                    ("off", Some("none")),
+                    ("minimal", None),
+                    ("low", Some("LOW")),
+                ],
             )),
         );
 
@@ -20082,7 +20394,10 @@ echo {"id":"codeg-models","type":"response","command":"get_available_models","su
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "gpt-5.6-sol");
         assert_eq!(models[0].reasoning, Some(true));
-        assert_eq!(models[0].thinking_level_map["off"], Some("none".to_string()));
+        assert_eq!(
+            models[0].thinking_level_map["off"],
+            Some("none".to_string())
+        );
         assert_eq!(models[0].thinking_level_map["minimal"], None);
         assert_eq!(models[0].thinking_level_map["low"], Some("LOW".to_string()));
     }
@@ -20454,10 +20769,7 @@ wire_api = "responses"
 base_url = "https://gateway.example/v1"
 wire_api = "chat"
 "#;
-        let other = codeg.replace(
-            "model_provider = \"codeg\"",
-            "model_provider = \"other\"",
-        );
+        let other = codeg.replace("model_provider = \"codeg\"", "model_provider = \"other\"");
 
         let p_codeg = codex_config_projection_from_toml(codeg);
         let p_other = codex_config_projection_from_toml(&other);
@@ -20493,7 +20805,10 @@ wire_api = "chat"
         // behavior; the bare `model` still projects.
         let bare = codex_config_projection_from_toml("model = \"gpt-5-codex\"\n");
         assert!(!bare.contains_key("modelProvider"));
-        assert_eq!(bare.get("model").and_then(|v| v.as_str()), Some("gpt-5-codex"));
+        assert_eq!(
+            bare.get("model").and_then(|v| v.as_str()),
+            Some("gpt-5-codex")
+        );
 
         // Malformed TOML must not panic — yields an empty projection.
         assert!(codex_config_projection_from_toml("model_provider = ").is_empty());
@@ -20668,7 +20983,10 @@ wire_api = "chat"
             out.get("ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION"),
             Some(&Some("via gateway".to_string()))
         );
-        assert_eq!(out.get("ANTHROPIC_MODEL"), Some(&Some("gw/opus".to_string())));
+        assert_eq!(
+            out.get("ANTHROPIC_MODEL"),
+            Some(&Some("gw/opus".to_string()))
+        );
 
         // Omitted custom keys are authoritative clears (None => remove from env),
         // matching the five model fields' overwrite semantics.
@@ -20714,7 +21032,10 @@ wire_api = "chat"
 
         // A legacy plain slug passes through as the model.
         let legacy = parse_provider_model(AgentType::Codex, Some("gpt-5.5"));
-        assert_eq!(legacy.get("OPENAI_MODEL"), Some(&Some("gpt-5.5".to_string())));
+        assert_eq!(
+            legacy.get("OPENAI_MODEL"),
+            Some(&Some("gpt-5.5".to_string()))
+        );
 
         // No models → OPENAI_MODEL cleared (None).
         let empty = parse_provider_model(AgentType::Codex, Some(r#"{"models":[]}"#));
@@ -20991,7 +21312,10 @@ wire_api = "chat"
             "the legacy approvalMode key is dropped: the CLI never reads it \
              from cli-config.json"
         );
-        assert_eq!(v.pointer("/sandbox/mode"), Some(&serde_json::json!("enabled")));
+        assert_eq!(
+            v.pointer("/sandbox/mode"),
+            Some(&serde_json::json!("enabled"))
+        );
         assert_eq!(
             v.pointer("/permissions/allow"),
             Some(&serde_json::json!(["Shell(npm run build)"]))
@@ -21014,7 +21338,9 @@ wire_api = "chat"
         // any inherited one instead of probing a credential a launch wouldn't use.
         let cleared = qoder_probe_env(&db, Some("")).await;
         assert_eq!(
-            cleared.get("QODER_PERSONAL_ACCESS_TOKEN").map(String::as_str),
+            cleared
+                .get("QODER_PERSONAL_ACCESS_TOKEN")
+                .map(String::as_str),
             Some("")
         );
         let unset = qoder_probe_env(&db, None).await;
@@ -21031,11 +21357,11 @@ wire_api = "chat"
         // API-key mode: the form value wins over saved env and is trimmed; the
         // base URL is always scrubbed to empty (⇒ removed by run_cursor_probe).
         let env = cursor_probe_env(&db, Some("  my-key  ")).await;
-        assert_eq!(env.get("CURSOR_API_KEY").map(String::as_str), Some("my-key"));
         assert_eq!(
-            env.get("CURSOR_API_BASE_URL").map(String::as_str),
-            Some("")
+            env.get("CURSOR_API_KEY").map(String::as_str),
+            Some("my-key")
         );
+        assert_eq!(env.get("CURSOR_API_BASE_URL").map(String::as_str), Some(""));
 
         // Subscription passes an empty key → present but empty, so the probe
         // strips any inherited value instead of leaking it.
@@ -21139,8 +21465,7 @@ wire_api = "chat"
     #[test]
     fn parse_cursor_models_tolerates_ansi_markers_and_bare_ids() {
         // ANSI SGR + a leading list marker + a bare-id line with no label.
-        let stdout =
-            "\u{1b}[1mAvailable models\u{1b}[0m\n- gpt-5.2 - GPT-5.2\ncomposer-2.5\n";
+        let stdout = "\u{1b}[1mAvailable models\u{1b}[0m\n- gpt-5.2 - GPT-5.2\ncomposer-2.5\n";
         let (models, default_model) = parse_cursor_models(stdout);
         assert_eq!(default_model, None);
         assert_eq!(models.len(), 2);
@@ -21667,7 +21992,11 @@ wire_api = "chat"
         assert_eq!(qoder_native_install(home.path()), None);
         let cli = home.path().join(".qoder/bin/qodercli/qodercli");
         std::fs::create_dir_all(&cli).expect("dir in its place");
-        assert_eq!(qoder_native_install(home.path()), None, "a directory is no CLI");
+        assert_eq!(
+            qoder_native_install(home.path()),
+            None,
+            "a directory is no CLI"
+        );
         std::fs::remove_dir(&cli).expect("remove dir");
         std::fs::write(&cli, "#!/bin/sh\n").expect("write cli");
         assert_eq!(qoder_native_install(home.path()), Some(cli));
@@ -21998,8 +22327,14 @@ wire_api = "chat"
     fn parse_env_file_ignores_comments_and_strips_quotes() {
         let raw = "# comment\n\nexport OPENROUTER_API_KEY=\"sk-or-123\"\nOPENAI_BASE_URL='https://x.test/v1'\nBARE=plain\n=novalue\n";
         let map = parse_env_file(raw);
-        assert_eq!(map.get("OPENROUTER_API_KEY").map(String::as_str), Some("sk-or-123"));
-        assert_eq!(map.get("OPENAI_BASE_URL").map(String::as_str), Some("https://x.test/v1"));
+        assert_eq!(
+            map.get("OPENROUTER_API_KEY").map(String::as_str),
+            Some("sk-or-123")
+        );
+        assert_eq!(
+            map.get("OPENAI_BASE_URL").map(String::as_str),
+            Some("https://x.test/v1")
+        );
         assert_eq!(map.get("BARE").map(String::as_str), Some("plain"));
         assert!(!map.contains_key(""));
     }
@@ -22009,9 +22344,18 @@ wire_api = "chat"
         let existing = "# secrets\nOPENROUTER_API_KEY=old\n\nOTHER_TOKEN=keep\n";
         let out = patch_env_text(existing, &[("OPENROUTER_API_KEY", "new")]);
         assert!(out.contains("# secrets"), "comment preserved: {out}");
-        assert!(out.contains("OPENROUTER_API_KEY=new"), "key replaced: {out}");
-        assert!(!out.contains("OPENROUTER_API_KEY=old"), "old value gone: {out}");
-        assert!(out.contains("OTHER_TOKEN=keep"), "unrelated key preserved: {out}");
+        assert!(
+            out.contains("OPENROUTER_API_KEY=new"),
+            "key replaced: {out}"
+        );
+        assert!(
+            !out.contains("OPENROUTER_API_KEY=old"),
+            "old value gone: {out}"
+        );
+        assert!(
+            out.contains("OTHER_TOKEN=keep"),
+            "unrelated key preserved: {out}"
+        );
         // Replacement happens in place, not appended at the end.
         assert_eq!(out.matches("OPENROUTER_API_KEY=").count(), 1);
         assert!(out.ends_with('\n'));
@@ -22023,13 +22367,22 @@ wire_api = "chat"
         // last-occurrence-wins, so a stale second line would shadow the update.
         let existing = "OPENAI_API_KEY=old1\nKEEP=1\nOPENAI_API_KEY=old2\n";
         let out = patch_env_text(existing, &[("OPENAI_API_KEY", "new")]);
-        assert_eq!(out.matches("OPENAI_API_KEY=").count(), 1, "single key: {out}");
+        assert_eq!(
+            out.matches("OPENAI_API_KEY=").count(),
+            1,
+            "single key: {out}"
+        );
         assert!(out.contains("OPENAI_API_KEY=new"));
-        assert!(!out.contains("old1") && !out.contains("old2"), "stale gone: {out}");
+        assert!(
+            !out.contains("old1") && !out.contains("old2"),
+            "stale gone: {out}"
+        );
         assert!(out.contains("KEEP=1"));
         // And a reader of the result sees the new value, not a stale shadow.
         assert_eq!(
-            parse_env_file(&out).get("OPENAI_API_KEY").map(String::as_str),
+            parse_env_file(&out)
+                .get("OPENAI_API_KEY")
+                .map(String::as_str),
             Some("new")
         );
     }
@@ -22060,7 +22413,8 @@ wire_api = "chat"
 
     #[test]
     fn merge_hermes_model_config_sets_model_and_keeps_other_keys() {
-        let existing = "terminal:\n  backend: local\nmodel:\n  default: old-model\n  provider: openai\n";
+        let existing =
+            "terminal:\n  backend: local\nmodel:\n  default: old-model\n  provider: openai\n";
         let merged = merge_hermes_model_config(
             Some(existing),
             "openrouter",
@@ -22071,14 +22425,20 @@ wire_api = "chat"
         .expect("merge");
         let value: serde_yaml::Value = serde_yaml::from_str(&merged).expect("parse merged");
         let model = value.get("model").expect("model section");
-        assert_eq!(model.get("provider").and_then(|v| v.as_str()), Some("openrouter"));
+        assert_eq!(
+            model.get("provider").and_then(|v| v.as_str()),
+            Some("openrouter")
+        );
         assert_eq!(
             model.get("default").and_then(|v| v.as_str()),
             Some("moonshotai/kimi-k2")
         );
         // Unrelated top-level keys survive the targeted merge.
         assert_eq!(
-            value.get("terminal").and_then(|t| t.get("backend")).and_then(|v| v.as_str()),
+            value
+                .get("terminal")
+                .and_then(|t| t.get("backend"))
+                .and_then(|v| v.as_str()),
             Some("local")
         );
         // No base_url was requested, so none is written.
@@ -22097,7 +22457,10 @@ wire_api = "chat"
         .expect("merge with base");
         let value: serde_yaml::Value = serde_yaml::from_str(&with_base).expect("parse");
         assert_eq!(
-            value.get("model").and_then(|m| m.get("base_url")).and_then(|v| v.as_str()),
+            value
+                .get("model")
+                .and_then(|m| m.get("base_url"))
+                .and_then(|v| v.as_str()),
             Some("https://api.test/v1")
         );
         // Set("") clears the field (user emptied the API URL input).
@@ -22123,7 +22486,10 @@ wire_api = "chat"
         .expect("merge preserve");
         let value: serde_yaml::Value = serde_yaml::from_str(&kept).expect("parse");
         assert_eq!(
-            value.get("model").and_then(|m| m.get("base_url")).and_then(|v| v.as_str()),
+            value
+                .get("model")
+                .and_then(|m| m.get("base_url"))
+                .and_then(|v| v.as_str()),
             Some("https://api.test/v1")
         );
     }
@@ -22220,7 +22586,10 @@ wire_api = "chat"
         );
         assert_eq!(other.provider.as_deref(), Some("openrouter"));
         assert_eq!(other.base_url, None);
-        assert_eq!(hermes_model_projection("not: [valid"), HermesModelProjection::default());
+        assert_eq!(
+            hermes_model_projection("not: [valid"),
+            HermesModelProjection::default()
+        );
     }
 
     /// `providers.codeg` of a written config.
@@ -22254,10 +22623,16 @@ wire_api = "chat"
             model.get("provider").and_then(|v| v.as_str()),
             Some("custom:codeg")
         );
-        assert_eq!(model.get("default").and_then(|v| v.as_str()), Some("gpt-5.5"));
+        assert_eq!(
+            model.get("default").and_then(|v| v.as_str()),
+            Some("gpt-5.5")
+        );
         assert!(model.get("api_key").is_none() && model.get("base_url").is_none());
         let entry = hermes_codeg_entry(&with_key);
-        assert_eq!(entry.get("api_key").and_then(|v| v.as_str()), Some("sk-abc"));
+        assert_eq!(
+            entry.get("api_key").and_then(|v| v.as_str()),
+            Some("sk-abc")
+        );
         assert_eq!(
             entry.get("base_url").and_then(|v| v.as_str()),
             Some("https://endpoint.test/v1")
@@ -22302,12 +22677,18 @@ wire_api = "chat"
             Some("anthropic_messages"),
             "custom→custom re-save preserves api_mode"
         );
-        assert_eq!(entry.get("base_url").and_then(|v| v.as_str()), Some("https://e/v1"));
+        assert_eq!(
+            entry.get("base_url").and_then(|v| v.as_str()),
+            Some("https://e/v1")
+        );
         assert_eq!(entry.get("api_key").and_then(|v| v.as_str()), Some("sk-1"));
         let value: serde_yaml::Value = serde_yaml::from_str(&resaved).expect("parse");
         let model = value.get("model").expect("model section");
         for field in ["base_url", "api_key", "api_mode"] {
-            assert!(model.get(field).is_none(), "{field} moved to providers.codeg");
+            assert!(
+                model.get(field).is_none(),
+                "{field} moved to providers.codeg"
+            );
         }
         assert_eq!(
             value
@@ -22348,8 +22729,14 @@ wire_api = "chat"
             .expect("merge switch");
             let value: serde_yaml::Value = serde_yaml::from_str(&switched).expect("parse");
             let model = value.get("model").expect("model section");
-            assert!(model.get("api_key").is_none(), "stale inline key must be scrubbed");
-            assert!(model.get("api_mode").is_none(), "stale api_mode must be scrubbed");
+            assert!(
+                model.get("api_key").is_none(),
+                "stale inline key must be scrubbed"
+            );
+            assert!(
+                model.get("api_mode").is_none(),
+                "stale api_mode must be scrubbed"
+            );
             assert!(hermes_codeg_entry(&switched).is_null(), "{switched}");
         }
     }
@@ -22358,7 +22745,8 @@ wire_api = "chat"
     fn plan_hermes_write_preserves_base_url_for_fixed_endpoint_provider() {
         // Anthropic (needsBaseUrl: false) behind a proxy: a structured save that
         // doesn't touch the hidden API URL field must keep the existing endpoint.
-        let existing = "model:\n  provider: anthropic\n  default: old\n  base_url: https://my-proxy/v1\n";
+        let existing =
+            "model:\n  provider: anthropic\n  default: old\n  base_url: https://my-proxy/v1\n";
         let (yaml, env) = plan_hermes_write(
             "anthropic",
             Some("sk-ant"),
@@ -22370,7 +22758,10 @@ wire_api = "chat"
         .expect("plan");
         let value: serde_yaml::Value = serde_yaml::from_str(&yaml).expect("yaml");
         assert_eq!(
-            value.get("model").and_then(|m| m.get("base_url")).and_then(|v| v.as_str()),
+            value
+                .get("model")
+                .and_then(|m| m.get("base_url"))
+                .and_then(|v| v.as_str()),
             Some("https://my-proxy/v1"),
             "out-of-band base_url must survive a structured save"
         );
@@ -22396,7 +22787,10 @@ wire_api = "chat"
         .expect("plan");
         let value: serde_yaml::Value = serde_yaml::from_str(&yaml).expect("yaml");
         assert_eq!(
-            value.get("model").and_then(|m| m.get("provider")).and_then(|v| v.as_str()),
+            value
+                .get("model")
+                .and_then(|m| m.get("provider"))
+                .and_then(|v| v.as_str()),
             Some("anthropic")
         );
         assert!(
@@ -22424,8 +22818,8 @@ wire_api = "chat"
             assert!(!env.iter().any(|(k, _)| *k == "OPENROUTER_API_KEY"));
         }
         // A provided key is written alongside the neutralization.
-        let (_, env) = plan_hermes_write("openrouter", Some("sk-or"), "m", None, None, None)
-            .expect("keyed");
+        let (_, env) =
+            plan_hermes_write("openrouter", Some("sk-or"), "m", None, None, None).expect("keyed");
         assert!(env.contains(&("OPENROUTER_API_KEY", "sk-or".to_string())));
         assert!(env.contains(&("OPENAI_API_KEY", String::new())));
     }
@@ -22472,7 +22866,11 @@ wire_api = "chat"
         let inode_before = fs::metadata(&env_path).unwrap().ino();
         write_hermes_secret_file(&env_path, "OPENROUTER_API_KEY=sk-2\n", ".env")
             .expect("rewrite env");
-        assert_eq!(mode_of(&env_path), 0o640, "existing managed mode must be preserved");
+        assert_eq!(
+            mode_of(&env_path),
+            0o640,
+            "existing managed mode must be preserved"
+        );
         assert_eq!(
             fs::metadata(&env_path).unwrap().ino(),
             inode_before,
@@ -22499,7 +22897,10 @@ wire_api = "chat"
         write_hermes_secret_file(&link, "model:\n  provider: anthropic\n", "config.yaml")
             .expect("write through symlink");
         assert!(
-            fs::symlink_metadata(&link).unwrap().file_type().is_symlink(),
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
             "the symlink must be preserved, not replaced by a regular file"
         );
         assert_eq!(
@@ -22519,7 +22920,10 @@ wire_api = "chat"
         let real = dir.join("vault-hermes.env");
         let link = dir.join(".env");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        assert!(fs::metadata(&link).is_err(), "precondition: dangling symlink");
+        assert!(
+            fs::metadata(&link).is_err(),
+            "precondition: dangling symlink"
+        );
 
         write_hermes_secret_file(&link, "OPENROUTER_API_KEY=sk\n", ".env").expect("write");
         // The target is created THROUGH the symlink and is owner-only (0600), not
@@ -22529,9 +22933,15 @@ wire_api = "chat"
             0o600,
             "a freshly created symlink target must be 0600"
         );
-        assert_eq!(fs::read_to_string(&real).unwrap(), "OPENROUTER_API_KEY=sk\n");
+        assert_eq!(
+            fs::read_to_string(&real).unwrap(),
+            "OPENROUTER_API_KEY=sk\n"
+        );
         assert!(
-            fs::symlink_metadata(&link).unwrap().file_type().is_symlink(),
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
             "the symlink itself must be preserved"
         );
     }
@@ -22556,7 +22966,11 @@ wire_api = "chat"
         fs::write(&env_path, "OPENROUTER_API_KEY=old\n").unwrap();
         fs::set_permissions(&env_path, fs::Permissions::from_mode(0o644)).unwrap();
         write_hermes_secret_file(&env_path, "OPENROUTER_API_KEY=new\n", ".env").unwrap();
-        assert_eq!(mode_of(&env_path), 0o600, "a world-readable 0644 secret → 0600");
+        assert_eq!(
+            mode_of(&env_path),
+            0o600,
+            "a world-readable 0644 secret → 0600"
+        );
         assert_eq!(
             fs::read_to_string(&env_path).unwrap(),
             "OPENROUTER_API_KEY=new\n"
@@ -22567,7 +22981,11 @@ wire_api = "chat"
         fs::write(&managed, "K=1\n").unwrap();
         fs::set_permissions(&managed, fs::Permissions::from_mode(0o640)).unwrap();
         write_hermes_secret_file(&managed, "K=2\n", ".env").unwrap();
-        assert_eq!(mode_of(&managed), 0o640, "managed group-shared mode preserved");
+        assert_eq!(
+            mode_of(&managed),
+            0o640,
+            "managed group-shared mode preserved"
+        );
     }
 
     #[cfg(unix)]
@@ -22604,7 +23022,11 @@ wire_api = "chat"
         fs::create_dir_all(&managed).unwrap();
         fs::set_permissions(&managed, fs::Permissions::from_mode(0o755)).unwrap();
         ensure_hermes_home_secure(&managed).expect("ensure managed");
-        assert_eq!(mode_of(&managed), 0o755, "existing hermes home mode preserved");
+        assert_eq!(
+            mode_of(&managed),
+            0o755,
+            "existing hermes home mode preserved"
+        );
     }
 
     // ── Hermes base-URL reconcile (auxiliary/main endpoint parity) ──────────
@@ -22635,11 +23057,19 @@ wire_api = "chat"
     fn plan_hermes_base_url_reconcile_ignores_trailing_slash() {
         // Trailing-slash-only differences must not churn .env (both directions).
         assert_eq!(
-            plan_hermes_base_url_reconcile("openai-api", Some("https://x/v1/"), Some("https://x/v1")),
+            plan_hermes_base_url_reconcile(
+                "openai-api",
+                Some("https://x/v1/"),
+                Some("https://x/v1")
+            ),
             None
         );
         assert_eq!(
-            plan_hermes_base_url_reconcile("openai-api", Some("https://x/v1"), Some("https://x/v1/")),
+            plan_hermes_base_url_reconcile(
+                "openai-api",
+                Some("https://x/v1"),
+                Some("https://x/v1/")
+            ),
             None
         );
     }
@@ -22657,9 +23087,18 @@ wire_api = "chat"
     #[test]
     fn plan_hermes_base_url_reconcile_no_op_when_both_empty() {
         // Absent var and explicitly-empty var both → no-op (no redundant `KEY=`).
-        assert_eq!(plan_hermes_base_url_reconcile("openai-api", None, None), None);
-        assert_eq!(plan_hermes_base_url_reconcile("openai-api", None, Some("")), None);
-        assert_eq!(plan_hermes_base_url_reconcile("openai-api", Some("  "), Some("")), None);
+        assert_eq!(
+            plan_hermes_base_url_reconcile("openai-api", None, None),
+            None
+        );
+        assert_eq!(
+            plan_hermes_base_url_reconcile("openai-api", None, Some("")),
+            None
+        );
+        assert_eq!(
+            plan_hermes_base_url_reconcile("openai-api", Some("  "), Some("")),
+            None
+        );
     }
 
     #[test]
@@ -22690,7 +23129,10 @@ wire_api = "chat"
     fn plan_hermes_base_url_reconcile_openrouter_only_touches_its_own_var() {
         // openrouter never returns an OPENAI_BASE_URL write (that would re-pollute
         // the panel's neutralization); it only reconciles OPENROUTER_BASE_URL.
-        assert_eq!(plan_hermes_base_url_reconcile("openrouter", None, None), None);
+        assert_eq!(
+            plan_hermes_base_url_reconcile("openrouter", None, None),
+            None
+        );
         assert_eq!(
             plan_hermes_base_url_reconcile("openrouter", Some("https://or/api/v1"), None),
             Some(("OPENROUTER_BASE_URL", "https://or/api/v1".to_string()))
@@ -22832,7 +23274,10 @@ wire_api = "chat"
         .unwrap();
         reconcile_hermes_runtime_env_in(home).expect("reconcile");
         let env = fs::read_to_string(home.join(".env")).unwrap();
-        assert!(env.contains("OPENAI_BASE_URL=\n"), "stale base url cleared: {env:?}");
+        assert!(
+            env.contains("OPENAI_BASE_URL=\n"),
+            "stale base url cleared: {env:?}"
+        );
         assert!(env.contains("OPENAI_API_KEY=sk"), "key preserved: {env:?}");
     }
 
@@ -22868,11 +23313,17 @@ wire_api = "chat"
         // either (both an absolute path and a literal `~/…` path are passed as-is).
         let mut abs = BTreeMap::new();
         abs.insert("HERMES_HOME".to_string(), "/tmp/hermes-alt".to_string());
-        assert_eq!(hermes_home_for_launch(&abs), PathBuf::from("/tmp/hermes-alt"));
+        assert_eq!(
+            hermes_home_for_launch(&abs),
+            PathBuf::from("/tmp/hermes-alt")
+        );
 
         let mut tilde = BTreeMap::new();
         tilde.insert("HERMES_HOME".to_string(), "~/alt-hermes".to_string());
-        assert_eq!(hermes_home_for_launch(&tilde), PathBuf::from("~/alt-hermes"));
+        assert_eq!(
+            hermes_home_for_launch(&tilde),
+            PathBuf::from("~/alt-hermes")
+        );
 
         // Both sides of the two checks below resolve `~` off codeg's own `HOME`,
         // and other tests point `HOME` at temp dirs through `temp_env`. Pin it,
@@ -22957,10 +23408,7 @@ wire_api = "chat"
     fn hermes_skip_chmod_requires_a_non_empty_opt_out() {
         // A non-empty opt-out enables skip.
         temp_env::with_vars(
-            [
-                ("HERMES_SKIP_CHMOD", Some("1")),
-                ("HERMES_CONTAINER", None),
-            ],
+            [("HERMES_SKIP_CHMOD", Some("1")), ("HERMES_CONTAINER", None)],
             || assert!(hermes_skip_chmod(), "non-empty HERMES_SKIP_CHMOD skips"),
         );
         // An EMPTY opt-out must NOT skip (Hermes' Python truthiness treats `` as
@@ -23005,9 +23453,14 @@ wire_api = "chat"
         assert_eq!(openai_api.key_env_var, "OPENAI_API_KEY");
         assert!(openai_api.needs_base_url);
         // Hermes' first-priority key var per provider (auth.py PROVIDER_REGISTRY).
-        assert_eq!(hermes_provider("zai").expect("zai").key_env_var, "GLM_API_KEY");
         assert_eq!(
-            hermes_provider("kimi-coding").expect("kimi-coding").key_env_var,
+            hermes_provider("zai").expect("zai").key_env_var,
+            "GLM_API_KEY"
+        );
+        assert_eq!(
+            hermes_provider("kimi-coding")
+                .expect("kimi-coding")
+                .key_env_var,
             "KIMI_API_KEY"
         );
         // OAuth + AWS providers carry no API-key env var (set via terminal --setup
@@ -23120,7 +23573,10 @@ wire_api = "chat"
         assert_eq!(env, vec![("ANTHROPIC_API_KEY", "sk-ant-1".to_string())]);
         let value: serde_yaml::Value = serde_yaml::from_str(&yaml).expect("yaml");
         assert_eq!(
-            value.get("model").and_then(|m| m.get("provider")).and_then(|v| v.as_str()),
+            value
+                .get("model")
+                .and_then(|m| m.get("provider"))
+                .and_then(|v| v.as_str()),
             Some("anthropic")
         );
     }
@@ -23145,9 +23601,15 @@ wire_api = "chat"
             model.get("provider").and_then(|v| v.as_str()),
             Some("custom:codeg")
         );
-        assert_eq!(model.get("default").and_then(|v| v.as_str()), Some("gpt-5.5"));
+        assert_eq!(
+            model.get("default").and_then(|v| v.as_str()),
+            Some("gpt-5.5")
+        );
         let entry = hermes_codeg_entry(&yaml);
-        assert_eq!(entry.get("api_key").and_then(|v| v.as_str()), Some("sk-custom-1"));
+        assert_eq!(
+            entry.get("api_key").and_then(|v| v.as_str()),
+            Some("sk-custom-1")
+        );
         assert_eq!(
             entry.get("base_url").and_then(|v| v.as_str()),
             Some("https://endpoint.test/v1")
@@ -23165,7 +23627,8 @@ wire_api = "chat"
 
         // Switching TO custom from another provider that carried an `api_mode`
         // scrubs the stale mode (it must not bleed into the custom endpoint).
-        let prior = "model:\n  provider: openai-api\n  default: gpt\n  api_mode: chat_completions\n";
+        let prior =
+            "model:\n  provider: openai-api\n  default: gpt\n  api_mode: chat_completions\n";
         let (yaml, _env) = plan_hermes_write(
             "custom",
             Some("sk-2"),
@@ -23197,21 +23660,23 @@ wire_api = "chat"
         )
         .expect("plan");
         assert!(env.is_empty(), "raw mode must not write .env");
-        assert!(yaml.contains("anthropic"), "raw yaml written verbatim: {yaml}");
+        assert!(
+            yaml.contains("anthropic"),
+            "raw yaml written verbatim: {yaml}"
+        );
     }
 
     #[test]
     fn plan_hermes_write_oauth_and_blank_key_produce_no_env() {
         // OAuth provider (empty key var) → no .env update.
-        let (_, env) = plan_hermes_write("nous", Some("ignored"), "m", None, None, None)
-            .expect("oauth");
+        let (_, env) =
+            plan_hermes_write("nous", Some("ignored"), "m", None, None, None).expect("oauth");
         assert!(env.is_empty());
         // Blank key on a keyed provider with no base-URL var → nothing touched.
-        let (_, env) = plan_hermes_write("anthropic", Some("   "), "m", None, None, None)
-            .expect("blank");
-        assert!(env.is_empty());
         let (_, env) =
-            plan_hermes_write("anthropic", None, "m", None, None, None).expect("none");
+            plan_hermes_write("anthropic", Some("   "), "m", None, None, None).expect("blank");
+        assert!(env.is_empty());
+        let (_, env) = plan_hermes_write("anthropic", None, "m", None, None, None).expect("none");
         assert!(env.is_empty());
     }
 
@@ -23222,8 +23687,15 @@ wire_api = "chat"
             "newline in key must be rejected"
         );
         assert!(
-            plan_hermes_write("openai-api", None, "m", None, Some("model: [unterminated"), None)
-                .is_err(),
+            plan_hermes_write(
+                "openai-api",
+                None,
+                "m",
+                None,
+                Some("model: [unterminated"),
+                None
+            )
+            .is_err(),
             "invalid raw yaml must be rejected"
         );
     }
@@ -23250,13 +23722,16 @@ wire_api = "chat"
         );
         let value: serde_yaml::Value = serde_yaml::from_str(&yaml).expect("yaml");
         assert_eq!(
-            value.get("model").and_then(|m| m.get("base_url")).and_then(|v| v.as_str()),
+            value
+                .get("model")
+                .and_then(|m| m.get("base_url"))
+                .and_then(|v| v.as_str()),
             Some("https://api.test/v1")
         );
         // Clearing the base URL writes an empty override so a stale `.env` value
         // can't shadow the default endpoint.
-        let (_, env) = plan_hermes_write("openai-api", None, "m", None, None, None)
-            .expect("clear base");
+        let (_, env) =
+            plan_hermes_write("openai-api", None, "m", None, None, None).expect("clear base");
         assert_eq!(env, vec![("OPENAI_BASE_URL", String::new())]);
     }
 
@@ -23285,7 +23760,10 @@ wire_api = "chat"
     fn project_hermes_key_and_base_falls_back_to_env_base_url() {
         let mut env = BTreeMap::new();
         env.insert("OPENAI_API_KEY".to_string(), "sk-1".to_string());
-        env.insert("OPENAI_BASE_URL".to_string(), "https://proxy/v1".to_string());
+        env.insert(
+            "OPENAI_BASE_URL".to_string(),
+            "https://proxy/v1".to_string(),
+        );
         // No YAML base_url → the panel still sees the endpoint from `.env`, so a
         // later save won't clear it (regression guard for the dual-write change).
         let (key, base) = project_hermes_key_and_base("openai-api", &env, None, None);
@@ -23394,7 +23872,9 @@ wire_api = "chat"
             assert!(npm_run_scripts_args(spec).is_empty(), "{spec}");
         }
         // Grok's postinstall downloads nothing and leaves no runtime to check.
-        assert!(!npm_package_bootstraps_runtime("@xai-official/grok@1.0.112"));
+        assert!(!npm_package_bootstraps_runtime(
+            "@xai-official/grok@1.0.112"
+        ));
         assert_eq!(
             hermes_npx_argv("hermes-agent@1.0.4", &["acp", "--setup"]),
             [
@@ -23442,8 +23922,9 @@ wire_api = "chat"
                         || std::path::Path::new(first)
                             .file_name()
                             .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.trim_end_matches(".cmd").trim_end_matches(".exe")
-                                == "hermes"),
+                            .is_some_and(
+                                |n| n.trim_end_matches(".cmd").trim_end_matches(".exe") == "hermes"
+                            ),
                     "unexpected launcher: {argv:?}"
                 );
             }
@@ -23483,7 +23964,10 @@ wire_api = "chat"
         let serialized = toml::to_string_pretty(&doc).expect("serialize");
         let reparsed: toml::Value = serialized.parse().expect("valid toml");
         let t = reparsed.as_table().unwrap();
-        assert_eq!(t.get("telemetry").and_then(toml::Value::as_bool), Some(true));
+        assert_eq!(
+            t.get("telemetry").and_then(toml::Value::as_bool),
+            Some(true)
+        );
         assert_eq!(
             t.get("default_model").and_then(toml::Value::as_str),
             Some(KIMI_MANAGED_MODEL_ALIAS)
@@ -23515,7 +23999,9 @@ wire_api = "chat"
             Some("claude-opus-4-7")
         );
         assert_eq!(
-            model.get("max_context_size").and_then(toml::Value::as_integer),
+            model
+                .get("max_context_size")
+                .and_then(toml::Value::as_integer),
             Some(200_000)
         );
     }
@@ -23885,7 +24371,10 @@ default_effort = "high"
             .filter_map(|v| v.as_str())
             .collect();
         assert_eq!(efforts, vec!["low", "medium", "high"]);
-        assert_eq!(proj.get("defaultEffort").and_then(|v| v.as_str()), Some("high"));
+        assert_eq!(
+            proj.get("defaultEffort").and_then(|v| v.as_str()),
+            Some("high")
+        );
     }
 
     #[test]
@@ -23937,7 +24426,10 @@ max_context_size = 200000
             Some("https://api.anthropic.com")
         );
         assert_eq!(proj.get("key").and_then(|v| v.as_str()), Some("sk-ant"));
-        assert_eq!(proj.get("authType").and_then(|v| v.as_str()), Some("api_key"));
+        assert_eq!(
+            proj.get("authType").and_then(|v| v.as_str()),
+            Some("api_key")
+        );
         assert_eq!(
             proj.get("modelId").and_then(|v| v.as_str()),
             Some("claude-opus-4-7")
@@ -23946,7 +24438,10 @@ max_context_size = 200000
             proj.get("maxContextSize").and_then(|v| v.as_i64()),
             Some(200000)
         );
-        assert_eq!(proj.get("hasManagedBlock"), Some(&serde_json::Value::Bool(true)));
+        assert_eq!(
+            proj.get("hasManagedBlock"),
+            Some(&serde_json::Value::Bool(true))
+        );
         for forbidden in [
             "apiKey",
             "apiBaseUrl",
@@ -24095,7 +24590,11 @@ model = "gpt"
     /// each of these assertions is the difference between a working agent and a
     /// user whose every provider silently vanished.
     fn assert_valid_cline_provider_store(root: &serde_json::Value) {
-        assert_eq!(root["version"], serde_json::json!(1), "version is a zod literal");
+        assert_eq!(
+            root["version"],
+            serde_json::json!(1),
+            "version is a zod literal"
+        );
         assert!(root["modes"].is_object(), "`modes` must be an object");
         for (id, entry) in root["providers"].as_object().expect("providers object") {
             let token_source = entry["tokenSource"].as_str().unwrap_or_default();
@@ -24247,7 +24746,10 @@ model = "gpt"
             root["providers"]["deepseek"]["settings"]["reasoning"]["effort"],
             "high"
         );
-        assert_eq!(root["providers"]["deepseek"]["settings"]["apiKey"], "sk-rotated");
+        assert_eq!(
+            root["providers"]["deepseek"]["settings"]["apiKey"],
+            "sk-rotated"
+        );
         assert_eq!(root["lastUsedProvider"], "deepseek");
     }
 
@@ -24255,13 +24757,27 @@ model = "gpt"
     fn cline_save_clears_a_field_the_panel_emptied() {
         let store = ClineStore::new();
         store
-            .save("openai-native", Some("sk-a"), Some("gpt-5.4"), Some("https://a.example/v1"))
+            .save(
+                "openai-native",
+                Some("sk-a"),
+                Some("gpt-5.4"),
+                Some("https://a.example/v1"),
+            )
             .expect("save");
-        store.save("openai-native", Some("sk-a"), None, None).expect("save 2");
+        store
+            .save("openai-native", Some("sk-a"), None, None)
+            .expect("save 2");
 
-        let settings = read_cline_json(&store.providers)["providers"]["openai-native"]["settings"].clone();
-        assert!(settings.get("model").is_none(), "cleared model must be removed");
-        assert!(settings.get("baseUrl").is_none(), "cleared base URL must be removed");
+        let settings =
+            read_cline_json(&store.providers)["providers"]["openai-native"]["settings"].clone();
+        assert!(
+            settings.get("model").is_none(),
+            "cleared model must be removed"
+        );
+        assert!(
+            settings.get("baseUrl").is_none(),
+            "cleared base URL must be removed"
+        );
     }
 
     #[test]
@@ -24285,7 +24801,9 @@ model = "gpt"
         )
         .expect("seed");
 
-        store.save("openai-codex", Some("sk-x"), None, None).expect("save");
+        store
+            .save("openai-codex", Some("sk-x"), None, None)
+            .expect("save");
         assert_eq!(
             read_cline_json(&store.providers)["providers"]["openai-codex"]["tokenSource"],
             "oauth",
@@ -24314,7 +24832,9 @@ model = "gpt"
         )
         .expect("seed");
 
-        store.save("deepseek", Some("sk-x"), None, None).expect("save");
+        store
+            .save("deepseek", Some("sk-x"), None, None)
+            .expect("save");
         // Round-tripping the out-of-enum value would hand cline a file it reads
         // as empty — every provider gone, endpoint and key with it.
         assert_valid_cline_provider_store(&read_cline_json(&store.providers));
@@ -24356,16 +24876,29 @@ model = "gpt"
     fn cline_models_catalog_keeps_models_registered_elsewhere() {
         let store = ClineStore::new();
         store
-            .save("openai-compatible", Some("sk"), Some("first"), Some("https://a.example/v1"))
+            .save(
+                "openai-compatible",
+                Some("sk"),
+                Some("first"),
+                Some("https://a.example/v1"),
+            )
             .expect("save");
         store
-            .save("openai-compatible", Some("sk"), Some("second"), Some("https://b.example/v1"))
+            .save(
+                "openai-compatible",
+                Some("sk"),
+                Some("second"),
+                Some("https://b.example/v1"),
+            )
             .expect("save 2");
 
         let entry = read_cline_json(&store.models)["providers"]["openai-compatible"].clone();
         assert_eq!(entry["provider"]["defaultModelId"], "second");
         assert_eq!(entry["provider"]["baseUrl"], "https://b.example/v1");
-        assert!(entry["models"]["first"].is_object(), "earlier model stays selectable");
+        assert!(
+            entry["models"]["first"].is_object(),
+            "earlier model stays selectable"
+        );
         assert!(entry["models"]["second"].is_object());
     }
 
@@ -24401,12 +24934,18 @@ model = "gpt"
         let entry = read_cline_json(&store.models)["providers"]["openai-compatible"].clone();
         let ids: Vec<&String> = entry["models"].as_object().unwrap().keys().collect();
         assert_eq!(ids, ["glm-5.2", "qwen-4", "kimi-k3"]);
-        assert_eq!(entry["models"]["glm-5.2"]["contextWindow"], 200000, "kept as it was");
+        assert_eq!(
+            entry["models"]["glm-5.2"]["contextWindow"], 200000,
+            "kept as it was"
+        );
         assert_eq!(entry["models"]["qwen-4"]["name"], "qwen-4");
         // What cline itself owns stays; discovery keeps only the ids still there.
         assert_eq!(entry["provider"]["name"], "My relay");
         assert_eq!(entry["provider"]["protocol"], "openai-chat");
-        assert_eq!(entry["provider"]["modelsSourceUrl"], "https://old/v1/models");
+        assert_eq!(
+            entry["provider"]["modelsSourceUrl"],
+            "https://old/v1/models"
+        );
         assert_eq!(entry["provider"]["baseUrl"], "https://relay.example/v1");
         assert_eq!(entry["provider"]["defaultModelId"], "kimi-k3");
         assert_eq!(entry["discoveredModelIds"], serde_json::json!(["glm-5.2"]));
@@ -24438,16 +24977,28 @@ model = "gpt"
         );
 
         store
-            .save("openai-compatible", Some("sk"), Some("m"), Some("http://127.0.0.1:11434/v1"))
+            .save(
+                "openai-compatible",
+                Some("sk"),
+                Some("m"),
+                Some("http://127.0.0.1:11434/v1"),
+            )
             .expect("a plain-http loopback endpoint is legitimate");
     }
 
     #[test]
     fn cline_reader_picks_the_last_used_provider() {
         let store = ClineStore::new();
-        store.save("deepseek", Some("sk-deep"), Some("deepseek-chat"), None).expect("save");
         store
-            .save("openai-compatible", Some("sk-compat"), Some("m"), Some("https://a.example/v1"))
+            .save("deepseek", Some("sk-deep"), Some("deepseek-chat"), None)
+            .expect("save");
+        store
+            .save(
+                "openai-compatible",
+                Some("sk-compat"),
+                Some("m"),
+                Some("https://a.example/v1"),
+            )
             .expect("save 2");
 
         let loaded = load_cline_provider_settings_at(&store.providers).expect("load");
@@ -24520,7 +25071,10 @@ model = "gpt"
             "model": "my-model",
             "apiBaseUrl": "https://proxy.example/v1",
         }));
-        assert_eq!(env.get("CLINE_API_KEY").map(String::as_str), Some("sk-test"));
+        assert_eq!(
+            env.get("CLINE_API_KEY").map(String::as_str),
+            Some("sk-test")
+        );
         assert_eq!(
             env.get("CLINE_PROVIDER").map(String::as_str),
             Some("openai-compatible"),
@@ -24530,7 +25084,10 @@ model = "gpt"
         // The endpoint travels in providers.json — `CLINE_API_BASE_URL` is
         // cline's ACCOUNT service and must never receive an LLM endpoint.
         assert!(!env.contains_key("CLINE_API_BASE_URL"));
-        assert!(!env.contains_key("OPENAI_API_KEY"), "the cline key must not leak into OPENAI_*");
+        assert!(
+            !env.contains_key("OPENAI_API_KEY"),
+            "the cline key must not leak into OPENAI_*"
+        );
     }
 
     #[test]
@@ -24724,7 +25281,10 @@ model = "gpt"
         }));
         // Ollama has no API key, but the gate only tests the var for emptiness.
         assert_eq!(env.get("CLINE_API_KEY").map(String::as_str), Some("local"));
-        assert_eq!(env.get("CLINE_PROVIDER").map(String::as_str), Some("ollama"));
+        assert_eq!(
+            env.get("CLINE_PROVIDER").map(String::as_str),
+            Some("ollama")
+        );
     }
 
     #[test]
@@ -24809,7 +25369,8 @@ model = "gpt"
     // anything else) in the launch env.
     #[test]
     fn opencode_config_never_reaches_the_launch_env() {
-        let config = "{\n  // comment\n  \"model\": \"anthropic/claude-x\",\n  \"env\": {\"X\": \"y\"},\n}";
+        let config =
+            "{\n  // comment\n  \"model\": \"anthropic/claude-x\",\n  \"env\": {\"X\": \"y\"},\n}";
         let env = build_runtime_env_from_setting(AgentType::OpenCode, None, Some(config));
         assert!(env.is_empty(), "{env:?}");
     }
@@ -25176,7 +25737,9 @@ model = "gpt"
         };
 
         // Gemini talks only Gemini, which this provider does not serve.
-        let err = bind(AgentType::Gemini, None).await.expect_err("no shared format");
+        let err = bind(AgentType::Gemini, None)
+            .await
+            .expect_err("no shared format");
         assert!(err.to_string().contains("serves no API format"), "{err}");
         let err = bind(AgentType::DeepSeek, Some(ProviderProtocol::OpenaiChat))
             .await
@@ -25197,7 +25760,10 @@ model = "gpt"
         assert_eq!(setting.model_provider_model.as_deref(), Some("deepseek-v4"));
         let env: BTreeMap<String, String> =
             serde_json::from_str(setting.env_json.as_deref().unwrap()).unwrap();
-        assert_eq!(env.get("DEEPSEEK_ACP_MODEL").map(String::as_str), Some("deepseek-v4"));
+        assert_eq!(
+            env.get("DEEPSEEK_ACP_MODEL").map(String::as_str),
+            Some("deepseek-v4")
+        );
 
         let mut launch = BTreeMap::new();
         apply_model_provider_env(AgentType::DeepSeek, Some(&setting), &mut launch, &db.conn).await;
@@ -25205,7 +25771,10 @@ model = "gpt"
             launch.get("DEEPSEEK_BASE_URL").map(String::as_str),
             Some("https://gw/anthropic")
         );
-        assert_eq!(launch.get("DEEPSEEK_API_KEY").map(String::as_str), Some("sk-gw"));
+        assert_eq!(
+            launch.get("DEEPSEEK_API_KEY").map(String::as_str),
+            Some("sk-gw")
+        );
 
         // The endpoint a binding talks cannot be removed from the provider.
         let err = crate::commands::model_provider::update_model_provider_core(
@@ -25253,7 +25822,10 @@ model = "gpt"
             env.get("DEEPSEEK_BASE_URL").map(String::as_str),
             Some("https://gw2/anthropic")
         );
-        assert_eq!(env.get("DEEPSEEK_ACP_MODEL").map(String::as_str), Some("deepseek-v4"));
+        assert_eq!(
+            env.get("DEEPSEEK_ACP_MODEL").map(String::as_str),
+            Some("deepseek-v4")
+        );
 
         // An edit to another format leaves an agent bound through this one
         // alone: its saved env is not rewritten.
@@ -25320,7 +25892,10 @@ model = "gpt"
             Some(&setting),
             Some(&serde_json::json!({ "apiProvider": "deepseek", "apiKey": "sk" }).to_string()),
         );
-        assert_eq!(env.get("CLINE_PROVIDER").map(String::as_str), Some("cline-pass"));
+        assert_eq!(
+            env.get("CLINE_PROVIDER").map(String::as_str),
+            Some("cline-pass")
+        );
     }
 
     #[test]
@@ -25359,7 +25934,10 @@ model = "gpt"
         let link = dir.path().join("CLAUDE.md");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         write_instructions_file(&link, "new").unwrap();
-        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         assert_eq!(fs::read_to_string(&target).unwrap(), "new");
     }
 
@@ -25369,7 +25947,10 @@ model = "gpt"
             agent_system_instructions_path(agent)
                 .and_then(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()))
         };
-        assert_eq!(file_name(AgentType::ClaudeCode).as_deref(), Some("CLAUDE.md"));
+        assert_eq!(
+            file_name(AgentType::ClaudeCode).as_deref(),
+            Some("CLAUDE.md")
+        );
         assert_eq!(file_name(AgentType::Gemini).as_deref(), Some("GEMINI.md"));
         for agent in [
             AgentType::Antigravity,
@@ -25393,7 +25974,12 @@ model = "gpt"
         assert!(cline.ends_with(".agents/AGENTS.md"));
         // Codex, Trae, Pi and CodeBuddy pick among candidates that exist on
         // this machine; their rules are covered by the helpers' tests.
-        for agent in [AgentType::Codex, AgentType::Trae, AgentType::Pi, AgentType::CodeBuddy] {
+        for agent in [
+            AgentType::Codex,
+            AgentType::Trae,
+            AgentType::Pi,
+            AgentType::CodeBuddy,
+        ] {
             assert!(agent_system_instructions_path(agent).is_some(), "{agent:?}");
         }
         for agent in [
@@ -25410,9 +25996,15 @@ model = "gpt"
     #[test]
     fn codex_style_instructions_use_a_non_blank_override() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(codex_style_instructions_file(dir.path()), dir.path().join("AGENTS.md"));
+        assert_eq!(
+            codex_style_instructions_file(dir.path()),
+            dir.path().join("AGENTS.md")
+        );
         fs::write(dir.path().join("AGENTS.override.md"), " \n").unwrap();
-        assert_eq!(codex_style_instructions_file(dir.path()), dir.path().join("AGENTS.md"));
+        assert_eq!(
+            codex_style_instructions_file(dir.path()),
+            dir.path().join("AGENTS.md")
+        );
         fs::write(dir.path().join("AGENTS.override.md"), "# Override").unwrap();
         assert_eq!(
             codex_style_instructions_file(dir.path()),
@@ -25469,7 +26061,10 @@ model = "gpt"
             dir.path().join("AGENTS.override.md")
         );
         fs::write(dir.path().join("CLAUDE.md"), "x").unwrap();
-        assert_eq!(first_existing_file(dir.path(), &names), dir.path().join("CLAUDE.md"));
+        assert_eq!(
+            first_existing_file(dir.path(), &names),
+            dir.path().join("CLAUDE.md")
+        );
     }
 
     /// Write `<dir>/package.json` naming the package, the shape npm leaves.

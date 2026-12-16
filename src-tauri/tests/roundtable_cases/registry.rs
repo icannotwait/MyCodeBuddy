@@ -356,7 +356,7 @@ async fn baseline_database_ordinary_sessions_still_open() {
     }
     let roundtable_tables = db
         .conn
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'rt_%'".to_owned(),
         ))
@@ -376,7 +376,7 @@ async fn baseline_database_ordinary_sessions_still_open() {
 
     let definition = db
         .conn
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "SELECT sql FROM sqlite_master WHERE name = 'internal_agent_sessions'".to_owned(),
         ))
@@ -389,7 +389,7 @@ async fn baseline_database_ordinary_sessions_still_open() {
     assert!(!sql.contains("roundtable"));
     let rejected = db
         .conn
-        .execute(Statement::from_string(
+        .execute_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "INSERT INTO internal_agent_sessions (agent_type, external_id, purpose, created_at) \
              VALUES ('codex', 'rt-row', 'roundtable', '2020-01-01T00:00:00Z')"
@@ -426,7 +426,7 @@ async fn baseline_database_ordinary_sessions_still_open() {
 
 async fn column_names(conn: &sea_orm::DatabaseConnection, table: &str) -> Vec<String> {
     let rows = conn
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             format!("PRAGMA table_info({table})"),
         ))

@@ -890,7 +890,10 @@ fn parse_session_events(text: &str, attachments: Option<&Path>) -> SessionParse 
                     sp.spend_elsewhere.push((ts, usage));
                 }
             }
-            if !matches!(event_type, "session/title" | "request/header" | "request/context") {
+            if !matches!(
+                event_type,
+                "session/title" | "request/header" | "request/context"
+            ) {
                 continue;
             }
         }
@@ -1247,14 +1250,18 @@ fn parse_session_events(text: &str, attachments: Option<&Path>) -> SessionParse 
             // stopped remembering them.
             "compaction/start" => {
                 let Some(data) = data else { continue };
-                let Some(id) = compaction_id(data) else { continue };
+                let Some(id) = compaction_id(data) else {
+                    continue;
+                };
                 let entry = open_compactions.entry(id).or_default();
                 entry.started_at = ts;
                 entry.manual = data.get("sourceCommandId").is_some();
             }
             "compaction/summary" => {
                 let Some(data) = data else { continue };
-                let Some(id) = compaction_id(data) else { continue };
+                let Some(id) = compaction_id(data) else {
+                    continue;
+                };
                 // `or_default` rather than a lookup: a log can begin AFTER the
                 // opening marker (a fork seed, or a truncated prefix from a
                 // half-written final frame), and a compaction with no visible
@@ -1501,9 +1508,11 @@ fn rewound_seq_ranges(text: &str) -> Vec<(u64, u64)> {
         if !system {
             continue;
         }
-        let Some(op) = event.surface_op.as_ref().filter(|op| {
-            op.get("op").and_then(Value::as_str) == Some("replace")
-        }) else {
+        let Some(op) = event
+            .surface_op
+            .as_ref()
+            .filter(|op| op.get("op").and_then(Value::as_str) == Some("replace"))
+        else {
             continue;
         };
         let empty = event
@@ -1520,8 +1529,13 @@ fn rewound_seq_ranges(text: &str) -> Vec<(u64, u64)> {
         }
     }
     turn_starts.sort_unstable();
-    let turn_start_at_or_before =
-        |seq: u64| turn_starts.iter().rev().copied().find(|start| *start <= seq);
+    let turn_start_at_or_before = |seq: u64| {
+        turn_starts
+            .iter()
+            .rev()
+            .copied()
+            .find(|start| *start <= seq)
+    };
     // Sources are plain seqs in v3+ logs; a `[from, to]` pair is the older
     // range encoding, read inclusively.
     let max_seq = is_system.keys().copied().max().unwrap_or(0);
@@ -1670,7 +1684,10 @@ mod tests {
         // Upstream `resolveDshHome` treats a WHITESPACE-only override as unset
         // too ("a blank override never resolves the home to the cwd").
         assert_eq!(
-            resolve_dsh_home_from(Some(OsString::from("   ")), Some(PathBuf::from("/home/demo"))),
+            resolve_dsh_home_from(
+                Some(OsString::from("   ")),
+                Some(PathBuf::from("/home/demo"))
+            ),
             PathBuf::from("/home/demo/.dsh")
         );
         // ... and expands a leading `~` (`expandHomePath`) before use, so a
@@ -1689,7 +1706,10 @@ mod tests {
         );
         // `~user` is NOT a prefix upstream expands — kept verbatim.
         assert_eq!(
-            resolve_dsh_home_from(Some(OsString::from("~root/x")), Some(PathBuf::from("/home/demo"))),
+            resolve_dsh_home_from(
+                Some(OsString::from("~root/x")),
+                Some(PathBuf::from("/home/demo"))
+            ),
             PathBuf::from("~root/x")
         );
     }
@@ -2370,7 +2390,13 @@ mod tests {
     /// `<dir>/<bucket>/<id>/`. One call must never leave a second generation
     /// behind: a test that means to stage a lone v3 would otherwise be passing
     /// on a v0 companion nobody asked for.
-    fn write_log_bytes(dir: &Path, bucket: &str, id: &str, filename: &str, bytes: &[u8]) -> PathBuf {
+    fn write_log_bytes(
+        dir: &Path,
+        bucket: &str,
+        id: &str,
+        filename: &str,
+        bytes: &[u8],
+    ) -> PathBuf {
         let session_dir = dir.join(bucket).join(id);
         fs::create_dir_all(&session_dir).expect("mkdir");
         let path = session_dir.join(filename);
@@ -2412,7 +2438,12 @@ mod tests {
         for (index, text) in texts.iter().enumerate() {
             let turn = index as u64 + 1;
             let base = turn * 10;
-            lines.push(event("turn/start", base, 1_000 + base as i64, json!({"turn": turn})));
+            lines.push(event(
+                "turn/start",
+                base,
+                1_000 + base as i64,
+                json!({"turn": turn}),
+            ));
             lines.push(event(
                 "user/message",
                 base + 1,
@@ -2780,11 +2811,7 @@ mod tests {
         );
         let mut bytes = zstd_frames(&tagged_log(&["new"]));
         let tail = zstd::stream::encode_all(
-            format!(
-                "\n{}",
-                event("turn/start", 50, 2_000, json!({"turn": 2}))
-            )
-            .as_bytes(),
+            format!("\n{}", event("turn/start", 50, 2_000, json!({"turn": 2}))).as_bytes(),
             0,
         )
         .expect("tail frame");
@@ -2893,7 +2920,13 @@ mod tests {
     #[test]
     fn a_mixed_encoding_root_reads_the_compressed_set() {
         let dir = scratch_dir("gen-mixed");
-        write_log(&dir, "--w--", GEN_ID, "session.v3.jsonl", &tagged_log(&["raw"]));
+        write_log(
+            &dir,
+            "--w--",
+            GEN_ID,
+            "session.v3.jsonl",
+            &tagged_log(&["raw"]),
+        );
         write_log(
             &dir,
             "--w--",
@@ -2944,10 +2977,7 @@ mod tests {
         assert_eq!(
             select_generation_log(
                 &session_dir,
-                vec![
-                    Ok((name(&old), old.clone())),
-                    Ok((name(&new), new.clone())),
-                ],
+                vec![Ok((name(&old), old.clone())), Ok((name(&new), new.clone())),],
             ),
             Some((new.clone(), LogEncoding::Zstd))
         );
@@ -3436,10 +3466,7 @@ mod tests {
         )));
         // The compaction's replacement message is plugin-sourced, so no user
         // turn was invented out of the summary text.
-        assert!(!sp
-            .turns
-            .iter()
-            .any(|t| matches!(t.role, TurnRole::User)));
+        assert!(!sp.turns.iter().any(|t| matches!(t.role, TurnRole::User)));
     }
 
     #[test]
@@ -3458,10 +3485,11 @@ mod tests {
         assert!(marker.get("preTokens").is_none());
         assert!(marker.get("postTokens").is_none());
 
-        assert!(sp.turns.iter().flat_map(|t| &t.blocks).any(|b| matches!(
-            b,
-            ContentBlock::ToolResult { is_error: true, .. }
-        )));
+        assert!(sp
+            .turns
+            .iter()
+            .flat_map(|t| &t.blocks)
+            .any(|b| matches!(b, ContentBlock::ToolResult { is_error: true, .. })));
     }
 
     // A log can begin after the opening marker (a fork seed, or a prefix left
@@ -3522,7 +3550,15 @@ mod tests {
         )
     }
 
-    fn assistant_msg(seq: u64, time: i64, turn: u64, step: u64, id: &str, text: &str, input: u64) -> String {
+    fn assistant_msg(
+        seq: u64,
+        time: i64,
+        turn: u64,
+        step: u64,
+        id: &str,
+        text: &str,
+        input: u64,
+    ) -> String {
         event(
             "assistant/message",
             seq,
@@ -3562,12 +3598,22 @@ mod tests {
             event("step/start", 1, 1_001, json!({"turn": 1, "step": 1})),
             user_msg(2, 1_002, "u-1", "first"),
             assistant_msg(3, 1_003, 1, 1, "a-1", "one", 10),
-            event("turn/end", 4, 1_004, json!({"turn": 1, "reason": {"kind": "completed"}})),
+            event(
+                "turn/end",
+                4,
+                1_004,
+                json!({"turn": 1, "reason": {"kind": "completed"}}),
+            ),
             event("turn/start", 5, 2_000, json!({"turn": 2})),
             event("step/start", 6, 2_001, json!({"turn": 2, "step": 1})),
             user_msg(7, 2_002, "u-2", "second"),
             assistant_msg(8, 2_003, 2, 1, "a-2", "two", 20),
-            event("turn/end", 9, 2_004, json!({"turn": 2, "reason": {"kind": "completed"}})),
+            event(
+                "turn/end",
+                9,
+                2_004,
+                json!({"turn": 2, "reason": {"kind": "completed"}}),
+            ),
         ];
         lines.extend(extra.iter().cloned());
         lines.join("\n")
@@ -3580,7 +3626,12 @@ mod tests {
             tombstone_line,
             user_msg(13, 3_002, "u-2b", "second, edited"),
             assistant_msg(14, 3_003, 3, 1, "a-3", "three", 30),
-            event("turn/end", 15, 3_004, json!({"turn": 3, "reason": {"kind": "completed"}})),
+            event(
+                "turn/end",
+                15,
+                3_004,
+                json!({"turn": 3, "reason": {"kind": "completed"}}),
+            ),
         ]
     }
 
@@ -3605,7 +3656,11 @@ mod tests {
         let sp = parse_session_events(&log, None);
 
         assert_eq!(texts(&sp), ["first", "one", "second, edited", "three"]);
-        let ids: Vec<Option<&str>> = sp.turns.iter().map(|t| t.agent_message_id.as_deref()).collect();
+        let ids: Vec<Option<&str>> = sp
+            .turns
+            .iter()
+            .map(|t| t.agent_message_id.as_deref())
+            .collect();
         assert_eq!(ids, [Some("u-1"), Some("a-1"), Some("u-2b"), Some("a-3")]);
         // The withdrawn prompt and reply are not conversation any more…
         assert_eq!(sp.message_count, 4);
@@ -3632,7 +3687,12 @@ mod tests {
             tombstone(18, 4_001, 4, 13, 14, json!([13, 14])),
             user_msg(19, 4_002, "u-2c", "second, again"),
             assistant_msg(20, 4_003, 4, 1, "a-4", "four", 40),
-            event("turn/end", 21, 4_004, json!({"turn": 4, "reason": {"kind": "completed"}})),
+            event(
+                "turn/end",
+                21,
+                4_004,
+                json!({"turn": 4, "reason": {"kind": "completed"}}),
+            ),
         ]);
         let sp = parse_session_events(&rewind_log(&extra), None);
         assert_eq!(texts(&sp), ["first", "one", "second, again", "four"]);
@@ -3645,7 +3705,12 @@ mod tests {
         let mut extra = vec![
             event("turn/start", 10, 3_000, json!({"turn": 3})),
             event("step/start", 11, 3_001, json!({"turn": 3, "step": 1})),
-            event("system/message", 12, 3_001, json!({"turn": 3, "step": 1, "message": {"role": "system", "content": [{"type": "text", "text": "sys"}]}})),
+            event(
+                "system/message",
+                12,
+                3_001,
+                json!({"turn": 3, "step": 1, "message": {"role": "system", "content": [{"type": "text", "text": "sys"}]}}),
+            ),
         ];
         extra.push(tombstone(13, 3_002, 3, 12, 12, json!([12])));
         let sp = parse_session_events(&rewind_log(&extra), None);
@@ -3699,12 +3764,20 @@ mod tests {
             event("step/start", 6, 1_201, json!({"turn": 1, "step": 2})),
             user_msg(7, 1_300, "u-steer", "use rust"),
             assistant_msg(8, 1_500, 1, 2, "a-2", "switching to rust", 20),
-            event("turn/end", 9, 1_600, json!({"turn": 1, "reason": {"kind": "completed"}})),
+            event(
+                "turn/end",
+                9,
+                1_600,
+                json!({"turn": 1, "reason": {"kind": "completed"}}),
+            ),
         ]
         .join("\n");
         let sp = parse_session_events(&log, None);
 
-        assert_eq!(texts(&sp), ["build it", "starting", "use rust", "switching to rust"]);
+        assert_eq!(
+            texts(&sp),
+            ["build it", "starting", "use rust", "switching to rust"]
+        );
         // Upstream refuses to rewind to a steered message.
         assert_eq!(sp.turns[0].agent_message_id.as_deref(), Some("u-1"));
         assert_eq!(sp.turns[2].agent_message_id, None);
@@ -3713,7 +3786,13 @@ mod tests {
         assert_eq!(sp.turns[3].usage.as_ref().map(|u| u.input_tokens), Some(20));
         assert_eq!(sp.turns[1].duration_ms, Some(300));
         assert_eq!(sp.turns[3].duration_ms, Some(300));
-        assert_eq!(sp.turns[1].completed_at, DateTime::from_timestamp_millis(1_300));
-        assert_eq!(sp.turns[3].completed_at, DateTime::from_timestamp_millis(1_600));
+        assert_eq!(
+            sp.turns[1].completed_at,
+            DateTime::from_timestamp_millis(1_300)
+        );
+        assert_eq!(
+            sp.turns[3].completed_at,
+            DateTime::from_timestamp_millis(1_600)
+        );
     }
 }

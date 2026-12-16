@@ -119,7 +119,7 @@ pub fn hold_for_server(data_dir: &Path) -> io::Result<Option<RuntimeLock>> {
         return try_exclusive(data_dir);
     }
     shared_waiting(data_dir, |waited| {
-        tracing::warn!(target: "codeg_lib::runtime_lock", 
+        tracing::warn!(target: "codeg_lib::runtime_lock",
             "[SERVER] {} is in use by a `codeg-cli --standalone` server; waiting for it to end \
              ({}s so far)",
             data_dir.display(),

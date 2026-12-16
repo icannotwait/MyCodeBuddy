@@ -385,10 +385,7 @@ fn visible_assistant_reference_ids(blocks: &[PromptInputBlock]) -> Vec<i32> {
             continue;
         };
         for capture in assistant_reference_regex().captures_iter(text) {
-            let Some(id) = capture
-                .get(1)
-                .and_then(|m| m.as_str().parse::<i32>().ok())
-            else {
+            let Some(id) = capture.get(1).and_then(|m| m.as_str().parse::<i32>().ok()) else {
                 // Ten digits can exceed i32 — no assistant has such an id.
                 continue;
             };
@@ -427,7 +424,8 @@ pub fn append_assistant_routes(blocks: &mut Vec<PromptInputBlock>, delegation_en
         .map(|assistant_id| AssistantRoute { assistant_id })
         .collect();
     for chunk in bots.chunks(MAX_ASSISTANT_ROUTES_PER_FRAME) {
-        let descriptor = FrameDescriptor::fresh(ASSISTANT_ROUTE_FRAME_KIND, BOT_ROUTE_FRAME_VERSION);
+        let descriptor =
+            FrameDescriptor::fresh(ASSISTANT_ROUTE_FRAME_KIND, BOT_ROUTE_FRAME_VERSION);
         blocks.push(PromptInputBlock::Text {
             text: format!(
                 "{ROUTE_FRAME_SEPARATOR}{}{ROUTE_FRAME_SEPARATOR}",
@@ -451,8 +449,7 @@ pub fn append_assistant_routes(blocks: &mut Vec<PromptInputBlock>, delegation_en
 /// wording orphans every frame already in a transcript, so it must bump
 /// [`ASSISTANT_ROUTE_FRAME_VERSION`] (pinned by a test).
 fn render_assistant_routes_body(descriptor: &FrameDescriptor, routes: &[AssistantRoute]) -> String {
-    let descriptor =
-        serde_json::to_string(descriptor).expect("frame descriptor is serializable");
+    let descriptor = serde_json::to_string(descriptor).expect("frame descriptor is serializable");
     let routes = serde_json::to_string(routes).expect("assistant routes are serializable");
     format!(
         "{descriptor}\n\
@@ -469,8 +466,7 @@ other delegation tool.\n"
 /// editing the wording orphans every frame already in a transcript, so it
 /// must bump [`BOT_ROUTE_FRAME_VERSION`].
 fn render_bot_routes_body(descriptor: &FrameDescriptor, routes: &[BotRoute]) -> String {
-    let descriptor =
-        serde_json::to_string(descriptor).expect("frame descriptor is serializable");
+    let descriptor = serde_json::to_string(descriptor).expect("frame descriptor is serializable");
     let routes = serde_json::to_string(routes).expect("bot routes are serializable");
     format!(
         "{descriptor}\n\
@@ -564,15 +560,16 @@ pub fn render_assistant_brief(name: &str, instructions: &str) -> Option<String> 
         );
         return None;
     }
-    Some(format!("{ROUTE_FRAME_SEPARATOR}{body}{ROUTE_FRAME_SEPARATOR}"))
+    Some(format!(
+        "{ROUTE_FRAME_SEPARATOR}{body}{ROUTE_FRAME_SEPARATOR}"
+    ))
 }
 
 /// Exactly three newline-terminated lines. Editing the wording orphans every
 /// brief already in a transcript, so it must bump
 /// [`ASSISTANT_BRIEF_FRAME_VERSION`] (pinned by a test).
 fn render_assistant_brief_body(descriptor: &FrameDescriptor, profile: &AssistantProfile) -> String {
-    let descriptor =
-        serde_json::to_string(descriptor).expect("frame descriptor is serializable");
+    let descriptor = serde_json::to_string(descriptor).expect("frame descriptor is serializable");
     let profile = serde_json::to_string(profile).expect("assistant profile is serializable");
     format!(
         "{descriptor}\n\
@@ -613,7 +610,9 @@ struct OperationRef {
 fn is_operation_id(op_id: &str) -> bool {
     !op_id.is_empty()
         && op_id.len() <= MAX_OPERATION_ID_CHARS
-        && op_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && op_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// Render the frame naming the ledger operation `op_id` (see
@@ -629,14 +628,15 @@ pub fn render_operation_frame(op_id: &str) -> Option<String> {
             op_id: op_id.to_string(),
         },
     );
-    Some(format!("{ROUTE_FRAME_SEPARATOR}{body}{ROUTE_FRAME_SEPARATOR}"))
+    Some(format!(
+        "{ROUTE_FRAME_SEPARATOR}{body}{ROUTE_FRAME_SEPARATOR}"
+    ))
 }
 
 /// Exactly three newline-terminated lines; editing the wording orphans every
 /// frame already in a transcript, so it must bump [`OPERATION_FRAME_VERSION`].
 fn render_operation_body(descriptor: &FrameDescriptor, op: &OperationRef) -> String {
-    let descriptor =
-        serde_json::to_string(descriptor).expect("frame descriptor is serializable");
+    let descriptor = serde_json::to_string(descriptor).expect("frame descriptor is serializable");
     let op = serde_json::to_string(op).expect("operation reference is serializable");
     format!(
         "{descriptor}\n\
@@ -652,7 +652,10 @@ fn parse_operation_body(candidate: &str) -> Option<String> {
     }
     let (descriptor_line, remainder) = candidate.split_once('\n')?;
     let descriptor: FrameDescriptor = serde_json::from_str(descriptor_line).ok()?;
-    let op_json = remainder.lines().next()?.strip_prefix(OPERATION_LINE_PREFIX)?;
+    let op_json = remainder
+        .lines()
+        .next()?
+        .strip_prefix(OPERATION_LINE_PREFIX)?;
     let op: OperationRef = serde_json::from_str(op_json).ok()?;
     if !descriptor.is(OPERATION_FRAME_KIND, OPERATION_FRAME_VERSION)
         || !is_operation_id(&op.op_id)
@@ -744,7 +747,9 @@ fn is_extension_instance_id(id: &str) -> bool {
 fn is_send_id(send_id: &str) -> bool {
     !send_id.is_empty()
         && send_id.len() <= MAX_SEND_ID_CHARS
-        && send_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && send_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// Exactly three newline-terminated lines; the body is JSON-escaped onto the
@@ -752,8 +757,7 @@ fn is_send_id(send_id: &str) -> bool {
 /// Editing the wording orphans every frame already in a transcript, so it
 /// must bump [`EXTENSION_CONTEXT_FRAME_VERSION`].
 fn render_extension_context_body(descriptor: &ExtensionContextDescriptor, body: &str) -> String {
-    let descriptor =
-        serde_json::to_string(descriptor).expect("frame descriptor is serializable");
+    let descriptor = serde_json::to_string(descriptor).expect("frame descriptor is serializable");
     let body = serde_json::to_string(body).expect("a string is serializable");
     format!(
         "{descriptor}\n\
@@ -765,8 +769,7 @@ fn render_extension_context_body(descriptor: &ExtensionContextDescriptor, body: 
 /// Exactly three newline-terminated lines; editing the wording orphans every
 /// frame already in a transcript, so it must bump [`SEND_REF_FRAME_VERSION`].
 fn render_send_ref_body(descriptor: &FrameDescriptor, send_ref: &SendRef) -> String {
-    let descriptor =
-        serde_json::to_string(descriptor).expect("frame descriptor is serializable");
+    let descriptor = serde_json::to_string(descriptor).expect("frame descriptor is serializable");
     let send_ref = serde_json::to_string(send_ref).expect("send reference is serializable");
     format!(
         "{descriptor}\n\
@@ -801,7 +804,9 @@ pub fn render_extension_context_frame(extension: &str, body: &str) -> Option<Str
         // worst); refusing beats sending a frame no reader could strip.
         return None;
     }
-    Some(format!("{ROUTE_FRAME_SEPARATOR}{rendered}{ROUTE_FRAME_SEPARATOR}"))
+    Some(format!(
+        "{ROUTE_FRAME_SEPARATOR}{rendered}{ROUTE_FRAME_SEPARATOR}"
+    ))
 }
 
 /// Render the send reference frame naming `send_id` (see
@@ -819,7 +824,9 @@ pub fn render_send_ref_frame(send_id: &str) -> Option<String> {
             send_id: send_id.to_string(),
         },
     );
-    Some(format!("{ROUTE_FRAME_SEPARATOR}{body}{ROUTE_FRAME_SEPARATOR}"))
+    Some(format!(
+        "{ROUTE_FRAME_SEPARATOR}{body}{ROUTE_FRAME_SEPARATOR}"
+    ))
 }
 
 /// `candidate` (separators already removed) as an extension context frame the
@@ -951,7 +958,10 @@ pub fn degraded_extension_contexts_in(
     found
 }
 
-fn degraded_extension_context_at(text: &str, start: usize) -> Option<(usize, ExtensionContextFrame)> {
+fn degraded_extension_context_at(
+    text: &str,
+    start: usize,
+) -> Option<(usize, ExtensionContextFrame)> {
     let (descriptor, taken) = leading_json::<ExtensionContextDescriptor>(&text[start..])?;
     if !descriptor.is_current() {
         return None;
@@ -1016,7 +1026,9 @@ fn degraded_send_ref_at(text: &str, start: usize) -> Option<(usize, String)> {
 pub fn extension_contexts_in(text: &str) -> Vec<ExtensionContextFrame> {
     internal_frame_spans(text)
         .into_iter()
-        .filter_map(|(start, end)| parse_frame_span(&text[start..end], parse_extension_context_body))
+        .filter_map(|(start, end)| {
+            parse_frame_span(&text[start..end], parse_extension_context_body)
+        })
         .collect()
 }
 
@@ -1126,8 +1138,7 @@ impl FrameKind {
         match self {
             FrameKind::AgentRoutes => parse_internal_agent_routes_body(body).is_some(),
             FrameKind::AssistantRoutes => {
-                parse_assistant_routes_body(body).is_some()
-                    || parse_bot_routes_body(body).is_some()
+                parse_assistant_routes_body(body).is_some() || parse_bot_routes_body(body).is_some()
             }
             FrameKind::AssistantBrief => parse_assistant_brief_body(body).is_some(),
             FrameKind::Operation => parse_operation_body(body).is_some(),
@@ -1873,7 +1884,8 @@ mod tests {
     #[test]
     fn a_title_is_cut_at_whichever_frame_marker_comes_first() {
         // Separator intact: the cut lands on it, as it always has.
-        let mut separated = String::from("hi \u{001e}{\"kind\":\"codeg_internal_agent_routes\",\"ve");
+        let mut separated =
+            String::from("hi \u{001e}{\"kind\":\"codeg_internal_agent_routes\",\"ve");
         cut_at_route_frame_marker(&mut separated);
         assert_eq!(separated, "hi");
 
@@ -1990,7 +2002,12 @@ then [@Reviewer](codeg://assistant/3) again",
         assert_eq!(blocks.len(), 3);
         assert!(text(&blocks[1]).contains(r#"{"agentType":"codex"}"#));
         assert!(text(&blocks[2]).contains(r#"{"assistantId":3}"#));
-        let joined = format!("{}\n{}\n{}", text(&blocks[0]), text(&blocks[1]), text(&blocks[2]));
+        let joined = format!(
+            "{}\n{}\n{}",
+            text(&blocks[0]),
+            text(&blocks[1]),
+            text(&blocks[2])
+        );
         assert_eq!(strip_internal_frames(&joined), visible);
         assert!(contains_only_internal_frames(&format!(
             "{}{}",
@@ -2028,7 +2045,11 @@ then [@Reviewer](codeg://assistant/3) again",
             .sum();
         assert_eq!(routed_ids, total, "every assistant is routed");
         for frame in &blocks[1..] {
-            assert_eq!(strip_internal_frames(text(frame)), "", "each frame strips alone");
+            assert_eq!(
+                strip_internal_frames(text(frame)),
+                "",
+                "each frame strips alone"
+            );
         }
     }
 
@@ -2052,7 +2073,9 @@ then [@Reviewer](codeg://assistant/3) again",
         for frame in [text(&routes[1]), brief.as_str()] {
             let body = frame.trim_matches(ROUTE_FRAME_SEPARATOR);
             assert!(
-                FRAME_KINDS.iter().any(|kind| body.starts_with(kind.body_prefix())),
+                FRAME_KINDS
+                    .iter()
+                    .any(|kind| body.starts_with(kind.body_prefix())),
                 "the descriptor must open with its kind"
             );
         }
@@ -2063,7 +2086,11 @@ then [@Reviewer](codeg://assistant/3) again",
         let instructions = "你是一名严谨的代码审查员。\n- 只指出能落地的问题\t\"引号\" \\ 反斜杠";
         let brief = render_assistant_brief("代码审查员", instructions).expect("brief");
         let body = brief.trim_matches(ROUTE_FRAME_SEPARATOR);
-        assert_eq!(body.matches('\n').count(), 3, "three lines, instructions escaped");
+        assert_eq!(
+            body.matches('\n').count(),
+            3,
+            "three lines, instructions escaped"
+        );
         let profile = parse_assistant_brief_body(body).expect("round-trips");
         assert_eq!(profile.name, "代码审查员");
         assert_eq!(profile.instructions, instructions);
@@ -2073,7 +2100,11 @@ then [@Reviewer](codeg://assistant/3) again",
         assert_eq!(strip_internal_frames(&joined), task);
         assert!(contains_only_internal_frames(&brief));
 
-        assert_eq!(render_assistant_brief("Reviewer", "  \n "), None, "no brief without instructions");
+        assert_eq!(
+            render_assistant_brief("Reviewer", "  \n "),
+            None,
+            "no brief without instructions"
+        );
     }
 
     #[test]
@@ -2096,10 +2127,7 @@ then [@Reviewer](codeg://assistant/3) again",
         let brief = render_assistant_brief("Reviewer", "Cite line numbers.").unwrap();
         let reworded = brief.replace("task above.", "task above!");
         assert_eq!(strip_internal_frames(&reworded), reworded);
-        let extra_field = brief.replace(
-            "{\"name\":\"Reviewer\"",
-            "{\"name\":\"Reviewer\",\"x\":1",
-        );
+        let extra_field = brief.replace("{\"name\":\"Reviewer\"", "{\"name\":\"Reviewer\",\"x\":1");
         assert_eq!(strip_internal_frames(&extra_field), extra_field);
 
         let routes = routed("[@Reviewer](codeg://assistant/3)");
@@ -2115,7 +2143,10 @@ then [@Reviewer](codeg://assistant/3) again",
 
     #[test]
     fn a_title_is_cut_at_any_kind_of_frame_marker() {
-        for prefix in [ASSISTANT_ROUTE_FRAME_BODY_PREFIX, ASSISTANT_BRIEF_FRAME_BODY_PREFIX] {
+        for prefix in [
+            ASSISTANT_ROUTE_FRAME_BODY_PREFIX,
+            ASSISTANT_BRIEF_FRAME_BODY_PREFIX,
+        ] {
             let mut bare = format!("review this  {prefix},\"ver");
             cut_at_route_frame_marker(&mut bare);
             assert_eq!(bare, "review this");
@@ -2165,7 +2196,14 @@ then [@Reviewer](codeg://assistant/3) again",
         assert!(render_extension_context_frame("acme.board", " \n\t ").is_none());
         let over = "a".repeat(MAX_EXTENSION_CONTEXT_BODY_BYTES + 1);
         assert!(render_extension_context_frame("acme.board", &over).is_none());
-        for unnamed in ["Acme.Board", "acme", "dev:", "", "acme.board.x", "-acme.board"] {
+        for unnamed in [
+            "Acme.Board",
+            "acme",
+            "dev:",
+            "",
+            "acme.board.x",
+            "-acme.board",
+        ] {
             assert!(
                 render_extension_context_frame(unnamed, "ctx").is_none(),
                 "{unnamed:?} is not an instance id"
@@ -2177,7 +2215,9 @@ then [@Reviewer](codeg://assistant/3) again",
         // Every byte escaping to six (`\u0001`) still fits the frame budget.
         let escaped = "\u{1}".repeat(MAX_EXTENSION_CONTEXT_BODY_BYTES);
         let frame = ext_frame("acme.board", &escaped);
-        assert!(frame.len() <= MAX_EXTENSION_CONTEXT_FRAME_BYTES + 2 * ROUTE_FRAME_SEPARATOR.len_utf8());
+        assert!(
+            frame.len() <= MAX_EXTENSION_CONTEXT_FRAME_BYTES + 2 * ROUTE_FRAME_SEPARATOR.len_utf8()
+        );
         assert_eq!(extension_contexts_in(&frame)[0].body, escaped);
     }
 
@@ -2247,7 +2287,10 @@ then [@Reviewer](codeg://assistant/3) again",
 
         let frame = ext_frame("acme.board", "ctx");
         let reworded = frame.replace("the user did not type it", "the user typed it");
-        let extra_field = frame.replace("\"extension\":\"acme.board\"", "\"extension\":\"acme.board\",\"x\":1");
+        let extra_field = frame.replace(
+            "\"extension\":\"acme.board\"",
+            "\"extension\":\"acme.board\",\"x\":1",
+        );
         let other_version = frame.replace("\"version\":1", "\"version\":2");
         let bad_instance = frame.replace("acme.board", "Acme.Board");
         for forged in [reworded, extra_field, other_version, bad_instance] {
@@ -2281,7 +2324,10 @@ then [@Reviewer](codeg://assistant/3) again",
 
     #[test]
     fn mentions_title_is_cut_at_an_extension_frame_marker() {
-        for prefix in [EXTENSION_CONTEXT_FRAME_BODY_PREFIX, SEND_REF_FRAME_BODY_PREFIX] {
+        for prefix in [
+            EXTENSION_CONTEXT_FRAME_BODY_PREFIX,
+            SEND_REF_FRAME_BODY_PREFIX,
+        ] {
             // The separator rewritten away, the frame cut by the title cap.
             let mut bare = format!("review this  {prefix},\"ver");
             cut_at_route_frame_marker(&mut bare);
@@ -2315,13 +2361,18 @@ then [@Reviewer](codeg://assistant/3) again",
         assert_eq!(context.extension, "acme.board");
         assert_eq!(context.body, "PROJ-1: \"Login fails\"\nstep two");
         assert_eq!(degraded[..span.start].trim_end(), "fix the login");
-        assert!(degraded[span.end..].trim().is_empty(), "the wording went too");
+        assert!(
+            degraded[span.end..].trim().is_empty(),
+            "the wording went too"
+        );
 
         // The same for a send reference.
         let send_ref = render_send_ref_frame("sr-42").unwrap();
         let degraded_ref = format!(
             "ship it  {}",
-            send_ref.trim_matches(ROUTE_FRAME_SEPARATOR).replace('\n', "  ")
+            send_ref
+                .trim_matches(ROUTE_FRAME_SEPARATOR)
+                .replace('\n', "  ")
         );
         assert!(send_ref_ids_in(&degraded_ref).is_empty());
         let refs = degraded_send_refs_in(&degraded_ref);

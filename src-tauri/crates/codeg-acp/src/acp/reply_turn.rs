@@ -1119,9 +1119,6 @@ mod tests {
             session_id: "s".into(),
             stop_reason: "end_turn".into(),
             agent_type: "claude_code".into(),
-            mark_awaiting_reply: false,
-            provider_turn_id: None,
-            termination_source: None,
         }
     }
 
@@ -1662,7 +1659,10 @@ mod tests {
             text("After"),
         ]);
         let runs: Vec<(u32, String)> = snap.texts.iter().map(|t| (t.n, t.text.clone())).collect();
-        assert_eq!(runs, vec![(1, "Before".to_string()), (3, "After".to_string())]);
+        assert_eq!(
+            runs,
+            vec![(1, "Before".to_string()), (3, "After".to_string())]
+        );
     }
 
     /// A row drawn between what the turn says, written halfway through a
@@ -1676,7 +1676,10 @@ mod tests {
         turns.apply(&text("the rest"), 2, true);
         let snap = turns.snapshot("tok").unwrap();
         let runs: Vec<(u32, String)> = snap.texts.iter().map(|t| (t.n, t.text.clone())).collect();
-        assert_eq!(runs, vec![(1, "Half of".to_string()), (2, "the rest".to_string())]);
+        assert_eq!(
+            runs,
+            vec![(1, "Half of".to_string()), (2, "the rest".to_string())]
+        );
         // A cut between steps changes nothing but says where it is.
         turns.apply(&tool("t1", "Read", "in_progress"), 3, true);
         assert_eq!(turns.cut("tok"), Some(3));

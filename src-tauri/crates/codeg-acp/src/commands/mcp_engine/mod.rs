@@ -81,11 +81,7 @@ fn i18n_key(code: &str) -> String {
 /// Stamp an error with its stable code: `i18n_key` is `errors.<codeInCamel>`
 /// and `i18n_params` carries the code itself (`code`) and, when there is one,
 /// the technical detail (`detail`).
-pub fn coded_error(
-    error: AppCommandError,
-    code: &str,
-    detail: Option<String>,
-) -> AppCommandError {
+pub fn coded_error(error: AppCommandError, code: &str, detail: Option<String>) -> AppCommandError {
     let mut params = BTreeMap::from([("code".to_string(), code.to_string())]);
     if let Some(detail) = detail {
         params.insert("detail".to_string(), detail);

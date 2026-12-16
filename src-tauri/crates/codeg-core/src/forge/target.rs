@@ -215,7 +215,10 @@ pub enum ForgeError {
     /// pinned-id miss, a missing keyring token or a rejected token stay
     /// [`ForgeError::Auth`]: adding another account fixes none of them.
     #[error("no {} account for host {host}", provider.display_name())]
-    NoAccount { provider: ForgeProvider, host: String },
+    NoAccount {
+        provider: ForgeProvider,
+        host: String,
+    },
     /// The host is not one codeg can read: nothing is configured for it and its
     /// name claims none of the forges. Distinct from [`ForgeError::NoAccount`]
     /// because the advice differs — "add a GitHub account for bitbucket.org"
@@ -229,7 +232,10 @@ pub enum ForgeError {
     /// detection cache has already been corrected by the time this is
     /// returned, so repeating the request routes it to the right client.
     #[error("{host} is a {}, not the forge it was addressed as", detected.display_name())]
-    WrongForge { host: String, detected: ForgeProvider },
+    WrongForge {
+        host: String,
+        detected: ForgeProvider,
+    },
     /// Primary or secondary rate limit; honor `retry_after` when present.
     #[error("forge rate limited")]
     RateLimited { retry_after: Option<u64> },
@@ -259,21 +265,19 @@ impl From<ForgeError> for crate::app_error::AppCommandError {
     fn from(err: ForgeError) -> Self {
         use crate::app_error::AppCommandError as E;
         match &err {
-            ForgeError::Auth(msg) => E::configuration_invalid(
-                "the account for this repository's host is not usable",
-            )
-            .with_detail(msg.clone()),
+            ForgeError::Auth(msg) => {
+                E::configuration_invalid("the account for this repository's host is not usable")
+                    .with_detail(msg.clone())
+            }
             ForgeError::NoAccount { provider, host } => {
                 let params = std::collections::BTreeMap::from([
                     ("host".to_string(), host.clone()),
                     ("provider".to_string(), provider.display_name().to_string()),
                 ]);
-                E::configuration_missing(err.to_string())
-                    .with_i18n(NO_ACCOUNT_I18N_KEY, params)
+                E::configuration_missing(err.to_string()).with_i18n(NO_ACCOUNT_I18N_KEY, params)
             }
             ForgeError::UnsupportedHost { host } => {
-                let params =
-                    std::collections::BTreeMap::from([("host".to_string(), host.clone())]);
+                let params = std::collections::BTreeMap::from([("host".to_string(), host.clone())]);
                 E::configuration_invalid(err.to_string())
                     .with_i18n(UNSUPPORTED_HOST_I18N_KEY, params)
             }
@@ -382,7 +386,10 @@ mod tests {
         // of them, so the UI must not offer it.
         let dead_token: crate::app_error::AppCommandError =
             ForgeError::Auth("no stored token for account acc-1".into()).into();
-        assert!(serde_json::to_value(&dead_token).unwrap().get("i18n_key").is_none());
+        assert!(serde_json::to_value(&dead_token)
+            .unwrap()
+            .get("i18n_key")
+            .is_none());
     }
 
     /// An unknown provider is refused rather than defaulted: picking GitHub
@@ -390,8 +397,14 @@ mod tests {
     /// wrong API with the wrong credentials.
     #[test]
     fn provider_parsing_refuses_what_it_does_not_know() {
-        assert_eq!(ForgeProvider::parse("GitHub").unwrap(), ForgeProvider::GitHub);
-        assert_eq!(ForgeProvider::parse(" gitlab ").unwrap(), ForgeProvider::GitLab);
+        assert_eq!(
+            ForgeProvider::parse("GitHub").unwrap(),
+            ForgeProvider::GitHub
+        );
+        assert_eq!(
+            ForgeProvider::parse(" gitlab ").unwrap(),
+            ForgeProvider::GitLab
+        );
         assert_eq!(ForgeProvider::parse("Gitea").unwrap(), ForgeProvider::Gitea);
         assert!(ForgeProvider::parse("bitbucket").is_err());
         assert!(ForgeProvider::parse("").is_err());
@@ -426,11 +439,21 @@ mod tests {
             "https://github.com/acme/app/issues/7"
         );
         assert_eq!(
-            gl.item_url("https://gitlab.com", "group/sub/proj", ForgeItemKind::Change, 7),
+            gl.item_url(
+                "https://gitlab.com",
+                "group/sub/proj",
+                ForgeItemKind::Change,
+                7
+            ),
             "https://gitlab.com/group/sub/proj/-/merge_requests/7"
         );
         assert_eq!(
-            gl.item_url("https://gitlab.com", "group/sub/proj", ForgeItemKind::Issue, 7),
+            gl.item_url(
+                "https://gitlab.com",
+                "group/sub/proj",
+                ForgeItemKind::Issue,
+                7
+            ),
             "https://gitlab.com/group/sub/proj/-/issues/7"
         );
         assert_eq!(gh.change_head_ref(7), "refs/pull/7/head");
@@ -439,7 +462,12 @@ mod tests {
         assert_eq!(gl.change_head_ref(7), "refs/merge-requests/7/head");
         // A self-hosted instance keeps its scheme and port in the link.
         assert_eq!(
-            gl.item_url("http://gitlab.corp.com:8929/", "a/b", ForgeItemKind::Issue, 7),
+            gl.item_url(
+                "http://gitlab.corp.com:8929/",
+                "a/b",
+                ForgeItemKind::Issue,
+                7
+            ),
             "http://gitlab.corp.com:8929/a/b/-/issues/7"
         );
         assert_eq!(gh.change_noun(), "pull request");
@@ -454,11 +482,21 @@ mod tests {
         // Gitea change without adding a remote.
         let gt = ForgeProvider::Gitea;
         assert_eq!(
-            gt.item_url("https://gitea.corp.com", "acme/app", ForgeItemKind::Change, 7),
+            gt.item_url(
+                "https://gitea.corp.com",
+                "acme/app",
+                ForgeItemKind::Change,
+                7
+            ),
             "https://gitea.corp.com/acme/app/pulls/7"
         );
         assert_eq!(
-            gt.item_url("https://gitea.corp.com", "acme/app", ForgeItemKind::Issue, 7),
+            gt.item_url(
+                "https://gitea.corp.com",
+                "acme/app",
+                ForgeItemKind::Issue,
+                7
+            ),
             "https://gitea.corp.com/acme/app/issues/7"
         );
         assert_eq!(gt.change_head_ref(7), "refs/pull/7/head");

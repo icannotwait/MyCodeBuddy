@@ -122,7 +122,9 @@ pub async fn init_database_with(
             tracing::info!(target: "codeg_lib::db", "[folder-link] hydrated {count} workspace link(s)");
         }
         Ok(_) => {}
-        Err(e) => tracing::warn!(target: "codeg_lib::db", "[folder-link] failed to hydrate workspace links: {e}"),
+        Err(e) => {
+            tracing::warn!(target: "codeg_lib::db", "[folder-link] failed to hydrate workspace links: {e}")
+        }
     }
 
     Ok(AppDatabase { conn })

@@ -139,7 +139,10 @@ mod tests {
         // An IPv6 literal keeps its brackets — without them the address is
         // indistinguishable from a host and a port.
         assert_eq!(normalized_url("[::1]:7890"), "http://[::1]:7890");
-        assert_eq!(normalized_url("  127.0.0.1:7890  "), "http://127.0.0.1:7890");
+        assert_eq!(
+            normalized_url("  127.0.0.1:7890  "),
+            "http://127.0.0.1:7890"
+        );
     }
 
     /// The repaired value is the user's own string with a prefix, never the
@@ -152,7 +155,10 @@ mod tests {
             normalized_url("proxy.corp.com:8080/gateway"),
             "http://proxy.corp.com:8080/gateway"
         );
-        assert_eq!(normalized_url("http://127.0.0.1:7890"), "http://127.0.0.1:7890");
+        assert_eq!(
+            normalized_url("http://127.0.0.1:7890"),
+            "http://127.0.0.1:7890"
+        );
     }
 
     /// Re-running normalization over its own output must be a no-op: the value
@@ -267,7 +273,10 @@ mod tests {
         for blank in ["", " , ;\n", "，、 "] {
             let normalized =
                 normalize_proxy_settings(enabled_proxy_bypassing(blank)).expect("blank is valid");
-            assert_eq!(normalized.no_proxy, None, "{blank:?} leaves nothing to store");
+            assert_eq!(
+                normalized.no_proxy, None,
+                "{blank:?} leaves nothing to store"
+            );
         }
     }
 

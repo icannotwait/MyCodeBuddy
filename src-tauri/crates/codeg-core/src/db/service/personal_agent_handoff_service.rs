@@ -3,8 +3,8 @@
 //! dispatch's bundle goes through as more are added to it.
 
 use chrono::{DateTime, Utc};
-use sea_orm::ExprTrait;
 use sea_orm::sea_query::{Expr, OnConflict};
+use sea_orm::ExprTrait;
 use sea_orm::{
     ActiveValue::{NotSet, Set},
     ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, PaginatorTrait,

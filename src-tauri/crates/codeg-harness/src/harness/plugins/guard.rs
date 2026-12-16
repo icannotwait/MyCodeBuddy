@@ -165,7 +165,7 @@ pub async fn launch_envs(
             Ok(overrides) => {
                 envs.insert(*agent, HostEnv::agent(overrides));
             }
-            Err(error) => tracing::warn!(target: "codeg_lib::harness::plugins::guard", 
+            Err(error) => tracing::warn!(target: "codeg_lib::harness::plugins::guard",
                 %agent,
                 "[Harness plugins] launch environment not read: {error}"
             ),
@@ -433,7 +433,7 @@ async fn suspend(
             }
             // Still marked: the repair switches it off and leaves it
             // `Suspended` (`RepairNote::was`).
-            Err(why) => tracing::warn!(target: "codeg_lib::harness::plugins::guard", 
+            Err(why) => tracing::warn!(target: "codeg_lib::harness::plugins::guard",
                 "[Harness plugins] guard: {name} not switched off for {agent_wire}: {} {}",
                 why.code,
                 why.detail.as_deref().unwrap_or_default()
@@ -470,7 +470,9 @@ async fn suspend(
                             tracing::warn!(target: "codeg_lib::harness::plugins::guard", "[Harness plugins] guard: {problem}");
                         }
                     }
-                    Err(error) => tracing::warn!(target: "codeg_lib::harness::plugins::guard", "[Harness plugins] guard: {error}"),
+                    Err(error) => {
+                        tracing::warn!(target: "codeg_lib::harness::plugins::guard", "[Harness plugins] guard: {error}")
+                    }
                 }
                 return Ok(Ok(done));
             }

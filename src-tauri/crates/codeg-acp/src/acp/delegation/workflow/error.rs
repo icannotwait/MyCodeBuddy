@@ -1009,7 +1009,7 @@ mod tests {
             .await
             .unwrap();
         db.conn
-            .execute(Statement::from_string(
+            .execute_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "UPDATE delegation_workflows SET completion_protocol_mode = 'corrupt_mode' \
                  WHERE workflow_id = 'workflow-corrupt-header-navigation'",

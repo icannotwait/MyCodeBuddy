@@ -30,9 +30,17 @@ impl MigrationTrait for Migration {
                             .auto_increment()
                             .primary_key(),
                     )
-                    .col(ColumnDef::new(WorkTaskSourceKey::TaskId).integer().not_null())
+                    .col(
+                        ColumnDef::new(WorkTaskSourceKey::TaskId)
+                            .integer()
+                            .not_null(),
+                    )
                     // Always `forge::source_key` output — never hand-built.
-                    .col(ColumnDef::new(WorkTaskSourceKey::SourceKey).text().not_null())
+                    .col(
+                        ColumnDef::new(WorkTaskSourceKey::SourceKey)
+                            .text()
+                            .not_null(),
+                    )
                     // The item's place in the task, from 0 (the lead item).
                     .col(
                         ColumnDef::new(WorkTaskSourceKey::Position)
@@ -139,17 +147,35 @@ mod tests {
             .iter()
             .position(|m| m.name() == super::Migration.name())
             .expect("listed");
-        Migrator::up(&conn, Some(at as u32)).await.expect("migrations before");
+        Migrator::up(&conn, Some(at as u32))
+            .await
+            .expect("migrations before");
 
         // Raw SQL, naming only columns that exist at this point in history.
         for (title, key, deleted) in [
-            ("#7 · live", Some("github:github.com:acme/app:issue:7"), false),
-            ("#8 · deleted", Some("github:github.com:acme/app:issue:8"), true),
+            (
+                "#7 · live",
+                Some("github:github.com:acme/app:issue:7"),
+                false,
+            ),
+            (
+                "#8 · deleted",
+                Some("github:github.com:acme/app:issue:8"),
+                true,
+            ),
             ("plain", None, false),
         ] {
             let key = key.map_or("NULL".to_string(), |k| format!("'{k}'"));
-            let kind = if key == "NULL" { "NULL" } else { "'forge_issue'" };
-            let deleted = if deleted { "'2026-11-01T00:00:00Z'" } else { "NULL" };
+            let kind = if key == "NULL" {
+                "NULL"
+            } else {
+                "'forge_issue'"
+            };
+            let deleted = if deleted {
+                "'2026-11-01T00:00:00Z'"
+            } else {
+                "NULL"
+            };
             conn.execute_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 format!(

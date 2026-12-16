@@ -288,7 +288,7 @@ pub async fn send(
         // The pooled connection it went out on was closed under it: once
         // more, on a fresh one. Only once, and only for what may be sent twice.
         Err(error) if request.idempotent && connection_dropped(&error) => {
-            tracing::debug!(target: "codeg_lib::harness::client", 
+            tracing::debug!(target: "codeg_lib::harness::client",
                 "[harness] connection dropped before an answer ({}); sending once more",
                 describe(&error)
             );

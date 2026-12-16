@@ -204,14 +204,14 @@ mod tests {
     }
 
     async fn seed_folder_and_parent(db: &sea_orm::DatabaseConnection) {
-        db.execute(sql(
+        db.execute_raw(sql(
             "INSERT INTO folder \
              (id,name,path,last_opened_at,created_at,updated_at,is_open,sort_order,color,kind) \
              VALUES (1,'repo','C:/repo','2026-07-24','2026-07-24','2026-07-24',1,1,'inherit','regular')",
         ))
         .await
         .expect("folder");
-        db.execute(sql(
+        db.execute_raw(sql(
             "INSERT INTO conversation \
              (id,folder_id,agent_type,status,kind,message_count,title_locked,auto_title_finalized,\
               created_at,updated_at) \
@@ -244,7 +244,7 @@ mod tests {
             "NULL"
         };
         // Birth-shape provisional defaults from create_inner + soft-deleted running.
-        db.execute(sql(format!(
+        db.execute_raw(sql(format!(
             "INSERT INTO conversation \
              (id,folder_id,agent_type,status,kind,message_count,title_locked,auto_title_finalized,\
               created_at,updated_at,deleted_at,parent_id,delegation_call_id,\
@@ -273,7 +273,7 @@ mod tests {
     }
 
     async fn preflight_count(db: &sea_orm::DatabaseConnection) -> i64 {
-        db.query_one(sql(PREFLIGHT_CANDIDATE_SQL))
+        db.query_one_raw(sql(PREFLIGHT_CANDIDATE_SQL))
             .await
             .expect("preflight query")
             .expect("preflight row")
@@ -290,7 +290,7 @@ mod tests {
 
     async fn load_projection(db: &sea_orm::DatabaseConnection, id: i32) -> Projection {
         let row = db
-            .query_one(sql(format!(
+            .query_one_raw(sql(format!(
                 "SELECT delegation_task_status AS status, \
                         delegation_error_code AS error_code, \
                         delegation_finished_at AS finished_at, \
@@ -371,7 +371,7 @@ mod tests {
             true,
         )
         .await;
-        db.execute(sql(format!(
+        db.execute_raw(sql(format!(
             "UPDATE conversation SET external_id = '  \t\n\r  ' WHERE id = {MATCH_BLANK_EXTERNAL_ID}"
         )))
         .await
@@ -387,7 +387,7 @@ mod tests {
             true,
         )
         .await;
-        db.execute(sql(format!(
+        db.execute_raw(sql(format!(
             "UPDATE conversation SET delegation_started_at = '2026-07-24T11:00:01Z' \
              WHERE id = {NEAR_NON_SYNTHETIC_START_ID}"
         )))
@@ -403,7 +403,7 @@ mod tests {
             true,
         )
         .await;
-        db.execute(sql(format!(
+        db.execute_raw(sql(format!(
             "UPDATE conversation SET delegation_tool_call_count = 3 WHERE id = {NEAR_NONZERO_ROLLUP_ID}"
         )))
         .await
@@ -418,7 +418,7 @@ mod tests {
             true,
         )
         .await;
-        db.execute(sql(format!(
+        db.execute_raw(sql(format!(
             "UPDATE conversation SET message_count = 2 WHERE id = {NEAR_MESSAGE_COUNT_ID}"
         )))
         .await
@@ -433,7 +433,7 @@ mod tests {
             true,
         )
         .await;
-        db.execute(sql(format!(
+        db.execute_raw(sql(format!(
             "UPDATE conversation SET delegation_run_generation = 1 WHERE id = {NEAR_RUN_GENERATION_ID}"
         )))
         .await
@@ -456,7 +456,7 @@ mod tests {
 
         // Has a delegation_task_runs row.
         seed_delegate_shell(db, NEAR_HAS_RUN_ID, Some("call-near-run"), Some(1), true).await;
-        db.execute(sql(format!(
+        db.execute_raw(sql(format!(
             "INSERT INTO delegation_task_runs (\
                task_id, root_task_id, previous_task_id, generation,\
                parent_conversation_id, parent_tool_use_id, child_conversation_id,\
@@ -481,7 +481,7 @@ mod tests {
             true,
         )
         .await;
-        db.execute(sql(format!(
+        db.execute_raw(sql(format!(
             "UPDATE conversation SET external_id = 'session-real' WHERE id = {NEAR_NONBLANK_EXTERNAL_ID}"
         )))
         .await

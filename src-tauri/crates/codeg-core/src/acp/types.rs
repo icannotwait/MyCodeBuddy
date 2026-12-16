@@ -277,7 +277,10 @@ impl AsyncTaskDelta {
     pub fn to_record(&self) -> AsyncTaskRecord {
         AsyncTaskRecord {
             task_id: self.task_id.clone(),
-            name: self.name.clone().unwrap_or_else(|| "Background task".into()),
+            name: self
+                .name
+                .clone()
+                .unwrap_or_else(|| "Background task".into()),
             task_type: self.task_type.clone().unwrap_or_else(|| "task".into()),
             description: self.description.clone().unwrap_or_default(),
             show_in_transcript: self.show_in_transcript.unwrap_or(true),
@@ -1043,10 +1046,7 @@ pub enum AcpEvent {
     /// clear its "restart to apply" banner. Carried into `SessionState` so a
     /// snapshot attach (web reconnect, window refresh, new tile) recovers the
     /// staleness the one-shot event won't replay for it.
-    SessionConfigStale {
-        stale: bool,
-        kind: ConfigStaleKind,
-    },
+    SessionConfigStale { stale: bool, kind: ConfigStaleKind },
 }
 
 /// What kind of work a [`BackgroundOutstandingTask`] is.
@@ -1338,7 +1338,10 @@ impl PlanPermission {
     /// Codex review is the `plan-review:<item>` call offering
     /// `implement_plan`.
     pub fn of(tool_call: &serde_json::Value, options: &[PermissionOptionInfo]) -> Option<Self> {
-        if options.iter().any(|o| o.option_id.starts_with("exit-plan-")) {
+        if options
+            .iter()
+            .any(|o| o.option_id.starts_with("exit-plan-"))
+        {
             return Some(Self::ClaudeExitPlan);
         }
         let call_id = tool_call
@@ -2882,7 +2885,10 @@ mod envelope_tests {
         }) else {
             panic!("a text resource projects to text");
         };
-        assert!(text.ends_with("  1. box: 2×2 CSS px at (1, 1)\n</context>"), "{text}");
+        assert!(
+            text.ends_with("  1. box: 2×2 CSS px at (1, 1)\n</context>"),
+            "{text}"
+        );
     }
 
     /// A page can write the block's own delimiters into its title or an id.
@@ -2908,7 +2914,10 @@ mod envelope_tests {
         assert_eq!(text.matches("<context ref=\"").count(), 1, "{text}");
         assert_eq!(text.matches("</context").count(), 1, "{text}");
         assert!(text.ends_with("\n</context>"), "{text}");
-        assert!(text.contains("- page: Report ‹context ref=\"x\"> — http://x/"), "{text}");
+        assert!(
+            text.contains("- page: Report ‹context ref=\"x\"> — http://x/"),
+            "{text}"
+        );
         assert!(text.contains("- element: div#a‹/context>b"), "{text}");
     }
 
@@ -2923,8 +2932,10 @@ mod envelope_tests {
             blob: None,
         };
         let read_back = prompt_block_from_wire(
-            &serde_json::to_value(codeg_history::acp::connection::map_prompt_blocks(vec![block.clone()]))
-                .expect("serializes")[0],
+            &serde_json::to_value(codeg_history::acp::connection::map_prompt_blocks(vec![
+                block.clone(),
+            ]))
+            .expect("serializes")[0],
         )
         .expect("renderable");
         assert_eq!(
@@ -3013,9 +3024,7 @@ mod envelope_tests {
     #[test]
     fn wire_blocks_read_back_as_the_prompt_blocks_they_were_sent_as() {
         let sent = vec![
-            PromptInputBlock::Text {
-                text: "hi".into(),
-            },
+            PromptInputBlock::Text { text: "hi".into() },
             PromptInputBlock::Image {
                 data: "QUJD".into(),
                 mime_type: "image/jpeg".into(),
@@ -3040,8 +3049,10 @@ mod envelope_tests {
                 description: None,
             },
         ];
-        let wire = serde_json::to_value(codeg_history::acp::connection::map_prompt_blocks(sent.clone()))
-            .expect("wire blocks serialize");
+        let wire = serde_json::to_value(codeg_history::acp::connection::map_prompt_blocks(
+            sent.clone(),
+        ))
+        .expect("wire blocks serialize");
         let read: Vec<PromptInputBlock> = wire
             .as_array()
             .expect("an array of blocks")
@@ -3074,7 +3085,11 @@ mod envelope_tests {
             serde_json::json!({"type": "resource_link", "name": "no uri"}),
             serde_json::json!({"type": "audio", "data": "QUJD", "mimeType": "audio/wav"}),
         ] {
-            assert_eq!(prompt_block_from_wire(&unrenderable), None, "{unrenderable}");
+            assert_eq!(
+                prompt_block_from_wire(&unrenderable),
+                None,
+                "{unrenderable}"
+            );
         }
         // An image resource is renderable on its bytes alone, uri or not.
         assert!(prompt_block_from_wire(&serde_json::json!({

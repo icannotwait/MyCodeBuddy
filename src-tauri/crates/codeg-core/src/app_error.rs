@@ -536,7 +536,10 @@ mod conversation_tag_errors {
                     AppCommandError::invalid_input(message).with_i18n(I18N_EMPTY_NAME, no_params())
                 }
                 TagError::DuplicateName(name) => AppCommandError::already_exists(message)
-                    .with_i18n(I18N_DUPLICATE_NAME, BTreeMap::from([("name".to_string(), name)])),
+                    .with_i18n(
+                        I18N_DUPLICATE_NAME,
+                        BTreeMap::from([("name".to_string(), name)]),
+                    ),
                 TagError::InvalidColor(_) => AppCommandError::invalid_input(message)
                     .with_i18n(I18N_INVALID_COLOR, no_params()),
                 TagError::FolderNotTaggable(_) => AppCommandError::invalid_input(message)

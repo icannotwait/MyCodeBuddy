@@ -31,17 +31,17 @@ pub mod parsers;
 pub use codeg_core::personal_agent;
 pub use codeg_core::process_tree;
 pub use codeg_core::runtime_lock;
-pub mod text_generation;
 pub mod terminal;
+pub mod text_generation;
 /// Subscription and provider limits on the Token usage page; sessions feed
 /// it what their agent reports (`acp::connection`).
 pub mod usage_limits;
 pub use codeg_core::web;
 pub use codeg_core::workspace_transfer;
 
-pub use codeg_history::acp_transcript;
 pub use codeg_base::appimage_env;
-pub use codeg_protocol::intern;
 pub use codeg_base::paths;
 pub use codeg_base::process;
+pub use codeg_history::acp_transcript;
 pub use codeg_history::turn_timings;
+pub use codeg_protocol::intern;

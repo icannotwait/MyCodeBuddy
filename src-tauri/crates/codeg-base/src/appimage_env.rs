@@ -130,7 +130,11 @@ pub const SRN_CLIENT_ID_ENV: &str = "CODEG_SRN_CLIENT_ID";
 pub const SRN_CLIENT_SECRET_FILE_ENV: &str = "CODEG_SRN_CLIENT_SECRET_FILE";
 
 /// What no program Codeg starts inherits.
-pub const CHILD_HIDDEN_ENV: &[&str] = &[SRN_PUBLIC_URL_ENV, SRN_CLIENT_ID_ENV, SRN_CLIENT_SECRET_FILE_ENV];
+pub const CHILD_HIDDEN_ENV: &[&str] = &[
+    SRN_PUBLIC_URL_ENV,
+    SRN_CLIENT_ID_ENV,
+    SRN_CLIENT_SECRET_FILE_ENV,
+];
 
 /// [`restore`] for a tokio command.
 pub fn restore_tokio(command: &mut tokio::process::Command) {

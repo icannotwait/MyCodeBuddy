@@ -487,7 +487,7 @@ fn migrate_legacy(home: &SkillHome, switch: Option<bool>) -> Vec<String> {
     if switch_on {
         let central = home.central_copy();
         if !is_ours(&central) {
-            tracing::info!(target: "codeg_lib::commands::generative_ui", 
+            tracing::info!(target: "codeg_lib::commands::generative_ui",
                 "[GenerativeUI] {} is not available; json-render stays for now",
                 central.display()
             );
@@ -515,7 +515,9 @@ fn migrate_legacy(home: &SkillHome, switch: Option<bool>) -> Vec<String> {
         return problems;
     }
     match fs::remove_dir_all(&old) {
-        Ok(()) => tracing::info!(target: "codeg_lib::commands::generative_ui", "[GenerativeUI] moved {} over to {SKILL_ID}", old.display()),
+        Ok(()) => {
+            tracing::info!(target: "codeg_lib::commands::generative_ui", "[GenerativeUI] moved {} over to {SKILL_ID}", old.display())
+        }
         Err(err) => problems.push(format!("{}: {err}", old.display())),
     }
     problems
@@ -604,7 +606,9 @@ fn unlink_legacy(old: &Path, dirs: &[PathBuf], keep: &[PathBuf]) -> (Vec<String>
             continue;
         }
         match remove_skill_entry(&link) {
-            Ok(()) => tracing::info!(target: "codeg_lib::commands::generative_ui", "[GenerativeUI] unlinked {}", link.display()),
+            Ok(()) => {
+                tracing::info!(target: "codeg_lib::commands::generative_ui", "[GenerativeUI] unlinked {}", link.display())
+            }
             Err(err) => {
                 failures.push(format!("{}: {err}", link.display()));
                 left.push(link);
@@ -726,7 +730,7 @@ pub async fn install_generative_ui_skill(conn: &DatabaseConnection) {
     if problems.is_empty() {
         tracing::info!(target: "codeg_lib::commands::generative_ui", "[GenerativeUI] {SKILL_ID} skill ready");
     } else {
-        tracing::warn!(target: "codeg_lib::commands::generative_ui", 
+        tracing::warn!(target: "codeg_lib::commands::generative_ui",
             "[GenerativeUI] install finished with {} problem(s): {problems:?}",
             problems.len()
         );

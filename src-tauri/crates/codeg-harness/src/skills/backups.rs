@@ -351,12 +351,7 @@ fn failed(
 }
 
 /// Restore a backup as the Custom skill `id`. Caller holds the skills lock.
-pub fn restore_as_custom(
-    ctx: &SkillsCtx,
-    skill: &str,
-    name: &str,
-    id: &str,
-) -> SkillsBackupResult {
+pub fn restore_as_custom(ctx: &SkillsCtx, skill: &str, name: &str, id: &str) -> SkillsBackupResult {
     let out = result(skill, name, BackupOutcome::Restored);
     let id = match crate::commands::custom_skills::ensure_custom_id_in(&ctx.store, id) {
         Ok(id) => id,

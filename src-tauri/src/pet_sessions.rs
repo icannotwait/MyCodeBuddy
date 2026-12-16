@@ -177,9 +177,6 @@ mod tests {
                 session_id: "s".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
-                mark_awaiting_reply: false,
-                termination_source: None,
-                provider_turn_id: None,
             },
             // A question or plan approval changes who waits (18 #2).
             AcpEvent::QuestionRequest {

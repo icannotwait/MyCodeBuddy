@@ -525,7 +525,7 @@ fn roll_back(
             .is_some_and(|item| &entry.item_id != item)
     });
     if foreign {
-        tracing::warn!(target: "codeg_lib::harness::plugins::journal", 
+        tracing::warn!(target: "codeg_lib::harness::plugins::journal",
             "[Harness plugins] {name} is another item in the record now; the rollback leaves the record as it is"
         );
     }
@@ -639,7 +639,7 @@ fn roll_back(
             .map(|(key, _)| key.clone());
         match elsewhere {
             Some(other) => {
-                tracing::warn!(target: "codeg_lib::harness::plugins::journal", 
+                tracing::warn!(target: "codeg_lib::harness::plugins::journal",
                     "[Harness plugins] {name}: its item is installed as {other}; the rollback leaves the record as it is"
                 );
                 marked.clear();

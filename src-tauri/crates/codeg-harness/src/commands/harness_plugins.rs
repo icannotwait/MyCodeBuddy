@@ -65,11 +65,7 @@ fn host_agents() -> Vec<AgentType> {
 /// This machine's plugin store, skill store and hosts, each host agent with
 /// its launch environment. `installed`: with which agents are installed
 /// here (what the install plan's rows need).
-pub async fn plugins_local(
-    db: &AppDatabase,
-    data_dir: &Path,
-    installed: bool,
-) -> PluginsLocal {
+pub async fn plugins_local(db: &AppDatabase, data_dir: &Path, installed: bool) -> PluginsLocal {
     let skills = if installed {
         SkillsLocal::from_db(db).await
     } else {

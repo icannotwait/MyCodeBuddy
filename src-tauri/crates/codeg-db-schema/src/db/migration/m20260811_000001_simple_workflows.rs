@@ -36,11 +36,67 @@ impl MigrationTrait for Migration {
 
 #[cfg(test)]
 mod tests {
-    use sea_orm::{ConnectionTrait, DbBackend, EntityTrait, Statement};
+    use sea_orm::{ActiveModelTrait, ConnectionTrait, DbBackend, EntityTrait, Set, Statement};
 
-    use crate::db::entities::conversation;
-    use crate::db::test_helpers::{fresh_in_memory_db, seed_conversation, seed_folder};
-    use crate::models::agent::AgentType;
+    use sea_orm_migration::MigratorTrait;
+
+    use crate::db::entities::{conversation, folder};
+    use crate::db::migration::Migrator;
+
+    struct FixtureDb {
+        conn: sea_orm::DatabaseConnection,
+    }
+
+    async fn fresh_in_memory_db() -> FixtureDb {
+        let conn = sea_orm::Database::connect("sqlite::memory:")
+            .await
+            .expect("open in-memory sqlite");
+        conn.execute_unprepared("PRAGMA foreign_keys=ON")
+            .await
+            .expect("foreign_keys pragma");
+        Migrator::up(&conn, None).await.expect("run migrations");
+        FixtureDb { conn }
+    }
+
+    async fn seed_folder(db: &FixtureDb, path: &str) -> i32 {
+        let now = chrono::Utc::now();
+        folder::ActiveModel {
+            name: Set("repo".into()),
+            path: Set(path.into()),
+            last_opened_at: Set(now),
+            created_at: Set(now),
+            updated_at: Set(now),
+            is_open: Set(true),
+            sort_order: Set(0),
+            color: Set("inherit".into()),
+            kind: Set(folder::FolderKind::Regular),
+            ..Default::default()
+        }
+        .insert(&db.conn)
+        .await
+        .expect("seed folder")
+        .id
+    }
+
+    async fn seed_conversation(db: &FixtureDb, folder_id: i32) -> i32 {
+        let now = chrono::Utc::now();
+        conversation::ActiveModel {
+            folder_id: Set(folder_id),
+            title_locked: Set(false),
+            auto_title_finalized: Set(false),
+            agent_type: Set("codex".into()),
+            status: Set(conversation::ConversationStatus::Completed),
+            kind: Set(conversation::ConversationKind::Regular),
+            message_count: Set(0),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(&db.conn)
+        .await
+        .expect("seed conversation")
+        .id
+    }
 
     #[derive(Debug, PartialEq, Eq)]
     struct ColumnInfo {
@@ -187,9 +243,9 @@ mod tests {
         }
 
         let folder = seed_folder(&db, "/tmp/simple-workflow-migration").await;
-        let cascade_parent = seed_conversation(&db, folder, AgentType::Codex).await;
+        let cascade_parent = seed_conversation(&db, folder).await;
         db.conn
-            .execute(Statement::from_sql_and_values(
+            .execute_raw(Statement::from_sql_and_values(
                 DbBackend::Sqlite,
                 "INSERT INTO simple_workflows \
                  (parent_conversation_id, plan_rel_path, progress_rel_path, \

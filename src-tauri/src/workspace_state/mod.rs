@@ -1496,11 +1496,7 @@ async fn flush_watch_batch(
     // subdir, git is unreachable), because the frontend would re-fetch
     // the same stored resync_hint event on every watch tick.
     if should_refresh_tree {
-        match folders::get_file_tree(
-            root_display.to_string(),
-            Some(WORKSPACE_TREE_MAX_DEPTH),
-        )
-        .await
+        match folders::get_file_tree(root_display.to_string(), Some(WORKSPACE_TREE_MAX_DEPTH)).await
         {
             Ok(tree) => refreshed_tree = Some(tree),
             Err(err) => tracing::error!(
@@ -2234,8 +2230,7 @@ pub async fn get_workspace_snapshot_core(
     let wants_tree_git = full_subscribers.load(Ordering::Acquire) > 0;
     let is_git = wants_tree_git && is_git_repo(&root_canonical);
     let (refreshed_tree, refreshed_git) = if wants_tree_git {
-        let tree_fut =
-            folders::get_file_tree(root_display.clone(), Some(WORKSPACE_TREE_MAX_DEPTH));
+        let tree_fut = folders::get_file_tree(root_display.clone(), Some(WORKSPACE_TREE_MAX_DEPTH));
         let git_fut = async {
             if is_git {
                 collect_git_snapshot(&root_display).await.ok()

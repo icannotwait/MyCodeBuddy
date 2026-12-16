@@ -335,7 +335,9 @@ fn read_installed(paths: &Paths) -> (InstalledRevisions, PluginsModes) {
                 revisions.extend(item.agents.values().map(|agent| agent.revision));
             }
         }
-        Err(error) => tracing::debug!(target: "codeg_lib::harness::updates", "[harness] update check: {}", error.detail()),
+        Err(error) => {
+            tracing::debug!(target: "codeg_lib::harness::updates", "[harness] update check: {}", error.detail())
+        }
     }
     match super::skills::manifest::load(&paths.skills_store) {
         Ok(manifest) => {
@@ -348,7 +350,9 @@ fn read_installed(paths: &Paths) -> (InstalledRevisions, PluginsModes) {
                     .insert(entry.revision);
             }
         }
-        Err(error) => tracing::debug!(target: "codeg_lib::harness::updates", "[harness] update check: {}", error.detail()),
+        Err(error) => {
+            tracing::debug!(target: "codeg_lib::harness::updates", "[harness] update check: {}", error.detail())
+        }
     }
     match super::plugins::record::load(&paths.plugins) {
         Ok(record) => {
@@ -360,7 +364,9 @@ fn read_installed(paths: &Paths) -> (InstalledRevisions, PluginsModes) {
                 plugins.insert(entry.item_id.clone(), PluginModes::of(&entry));
             }
         }
-        Err(error) => tracing::debug!(target: "codeg_lib::harness::updates", "[harness] update check: {}", error.detail()),
+        Err(error) => {
+            tracing::debug!(target: "codeg_lib::harness::updates", "[harness] update check: {}", error.detail())
+        }
     }
     installed.retain(|_, revisions| !revisions.is_empty());
     (installed, plugins)

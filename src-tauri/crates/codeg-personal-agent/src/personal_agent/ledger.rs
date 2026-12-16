@@ -350,7 +350,10 @@ impl PersonalAgentEngine {
         // Cut off while it was being steered in: the agent may have it.
         if target.delivery == Some(FollowupDelivery::Steer) && op.attempted_at.is_none() && !ours {
             return self
-                .settle_unknown(op_id, "it was cut off while being steered into the running turn")
+                .settle_unknown(
+                    op_id,
+                    "it was cut off while being steered into the running turn",
+                )
                 .await;
         }
         if op.attempted_at.is_none() {

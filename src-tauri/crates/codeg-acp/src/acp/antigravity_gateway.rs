@@ -176,9 +176,7 @@ pub fn gateway_models(value: &BindingModel) -> Option<String> {
 
 /// The wire format a binding talks: Gemini is the CLI's `genai`, everything
 /// else this agent binds is OpenAI Chat Completions.
-pub fn wire_protocol(
-    protocol: crate::models::model_provider::ProviderProtocol,
-) -> &'static str {
+pub fn wire_protocol(protocol: crate::models::model_provider::ProviderProtocol) -> &'static str {
     match protocol {
         crate::models::model_provider::ProviderProtocol::Gemini => "genai",
         _ => "openai",

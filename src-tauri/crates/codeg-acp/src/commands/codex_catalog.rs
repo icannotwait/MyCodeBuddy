@@ -300,7 +300,7 @@ pub async fn commit_user_change_at(
                 tracing::info!(target: "codeg_lib::commands::codex_catalog", "[codex-catalog] preparing the save again: {why}");
             }
             Err(CommitError::Superseded) => {
-                tracing::info!(target: "codeg_lib::commands::codex_catalog", 
+                tracing::info!(target: "codeg_lib::commands::codex_catalog",
                     "[codex-catalog] a later provider list was published; preparing again"
                 );
             }
@@ -806,10 +806,7 @@ pub async fn codex_endpoint_catalog_status_core(
     Ok(status_at(db, &home).await?)
 }
 
-pub async fn status_at(
-    db: &AppDatabase,
-    home: &Path,
-) -> Result<CodexCatalogStatus, CatalogError> {
+pub async fn status_at(db: &AppDatabase, home: &Path) -> Result<CodexCatalogStatus, CatalogError> {
     let published = Published::read(home)?;
     let owner = current_owner(db).await?;
     let runtime = codex_runtime::current().await;

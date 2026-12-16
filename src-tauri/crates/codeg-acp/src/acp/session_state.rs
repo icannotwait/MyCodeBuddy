@@ -68,8 +68,12 @@ pub enum LiveContentBlock {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parent_tool_use_id: Option<String>,
     },
-    ToolCallRef { tool_call_id: String },
-    Plan { entries: serde_json::Value },
+    ToolCallRef {
+        tool_call_id: String,
+    },
+    Plan {
+        entries: serde_json::Value,
+    },
 }
 
 /// 工具调用的运行态。turn 完成时统一 clear。
@@ -888,9 +892,8 @@ pub struct SessionState {
     /// Generation of the turn currently in flight, when one is open.
     pub active_turn_generation: Option<u64>,
     /// Projection published while this parent is parked on live children.
-    pub waiting_for_subagents: Option<
-        crate::acp::delegation::continuation::types::ContinuationWaitingProjection,
-    >,
+    pub waiting_for_subagents:
+        Option<crate::acp::delegation::continuation::types::ContinuationWaitingProjection>,
 
     /// Whether the open turn is one the AGENT started on its own (Grok's
     /// follow-up to a background workflow, Codex's `/goal` continuation),
@@ -1452,7 +1455,7 @@ impl SessionState {
                 // sub-agent's full lifecycle, or settled earlier than assumed.
                 // The suppression filter reads live `Prompting` status and is
                 // only correct if the hold behaves as documented.
-                tracing::info!(target: "codeg_lib::acp::session_state", 
+                tracing::info!(target: "codeg_lib::acp::session_state",
                     "[ACP] status_changed session={:?} {:?} -> {status:?}",
                     self.external_id,
                     self.status
@@ -1771,7 +1774,7 @@ impl SessionState {
                 // `background_outstanding` at this instant shows whether a
                 // sub-agent/shell the watcher still considers live was
                 // outstanding when the ORIGINAL turn settled.
-                tracing::info!(target: "codeg_lib::acp::session_state", 
+                tracing::info!(target: "codeg_lib::acp::session_state",
                     "[ACP] turn_complete session={:?} stop_reason={stop_reason} background_outstanding={}",
                     self.external_id,
                     self.background_outstanding
@@ -1832,8 +1835,10 @@ impl SessionState {
                 if self.turn_in_flight || self.live_message.is_some() {
                     self.last_assistant_text = None;
                     self.last_turn_progress = self.turn_progress();
-                    self.last_turn_error =
-                        self.live_message.as_ref().and_then(|live| live.turn_error.clone());
+                    self.last_turn_error = self
+                        .live_message
+                        .as_ref()
+                        .and_then(|live| live.turn_error.clone());
                     self.last_turn_completed_at = Some(Utc::now());
                 }
                 if let Some(live) = self.live_message.as_ref() {
@@ -2106,7 +2111,7 @@ impl SessionState {
                         if retained.saturating_add(incoming)
                             > crate::acp::feedback::MAX_FEEDBACK_ATTACHMENT_BYTES_PER_TURN
                         {
-                            tracing::warn!(target: "codeg_lib::acp::session_state", 
+                            tracing::warn!(target: "codeg_lib::acp::session_state",
                                 "[ACP][feedback] steer attachments exceed the per-turn \
                                  budget (retained={retained} incoming={incoming}); \
                                  keeping the note without them"
@@ -2123,14 +2128,20 @@ impl SessionState {
                 // the write lock; this re-apply is for replay/attach nodes) is
                 // skipped. Order-independent and safe to apply more than once.
                 for f in self.feedback.iter_mut() {
-                    if matches!(f.status, FeedbackStatus::Pending | FeedbackStatus::Sent) && ids.contains(&f.id) {
+                    if matches!(f.status, FeedbackStatus::Pending | FeedbackStatus::Sent)
+                        && ids.contains(&f.id)
+                    {
                         f.status = FeedbackStatus::Delivered;
                         f.delivered_at = Some(*delivered_at);
                     }
                 }
             }
             AcpEvent::FeedbackFailed { id, message } => {
-                if let Some(note) = self.feedback.iter_mut().find(|f| f.id == *id && f.status == FeedbackStatus::Sent) {
+                if let Some(note) = self
+                    .feedback
+                    .iter_mut()
+                    .find(|f| f.id == *id && f.status == FeedbackStatus::Sent)
+                {
                     note.status = FeedbackStatus::Failed;
                     note.delivery_error = Some(message.clone());
                 }
@@ -2227,7 +2238,7 @@ impl SessionState {
                             .insert(delta.task_id.clone(), delta.to_record());
                     }
                     None => {
-                        tracing::debug!(target: "codeg_lib::acp::session_state", 
+                        tracing::debug!(target: "codeg_lib::acp::session_state",
                             task_id = %delta.task_id,
                             "[ACP] ignoring async-task delta for an unannounced task"
                         );
@@ -2918,12 +2929,10 @@ impl SessionState {
         // Both halves, because the question the early return answers is
         // "would shipping this whole be over budget", and the image bytes are
         // part of what ships either way.
-        let total = ordered
-            .iter()
-            .fold(0usize, |acc, (_, id, bytes)| {
-                acc.saturating_add(*bytes)
-                    .saturating_add(images_slice_size(&self.active_tool_calls[*id].images))
-            });
+        let total = ordered.iter().fold(0usize, |acc, (_, id, bytes)| {
+            acc.saturating_add(*bytes)
+                .saturating_add(images_slice_size(&self.active_tool_calls[*id].images))
+        });
         if total <= MAX_SNAPSHOT_TOOL_PAYLOAD_BYTES {
             // The ordinary turn: nothing to trim, wire shape byte-identical.
             return self.active_tool_calls.values().cloned().collect();
@@ -3752,7 +3761,10 @@ mod tests {
         assert_eq!(row.task_type, "shell");
         assert_eq!(row.last_tool_name.as_deref(), Some("Bash"));
         assert_eq!(row.usage.as_ref().unwrap().total_tokens, 1200);
-        assert_eq!(row.output_file_path.as_deref(), Some("/tmp/tasks/t1.output"));
+        assert_eq!(
+            row.output_file_path.as_deref(),
+            Some("/tmp/tasks/t1.output")
+        );
 
         // The adapter revises a task AFTER it settles — correcting a
         // best-effort `stopped` into the real outcome, or attaching a late
@@ -3928,7 +3940,10 @@ mod tests {
             parent_tool_use_id: None,
         });
         assert!(s.begin_agent_initiated_turn());
-        assert!(s.live_message.is_none(), "the turn starts from a clean slate");
+        assert!(
+            s.live_message.is_none(),
+            "the turn starts from a clean slate"
+        );
         s.apply_event(&AcpEvent::StatusChanged {
             status: ConnectionStatus::Prompting,
         });
@@ -4218,7 +4233,12 @@ mod tests {
             }
         }
         let mut s = fresh_state();
-        s.apply_event(&failure("t1:error", 5, "warning", "Reconnecting, attempt 5 of 5."));
+        s.apply_event(&failure(
+            "t1:error",
+            5,
+            "warning",
+            "Reconnecting, attempt 5 of 5.",
+        ));
 
         // A cancelled/failed/empty exit is NOT recovery — the incident (e.g.
         // reconnect attempts with the network still down) must stay active
@@ -4528,7 +4548,10 @@ mod tests {
         );
         // And back: a client hydrating from it gets the rows whole.
         let back: LiveSessionSnapshot = serde_json::from_value(json).unwrap();
-        assert_eq!(back.background_outstanding_tasks, s.background_outstanding_tasks);
+        assert_eq!(
+            back.background_outstanding_tasks,
+            s.background_outstanding_tasks
+        );
 
         // Zero is skipped so the common no-background snapshot stays
         // byte-identical with the pre-feature wire shape.
@@ -5077,7 +5100,10 @@ mod tests {
             text: "Answer ".into(),
             parent_tool_use_id: None,
         });
-        s.apply_event(&AcpEvent::Thinking { text: "hmm".into(), parent_tool_use_id: None });
+        s.apply_event(&AcpEvent::Thinking {
+            text: "hmm".into(),
+            parent_tool_use_id: None,
+        });
         s.apply_event(&AcpEvent::ContentDelta {
             text: "continues here".into(),
             parent_tool_use_id: None,
@@ -5273,9 +5299,18 @@ mod tests {
     #[test]
     fn thinking_delta_creates_separate_block_from_text() {
         let mut s = fresh_state();
-        s.apply_event(&AcpEvent::ContentDelta { text: "T".into(), parent_tool_use_id: None });
-        s.apply_event(&AcpEvent::Thinking { text: "X".into(), parent_tool_use_id: None });
-        s.apply_event(&AcpEvent::ContentDelta { text: "Y".into(), parent_tool_use_id: None });
+        s.apply_event(&AcpEvent::ContentDelta {
+            text: "T".into(),
+            parent_tool_use_id: None,
+        });
+        s.apply_event(&AcpEvent::Thinking {
+            text: "X".into(),
+            parent_tool_use_id: None,
+        });
+        s.apply_event(&AcpEvent::ContentDelta {
+            text: "Y".into(),
+            parent_tool_use_id: None,
+        });
         let live = s.live_message.as_ref().unwrap();
         assert_eq!(live.content.len(), 3);
         match &live.content[0] {
@@ -5680,7 +5715,9 @@ mod tests {
         // The running call keeps its partial output at any size — nothing else
         // has it. So does the newest finished one.
         assert!(by_id["tc-running"].output.is_some());
-        assert!(by_id[format!("tc-{:04}", CALLS - 1).as_str()].output.is_some());
+        assert!(by_id[format!("tc-{:04}", CALLS - 1).as_str()]
+            .output
+            .is_some());
 
         // The oldest finished calls ship without the payload, but keep every
         // field that identifies the card.
@@ -5719,7 +5756,12 @@ mod tests {
         for i in 0..200 {
             run_tool_call(&mut s, &format!("tc-{i:04}"), 16 * 1024, true);
         }
-        run_tool_call(&mut s, "tc-huge", MAX_SNAPSHOT_TOOL_PAYLOAD_BYTES + 1024, false);
+        run_tool_call(
+            &mut s,
+            "tc-huge",
+            MAX_SNAPSHOT_TOOL_PAYLOAD_BYTES + 1024,
+            false,
+        );
 
         let snap = s.to_snapshot();
         let huge = snap
@@ -5894,7 +5936,10 @@ mod tests {
     #[test]
     fn turn_complete_clears_live_and_tool_calls_and_pending_permission() {
         let mut s = fresh_state();
-        s.apply_event(&AcpEvent::ContentDelta { text: "hi".into(), parent_tool_use_id: None });
+        s.apply_event(&AcpEvent::ContentDelta {
+            text: "hi".into(),
+            parent_tool_use_id: None,
+        });
         s.apply_event(&AcpEvent::ToolCall {
             tool_call_id: "tc-1".into(),
             title: "x".into(),
@@ -6351,7 +6396,10 @@ mod tests {
             text: String::new(),
             parent_tool_use_id: None,
         });
-        assert!(s.live_message.is_none(), "empty chunk opens no live message");
+        assert!(
+            s.live_message.is_none(),
+            "empty chunk opens no live message"
+        );
         s.apply_event(&AcpEvent::TurnComplete {
             origin: Default::default(),
             session_id: "ext".into(),
@@ -6438,7 +6486,10 @@ mod tests {
         s.apply_event(&AcpEvent::PermissionQueueDepth { depth: 2 });
         let p = s.pending_permission.as_ref().expect("card still up");
         assert_eq!(p.queued, 2);
-        assert_eq!(p.request_id, "p-1", "depth must not change which card is up");
+        assert_eq!(
+            p.request_id, "p-1",
+            "depth must not change which card is up"
+        );
     }
 
     #[test]
@@ -7204,7 +7255,10 @@ mod tests {
     fn plan_update_appends_at_end_replacing_existing() {
         use crate::acp::types::PlanEntryInfo;
         let mut s = fresh_state();
-        s.apply_event(&AcpEvent::ContentDelta { text: "A".into(), parent_tool_use_id: None });
+        s.apply_event(&AcpEvent::ContentDelta {
+            text: "A".into(),
+            parent_tool_use_id: None,
+        });
         s.apply_event(&AcpEvent::PlanUpdate {
             entries: vec![PlanEntryInfo {
                 content: "step v1".into(),
@@ -7212,7 +7266,10 @@ mod tests {
                 status: "pending".into(),
             }],
         });
-        s.apply_event(&AcpEvent::ContentDelta { text: "B".into(), parent_tool_use_id: None });
+        s.apply_event(&AcpEvent::ContentDelta {
+            text: "B".into(),
+            parent_tool_use_id: None,
+        });
         s.apply_event(&AcpEvent::PlanUpdate {
             entries: vec![PlanEntryInfo {
                 content: "step v2".into(),
@@ -7274,7 +7331,10 @@ mod tests {
     fn turn_complete_clears_plan_and_tool_refs() {
         use crate::acp::types::PlanEntryInfo;
         let mut s = fresh_state();
-        s.apply_event(&AcpEvent::ContentDelta { text: "x".into(), parent_tool_use_id: None });
+        s.apply_event(&AcpEvent::ContentDelta {
+            text: "x".into(),
+            parent_tool_use_id: None,
+        });
         s.apply_event(&tool_call_event("tc-1", "ls"));
         s.apply_event(&AcpEvent::PlanUpdate {
             entries: vec![PlanEntryInfo {
@@ -7305,7 +7365,10 @@ mod tests {
         let env = EventEnvelope {
             seq: 7,
             connection_id: "conn-x".into(),
-            payload: AcpEvent::ContentDelta { text: "abc".into(), parent_tool_use_id: None },
+            payload: AcpEvent::ContentDelta {
+                text: "abc".into(),
+                parent_tool_use_id: None,
+            },
         };
         let json = serde_json::to_string(&env).unwrap();
         let back: EventEnvelope = serde_json::from_str(&json).unwrap();

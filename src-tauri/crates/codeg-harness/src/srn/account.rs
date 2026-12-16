@@ -373,7 +373,7 @@ impl AccountService {
         match read {
             Ok(None) => Account::SignedOut,
             Ok(Some(raw)) if !store::kept_for(&raw, &self.env) => {
-                tracing::info!(target: "codeg_lib::srn::account", 
+                tracing::info!(target: "codeg_lib::srn::account",
                     "[srn] the keychain holds a sign-in for another origin or client; \
                      not signed in here"
                 );
@@ -643,7 +643,7 @@ impl AccountService {
                 // Signed in all the same: the exchange itself said who.
                 note_answer(&mut checks, &error, now);
                 let problem = Problem::from_check(error);
-                tracing::info!(target: "codeg_lib::srn::account", 
+                tracing::info!(target: "codeg_lib::srn::account",
                     "[srn] the sign-in could not be confirmed online: {}",
                     problem.code()
                 );
@@ -727,7 +727,7 @@ impl AccountService {
         let api = self.api.clone();
         tokio::spawn(async move {
             if let Err(error) = api.logout(&token).await {
-                tracing::info!(target: "codeg_lib::srn::account", 
+                tracing::info!(target: "codeg_lib::srn::account",
                     "[srn] SpaceRing did not confirm the end of an unused connection: {}",
                     Problem::from_check(error).code()
                 );
@@ -903,7 +903,7 @@ impl AccountService {
                 Err(error) => {
                     note_answer(&mut inner.checks, &error, now);
                     let problem = Problem::from_check(error);
-                    tracing::info!(target: "codeg_lib::srn::account", 
+                    tracing::info!(target: "codeg_lib::srn::account",
                         "[srn] the online check could not confirm the account: {}",
                         problem.code()
                     );
@@ -1058,7 +1058,7 @@ impl AccountService {
         drop(commit);
         let url = self.manage_connections_url(language);
         let unconfirmed = |reason: Problem| {
-            tracing::info!(target: "codeg_lib::srn::account", 
+            tracing::info!(target: "codeg_lib::srn::account",
                 "[srn] signed out here; SpaceRing did not confirm: {}",
                 reason.code()
             );

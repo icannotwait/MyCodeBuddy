@@ -24,11 +24,7 @@ use super::store::{decode, read_view_with_duplicates, DuplicateKey, RawEntry};
 use super::yaml_doc;
 
 /// One entry as the inventory lists it.
-pub fn to_entry(
-    spec: &AgentSpec,
-    raw: &RawEntry,
-    disabled_names: &BTreeSet<String>,
-) -> McpEntry {
+pub fn to_entry(spec: &AgentSpec, raw: &RawEntry, disabled_names: &BTreeSet<String>) -> McpEntry {
     let read = dialect::read_entry(spec.app, &raw.value, entry_flag(spec, raw.legacy));
     let mut problems = read.problems;
     if let Some(definition) = &read.definition {

@@ -124,7 +124,9 @@ mod tests {
             entry(3, "Reviewer", "Reviews diffs"),
             entry(5, "Writer", &long),
         ]);
-        assert!(text.contains("u3: Reviewer [Codex CLI] — Reviews diffs; u5: Writer [Codex CLI] — "));
+        assert!(
+            text.contains("u3: Reviewer [Codex CLI] — Reviews diffs; u5: Writer [Codex CLI] — ")
+        );
         assert!(text.contains(&format!("{}…", "x".repeat(ROSTER_DESCRIPTION_CAP))));
         assert!(!text.contains(&"x".repeat(ROSTER_DESCRIPTION_CAP + 1)));
         assert!(text.ends_with("An assistant made later can still be used by its uid."));

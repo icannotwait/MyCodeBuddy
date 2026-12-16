@@ -36,10 +36,7 @@ impl DbAssistantLookup {
             id: row.id,
             uid: row.uid.clone()?,
             name: crate::personal_agent::messages::display_name(&row),
-            persona: crate::personal_agent::team::persona_head(
-                &soul,
-                ROSTER_DESCRIPTION_CAP,
-            ),
+            persona: crate::personal_agent::team::persona_head(&soul, ROSTER_DESCRIPTION_CAP),
             agent_type: work.agent_type,
             agent_options: work.agent_options,
             instructions: row.work_instructions.clone().unwrap_or_default(),
@@ -111,7 +108,8 @@ impl AssistantLookup for DbAssistantLookup {
         };
         // Its directory made first; one that cannot be gets no line now.
         if let Err(e) =
-            crate::personal_agent::ready::ensure_worker_ready(&self.db, &self.data_dir, row.id).await
+            crate::personal_agent::ready::ensure_worker_ready(&self.db, &self.data_dir, row.id)
+                .await
         {
             tracing::warn!(
                 target: "codeg_lib::acp::delegation::assistants",
@@ -136,7 +134,11 @@ impl AssistantLookup for DbAssistantLookup {
         };
         let outcome = match result {
             crate::acp::types::DelegationResultSummary::Ok { text_preview, .. } => {
-                match text_preview.as_deref().map(one_line).filter(|t| !t.is_empty()) {
+                match text_preview
+                    .as_deref()
+                    .map(one_line)
+                    .filter(|t| !t.is_empty())
+                {
                     Some(t) => format!("done: {t}"),
                     None => "done".to_string(),
                 }
@@ -161,7 +163,9 @@ impl AssistantLookup for DbAssistantLookup {
         // On the owner's clock, in the day the hours count it to — the log
         // a tidy-up reads for that day (`presence::hours_day`).
         let tz = crate::personal_agent::clock::zone_of(
-            &crate::personal_agent::history::prefs_of(&self.db).await.time_zone,
+            &crate::personal_agent::history::prefs_of(&self.db)
+                .await
+                .time_zone,
         );
         let now = chrono::Utc::now();
         let day = crate::personal_agent::tidy::day_word(

@@ -13,13 +13,13 @@ use super::agent::AgentType;
 use super::assistant::{AssistantAgentConfig, AssistantLabelSnapshot};
 use super::personal_agent_bots::BotAvatar;
 use super::system::AppLocale;
-use codeg_protocol::acp::delegation::types::AgentDelegationDefaults;
 use crate::db::entities::personal_agent_batch::BatchKind;
 use crate::db::entities::personal_agent_check::{FactCheckState, FactVerdict};
 use crate::db::entities::personal_agent_dispatch::{DispatchMode, DispatchState};
 use crate::db::entities::personal_agent_item::{ItemKind, ItemStatus, WaitsFor};
 use crate::db::entities::personal_agent_segment::SegmentReason;
 use crate::db::entities::personal_agent_timeline::{OwnerStatus, TimelineKind};
+use codeg_protocol::acp::delegation::types::AgentDelegationDefaults;
 
 /// The default auto-compaction threshold. Unlike the kanban's (off by
 /// default), the personal agent's session is in use all the time, so without

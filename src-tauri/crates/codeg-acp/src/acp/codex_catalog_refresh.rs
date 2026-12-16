@@ -356,7 +356,9 @@ async fn before_launch_at(home: PathBuf, cache: EndpointCache, wait: Duration) {
             Ok(PrelaunchOutcome::Rechecked(outcome)) => {
                 tracing::info!(target: "codeg_lib::acp::codex_catalog_refresh", "[codex-catalog] pre-launch check: {outcome:?}")
             }
-            Err(e) => tracing::warn!(target: "codeg_lib::acp::codex_catalog_refresh", "[codex-catalog] pre-launch check failed: {e}"),
+            Err(e) => {
+                tracing::warn!(target: "codeg_lib::acp::codex_catalog_refresh", "[codex-catalog] pre-launch check failed: {e}")
+            }
         }
     });
     if tokio::time::timeout(wait, task).await.is_err() {
@@ -672,7 +674,9 @@ async fn run_due(
             }
             tracing::info!(target: "codeg_lib::acp::codex_catalog_refresh", "[codex-catalog] background refresh: {:?}", report.outcome);
         }
-        Err(e) => tracing::warn!(target: "codeg_lib::acp::codex_catalog_refresh", "[codex-catalog] background refresh failed: {e}"),
+        Err(e) => {
+            tracing::warn!(target: "codeg_lib::acp::codex_catalog_refresh", "[codex-catalog] background refresh failed: {e}")
+        }
     }
     // Still due after a run that reported no error (a list codex refused,
     // a stand-in in use): back off all the same, or it would run every turn.

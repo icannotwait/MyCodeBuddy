@@ -1053,9 +1053,7 @@ impl Shared {
         match state.pending.get(id) {
             None => return Err(Unanswerable::Gone),
             Some(entry) if !entry.written => return Err(Unanswerable::Gone),
-            Some(entry) if entry.completer.is_cancelled() => {
-                return Err(Unanswerable::Cancelled)
-            }
+            Some(entry) if entry.completer.is_cancelled() => return Err(Unanswerable::Cancelled),
             Some(_) => {}
         }
         state.pending.remove(id).ok_or(Unanswerable::Gone)
@@ -2032,12 +2030,7 @@ mod tests {
 
     /// A connection past its handshake: `initialized` written (and read by
     /// the extension), so calls from the extension go through.
-    async fn setup(
-        mode: RunMode,
-        publish: bool,
-        stdin_buffer: usize,
-        limits: RpcLimits,
-    ) -> Setup {
+    async fn setup(mode: RunMode, publish: bool, stdin_buffer: usize, limits: RpcLimits) -> Setup {
         let mut s = open(mode, publish, stdin_buffer, limits);
         s.connection.send_initialized().expect("initialized");
         let initialized = s.ext.next().await;
@@ -2704,7 +2697,6 @@ mod tests {
         assert!(error.is(ExtErrorCode::Unavailable), "{error}");
     }
 
-
     #[tokio::test]
     async fn runtime_rpc_lifecycle_frames_are_written_without_the_gate() {
         // Not published yet, as during a resident extension's handshake.
@@ -2859,11 +2851,8 @@ mod tests {
         assert!(error.is(ExtErrorCode::Unavailable), "{error}");
 
         let connection = Arc::clone(&s.connection);
-        let shutdown = tokio::spawn(async move {
-            connection
-                .shutdown_request(Duration::from_secs(5))
-                .await
-        });
+        let shutdown =
+            tokio::spawn(async move { connection.shutdown_request(Duration::from_secs(5)).await });
         let request = s.ext.next().await;
         assert_eq!(request["method"], SHUTDOWN);
         s.ext.answer(&request["id"], Value::Null).await;

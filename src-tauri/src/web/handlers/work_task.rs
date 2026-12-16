@@ -456,14 +456,10 @@ pub async fn work_task_stop_background_wait(
 pub async fn work_task_guide(
     Json(params): Json<GuideParams>,
 ) -> Result<Json<crate::work_task::GuideDelivery>, AppCommandError> {
-    let delivery = core::work_task_guide_core(
-        params.id,
-        params.text,
-        params.blocks,
-        params.expect_run_seq,
-    )
-    .await
-        .map_err(AppCommandError::from)?;
+    let delivery =
+        core::work_task_guide_core(params.id, params.text, params.blocks, params.expect_run_seq)
+            .await
+            .map_err(AppCommandError::from)?;
     Ok(Json(delivery))
 }
 

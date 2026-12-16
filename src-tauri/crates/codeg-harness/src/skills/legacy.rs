@@ -166,11 +166,7 @@ fn succeeded(op: &LinkOp, status: Option<ExpertInstallStatus>) -> LinkOpResult {
 
 /// One old-style op, as the engine does it. Caller holds the skills lock.
 /// Returns the result and what changed.
-pub fn apply_one(
-    ctx: &SkillsCtx,
-    origin: SkillOrigin,
-    op: &LinkOp,
-) -> (LinkOpResult, Changed) {
+pub fn apply_one(ctx: &SkillsCtx, origin: SkillOrigin, op: &LinkOp) -> (LinkOpResult, Changed) {
     let id = match crate::commands::acp::validate_skill_id(&op.expert_id) {
         Ok(id) => id,
         Err(err) => {

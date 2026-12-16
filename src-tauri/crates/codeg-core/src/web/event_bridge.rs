@@ -760,7 +760,11 @@ mod tests {
         assert_eq!(p["kind"], "deleted");
         assert_eq!(p["id"], 3);
 
-        emit_event(&emitter, FOLDER_GROUP_CHANGED_EVENT, FolderGroupChange::Layout);
+        emit_event(
+            &emitter,
+            FOLDER_GROUP_CHANGED_EVENT,
+            FolderGroupChange::Layout,
+        );
         let evt = rx.try_recv().expect("layout nudge should broadcast");
         let p = &*evt.payload;
         assert_eq!(p["kind"], "layout");
@@ -812,7 +816,9 @@ mod tests {
         assert_eq!(p["kind"], "upsert");
         assert_eq!(p["assistant"]["id"], 3);
         assert_eq!(p["assistant"]["revision"], 2);
-        assert!(p["assistant"].get("deleted_at").is_some_and(|v| v.is_null()));
+        assert!(p["assistant"]
+            .get("deleted_at")
+            .is_some_and(|v| v.is_null()));
 
         emit_event(
             &emitter,

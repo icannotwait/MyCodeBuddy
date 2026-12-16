@@ -176,11 +176,7 @@ fn with_path(code: &str, path: &str) -> Reason {
 /// Everything wrong with a package that its install info alone shows: the
 /// file list against the limits and the path rules, the archive's address,
 /// size and hash, or — without an archive — the source.
-pub fn check_listing(
-    info: &InstallInfo,
-    origin: &Origin,
-    limits: &PackageLimits,
-) -> Vec<Reason> {
+pub fn check_listing(info: &InstallInfo, origin: &Origin, limits: &PackageLimits) -> Vec<Reason> {
     check_listing_of(info, origin, limits, true)
 }
 

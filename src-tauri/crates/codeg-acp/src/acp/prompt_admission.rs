@@ -626,11 +626,9 @@ fn take_handle(
             (Some(bound), None) => Err(AdmissionError::HandleRejected(format!(
                 "{handle} belongs to conversation {bound}"
             ))),
-            (None, _) if kept.retained.conn_id != conn_id => {
-                Err(AdmissionError::HandleRejected(format!(
-                    "{handle} belongs to another connection"
-                )))
-            }
+            (None, _) if kept.retained.conn_id != conn_id => Err(AdmissionError::HandleRejected(
+                format!("{handle} belongs to another connection"),
+            )),
             _ => handles
                 .remove(handle)
                 .ok_or_else(|| AdmissionError::HandleRejected(format!("{handle} is unknown"))),
@@ -2001,9 +1999,9 @@ async fn recheck_and_hold_with(
         // notes' payloads depend on is still current, and the hand-over is
         // registered as in flight. Revoked meanwhile: the next round admits
         // the affected notes again.
-        if let Ok(committed) = gate.commit(&deps, InFlightKind::HookResult, |_| {
-            Ok::<(), ExtError>(())
-        }) {
+        if let Ok(committed) =
+            gate.commit(&deps, InFlightKind::HookResult, |_| Ok::<(), ExtError>(()))
+        {
             let (_, guard) = committed.into_parts();
             let notes = handed.into_iter().map(|(note, _)| note).collect();
             return (notes, Some(guard));

@@ -71,7 +71,12 @@ fn build_historical_delegation_meta(child: &DbConversationSummary) -> serde_json
     }
     // The child row's title was seeded from the original task text — the same
     // substitute the broker uses for `task_preview` when it resumes a task.
-    if let Some(title) = child.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+    if let Some(title) = child
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
         obj.insert(
             "task_preview".into(),
             serde_json::Value::String(title.into()),
@@ -263,40 +268,39 @@ fn inject_delegation_meta(turns: &mut [MessageTurn], children: &[DbConversationS
             if meta.is_some() {
                 continue;
             }
-            let child: Option<&DbConversationSummary> =
-                if tool_name.contains("delegate_to_agent") {
-                    tool_use_id.as_deref().and_then(|tu| {
-                        by_parent_tool_use_id
-                            .get(tu)
-                            .or_else(|| {
-                                task_id_by_call
-                                    .get(tu)
-                                    .and_then(|task_id| by_task_id.get(task_id.as_str()))
-                            })
-                            .copied()
-                    })
-                } else if tool_name.contains("resume_delegation") {
-                    input_preview
-                        .as_deref()
-                        .and_then(parse_resume_task_id)
-                        .and_then(|task_id| by_task_id.get(task_id.as_str()).copied())
-                } else if crate::acp::delegation_shape::is_delegation_invocation(
-                    tool_name,
-                    input_preview.as_deref(),
-                ) {
-                    tool_use_id.as_deref().and_then(|tu| {
-                        by_parent_tool_use_id
-                            .get(tu)
-                            .or_else(|| {
-                                task_id_by_call
-                                    .get(tu)
-                                    .and_then(|task_id| by_task_id.get(task_id.as_str()))
-                            })
-                            .copied()
-                    })
-                } else {
-                    continue;
-                };
+            let child: Option<&DbConversationSummary> = if tool_name.contains("delegate_to_agent") {
+                tool_use_id.as_deref().and_then(|tu| {
+                    by_parent_tool_use_id
+                        .get(tu)
+                        .or_else(|| {
+                            task_id_by_call
+                                .get(tu)
+                                .and_then(|task_id| by_task_id.get(task_id.as_str()))
+                        })
+                        .copied()
+                })
+            } else if tool_name.contains("resume_delegation") {
+                input_preview
+                    .as_deref()
+                    .and_then(parse_resume_task_id)
+                    .and_then(|task_id| by_task_id.get(task_id.as_str()).copied())
+            } else if crate::acp::delegation_shape::is_delegation_invocation(
+                tool_name,
+                input_preview.as_deref(),
+            ) {
+                tool_use_id.as_deref().and_then(|tu| {
+                    by_parent_tool_use_id
+                        .get(tu)
+                        .or_else(|| {
+                            task_id_by_call
+                                .get(tu)
+                                .and_then(|task_id| by_task_id.get(task_id.as_str()))
+                        })
+                        .copied()
+                })
+            } else {
+                continue;
+            };
             if let Some(child) = child {
                 *meta = Some(serde_json::json!({
                     "codeg.delegation": build_historical_delegation_meta(child),
@@ -382,8 +386,14 @@ pub async fn get_folder_conversation_with_text(
         .await
         .map_err(AppCommandError::from)?;
 
-    let (mut turns, session_stats, resolved_ext_id, parsed_title, parsed_model, transcript_watermark) =
-        if let Some(ref ext_id) = summary.external_id {
+    let (
+        mut turns,
+        session_stats,
+        resolved_ext_id,
+        parsed_title,
+        parsed_model,
+        transcript_watermark,
+    ) = if let Some(ref ext_id) = summary.external_id {
         let at = summary.agent_type;
         let eid = ext_id.clone();
         let db_created_at = summary.created_at;
@@ -1011,20 +1021,19 @@ async fn create_chat_conversation_inner(
         }
         None => conversation_service::create_chat(conn, folder.id, agent_type, title, None).await,
     };
-    let model =
-        match created {
-            Ok(model) => model,
-            Err(create_err) => {
-                if let Err(cleanup_err) = folder_service::remove_folder(conn, &folder.path).await {
-                    tracing::error!(
-                        target: "codeg_lib::commands::conversations",
-                        "[conversations] failed to clean up orphan chat folder {} after conversation create error: {cleanup_err}",
-                        folder.id
-                    );
-                }
-                return Err(AppCommandError::from(create_err));
+    let model = match created {
+        Ok(model) => model,
+        Err(create_err) => {
+            if let Err(cleanup_err) = folder_service::remove_folder(conn, &folder.path).await {
+                tracing::error!(
+                    target: "codeg_lib::commands::conversations",
+                    "[conversations] failed to clean up orphan chat folder {} after conversation create error: {cleanup_err}",
+                    folder.id
+                );
             }
-        };
+            return Err(AppCommandError::from(create_err));
+        }
+    };
     drop(ext_title);
     emit_conversation_created(model.id, None);
 
@@ -1179,7 +1188,7 @@ mod tests {
             duration_ms: None,
             model: None,
             completed_at: None,
-        agent_message_id: None,
+            agent_message_id: None,
         }
     }
 
@@ -1261,7 +1270,8 @@ mod tests {
     /// with, so a refreshed card keeps its status mapping and 查看会话.
     #[test]
     fn inject_delegation_meta_binds_an_opencode_execute_call() {
-        let code = r#"await tools["codeg-mcp"].delegate_to_agent({ agent_type: "codex", task: `t` })"#;
+        let code =
+            r#"await tools["codeg-mcp"].delegate_to_agent({ agent_type: "codex", task: `t` })"#;
         let mut turns = vec![tool_use_turn_with_input(
             Some("tu-exec-1"),
             "execute",
@@ -1309,7 +1319,8 @@ mod tests {
     /// registered live.
     #[test]
     fn inject_delegation_meta_does_not_bind_another_tools_code_argument() {
-        let code = r#"await tools["codeg-mcp"].delegate_to_agent({ agent_type: "codex", task: `t` })"#;
+        let code =
+            r#"await tools["codeg-mcp"].delegate_to_agent({ agent_type: "codex", task: `t` })"#;
         let mut turns = vec![tool_use_turn_with_input(
             Some("browser-1"),
             "mcp__playwright__browser_run_code",
@@ -1403,7 +1414,7 @@ mod tests {
             duration_ms: None,
             model: None,
             completed_at: None,
-        agent_message_id: None,
+            agent_message_id: None,
         }
     }
 
@@ -1421,7 +1432,11 @@ mod tests {
                  Call get_delegation_status with this id in the task_ids array.",
             ),
         ];
-        let mut child = summary_child(2890, "exec-0fb6db94-3042-4cc4-b492-2edd1804c1fa", "completed");
+        let mut child = summary_child(
+            2890,
+            "exec-0fb6db94-3042-4cc4-b492-2edd1804c1fa",
+            "completed",
+        );
         child.delegation_call_id = Some("8ff4c14c-740c-4482-b758-8f2091f97063".into());
 
         inject_delegation_meta(&mut turns, &[child]);
@@ -1664,7 +1679,7 @@ mod tests {
             duration_ms: None,
             model: None,
             completed_at: None,
-        agent_message_id: None,
+            agent_message_id: None,
         }];
         let children = vec![summary_child(42, "tu-1", "completed")];
         inject_delegation_meta(&mut turns, &children);

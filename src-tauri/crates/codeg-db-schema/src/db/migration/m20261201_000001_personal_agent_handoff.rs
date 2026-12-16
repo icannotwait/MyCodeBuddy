@@ -665,15 +665,25 @@ mod tests {
                  (3, 1, 'conversation', 11, NULL, 0, 0, 0, 0.0, 0.0, 200.0, 140.0, {at}, {at})"
             ),
         ] {
-            conn.execute_unprepared(&sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            conn.execute_unprepared(&sql)
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
         }
         Migrator::up(&conn, None).await.expect("upgrade");
         assert_eq!(
-            names(&conn, "SELECT CAST(conversation_id AS TEXT) FROM opened_tab").await,
+            names(
+                &conn,
+                "SELECT CAST(conversation_id AS TEXT) FROM opened_tab"
+            )
+            .await,
             vec!["11"]
         );
         assert_eq!(
-            names(&conn, "SELECT CAST(id AS TEXT) FROM canvas_node ORDER BY id").await,
+            names(
+                &conn,
+                "SELECT CAST(id AS TEXT) FROM canvas_node ORDER BY id"
+            )
+            .await,
             vec!["2", "3"]
         );
         assert_eq!(
@@ -682,7 +692,11 @@ mod tests {
         );
         for key in ["opened_tabs_version", "canvas_revision"] {
             assert_eq!(
-                names(&conn, &format!("SELECT value FROM app_metadata WHERE key = '{key}'")).await,
+                names(
+                    &conn,
+                    &format!("SELECT value FROM app_metadata WHERE key = '{key}'")
+                )
+                .await,
                 vec!["1"],
                 "{key}"
             );

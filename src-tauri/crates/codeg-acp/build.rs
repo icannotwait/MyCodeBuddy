@@ -5,9 +5,8 @@ fn main() {
     // the helper's build script and the root package's (see
     // `build_support/helper_fingerprint.rs`). The workspace root is two levels
     // up from this package.
-    let manifest_dir = std::path::PathBuf::from(
-        std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default(),
-    );
+    let manifest_dir =
+        std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let workspace_root = manifest_dir
         .ancestors()
         .nth(2)

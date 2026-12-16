@@ -4,13 +4,13 @@
 //! The stdout log can be silent for hours and is not a liveness signal.
 
 use super::*;
+use crate::acp::emit::emit_with_state;
 use crate::acp::session_state::{background_keepalive_max_age, LiveContentBlock, SessionState};
 use crate::acp::types::{
     AcpEvent, BackgroundOutstandingTask, BackgroundSettledInfo, BackgroundTaskKind,
     BACKGROUND_TASK_DESCRIPTION_MAX_CHARS,
 };
 use crate::parsers::truncate_str;
-use crate::acp::emit::emit_with_state;
 use crate::web::event_bridge::EventEmitter;
 use chrono::{DateTime, Utc};
 use prost::Message as _;

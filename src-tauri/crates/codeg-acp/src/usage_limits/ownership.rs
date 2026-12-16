@@ -539,7 +539,10 @@ mod tests {
         );
         for google in ["oauth-business", "terminal-login"] {
             assert_eq!(
-                sub_ag(&env(&[], &[]), &cache(AntigravityCachedAuth::Method(google.into()))),
+                sub_ag(
+                    &env(&[], &[]),
+                    &cache(AntigravityCachedAuth::Method(google.into()))
+                ),
                 Ownership::Subscription(UsageSource::Antigravity),
                 "{google}"
             );

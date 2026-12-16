@@ -81,7 +81,10 @@ pub async fn ensure_worker_ready(
     data_dir: &Path,
     bot: i32,
 ) -> Result<(), String> {
-    let Some(row) = svc::get_bot(&db.conn, bot).await.map_err(|e| e.to_string())? else {
+    let Some(row) = svc::get_bot(&db.conn, bot)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
         return Ok(());
     };
     if row.kind != BotKind::Worker || row.workdir_ready {
@@ -93,7 +96,10 @@ pub async fn ensure_worker_ready(
     // One at a time for this assistant, whichever process: a directory
     // being built is never taken for a leftover.
     let _held = lock(data_dir, &uid).await?;
-    let Some(row) = svc::get_bot(&db.conn, bot).await.map_err(|e| e.to_string())? else {
+    let Some(row) = svc::get_bot(&db.conn, bot)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
         return Ok(());
     };
     if row.workdir_ready {
@@ -107,8 +113,12 @@ pub async fn ensure_worker_ready(
         if let (Some(persona), true) = (row.seed_persona.as_deref(), workdir::is_workdir(custom)) {
             let soul = super::templates::worker_soul(locale_now(db).await, Some(persona));
             workdir::write_file(custom, workdir::SOUL_FILE, &soul).map_err(|e| e.to_string())?;
-            workdir::commit_only(custom, "codeg: the persona it was given", &[workdir::SOUL_FILE])
-                .await;
+            workdir::commit_only(
+                custom,
+                "codeg: the persona it was given",
+                &[workdir::SOUL_FILE],
+            )
+            .await;
         }
         return svc::mark_workdir_ready(&db.conn, bot, row.seed_version)
             .await
@@ -120,7 +130,10 @@ pub async fn ensure_worker_ready(
     // What a build cut short left: this lock's own, by its name.
     if let Ok(entries) = std::fs::read_dir(&bots) {
         for e in entries.flatten() {
-            if e.file_name().to_string_lossy().starts_with(&staging_prefix(&uid)) {
+            if e.file_name()
+                .to_string_lossy()
+                .starts_with(&staging_prefix(&uid))
+            {
                 let _ = std::fs::remove_dir_all(e.path());
             }
         }
@@ -130,13 +143,20 @@ pub async fn ensure_worker_ready(
         // Renamed into place but never whole, or something else's: nothing
         // has run in it (a worker not made yet starts no session), so it
         // is made anew.
-        let aside = bots.join(format!("{}{}", staging_prefix(&uid), uuid::Uuid::new_v4().simple()));
+        let aside = bots.join(format!(
+            "{}{}",
+            staging_prefix(&uid),
+            uuid::Uuid::new_v4().simple()
+        ));
         std::fs::rename(&dir, &aside).map_err(|e| e.to_string())?;
         let _ = std::fs::remove_dir_all(&aside);
     }
     if !dir.exists() {
-        let staging =
-            bots.join(format!("{}{}", staging_prefix(&uid), uuid::Uuid::new_v4().simple()));
+        let staging = bots.join(format!(
+            "{}{}",
+            staging_prefix(&uid),
+            uuid::Uuid::new_v4().simple()
+        ));
         let soul = super::templates::worker_soul(locale, row.seed_persona.as_deref());
         let rules = super::templates::worker_rules(locale);
         let built =
@@ -173,7 +193,10 @@ pub async fn ensure_worker_ready(
     // in the same hold) is never undone by writing into a directory gone.
     let _claim = workdir::WORKDIR_CLAIM.lock().await;
     for _ in 0..8 {
-        let Some(row) = svc::get_bot(&db.conn, bot).await.map_err(|e| e.to_string())? else {
+        let Some(row) = svc::get_bot(&db.conn, bot)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
             return Err("this assistant was deleted".into());
         };
         if !workdir::is_workdir(&dir) {
@@ -182,13 +205,23 @@ pub async fn ensure_worker_ready(
         let written = workdir::marker_seed_version(&dir).unwrap_or(0);
         if row.seed_version != written {
             let soul = super::templates::worker_soul(locale, row.seed_persona.as_deref());
-            if workdir::committed_text(&dir, workdir::SOUL_FILE).await.as_deref() != Some(&soul) {
+            if workdir::committed_text(&dir, workdir::SOUL_FILE)
+                .await
+                .as_deref()
+                != Some(&soul)
+            {
                 workdir::write_file(&dir, workdir::SOUL_FILE, &soul).map_err(|e| e.to_string())?;
-                workdir::commit_only(&dir, "codeg: the persona it was given", &[workdir::SOUL_FILE])
-                    .await;
+                workdir::commit_only(
+                    &dir,
+                    "codeg: the persona it was given",
+                    &[workdir::SOUL_FILE],
+                )
+                .await;
                 // "Nothing to commit" is as good as committed: what was to be
                 // there is.
-                if workdir::committed_text(&dir, workdir::SOUL_FILE).await.as_deref()
+                if workdir::committed_text(&dir, workdir::SOUL_FILE)
+                    .await
+                    .as_deref()
                     != Some(&soul)
                 {
                     return Err("its persona could not be committed".into());
@@ -210,7 +243,10 @@ pub async fn ensure_worker_ready(
 /// [`ensure_worker_ready`] for every worker not made yet. The ones that
 /// could not be, with why.
 #[codeg_macros::boxed_async]
-pub async fn ensure_all_ready(db: &AppDatabase, data_dir: &Path) -> Vec<(agent_entity::Model, String)> {
+pub async fn ensure_all_ready(
+    db: &AppDatabase,
+    data_dir: &Path,
+) -> Vec<(agent_entity::Model, String)> {
     let mut failed = Vec::new();
     for row in svc::list_bots(&db.conn).await.unwrap_or_default() {
         if row.kind != BotKind::Worker || row.workdir_ready {
@@ -244,6 +280,8 @@ pub async fn fill_brains(db: &AppDatabase, emitter: &EventEmitter) {
                 );
             }
         }
-        Err(e) => tracing::warn!(target: "codeg_lib::personal_agent::ready", "[personal-agent] brains not filled in: {e}"),
+        Err(e) => {
+            tracing::warn!(target: "codeg_lib::personal_agent::ready", "[personal-agent] brains not filled in: {e}")
+        }
     }
 }

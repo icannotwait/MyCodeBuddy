@@ -668,7 +668,7 @@ async fn seed_historical_manifest(
     let document_json = serde_json::to_string(&stored_document).unwrap();
     let now = chrono::Utc::now();
     db.conn
-        .execute(Statement::from_sql_and_values(
+        .execute_raw(Statement::from_sql_and_values(
             DbBackend::Sqlite,
             "UPDATE delegation_workflows SET publication_token = ? WHERE workflow_id = ?",
             vec![
@@ -1260,14 +1260,14 @@ async fn terminal_protocol_failure_is_typed() {
         match corruption {
             "dangling" => {
                 db.conn
-                    .execute(Statement::from_string(
+                    .execute_raw(Statement::from_string(
                         DbBackend::Sqlite,
                         "PRAGMA foreign_keys = OFF".to_string(),
                     ))
                     .await
                     .unwrap();
                 db.conn
-                    .execute(Statement::from_sql_and_values(
+                    .execute_raw(Statement::from_sql_and_values(
                         DbBackend::Sqlite,
                         "DELETE FROM delegation_workflows WHERE workflow_id = ?",
                         vec![workflow_id.clone().into()],
@@ -1275,7 +1275,7 @@ async fn terminal_protocol_failure_is_typed() {
                     .await
                     .unwrap();
                 db.conn
-                    .execute(Statement::from_string(
+                    .execute_raw(Statement::from_string(
                         DbBackend::Sqlite,
                         "PRAGMA foreign_keys = ON".to_string(),
                     ))
@@ -1395,7 +1395,7 @@ async fn corrupt_mutation_snapshot(
 ) -> String {
     let header = db
         .conn
-        .query_one(Statement::from_sql_and_values(
+        .query_one_raw(Statement::from_sql_and_values(
             DbBackend::Sqlite,
             "SELECT completion_protocol_version, completion_protocol_mode, active_manifest_revision, graph_revision FROM delegation_workflows WHERE workflow_id = ?",
             vec![workflow_id.into()],
@@ -1449,7 +1449,7 @@ async fn corrupt_protocol_header(
         .unwrap();
     let update = db
         .conn
-        .execute(Statement::from_sql_and_values(
+        .execute_raw(Statement::from_sql_and_values(
             DbBackend::Sqlite,
             "UPDATE delegation_workflows SET completion_protocol_version = ?, completion_protocol_mode = ? WHERE workflow_id = ?",
             vec![version.into(), mode.into(), workflow_id.into()],
@@ -4748,7 +4748,7 @@ async fn v2_only_aggregate_acceptance() {
 
     dangling_db
         .conn
-        .execute(Statement::from_string(
+        .execute_raw(Statement::from_string(
             DbBackend::Sqlite,
             "PRAGMA foreign_keys = OFF".to_string(),
         ))
@@ -4756,7 +4756,7 @@ async fn v2_only_aggregate_acceptance() {
         .unwrap();
     dangling_db
         .conn
-        .execute(Statement::from_sql_and_values(
+        .execute_raw(Statement::from_sql_and_values(
             DbBackend::Sqlite,
             "DELETE FROM delegation_workflows WHERE workflow_id = ?",
             vec![dangling_published.workflow_id.clone().into()],
@@ -4765,7 +4765,7 @@ async fn v2_only_aggregate_acceptance() {
         .unwrap();
     dangling_db
         .conn
-        .execute(Statement::from_string(
+        .execute_raw(Statement::from_string(
             DbBackend::Sqlite,
             "PRAGMA foreign_keys = ON".to_string(),
         ))

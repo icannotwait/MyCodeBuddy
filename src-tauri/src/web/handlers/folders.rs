@@ -400,9 +400,7 @@ pub struct GetFileTreeParams {
 pub async fn get_file_tree(
     Json(params): Json<GetFileTreeParams>,
 ) -> Result<Json<Vec<folder_commands::FileTreeNode>>, AppCommandError> {
-    let result =
-        folder_commands::get_file_tree(params.path, params.max_depth)
-            .await?;
+    let result = folder_commands::get_file_tree(params.path, params.max_depth).await?;
     Ok(Json(result))
 }
 

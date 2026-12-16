@@ -26,9 +26,13 @@ use super::dispatch::FollowupReach;
 use super::engine::PersonalAgentEngine;
 use super::ledger::{self, FollowupCall, FollowupDelivery, OpOutcome, SendTarget};
 use crate::db::entities::personal_agent_action::ActionState;
-use crate::db::entities::personal_agent_dispatch::{self as dispatch_entity, DispatchMode, DispatchState};
+use crate::db::entities::personal_agent_dispatch::{
+    self as dispatch_entity, DispatchMode, DispatchState,
+};
 use crate::db::entities::work_task::WorkTaskStatus;
-use crate::db::service::personal_agent_handoff_service::{self as hsvc, AppendOutcome, AppendRefusal, NewSource, Settle};
+use crate::db::service::personal_agent_handoff_service::{
+    self as hsvc, AppendOutcome, AppendRefusal, NewSource, Settle,
+};
 use crate::db::service::personal_agent_service as svc;
 use crate::db::service::personal_agent_service::{LedgerSlot, Ledgered, NewEvent, NewOp};
 use crate::models::personal_agent::PersonalAgentChange;
@@ -47,7 +51,7 @@ impl PersonalAgentEngine {
             .map_err(|e| e.to_string())?;
         match out {
             AppendOutcome::Appended { version, staled } => {
-                tracing::info!(target: "codeg_lib::personal_agent::handoff_send", 
+                tracing::info!(target: "codeg_lib::personal_agent::handoff_send",
                     "pa.handoff: dispatch d{} at version {version} ({} sources added)",
                     d.id,
                     sources.len()
@@ -125,8 +129,10 @@ impl PersonalAgentEngine {
                 }
             }
             DispatchMode::Session | DispatchMode::Chat
-                if matches!(d.state, DispatchState::Running | DispatchState::WaitingInput)
-                    && d.connection_id.is_some() =>
+                if matches!(
+                    d.state,
+                    DispatchState::Running | DispatchState::WaitingInput
+                ) && d.connection_id.is_some() =>
             {
                 AdditionRoute::Guide
             }
@@ -176,7 +182,11 @@ impl PersonalAgentEngine {
                 // The owner at work in it: not now.
                 let conn = match d.connection_id.clone() {
                     Some(c) => Some(c),
-                    None => self.manager.find_connection_by_conversation_id(conversation_id).await,
+                    None => {
+                        self.manager
+                            .find_connection_by_conversation_id(conversation_id)
+                            .await
+                    }
                 };
                 if let Some(c) = conn {
                     if let Some(state) = self.manager.get_state(&c).await {
@@ -218,7 +228,11 @@ impl PersonalAgentEngine {
         // whole bundle (what it has seen already it knows by its labels).
         let whole = match (d.mode, d.conversation_id) {
             (DispatchMode::Task, _) | (_, None) => false,
-            (_, Some(c)) => self.manager.find_connection_by_conversation_id(c).await.is_none(),
+            (_, Some(c)) => self
+                .manager
+                .find_connection_by_conversation_id(c)
+                .await
+                .is_none(),
         };
         let (message, blocks) = if whole {
             let (mut text, blocks) = self.render_dispatch(d, to).await;
@@ -241,7 +255,14 @@ impl PersonalAgentEngine {
                     .map_err(|e| e.to_string())?;
                 let intent = (task.status == WorkTaskStatus::Review).then(|| "revise".to_string());
                 // The run the claim starts — or the one guided.
-                (intent, Some(if guide { task.run_seq } else { task.run_seq + 1 }))
+                (
+                    intent,
+                    Some(if guide {
+                        task.run_seq
+                    } else {
+                        task.run_seq + 1
+                    }),
+                )
             }
             _ => (None, None),
         };
@@ -295,7 +316,8 @@ impl PersonalAgentEngine {
             let engine = self.clone();
             let d = d.clone();
             tokio::spawn(async move {
-                let sent = Box::pin(engine.run_followup(&d, call, op, FollowupReach::GuideOnly)).await;
+                let sent =
+                    Box::pin(engine.run_followup(&d, call, op, FollowupReach::GuideOnly)).await;
                 if let Err(e) = sent {
                     engine.send_not_taken(&d, &op_id, &e).await;
                 }
@@ -405,15 +427,17 @@ impl PersonalAgentEngine {
             // turn that fails then fails the run, which the assistant hears
             // of), reached it: the next addition may follow at once.
             OpOutcome::Committed
-                if d.mode == DispatchMode::Task && target.delivery != Some(FollowupDelivery::Guide) =>
+                if d.mode == DispatchMode::Task
+                    && target.delivery != Some(FollowupDelivery::Guide) =>
             {
                 return
             }
             // Before anything else: the executor got it and said no, which
             // the ledger counts as received.
-            OpOutcome::Committed if self.turned_down(op_id).await => {
-                (Settle::Failed, Some("the executor turned it down".to_string()))
-            }
+            OpOutcome::Committed if self.turned_down(op_id).await => (
+                Settle::Failed,
+                Some("the executor turned it down".to_string()),
+            ),
             OpOutcome::Committed => (Settle::Delivered, None),
             OpOutcome::Pending => return,
             OpOutcome::NotExecuted(_) if target.moved => (Settle::Again, None),
@@ -454,7 +478,9 @@ impl PersonalAgentEngine {
                     Some(OpOutcome::NotExecuted(_)) if self.send_moved(&op_id).await => {
                         (Settle::Again, None)
                     }
-                    Some(OpOutcome::NotExecuted(w) | OpOutcome::Unknown(w)) => (Settle::Failed, Some(w)),
+                    Some(OpOutcome::NotExecuted(w) | OpOutcome::Unknown(w)) => {
+                        (Settle::Failed, Some(w))
+                    }
                     _ => return,
                 }
             }
@@ -474,9 +500,10 @@ impl PersonalAgentEngine {
                     {
                         (Settle::Delivered, None)
                     }
-                    WorkTaskStatus::Failed if started => {
-                        (Settle::Failed, Some("the run it started failed".to_string()))
-                    }
+                    WorkTaskStatus::Failed if started => (
+                        Settle::Failed,
+                        Some("the run it started failed".to_string()),
+                    ),
                     WorkTaskStatus::Canceled => (Settle::Again, None),
                     // Not taken (still the run before): what the ledger says.
                     _ if !started => match self.op_settled(&op_id).await {
@@ -489,14 +516,17 @@ impl PersonalAgentEngine {
                 }
             }
             _ => match self.op_settled(&op_id).await {
-                Some(OpOutcome::Committed) if self.turned_down(&op_id).await => {
-                    (Settle::Failed, Some("the executor turned it down".to_string()))
-                }
+                Some(OpOutcome::Committed) if self.turned_down(&op_id).await => (
+                    Settle::Failed,
+                    Some("the executor turned it down".to_string()),
+                ),
                 Some(OpOutcome::Committed) => (Settle::Delivered, None),
                 Some(OpOutcome::NotExecuted(_)) if self.send_moved(&op_id).await => {
                     (Settle::Again, None)
                 }
-                Some(OpOutcome::NotExecuted(w) | OpOutcome::Unknown(w)) => (Settle::Failed, Some(w)),
+                Some(OpOutcome::NotExecuted(w) | OpOutcome::Unknown(w)) => {
+                    (Settle::Failed, Some(w))
+                }
                 _ => return,
             },
         };

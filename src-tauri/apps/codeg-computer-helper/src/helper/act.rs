@@ -672,7 +672,8 @@ pub async fn act(
                 ScrollDirection::Left => "left",
                 ScrollDirection::Right => "right",
             });
-            args["amount"] = json!((*amount).clamp(1, codeg_protocol::computer::types::MAX_SCROLL_AMOUNT));
+            args["amount"] =
+                json!((*amount).clamp(1, codeg_protocol::computer::types::MAX_SCROLL_AMOUNT));
             args["by"] = json!(match unit {
                 ScrollUnit::Line => "line",
                 ScrollUnit::Page => "page",

@@ -11877,7 +11877,7 @@ mod tests {
     async fn design_preflight_semantic_snapshot(db: &AppDatabase, workflow_id: &str) -> String {
         let graph_revision = db
             .conn
-            .query_one(sea_orm::Statement::from_sql_and_values(
+            .query_one_raw(sea_orm::Statement::from_sql_and_values(
                 sea_orm::DbBackend::Sqlite,
                 "SELECT graph_revision FROM delegation_workflows WHERE workflow_id = ?",
                 vec![workflow_id.into()],
@@ -11972,7 +11972,7 @@ mod tests {
             .unwrap();
         let update = db
             .conn
-            .execute(sea_orm::Statement::from_sql_and_values(
+            .execute_raw(sea_orm::Statement::from_sql_and_values(
                 sea_orm::DbBackend::Sqlite,
                 "UPDATE delegation_workflows SET completion_protocol_mode = ? WHERE workflow_id = ?",
                 vec!["corrupt_mode".into(), corrupt_workflow_id.into()],

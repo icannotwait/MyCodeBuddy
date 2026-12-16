@@ -227,7 +227,7 @@ pub fn acquire_file_named(
                 std::thread::sleep(POLL);
             }
             Err(std::fs::TryLockError::Error(e)) => {
-                tracing::warn!(target: "codeg_lib::acp::codex_catalog_commit::lock", 
+                tracing::warn!(target: "codeg_lib::acp::codex_catalog_commit::lock",
                     "[{label}] {} cannot be locked ({e}); using {fallback_file}",
                     path.display()
                 );
@@ -368,11 +368,7 @@ pub mod tests {
     }
 
     /// Wait for the mark `name`, failing if `other` (when given) exits first.
-    pub fn wait_for_mark(
-        marks: &Path,
-        name: &str,
-        mut other: Option<&mut std::process::Child>,
-    ) {
+    pub fn wait_for_mark(marks: &Path, name: &str, mut other: Option<&mut std::process::Child>) {
         let deadline = Instant::now() + PATIENCE;
         while !marks.join(name).exists() {
             if let Some(child) = other.as_deref_mut() {

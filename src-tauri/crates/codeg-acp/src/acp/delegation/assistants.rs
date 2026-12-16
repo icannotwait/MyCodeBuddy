@@ -146,5 +146,4 @@ mod tests {
         assert_eq!((old[0].id, old[0].uid.as_str()), (2, "u7"));
         assert_eq!(roster_for_companion(roster, true).len(), 2);
     }
-
 }

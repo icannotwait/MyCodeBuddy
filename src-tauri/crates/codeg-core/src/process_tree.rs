@@ -421,7 +421,9 @@ mod imp {
             };
             match end(pid, process, &listed) {
                 Ok(output) => outputs.push(output),
-                Err(e) => tracing::debug!(target: "codeg_lib::process_tree::imp", "[process_tree] pid={pid} under {target}: {e}"),
+                Err(e) => {
+                    tracing::debug!(target: "codeg_lib::process_tree::imp", "[process_tree] pid={pid} under {target}: {e}")
+                }
             }
         }
         if config.include_target {

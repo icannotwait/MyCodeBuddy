@@ -1312,10 +1312,8 @@ fn files(env: &Env) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
-pub const CUSTOM_X: &str =
-    r#"{"customs":[{"slug":"gw/x","base":"gpt-6.1-sol"}],"default":"gw/x"}"#;
-pub const CUSTOM_Y: &str =
-    r#"{"customs":[{"slug":"gw/y","base":"gpt-6.1-sol"}],"default":"gw/y"}"#;
+pub const CUSTOM_X: &str = r#"{"customs":[{"slug":"gw/x","base":"gpt-6.1-sol"}],"default":"gw/x"}"#;
+pub const CUSTOM_Y: &str = r#"{"customs":[{"slug":"gw/y","base":"gpt-6.1-sol"}],"default":"gw/y"}"#;
 
 /// Publish `CUSTOM_X`, then let a save of `CUSTOM_Y` die just before its
 /// commit point and someone change the catalog it had already put in place.

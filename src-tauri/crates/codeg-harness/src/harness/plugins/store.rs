@@ -484,11 +484,7 @@ pub fn gc(ctx: &PluginsCtx, name: &InstallName, keep: &[u64]) -> io::Result<Vec<
 }
 
 /// Remove one revision this operation made (a rollback). Gone already: done.
-pub fn remove_revision(
-    ctx: &PluginsCtx,
-    name: &InstallName,
-    revision: u64,
-) -> io::Result<()> {
+pub fn remove_revision(ctx: &PluginsCtx, name: &InstallName, revision: u64) -> io::Result<()> {
     if fs::symlink_metadata(ctx.plugin_dir(name)).is_ok_and(|meta| !meta.is_dir()) {
         return Err(io::Error::other(format!(
             "{} is not a plain folder",

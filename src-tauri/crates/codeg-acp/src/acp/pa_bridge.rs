@@ -62,12 +62,7 @@ pub const NOT_RUNNING: &str = "the personal agent is not running in this codeg p
 pub trait PersonalAgentBridge: Send + Sync {
     /// Answer one personal-agent tool call from `parent_connection_id`
     /// (`personal_agent::tools::call`).
-    async fn call_tool(
-        &self,
-        parent_connection_id: &str,
-        tool: &str,
-        args: Value,
-    ) -> ToolOutcome;
+    async fn call_tool(&self, parent_connection_id: &str, tool: &str, args: Value) -> ToolOutcome;
 
     /// The owner sent a prompt from a codeg window on this connection or
     /// conversation (`personal_agent::note_owner_prompt`).
@@ -207,7 +202,10 @@ mod tests {
         }
 
         async fn note_owner_cancel(&self, connection_id: &str) -> Result<bool, String> {
-            self.0.lock().unwrap().push(format!("cancel {connection_id}"));
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("cancel {connection_id}"));
             Ok(true)
         }
     }

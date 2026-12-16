@@ -284,8 +284,7 @@ impl HermesParser {
                     msg_model = session_model.map(str::to_string);
 
                     // 1) reasoning → Thinking (prefer reasoning_content).
-                    let reasoning_content: Option<String> =
-                        row.try_get("", "reasoning_content")?;
+                    let reasoning_content: Option<String> = row.try_get("", "reasoning_content")?;
                     let reasoning: Option<String> = row.try_get("", "reasoning")?;
                     if let Some(text) = reasoning_content
                         .as_deref()
@@ -304,8 +303,7 @@ impl HermesParser {
                     // 3) tool calls → ToolUse (results arrive as separate rows).
                     let tool_calls: Option<String> = row.try_get("", "tool_calls")?;
                     if let Some(raw) = tool_calls.as_deref() {
-                        for (tool_use_id, tool_name, input_preview) in
-                            parse_hermes_tool_calls(raw)
+                        for (tool_use_id, tool_name, input_preview) in parse_hermes_tool_calls(raw)
                         {
                             blocks.push(ContentBlock::ToolUse {
                                 tool_use_id,
@@ -351,7 +349,7 @@ impl HermesParser {
                 // Hermes logs rows post-generation; the row timestamp is the best
                 // end-marker available.
                 completed_at: Some(timestamp),
-            agent_message_id: None,
+                agent_message_id: None,
             });
         }
 
@@ -794,7 +792,11 @@ fn content_part_to_block(part: &serde_json::Value) -> Option<ContentBlock> {
 
     match part.get("type").and_then(|v| v.as_str()).unwrap_or("") {
         "text" => {
-            let text = part.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let text = part
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
             (!text.is_empty()).then(|| ContentBlock::Text {
                 text: text.to_string(),
             })
@@ -885,10 +887,7 @@ fn parse_hermes_tool_calls(raw: &str) -> Vec<(Option<String>, String, Option<Str
 
     arr.iter()
         .map(|tc| {
-            let id = tc
-                .get("id")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
+            let id = tc.get("id").and_then(|v| v.as_str()).map(|s| s.to_string());
             let function = tc.get("function");
             let name = function
                 .and_then(|f| f.get("name"))
@@ -926,7 +925,7 @@ fn group_into_turns(messages: Vec<UnifiedMessage>) -> Vec<MessageTurn> {
                 duration_ms: None,
                 model: None,
                 completed_at: msg.completed_at,
-            agent_message_id: None,
+                agent_message_id: None,
             });
             i += 1;
         } else if matches!(msg.role, MessageRole::System) {
@@ -941,7 +940,7 @@ fn group_into_turns(messages: Vec<UnifiedMessage>) -> Vec<MessageTurn> {
                 duration_ms: None,
                 model: None,
                 completed_at: msg.completed_at,
-            agent_message_id: None,
+                agent_message_id: None,
             });
             i += 1;
         } else {
@@ -981,7 +980,7 @@ fn group_into_turns(messages: Vec<UnifiedMessage>) -> Vec<MessageTurn> {
                 duration_ms,
                 model: turn_model,
                 completed_at,
-            agent_message_id: None,
+                agent_message_id: None,
             });
         }
     }
@@ -1090,7 +1089,9 @@ mod tests {
         );
         let blocks = decode_hermes_content(Some(&raw));
         assert_eq!(blocks.len(), 1);
-        assert!(matches!(&blocks[0], ContentBlock::Text { text } if text == "[image] https://example.com/a.png"));
+        assert!(
+            matches!(&blocks[0], ContentBlock::Text { text } if text == "[image] https://example.com/a.png")
+        );
     }
 
     #[test]

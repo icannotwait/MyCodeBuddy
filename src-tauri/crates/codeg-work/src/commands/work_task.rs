@@ -450,7 +450,7 @@ async fn rename_task_conversation(
                 .await;
         }
         Ok(false) => {}
-        Err(e) => tracing::warn!(target: "codeg_lib::commands::work_task", 
+        Err(e) => tracing::warn!(target: "codeg_lib::commands::work_task",
             "[work_task] task {}: could not retitle conversation {conversation_id}: {e}",
             before.id
         ),
@@ -524,7 +524,7 @@ pub async fn work_task_delete_core(
                          task.",
                     )));
                 }
-                tracing::warn!(target: "codeg_lib::commands::work_task", 
+                tracing::warn!(target: "codeg_lib::commands::work_task",
                     "[work_task] cleanup during delete of task {id}: {}",
                     blocked.message
                 );
@@ -761,7 +761,7 @@ pub async fn work_task_cancel_core(
     // run's.
     if delete_worktree {
         if let Err(blocked) = engine.cleanup_task_of_run(id, Some(run)).await {
-            tracing::warn!(target: "codeg_lib::commands::work_task", 
+            tracing::warn!(target: "codeg_lib::commands::work_task",
                 "[work_task] cleanup during cancel of task {id}: {}",
                 blocked.message
             );

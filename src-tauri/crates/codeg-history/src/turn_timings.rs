@@ -292,7 +292,11 @@ pub fn append_turn_timing_in(
 /// Strict `<` keeps legitimately tied starts; the in-process append lock
 /// (see [`append_turn_timing_in`]) makes disorder rare to begin with.
 pub fn read_turn_timings(agent: &str, session_id: &str) -> Vec<TurnTiming> {
-    read_turn_timings_in(&codeg_base::paths::codeg_turn_timings_root(), agent, session_id)
+    read_turn_timings_in(
+        &codeg_base::paths::codeg_turn_timings_root(),
+        agent,
+        session_id,
+    )
 }
 
 /// Root-injectable core of [`read_turn_timings`].
@@ -386,8 +390,16 @@ mod tests {
         );
         assert!(tmp.path().join(agent).join("sess-1.jsonl").is_file());
 
-        for bad in ["ext~acme~helper", "ext~acme.board~", "ext~acme.board~a~b", "ext~"] {
-            assert!(journal_path_in(tmp.path(), bad, "sess-1").is_none(), "{bad}");
+        for bad in [
+            "ext~acme~helper",
+            "ext~acme.board~",
+            "ext~acme.board~a~b",
+            "ext~",
+        ] {
+            assert!(
+                journal_path_in(tmp.path(), bad, "sess-1").is_none(),
+                "{bad}"
+            );
         }
         assert!(journal_path_in(tmp.path(), agent, "a~b").is_none());
         assert!(journal_path_in(tmp.path(), "cursor", "a~b").is_none());

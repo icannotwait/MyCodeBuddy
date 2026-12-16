@@ -22,9 +22,9 @@ use serde_json::json;
 use tokio::sync::{watch, Semaphore};
 use tokio::time::Instant;
 
+use codeg_protocol::cli_run::policy::PermissionPolicy;
 use codeg_protocol::cli_run::wire::{CancelReason, EventBody, RunEvent};
 use codeg_protocol::cli_run::worktree::MAX_NAME;
-use codeg_protocol::cli_run::policy::PermissionPolicy;
 
 use super::args::{GlobalArgs, OutputFormat, RunArgs, Target};
 use super::connect::Env;

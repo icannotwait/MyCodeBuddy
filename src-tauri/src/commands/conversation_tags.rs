@@ -55,13 +55,9 @@ pub async fn update_conversation_tag_core(
     name: Option<String>,
     color: Option<String>,
 ) -> Result<ConversationTagDetail, AppCommandError> {
-    let tag = conversation_tag_service::update_tag(
-        &db.conn,
-        tag_id,
-        name.as_deref(),
-        color.as_deref(),
-    )
-    .await?;
+    let tag =
+        conversation_tag_service::update_tag(&db.conn, tag_id, name.as_deref(), color.as_deref())
+            .await?;
     emit_tag_change(emitter, ConversationTagChange::Upsert { tag: tag.clone() });
     Ok(tag)
 }
@@ -219,8 +215,14 @@ pub async fn update_conversation_tags(
     add: Vec<i32>,
     remove: Vec<i32>,
 ) -> Result<DbConversationSummary, AppCommandError> {
-    update_conversation_tags_core(&EventEmitter::from_app(&app), &db, conversation_id, add, remove)
-        .await
+    update_conversation_tags_core(
+        &EventEmitter::from_app(&app),
+        &db,
+        conversation_id,
+        add,
+        remove,
+    )
+    .await
 }
 
 #[cfg(feature = "tauri-runtime")]

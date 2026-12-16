@@ -13,23 +13,23 @@ pub use codeg_protocol::acp::chat_authoring;
 pub mod chat_bridge;
 pub mod claude_model_picker;
 pub mod codex_catalog_commit;
-pub mod codex_cli;
 pub mod codex_catalog_refresh;
 pub mod codex_catalog_source;
+pub mod codex_cli;
 pub use codeg_history::acp::codex_context;
 pub mod codex_endpoint_catalog;
-pub use codeg_history::acp::codex_goal;
 pub use codeg_core::acp::codex_model_catalog;
+pub use codeg_history::acp::codex_goal;
 pub mod codex_runtime;
 pub mod command_code;
 pub mod computer_tools;
 pub mod connection;
 pub mod connection_purpose;
 pub mod cursor_acp_retry_compat;
-pub mod cursor_store;
-pub mod cursor_store_proto;
 pub mod cursor_enrichment;
 pub mod cursor_ext;
+pub mod cursor_store;
+pub mod cursor_store_proto;
 pub mod cursor_workspace_trust;
 pub use codeg_core::acp::custom_registry;
 pub mod delegation;
@@ -73,13 +73,13 @@ pub mod prompt_hydration;
 pub mod prompt_receipt;
 pub mod provider_binding;
 pub use codeg_core::acp::provider_models;
+pub mod qoder;
 pub mod question;
 pub mod recovery_authorization;
-pub mod qoder;
 pub use codeg_core::acp::registry;
 pub use codeg_core::acp::reply_step;
-pub mod reply_turn;
 pub mod remote_registry;
+pub mod reply_turn;
 pub use codeg_core::acp::reported_usage;
 pub mod result_tool;
 pub mod rewind;
@@ -87,15 +87,15 @@ pub mod scratch_dir;
 pub mod selection;
 pub use codeg_history::acp::service_error;
 pub mod session_info;
-pub mod session_title;
 pub mod session_state;
+pub mod session_title;
 pub mod shared_session;
 pub mod stderr_tail;
-pub mod termination;
 pub mod terminal_adapter;
 pub mod terminal_assoc;
 pub mod terminal_context;
 pub mod terminal_runtime;
+pub mod termination;
 pub mod tool_watchdog;
 pub use codeg_core::acp::trae;
 pub mod turn_end_hold;
@@ -134,7 +134,10 @@ pub use types::{
 ///
 /// Empty for agents with native history stores. Custom agents and ZCode
 /// use Codeg transcripts and can carry continuation ancestors forward.
-pub fn continued_session_ids(agent_type: crate::models::AgentType, session_id: &str) -> Vec<String> {
+pub fn continued_session_ids(
+    agent_type: crate::models::AgentType,
+    session_id: &str,
+) -> Vec<String> {
     if !agent_type.uses_acp_transcript() {
         return Vec::new();
     }

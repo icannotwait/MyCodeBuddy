@@ -1233,10 +1233,7 @@ async fn project_path(auth: &ResolvedAuth, project_id: i64) -> Option<String> {
     Some(project.path_with_namespace).filter(|p| !p.is_empty())
 }
 
-pub async fn api_get(
-    auth: &ResolvedAuth,
-    url: &str,
-) -> Result<reqwest::Response, ForgeError> {
+pub async fn api_get(auth: &ResolvedAuth, url: &str) -> Result<reqwest::Response, ForgeError> {
     let response = super::http_client()?
         .get(url)
         .header("PRIVATE-TOKEN", &auth.token)

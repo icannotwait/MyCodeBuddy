@@ -185,9 +185,7 @@ pub struct Gather<'a> {
     pub include_comments: bool,
 }
 
-pub async fn gather(
-    input: Gather<'_>,
-) -> Result<PrContext, crate::app_error::AppCommandError> {
+pub async fn gather(input: Gather<'_>) -> Result<PrContext, crate::app_error::AppCommandError> {
     let task = input.task;
     let cfg: WorkTaskConfig = serde_json::from_str(&task.config).unwrap_or_default();
     let meta: Option<ForgeSourceMeta> = match task.source_kind.as_deref() {

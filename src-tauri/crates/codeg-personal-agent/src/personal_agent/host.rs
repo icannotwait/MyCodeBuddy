@@ -173,7 +173,7 @@ pub async fn run(host: Arc<EngineHost>) {
         match rx.recv().await {
             Ok(env) => host.route(&env).await,
             Err(RecvError::Lagged(n)) => {
-                tracing::warn!(target: "codeg_lib::personal_agent::host", 
+                tracing::warn!(target: "codeg_lib::personal_agent::host",
                     "[personal_agent] event bus lagged: {n} events dropped; the ticks recover"
                 );
                 for engine in host.engines().await {

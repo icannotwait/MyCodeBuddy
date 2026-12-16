@@ -65,13 +65,13 @@ impl MigrationTrait for Migration {
 /// not apply it twice when those fixtures advance.
 #[cfg(any(test, feature = "test-utils"))]
 pub(crate) async fn install_for_historical_completion_fixture(
-    db: &crate::db::AppDatabase,
+    conn: &sea_orm::DatabaseConnection,
 ) -> Result<(), DbErr> {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use sea_orm::{ConnectionTrait, DbBackend, Statement};
 
-    let manager = SchemaManager::new(&db.conn);
+    let manager = SchemaManager::new(conn);
     if !manager
         .has_column("delegation_task_runs", "dispatch_intent_id")
         .await?
@@ -83,16 +83,15 @@ pub(crate) async fn install_for_historical_completion_fixture(
         .duration_since(UNIX_EPOCH)
         .expect("system time after Unix epoch")
         .as_secs() as i64;
-    db.conn
-        .execute(Statement::from_sql_and_values(
-            DbBackend::Sqlite,
-            "INSERT OR IGNORE INTO seaql_migrations (version, applied_at) VALUES (?, ?)",
-            vec![
-                "m20260827_000001_delegation_dispatch_intent".into(),
-                applied_at.into(),
-            ],
-        ))
-        .await?;
+    conn.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "INSERT OR IGNORE INTO seaql_migrations (version, applied_at) VALUES (?, ?)",
+        vec![
+            "m20260827_000001_delegation_dispatch_intent".into(),
+            applied_at.into(),
+        ],
+    ))
+    .await?;
     Ok(())
 }
 
@@ -148,7 +147,7 @@ mod tests {
         let intent = dispatch_intent_id
             .map(|value| format!(", '{value}'"))
             .unwrap_or_else(|| ", NULL".to_string());
-        db.execute(sql(format!(
+        db.execute_raw(sql(format!(
             "INSERT INTO delegation_task_runs (\
              task_id, root_task_id, generation, parent_conversation_id, \
              child_conversation_id, agent_type, admission_class, \
@@ -172,7 +171,7 @@ mod tests {
 
     async fn child_column_metadata(db: &sea_orm::DatabaseConnection) -> (String, i64, i64) {
         let row = db
-            .query_all(sql("PRAGMA table_info('delegation_task_runs')"))
+            .query_all_raw(sql("PRAGMA table_info('delegation_task_runs')"))
             .await
             .expect("table info")
             .into_iter()
@@ -191,7 +190,7 @@ mod tests {
         db: &sea_orm::DatabaseConnection,
     ) -> (String, String, String, String) {
         let row = db
-            .query_all(sql("PRAGMA foreign_key_list('delegation_task_runs')"))
+            .query_all_raw(sql("PRAGMA foreign_key_list('delegation_task_runs')"))
             .await
             .expect("foreign-key info")
             .into_iter()
@@ -240,7 +239,7 @@ mod tests {
         let db = open_through_prior_migration().await;
         let child_column_before = child_column_metadata(&db).await;
         let child_fk_before = child_foreign_key_metadata(&db).await;
-        db.execute(sql("INSERT INTO delegation_task_runs (\
+        db.execute_raw(sql("INSERT INTO delegation_task_runs (\
              task_id, root_task_id, generation, parent_conversation_id, \
              child_conversation_id, agent_type, admission_class, \
              lineage_root_task_id, history_only, status, created_at, updated_at) VALUES (\
@@ -256,7 +255,7 @@ mod tests {
             .expect("apply dispatch intent migration");
 
         let row = db
-            .query_one(sql("SELECT dispatch_intent_id FROM delegation_task_runs \
+            .query_one_raw(sql("SELECT dispatch_intent_id FROM delegation_task_runs \
                  WHERE task_id = 'historical-run'"))
             .await
             .expect("query historical run")
@@ -330,7 +329,7 @@ mod tests {
             .expect("second null intent accepted");
 
         let index = db
-            .query_one(sql("SELECT sql FROM sqlite_master WHERE type = 'index' \
+            .query_one_raw(sql("SELECT sql FROM sqlite_master WHERE type = 'index' \
                  AND name = 'idx_dtr_parent_dispatch_intent'"))
             .await
             .expect("query dispatch intent index")
@@ -358,13 +357,13 @@ mod tests {
              'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' WHERE task_id = 'unbound'",
         ] {
             let error = db
-                .execute(sql(statement))
+                .execute_raw(sql(statement))
                 .await
                 .expect_err("dispatch intent update must fail");
             assert_trigger(error, "trg_dtr_dispatch_intent_immutable");
         }
 
-        db.execute(sql(
+        db.execute_raw(sql(
             "UPDATE delegation_task_runs SET status = 'failed' WHERE task_id = 'bound'",
         ))
         .await

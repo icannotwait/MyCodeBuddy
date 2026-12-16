@@ -82,31 +82,31 @@ mod m20261003_000001_roundtable;
 mod m20261003_000001_simple_workflow_design_binding;
 
 #[cfg(any(test, feature = "test-utils"))]
-pub(crate) async fn install_for_historical_completion_fixture(
-    db: &crate::db::AppDatabase,
+pub async fn install_for_historical_completion_fixture(
+    conn: &sea_orm::DatabaseConnection,
 ) -> Result<(), sea_orm::DbErr> {
     m20260817_000001_delegation_orchestration_bindings::install_for_historical_completion_fixture(
-        db,
+        conn,
     )
     .await?;
-    m20260827_000001_delegation_dispatch_intent::install_for_historical_completion_fixture(db)
+    m20260827_000001_delegation_dispatch_intent::install_for_historical_completion_fixture(conn)
         .await?;
-    m20260829_000001_folder_group::install_for_historical_completion_fixture(db).await?;
+    m20260829_000001_folder_group::install_for_historical_completion_fixture(conn).await?;
     // Current conversation inserts write assistant and source columns that
     // landed after the historical cutoff. Install them out of order and record
     // them so a later full migrate does not add the columns twice.
-    install_later_conversation_columns(db).await
+    install_later_conversation_columns(conn).await
 }
 
 #[cfg(any(test, feature = "test-utils"))]
 async fn install_later_conversation_columns(
-    db: &crate::db::AppDatabase,
+    conn: &sea_orm::DatabaseConnection,
 ) -> Result<(), sea_orm::DbErr> {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use sea_orm::{ConnectionTrait, DbBackend, Statement};
 
-    let manager = SchemaManager::new(&db.conn);
+    let manager = SchemaManager::new(conn);
     let applied_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("system time after Unix epoch")
@@ -116,31 +116,29 @@ async fn install_later_conversation_columns(
             .up(&manager)
             .await?;
     }
-    db.conn
-        .execute(Statement::from_sql_and_values(
-            DbBackend::Sqlite,
-            "INSERT OR IGNORE INTO seaql_migrations (version, applied_at) VALUES (?, ?)",
-            vec![
-                "m20261016_000002_conversation_assistant".into(),
-                applied_at.into(),
-            ],
-        ))
-        .await?;
+    conn.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "INSERT OR IGNORE INTO seaql_migrations (version, applied_at) VALUES (?, ?)",
+        vec![
+            "m20261016_000002_conversation_assistant".into(),
+            applied_at.into(),
+        ],
+    ))
+    .await?;
     if !manager.has_column("conversation", "source").await? {
         m20261017_000002_conversation_source::Migration
             .up(&manager)
             .await?;
     }
-    db.conn
-        .execute(Statement::from_sql_and_values(
-            DbBackend::Sqlite,
-            "INSERT OR IGNORE INTO seaql_migrations (version, applied_at) VALUES (?, ?)",
-            vec![
-                "m20261017_000002_conversation_source".into(),
-                applied_at.into(),
-            ],
-        ))
-        .await?;
+    conn.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "INSERT OR IGNORE INTO seaql_migrations (version, applied_at) VALUES (?, ?)",
+        vec![
+            "m20261017_000002_conversation_source".into(),
+            applied_at.into(),
+        ],
+    ))
+    .await?;
     Ok(())
 }
 

@@ -34,9 +34,7 @@ fn joined<T>(result: Result<T, tokio::task::JoinError>) -> Result<T, AppCommandE
 
 // ─── skills_inventory ───────────────────────────────────────────────────
 
-pub async fn skills_inventory_in(
-    ctx: SkillsCtx,
-) -> Result<SkillsInventory, AppCommandError> {
+pub async fn skills_inventory_in(ctx: SkillsCtx) -> Result<SkillsInventory, AppCommandError> {
     joined(tokio::task::spawn_blocking(move || super::world::inventory(&ctx)).await)
 }
 

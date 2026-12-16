@@ -12,13 +12,13 @@ use std::sync::{Arc, Mutex};
 use roundtable_protocol::{AttemptId, Epoch, ErrorCode, RoomId, RtResult};
 use tokio::sync::{mpsc, RwLock};
 
-use crate::roundtable::process::{plan_roundtable_process, spawn_roundtable_process};
 use crate::acp::connection::{ConnectionCommand, LaneOwnedPermit, LaneSender};
 use crate::acp::host_tools_policy::roundtable_interactive_permission;
 use crate::acp::manager::ConnectionManager;
 use crate::acp::types::PromptInputBlock;
 use crate::acp::SessionState;
 use crate::auto_title::ConnectionPurpose;
+use crate::roundtable::process::{plan_roundtable_process, spawn_roundtable_process};
 use crate::roundtable::PreparedSandbox;
 
 pub use crate::acp::host_tools_policy::InteractivePermission;

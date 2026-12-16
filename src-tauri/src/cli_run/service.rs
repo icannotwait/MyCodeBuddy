@@ -76,7 +76,6 @@ const MAX_EVENTS_PER_RUN: usize = 10_000;
 /// Longest a poll waits for something new.
 const MAX_POLL_WAIT: Duration = Duration::from_secs(25);
 
-
 /// How long the launch waits for the agent's initial selectors before it
 /// checks explicit selections against them.
 const SELECTORS_WAIT: Duration = Duration::from_secs(30);
@@ -3248,10 +3247,10 @@ fn shell_word(name: &str) -> String {
 mod tests {
     use super::*;
     use crate::acp::connection::ConnectionCommand;
+    use crate::acp::emit::emit_with_state;
     use crate::acp::types::{SessionConfigSelectInfo, SessionConfigSelectOptionInfo};
     use crate::acp::EventBusMetrics;
     use crate::db::test_helpers;
-    use crate::acp::emit::emit_with_state;
     use crate::web::event_bridge::WebEventBroadcaster;
 
     type SetterAnswer = dyn Fn(&ConnectionCommand) -> Result<SetterOutcome, String> + Send + Sync;

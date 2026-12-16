@@ -169,7 +169,9 @@ pub fn run_credential_helper() {
             // Silent — git falls through to the next helper. See block
             // comment above for why we don't log here.
         }
-        Err(e) => tracing::error!(target: "codeg_lib::git_credential", "[codeg credential-helper] lookup failed: {e}"),
+        Err(e) => {
+            tracing::error!(target: "codeg_lib::git_credential", "[codeg credential-helper] lookup failed: {e}")
+        }
     }
 }
 
@@ -530,7 +532,7 @@ pub async fn try_inject_for_repo_remote(
     let remote_url = match get_remote_url_by_name(repo_path, target_remote).await {
         Some(url) => url,
         None => {
-            tracing::info!(target: "codeg_lib::git_credential", 
+            tracing::info!(target: "codeg_lib::git_credential",
                 "[GIT_CRED] no remote URL found for {} (remote: {})",
                 repo_path, target_remote
             );
@@ -547,7 +549,7 @@ pub async fn try_inject_for_repo_remote(
     let account = match find_matching_account(&settings.accounts, &remote_url) {
         Some(a) => a,
         None => {
-            tracing::info!(target: "codeg_lib::git_credential", 
+            tracing::info!(target: "codeg_lib::git_credential",
                 "[GIT_CRED] no matching account for remote {}. Available hosts: {}",
                 remote_url,
                 settings
@@ -577,7 +579,7 @@ pub async fn try_inject_for_repo_remote(
         }
     };
 
-    tracing::info!(target: "codeg_lib::git_credential", 
+    tracing::info!(target: "codeg_lib::git_credential",
         "[GIT_CRED] injecting credentials for {} (user: {})",
         remote_url, account.username
     );

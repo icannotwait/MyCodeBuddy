@@ -17,10 +17,21 @@ async fn running_round(
     engine: &Arc<PersonalAgentEngine>,
     tmp: &tempfile::TempDir,
     conn: &str,
-) -> (i32, tokio::sync::mpsc::Receiver<ConnectionCommand>, State, String) {
-    let (id, mut rx, st, _) = live_session_dispatch(engine, tmp, conn, DispatchState::Completed).await;
+) -> (
+    i32,
+    tokio::sync::mpsc::Receiver<ConnectionCommand>,
+    State,
+    String,
+) {
+    let (id, mut rx, st, _) =
+        live_session_dispatch(engine, tmp, conn, DispatchState::Completed).await;
     owner_turn(engine, &format!("pa-{conn}")).await;
-    let out = call(engine, "dispatch_followup", json!({ "dispatch_id": id, "message": "build it" })).await;
+    let out = call(
+        engine,
+        "dispatch_followup",
+        json!({ "dispatch_id": id, "message": "build it" }),
+    )
+    .await;
     assert!(out.ok, "{}", out.text);
     let round = round_op(engine, id).await.op_id.unwrap();
     let (_, _, message_id, receipt) = take_followup(&mut rx);
@@ -35,7 +46,10 @@ async fn running_round(
             blocks: Vec::new(),
         });
     }
-    assert_eq!(dispatch_state(engine, id).await.state, DispatchState::Running);
+    assert_eq!(
+        dispatch_state(engine, id).await.state,
+        DispatchState::Running
+    );
     (id, rx, st, round)
 }
 
@@ -43,8 +57,12 @@ async fn running_round(
 async fn cancel_aimed_at(rx: &mut tokio::sync::mpsc::Receiver<ConnectionCommand>) -> u64 {
     for _ in 0..300 {
         match rx.try_recv() {
-            Ok(ConnectionCommand::CancelTurn { expect_turns_completed }) => return expect_turns_completed,
-            Ok(ConnectionCommand::Cancel | ConnectionCommand::StopWork) => panic!("an unaimed stop"),
+            Ok(ConnectionCommand::CancelTurn {
+                expect_turns_completed,
+            }) => return expect_turns_completed,
+            Ok(ConnectionCommand::Cancel | ConnectionCommand::StopWork) => {
+                panic!("an unaimed stop")
+            }
             Ok(_) => continue,
             Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
         }
@@ -62,14 +80,21 @@ fn spawn_followup(
     let engine = engine.clone();
     let message = message.to_string();
     tokio::spawn(async move {
-        call(&engine, "dispatch_followup", json!({ "dispatch_id": id, "message": message })).await
+        call(
+            &engine,
+            "dispatch_followup",
+            json!({ "dispatch_id": id, "message": message }),
+        )
+        .await
     })
 }
 
 /// The one follow-up entry turn `batch` made on dispatch `id`.
 async fn entry_of(engine: &PersonalAgentEngine, batch: i32, id: i32) -> action_entity::Model {
     let key = ledger::followup_key(id, None);
-    let mut entries = svc::ledger_entries(&engine.db.conn, &[batch], &key).await.unwrap();
+    let mut entries = svc::ledger_entries(&engine.db.conn, &[batch], &key)
+        .await
+        .unwrap();
     assert_eq!(entries.len(), 1);
     entries.pop().unwrap()
 }
@@ -92,7 +117,11 @@ async fn running_work_is_stopped_and_guided_as_its_next_turn() {
 
     let guiding = spawn_followup(&engine, id, "use the v2 API instead");
     let n = cancel_aimed_at(&mut rx).await;
-    assert_eq!(n, st.read().await.turns_completed, "aimed at the round's own turn");
+    assert_eq!(
+        n,
+        st.read().await.turns_completed,
+        "aimed at the round's own turn"
+    );
     // The connection takes the stop: the turn ends cancelled.
     st.write().await.cancel_applied_for_turn = Some(n);
     emit(&engine, &st, "g-1", turn_complete("cancelled"), true).await;
@@ -105,7 +134,10 @@ async fn running_work_is_stopped_and_guided_as_its_next_turn() {
     assert!(text.contains("use the v2 API instead"), "{text}");
     let entry = entry_of(&engine, batch, id).await;
     let guide_op = entry.op_id.clone().unwrap();
-    assert!(suffix.contains(&guide_op), "the operation frame rides along");
+    assert!(
+        suffix.contains(&guide_op),
+        "the operation frame rides along"
+    );
     assert_eq!(message_id.as_deref(), Some(guide_op.as_str()));
     assert_eq!(target_of(&entry).delivery, Some(FollowupDelivery::Guide));
 
@@ -116,7 +148,10 @@ async fn running_work_is_stopped_and_guided_as_its_next_turn() {
     assert_eq!(d.turns, turns, "the stopped turn wrote no result");
     assert_eq!(d.result_excerpt, None);
     assert_eq!(d.source_batch_id, Some(batch), "its turn's to stop now");
-    let card = svc::latest_followup_row(&engine.db.conn, id).await.unwrap().unwrap();
+    let card = svc::latest_followup_row(&engine.db.conn, id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(data_of(&card)["guide"], "new_turn");
 
     // Sent and confirmed as any round; it ends as any round.
@@ -161,7 +196,12 @@ async fn running_work_takes_guidance_into_its_turn_when_its_agent_can() {
             }
         }
     });
-    let out = call(&engine, "dispatch_followup", json!({ "dispatch_id": id, "message": "skip the slow suite" })).await;
+    let out = call(
+        &engine,
+        "dispatch_followup",
+        json!({ "dispatch_id": id, "message": "skip the slow suite" }),
+    )
+    .await;
     assert!(out.ok, "{}", out.text);
     assert!(out.text.contains("steered in"), "{}", out.text);
     let (blocks, expect, mut rx) = taken.await.unwrap();
@@ -174,9 +214,15 @@ async fn running_work_takes_guidance_into_its_turn_when_its_agent_can() {
     let entry = entry_of(&engine, batch, id).await;
     assert_eq!(entry.state, ActionState::Committed);
     assert!(entry.observed.unwrap().contains("steer"));
-    let card = svc::latest_followup_row(&engine.db.conn, id).await.unwrap().unwrap();
+    let card = svc::latest_followup_row(&engine.db.conn, id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(data_of(&card)["guide"], "steered");
-    assert_eq!(dispatch_state(&engine, id).await.state, DispatchState::Running);
+    assert_eq!(
+        dispatch_state(&engine, id).await.state,
+        DispatchState::Running
+    );
 }
 
 /// The turn ends on its own before the stop is taken: the guidance did not
@@ -196,18 +242,36 @@ async fn guidance_meeting_its_rounds_end_says_so_and_goes_as_a_new_round_when_se
     let out = guiding.await.unwrap();
     assert!(!out.ok, "{}", out.text);
     assert!(out.text.contains("had just ended"), "{}", out.text);
-    assert!(out.text.contains("call dispatch_followup again"), "{}", out.text);
-    assert_eq!(dispatch_state(&engine, id).await.state, DispatchState::Completed);
+    assert!(
+        out.text.contains("call dispatch_followup again"),
+        "{}",
+        out.text
+    );
+    assert_eq!(
+        dispatch_state(&engine, id).await.state,
+        DispatchState::Completed
+    );
     let entry = entry_of(&engine, batch, id).await;
     assert_eq!(entry.state, ActionState::NotExecuted);
     assert!(target_of(&entry).moved);
     assert!(no_prompt(&mut rx));
 
-    let again = call(&engine, "dispatch_followup", json!({ "dispatch_id": id, "message": "rename it to Foo" })).await;
+    let again = call(
+        &engine,
+        "dispatch_followup",
+        json!({ "dispatch_id": id, "message": "rename it to Foo" }),
+    )
+    .await;
     assert!(again.ok, "{}", again.text);
     let (text, _, _, _) = take_followup(&mut rx);
-    assert!(text.contains("rename it to Foo") && !text.starts_with(PA_GUIDE_HEAD), "{text}");
-    assert_eq!(dispatch_state(&engine, id).await.state, DispatchState::Running);
+    assert!(
+        text.contains("rename it to Foo") && !text.starts_with(PA_GUIDE_HEAD),
+        "{text}"
+    );
+    assert_eq!(
+        dispatch_state(&engine, id).await.state,
+        DispatchState::Running
+    );
 }
 
 /// A guidance whose stop the agent does not take in time is taken back,
@@ -222,12 +286,22 @@ async fn a_guidance_taken_back_leaves_the_round_ending_as_a_turn() {
     let n = cancel_aimed_at(&mut rx).await;
     let out = guiding.await.unwrap();
     assert!(!out.ok, "{}", out.text);
-    assert!(out.text.contains("did not stop its turn in time"), "{}", out.text);
-    assert_eq!(entry_of(&engine, batch, id).await.state, ActionState::NotExecuted);
+    assert!(
+        out.text.contains("did not stop its turn in time"),
+        "{}",
+        out.text
+    );
+    assert_eq!(
+        entry_of(&engine, batch, id).await.state,
+        ActionState::NotExecuted
+    );
 
     st.write().await.cancel_applied_for_turn = Some(n);
     emit(&engine, &st, "g-4", turn_complete("cancelled"), true).await;
-    assert_eq!(dispatch_state(&engine, id).await.state, DispatchState::Completed);
+    assert_eq!(
+        dispatch_state(&engine, id).await.state,
+        DispatchState::Completed
+    );
     assert!(no_prompt(&mut rx));
 }
 
@@ -238,7 +312,14 @@ async fn codegs_own_steps_never_guide_running_work() {
     let (engine, tmp) = configured().await;
     let (id, mut rx, _st, _) = running_round(&engine, &tmp, "g-5").await;
     let err = engine
-        .followup_call(id, "retry".into(), None, FollowupAuth::Op { op_id: ledger::fresh_op_id() })
+        .followup_call(
+            id,
+            "retry".into(),
+            None,
+            FollowupAuth::Op {
+                op_id: ledger::fresh_op_id(),
+            },
+        )
         .await
         .unwrap_err();
     assert!(err.contains("busy"), "{err}");
@@ -261,11 +342,18 @@ async fn a_turn_the_owner_started_is_never_stopped_for_guidance() {
         blocks: Vec::new(),
     });
     owner_turn(&engine, "pa-g-6b").await;
-    let out = call(&engine, "dispatch_followup", json!({ "dispatch_id": id, "message": "and docs" })).await;
+    let out = call(
+        &engine,
+        "dispatch_followup",
+        json!({ "dispatch_id": id, "message": "and docs" }),
+    )
+    .await;
     assert!(!out.ok, "{}", out.text);
     loop {
         match rx.try_recv() {
-            Ok(ConnectionCommand::CancelTurn { .. } | ConnectionCommand::Cancel) => panic!("stopped"),
+            Ok(ConnectionCommand::CancelTurn { .. } | ConnectionCommand::Cancel) => {
+                panic!("stopped")
+            }
             Ok(_) => continue,
             Err(_) => break,
         }

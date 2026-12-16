@@ -41,7 +41,9 @@ use crate::acp::error::AcpError;
 use crate::acp::feedback::{FeedbackStatus, FeedbackSubmitOutcome, MAX_FEEDBACK_CHARS};
 use crate::acp::prompt_admission::PromptSource;
 use crate::acp::types::{PromptHandle, PromptInputBlock, PromptSendOutcome};
-use crate::db::entities::personal_agent_dispatch::{self as dispatch_entity, DispatchMode, DispatchState};
+use crate::db::entities::personal_agent_dispatch::{
+    self as dispatch_entity, DispatchMode, DispatchState,
+};
 use crate::db::entities::work_task::WorkTaskStatus;
 use crate::db::service::personal_agent_service as svc;
 use crate::db::service::personal_agent_service::DispatchWrite;
@@ -181,8 +183,7 @@ static GATES: LazyLock<std::sync::Mutex<HashMap<i32, Arc<Mutex<()>>>>> =
 
 /// Board guidances under way, by dispatch: the dispatch's result is not
 /// written from the board meanwhile (see `sync_task_dispatch_now`).
-static TASK_GUIDES: LazyLock<std::sync::Mutex<HashMap<i32, u32>>> =
-    LazyLock::new(Default::default);
+static TASK_GUIDES: LazyLock<std::sync::Mutex<HashMap<i32, u32>>> = LazyLock::new(Default::default);
 
 /// Connection `conn_id`'s slot, made when it has none.
 async fn slot_of(conn_id: &str) -> Arc<Mutex<PaGuideSlot>> {
@@ -204,7 +205,11 @@ pub(super) async fn existing_slot(conn_id: &str) -> Option<Arc<Mutex<PaGuideSlot
 /// Let connection `conn_id`'s slot go once nothing is in it — called with
 /// the slot held, so whoever waits for it finds it gone (see [`hold_slot`])
 /// and takes a fresh one.
-pub(super) async fn release_slot(conn_id: &str, slot: &Arc<Mutex<PaGuideSlot>>, held: &PaGuideSlot) {
+pub(super) async fn release_slot(
+    conn_id: &str,
+    slot: &Arc<Mutex<PaGuideSlot>>,
+    held: &PaGuideSlot,
+) {
     if held.pending.is_some() || held.interrupt.is_some() {
         return;
     }
@@ -219,7 +224,9 @@ pub(super) async fn release_slot(conn_id: &str, slot: &Arc<Mutex<PaGuideSlot>>, 
 /// holding a connection's slot holds the same one. Taken by a guidance, a
 /// turn's end, the backstop and a hand-over alike: a guidance that looks at
 /// the round meanwhile sees it only once it is handled whole.
-pub(super) async fn hold_slot(conn_id: &str) -> (Arc<Mutex<PaGuideSlot>>, OwnedMutexGuard<PaGuideSlot>) {
+pub(super) async fn hold_slot(
+    conn_id: &str,
+) -> (Arc<Mutex<PaGuideSlot>>, OwnedMutexGuard<PaGuideSlot>) {
     loop {
         let slot = slot_of(conn_id).await;
         let held = slot.clone().lock_owned().await;
@@ -341,7 +348,10 @@ impl PersonalAgentEngine {
             .ok()
             .flatten()
             .ok_or_else(|| Refused::moved("the dispatch is gone"))?;
-        if !matches!(fresh.state, DispatchState::Running | DispatchState::WaitingInput) {
+        if !matches!(
+            fresh.state,
+            DispatchState::Running | DispatchState::WaitingInput
+        ) {
             return Err(Refused::moved("its round is over"));
         }
         let conn_id = fresh
@@ -360,7 +370,13 @@ impl PersonalAgentEngine {
         let deadline = tokio::time::Instant::now() + START_WAIT;
         let (slot_arc, mut slot, turn) = loop {
             let (slot_arc, slot) = hold_slot(&conn_id).await;
-            let reg = self.state.lock().await.dispatch_conns.get(&conn_id).cloned();
+            let reg = self
+                .state
+                .lock()
+                .await
+                .dispatch_conns
+                .get(&conn_id)
+                .cloned();
             let Some(reg) = reg.filter(|r| {
                 r.id == d.id && r.round_since.is_some() && r.round_op == fresh.round_op_id
             }) else {
@@ -371,7 +387,9 @@ impl PersonalAgentEngine {
                 let s = state.read().await;
                 (
                     s.turn_in_flight,
-                    s.pending_user_message.as_ref().map(|m| m.message_id.clone()),
+                    s.pending_user_message
+                        .as_ref()
+                        .map(|m| m.message_id.clone()),
                     s.turns_completed,
                 )
             };
@@ -407,7 +425,8 @@ impl PersonalAgentEngine {
         let steer = native
             && steering_answers_folded_input(info.as_ref())
             && text.trim().chars().count() <= MAX_FEEDBACK_CHARS
-            && !(crate::acp::registry::steering_waits_out_open_permission(work.agent_type) && asking);
+            && !(crate::acp::registry::steering_waits_out_open_permission(work.agent_type)
+                && asking);
         // The steer's admission handle when it was rerouted: the next turn
         // below supersedes it (plan §7.3).
         let mut rerouted_handle = None;
@@ -417,7 +436,9 @@ impl PersonalAgentEngine {
                 .await
             {
                 release_slot(&conn_id, &slot_arc, &slot).await;
-                return Err(Refused::not_moved("its record is gone — it is being sent again already"));
+                return Err(Refused::not_moved(
+                    "its record is gone — it is being sent again already",
+                ));
             }
             if !self.still_round(d.id, &conn_id, &fresh.round_op_id).await {
                 release_slot(&conn_id, &slot_arc, &slot).await;
@@ -442,7 +463,11 @@ impl PersonalAgentEngine {
                 ),
             )
             .await
-            .unwrap_or_else(|_| Err(AcpError::protocol("the agent did not answer the steer".to_string())));
+            .unwrap_or_else(|_| {
+                Err(AcpError::protocol(
+                    "the agent did not answer the steer".to_string(),
+                ))
+            });
             match steered {
                 Ok(FeedbackSubmitOutcome::Submitted { item })
                     if item.status == FeedbackStatus::Delivered =>
@@ -455,7 +480,11 @@ impl PersonalAgentEngine {
                 }
                 // Not taken, nothing written: as the next turn, below.
                 Ok(FeedbackSubmitOutcome::Rerouted(reroute)) => rerouted_handle = reroute.handle,
-                Err(AcpError::NoActiveTurn | AcpError::FeedbackDisabled | AcpError::InvalidFeedback(_)) => {}
+                Err(
+                    AcpError::NoActiveTurn
+                    | AcpError::FeedbackDisabled
+                    | AcpError::InvalidFeedback(_),
+                ) => {}
                 // An extension refused it before it went anywhere.
                 Ok(FeedbackSubmitOutcome::Denied(denial)) => {
                     release_slot(&conn_id, &slot_arc, &slot).await;
@@ -488,7 +517,9 @@ impl PersonalAgentEngine {
             .await
         {
             release_slot(&conn_id, &slot_arc, &slot).await;
-            return Err(Refused::not_moved("its record is gone — it is being sent again already"));
+            return Err(Refused::not_moved(
+                "its record is gone — it is being sent again already",
+            ));
         }
         if !self.still_round(d.id, &conn_id, &fresh.round_op_id).await {
             release_slot(&conn_id, &slot_arc, &slot).await;
@@ -507,7 +538,9 @@ impl PersonalAgentEngine {
             if let Err(e) = self.manager.interrupt_turn_if(&conn_id, turn).await {
                 slot.pending = None;
                 release_slot(&conn_id, &slot_arc, &slot).await;
-                return Err(Refused::not_moved(format!("its turn could not be stopped ({e})")));
+                return Err(Refused::not_moved(format!(
+                    "its turn could not be stopped ({e})"
+                )));
             }
             slot.interrupt = Some(turn);
         }
@@ -534,8 +567,10 @@ impl PersonalAgentEngine {
                 .ok()
                 .flatten()
                 .is_some_and(|d| {
-                    matches!(d.state, DispatchState::Running | DispatchState::WaitingInput)
-                        && d.connection_id.as_deref() == Some(conn_id)
+                    matches!(
+                        d.state,
+                        DispatchState::Running | DispatchState::WaitingInput
+                    ) && d.connection_id.as_deref() == Some(conn_id)
                         && &d.round_op_id == round_op
                 })
     }
@@ -578,8 +613,10 @@ impl PersonalAgentEngine {
                 .is_some_and(|c| c.id == id);
             let still = routed
                 && row.is_some_and(|r| {
-                    matches!(r.state, DispatchState::Running | DispatchState::WaitingInput)
-                        && r.connection_id.as_deref() == Some(conn_id)
+                    matches!(
+                        r.state,
+                        DispatchState::Running | DispatchState::WaitingInput
+                    ) && r.connection_id.as_deref() == Some(conn_id)
                 });
             if !still {
                 slot.pending = None;
@@ -622,8 +659,10 @@ impl PersonalAgentEngine {
             .ok()
             .flatten()
             .is_some_and(|d| {
-                matches!(d.state, DispatchState::Running | DispatchState::WaitingInput)
-                    && d.connection_id.as_deref() == Some(conn_id)
+                matches!(
+                    d.state,
+                    DispatchState::Running | DispatchState::WaitingInput
+                ) && d.connection_id.as_deref() == Some(conn_id)
             });
         if !live {
             return TurnEnd::Settle(owed);
@@ -654,7 +693,8 @@ impl PersonalAgentEngine {
             return TurnEnd::Settle(Some(g));
         };
         let Ok(summary) =
-            crate::db::service::conversation_service::get_by_id(&self.db.conn, conversation_id).await
+            crate::db::service::conversation_service::get_by_id(&self.db.conn, conversation_id)
+                .await
         else {
             return TurnEnd::Settle(Some(g));
         };
@@ -678,7 +718,9 @@ impl PersonalAgentEngine {
             moved: false,
         };
         let written = match serde_json::to_value(target) {
-            Ok(target) => svc::op_set_target(&self.db.conn, &g.op_id, target).await.is_ok(),
+            Ok(target) => svc::op_set_target(&self.db.conn, &g.op_id, target)
+                .await
+                .is_ok(),
             Err(_) => false,
         };
         if !written {
@@ -707,7 +749,8 @@ impl PersonalAgentEngine {
             // Stopped or taken over in between: settled as that.
             return TurnEnd::Settle(Some(g));
         }
-        self.open_round_with(conn_id, id, Some(g.op_id.clone())).await;
+        self.open_round_with(conn_id, id, Some(g.op_id.clone()))
+            .await;
         let receipt = crate::acp::prompt_receipt::PromptReceipt {
             op_id: g.op_id.clone(),
             sink: self.clone(),
@@ -810,7 +853,9 @@ impl PersonalAgentEngine {
             .set_send_target(op_id, |t| t.delivery = Some(FollowupDelivery::Guide))
             .await
         {
-            return Err("Not delivered: its record is gone — it is being sent again already.".into());
+            return Err(
+                "Not delivered: its record is gone — it is being sent again already.".into(),
+            );
         }
         task_guide_begin(d.id);
         let from = crate::work_task::GuideFrom::Assistant {
@@ -853,7 +898,8 @@ impl PersonalAgentEngine {
                 let refused = Refused { why, moved };
                 let text = self.refuse_op(d.id, op_id, refused).await;
                 self.set_live(op_id, false).await;
-                self.after_op(op_id, &OpOutcome::NotExecuted(text.clone())).await;
+                self.after_op(op_id, &OpOutcome::NotExecuted(text.clone()))
+                    .await;
                 Err(text)
             }
             // It may have reached the agent (a steer whose answer was lost,
@@ -931,7 +977,9 @@ impl PersonalAgentEngine {
                     "call dispatch_followup again to send it as a new round (`intent` says which)"
                 }
                 WorkTaskStatus::Failed => "call dispatch_followup again to retry the task with it",
-                WorkTaskStatus::Preparing | WorkTaskStatus::Running | WorkTaskStatus::AwaitingInput => {
+                WorkTaskStatus::Preparing
+                | WorkTaskStatus::Running
+                | WorkTaskStatus::AwaitingInput => {
                     "call dispatch_followup again to guide the run going now"
                 }
                 WorkTaskStatus::Todo | WorkTaskStatus::Queued => {
@@ -967,7 +1015,11 @@ impl PersonalAgentEngine {
 
     /// Rewrite operation `op_id`'s target with `edit`, while it is still on
     /// record and unsettled. Whether it was written.
-    pub(super) async fn set_send_target(&self, op_id: &str, edit: impl FnOnce(&mut SendTarget)) -> bool {
+    pub(super) async fn set_send_target(
+        &self,
+        op_id: &str,
+        edit: impl FnOnce(&mut SendTarget),
+    ) -> bool {
         let Ok(Some(op)) = svc::get_op(&self.db.conn, op_id).await else {
             return false;
         };
@@ -977,7 +1029,9 @@ impl PersonalAgentEngine {
         let mut target = ledger::parse::<SendTarget>(op.target.as_deref()).unwrap_or_default();
         edit(&mut target);
         match serde_json::to_value(target) {
-            Ok(value) => svc::op_set_target(&self.db.conn, op_id, value).await.is_ok(),
+            Ok(value) => svc::op_set_target(&self.db.conn, op_id, value)
+                .await
+                .is_ok(),
             Err(_) => false,
         }
     }

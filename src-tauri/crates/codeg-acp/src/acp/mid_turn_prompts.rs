@@ -21,15 +21,15 @@ use super::{
     agent_error_text, map_prompt_blocks, prompt_rejection_is_terminal, record_provisional_steer,
     record_steer, record_steer_rejected, version_at_least, SteerOutcome,
 };
-use crate::acp::session_state::SessionState;
-use crate::acp::emit::emit_with_state_gated;
-use crate::web::event_bridge::EventEmitter;
 use crate::acp::background_watch::PromptLedger;
+use crate::acp::emit::emit_with_state_gated;
 use crate::acp::error::AcpError;
 use crate::acp::feedback::{FeedbackStatus, MidTurnAdapter};
-use crate::acp::types::{AcpEvent, ConnectionStatus};
+use crate::acp::session_state::SessionState;
 use crate::acp::types::PromptInputBlock;
+use crate::acp::types::{AcpEvent, ConnectionStatus};
 use crate::models::AgentType;
+use crate::web::event_bridge::EventEmitter;
 
 const CLIENT_MESSAGE_ID: &str = "cognition.ai/clientMessageId";
 
@@ -411,9 +411,13 @@ mod tests {
         );
         prompts.last_response = accepted();
         let gone = agent_client_protocol::Error::resource_not_found(None);
-        assert!(prompts.turn_result(Err(gone)).is_err(), "a lost session stays fatal");
         assert!(
-            prompts.turn_result(Ok(PromptResponse::new(StopReason::Cancelled)))
+            prompts.turn_result(Err(gone)).is_err(),
+            "a lost session stays fatal"
+        );
+        assert!(
+            prompts
+                .turn_result(Ok(PromptResponse::new(StopReason::Cancelled)))
                 .is_ok_and(|r| r.stop_reason == StopReason::Cancelled),
             "without concurrent prompts the original answer stands"
         );

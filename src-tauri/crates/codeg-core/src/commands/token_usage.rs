@@ -57,9 +57,9 @@ use crate::models::conversation::DbConversationDetail;
 use crate::models::message::MessageTurn;
 use crate::models::token_usage::{
     TokenUsageBreakdownItem, TokenUsageBucket, TokenUsageConversationItem, TokenUsageFacets,
-    TokenUsageFilter, TokenUsageFolderFacet, TokenUsageHeatCell, TokenUsagePoint,
-    TokenUsageReport, TokenUsageStreak, TokenUsageSyncProgress, TokenUsageSyncResult,
-    TokenUsageSyncStatus, TokenUsageTotals,
+    TokenUsageFilter, TokenUsageFolderFacet, TokenUsageHeatCell, TokenUsagePoint, TokenUsageReport,
+    TokenUsageStreak, TokenUsageSyncProgress, TokenUsageSyncResult, TokenUsageSyncStatus,
+    TokenUsageTotals,
 };
 use crate::web::event_bridge::{emit_event, EventEmitter, TOKEN_USAGE_SYNC_PROGRESS_EVENT};
 
@@ -292,10 +292,7 @@ fn clamp_i64(v: u64) -> i64 {
 /// session's spend lands in the dashboard's "unknown model" slice. A turn that
 /// does name its own model always wins, so mid-session switches recorded by a
 /// parser are never overwritten.
-pub fn facts_from_turns(
-    turns: &[MessageTurn],
-    session_model: Option<&str>,
-) -> Vec<UsageFact> {
+pub fn facts_from_turns(turns: &[MessageTurn], session_model: Option<&str>) -> Vec<UsageFact> {
     let session_model = session_model.map(str::trim).filter(|m| !m.is_empty());
     turns
         .iter()
@@ -572,14 +569,15 @@ pub fn aggregate_report(
             .or_default()
             .add(row);
         by_folder.entry(row.folder_id).or_default().add(row);
-        by_agent
-            .entry(row.agent_type.clone())
-            .or_default()
-            .add(row);
+        by_agent.entry(row.agent_type.clone()).or_default().add(row);
         // A turn whose transcript never named a model still spent tokens, so it
         // is counted under an explicit "unknown" slice rather than dropped.
         by_model
-            .entry(row.model.clone().unwrap_or_else(|| UNKNOWN_MODEL.to_string()))
+            .entry(
+                row.model
+                    .clone()
+                    .unwrap_or_else(|| UNKNOWN_MODEL.to_string()),
+            )
             .or_default()
             .add(row);
 
@@ -650,12 +648,14 @@ pub fn aggregate_report(
 
     let mut heatmap: Vec<TokenUsageHeatCell> = heat
         .into_iter()
-        .map(|((weekday, hour), (total_tokens, turn_count))| TokenUsageHeatCell {
-            weekday,
-            hour,
-            total_tokens,
-            turn_count,
-        })
+        .map(
+            |((weekday, hour), (total_tokens, turn_count))| TokenUsageHeatCell {
+                weekday,
+                hour,
+                total_tokens,
+                turn_count,
+            },
+        )
         .collect();
     heatmap.sort_by_key(|a| (a.weekday, a.hour));
 
@@ -1108,7 +1108,7 @@ pub async fn token_usage_sync_core_with(
             usage_service::begin_fact_rebuild(conn, FACT_SCHEMA_VERSION_KEY, FACT_SCHEMA_VERSION)
                 .await
                 .map_err(AppCommandError::from)?;
-        tracing::info!(target: "codeg_lib::commands::token_usage", 
+        tracing::info!(target: "codeg_lib::commands::token_usage",
             from = recorded_schema.as_deref().unwrap_or("<none>"),
             to = FACT_SCHEMA_VERSION,
             marked,
@@ -1179,7 +1179,7 @@ pub async fn token_usage_sync_core_with(
                 // the case, and say it at `debug` because a settled source is a
                 // resting state, not an incident. A re-import or a full rebuild
                 // is what puts the conversation back in scope.
-                tracing::debug!(target: "codeg_lib::commands::token_usage", 
+                tracing::debug!(target: "codeg_lib::commands::token_usage",
                     conversation_id = candidate.id,
                     kept_turns = candidate.synced_turn_count.unwrap_or(0),
                     "token usage sync: transcript is gone — keeping the recorded \
@@ -1192,7 +1192,7 @@ pub async fn token_usage_sync_core_with(
                     Err(e) => {
                         // A write that fails is a real fault, not a lost
                         // source: report it and let the next pass retry.
-                        tracing::warn!(target: "codeg_lib::commands::token_usage", 
+                        tracing::warn!(target: "codeg_lib::commands::token_usage",
                             conversation_id = candidate.id,
                             error = %e,
                             "token usage sync: failed to settle a lost transcript"
@@ -1221,7 +1221,7 @@ pub async fn token_usage_sync_core_with(
                         result.tokens_written += tokens.max(0) as u64;
                     }
                     Err(e) => {
-                        tracing::warn!(target: "codeg_lib::commands::token_usage", 
+                        tracing::warn!(target: "codeg_lib::commands::token_usage",
                             conversation_id = candidate.id,
                             error = %e,
                             "token usage sync: failed to write facts"
@@ -1235,7 +1235,7 @@ pub async fn token_usage_sync_core_with(
                 // not a sync failure worth aborting for — the conversation
                 // keeps whatever facts it already had and gets another chance
                 // next pass (its stamp is deliberately not advanced).
-                tracing::warn!(target: "codeg_lib::commands::token_usage", 
+                tracing::warn!(target: "codeg_lib::commands::token_usage",
                     conversation_id = candidate.id,
                     error = %e,
                     "token usage sync: failed to parse transcript"
@@ -1348,7 +1348,7 @@ mod tests {
             duration_ms: Some(1200),
             model: Some("  claude-opus-5  ".into()),
             completed_at: None,
-        agent_message_id: None,
+            agent_message_id: None,
         }
     }
 
@@ -1534,12 +1534,15 @@ mod tests {
     fn a_conversation_with_no_token_data_anywhere_contributes_nothing() {
         // Cursor's shape: no per-turn usage and no session totals either.
         let turns = vec![turn("a", None, "2026-08-01T10:00:00Z")];
-        assert!(facts_from_detail(&detail(turns.clone(), None), ts("2026-08-01T12:00:00Z")).is_empty());
-        // A stats block that exists but reports zeros is equally empty.
         assert!(
-            facts_from_detail(&detail(turns, Some(session_stats(0, 0))), ts("2026-08-01T12:00:00Z"))
-                .is_empty()
+            facts_from_detail(&detail(turns.clone(), None), ts("2026-08-01T12:00:00Z")).is_empty()
         );
+        // A stats block that exists but reports zeros is equally empty.
+        assert!(facts_from_detail(
+            &detail(turns, Some(session_stats(0, 0))),
+            ts("2026-08-01T12:00:00Z")
+        )
+        .is_empty());
     }
 
     fn candidate(synced_turns: Option<i32>) -> usage_service::SyncCandidate {
@@ -1574,7 +1577,10 @@ mod tests {
             ..candidate(Some(5))
         };
         assert!(should_reparse(&current, TokenUsageSyncMode::Full));
-        assert!(parse_lost_a_readable_source(&detail(vec![], None), &current));
+        assert!(parse_lost_a_readable_source(
+            &detail(vec![], None),
+            &current
+        ));
     }
 
     #[test]
@@ -1587,10 +1593,7 @@ mod tests {
             ..candidate(Some(5))
         };
         assert!(reimported.is_stale());
-        assert!(should_reparse(
-            &reimported,
-            TokenUsageSyncMode::Incremental
-        ));
+        assert!(should_reparse(&reimported, TokenUsageSyncMode::Incremental));
         assert!(parse_lost_a_readable_source(
             &detail(vec![], None),
             &reimported
@@ -1668,7 +1671,10 @@ mod tests {
     #[test]
     fn series_is_dense_across_the_requested_range() {
         let labels = HashMap::new();
-        let rows = vec![row("2026-08-01T10:00:00Z", 100), row("2026-08-04T10:00:00Z", 50)];
+        let rows = vec![
+            row("2026-08-01T10:00:00Z", 100),
+            row("2026-08-04T10:00:00Z", 50),
+        ];
         let report = aggregate_report(
             &rows,
             &[],
@@ -1680,8 +1686,15 @@ mod tests {
                 Some(ts("2026-08-05T00:00:00Z")),
             ),
         );
-        let keys: Vec<&str> = report.series.iter().map(|p| p.bucket_key.as_str()).collect();
-        assert_eq!(keys, ["2026-08-01", "2026-08-02", "2026-08-03", "2026-08-04"]);
+        let keys: Vec<&str> = report
+            .series
+            .iter()
+            .map(|p| p.bucket_key.as_str())
+            .collect();
+        assert_eq!(
+            keys,
+            ["2026-08-01", "2026-08-02", "2026-08-03", "2026-08-04"]
+        );
         assert_eq!(report.series[1].total_tokens, 0);
         assert_eq!(report.series[3].total_tokens, 50);
     }
@@ -1720,7 +1733,11 @@ mod tests {
                 Some(ts("2026-08-01T04:00:00Z")),
             ),
         );
-        let keys: Vec<&str> = report.series.iter().map(|p| p.bucket_key.as_str()).collect();
+        let keys: Vec<&str> = report
+            .series
+            .iter()
+            .map(|p| p.bucket_key.as_str())
+            .collect();
         assert_eq!(keys, ["2026-08-01T09", "2026-08-01T10", "2026-08-01T11"]);
         let tokens: Vec<u64> = report.series.iter().map(|p| p.total_tokens).collect();
         assert_eq!(tokens, [15, 0, 20]);
@@ -1731,13 +1748,20 @@ mod tests {
     #[test]
     fn hour_buckets_cross_local_midnight() {
         let labels = HashMap::new();
-        let rows = vec![row("2026-08-01T23:30:00Z", 10), row("2026-08-02T00:05:00Z", 20)];
+        let rows = vec![
+            row("2026-08-01T23:30:00Z", 10),
+            row("2026-08-02T00:05:00Z", 20),
+        ];
         let report = aggregate_report(
             &rows,
             &[],
             &opts(&labels, TokenUsageBucket::Hour, 0, None, None),
         );
-        let keys: Vec<&str> = report.series.iter().map(|p| p.bucket_key.as_str()).collect();
+        let keys: Vec<&str> = report
+            .series
+            .iter()
+            .map(|p| p.bucket_key.as_str())
+            .collect();
         assert_eq!(keys, ["2026-08-01T23", "2026-08-02T00"]);
     }
 
@@ -1753,7 +1777,11 @@ mod tests {
             &[],
             &opts(&labels, TokenUsageBucket::Month, 0, None, None),
         );
-        let keys: Vec<&str> = report.series.iter().map(|p| p.bucket_key.as_str()).collect();
+        let keys: Vec<&str> = report
+            .series
+            .iter()
+            .map(|p| p.bucket_key.as_str())
+            .collect();
         assert_eq!(keys, ["2026-12", "2027-01"]);
     }
 
@@ -1781,7 +1809,10 @@ mod tests {
         let mut labels = HashMap::new();
         labels.insert(1, "codeg".to_string());
         labels.insert(2, "other".to_string());
-        let mut rows = vec![row("2026-08-01T10:00:00Z", 100), row("2026-08-01T11:00:00Z", 300)];
+        let mut rows = vec![
+            row("2026-08-01T10:00:00Z", 100),
+            row("2026-08-01T11:00:00Z", 300),
+        ];
         rows[1].folder_id = 2;
         rows[1].conversation_id = 2;
         rows[1].agent_type = "codex".into();
@@ -1931,15 +1962,22 @@ mod tests {
         usage_service::replace_conversation_facts(&db.conn, conv, updated_at, &[])
             .await
             .expect("stamp");
-        assert!(!usage_service::list_sync_candidates(&db.conn).await.expect("c")[0].is_stale());
+        assert!(!usage_service::list_sync_candidates(&db.conn)
+            .await
+            .expect("c")[0]
+            .is_stale());
 
         // First pass: the recorded schema is absent, so the conversation is
         // re-parsed even though nothing about it moved. This is what carries a
         // counting fix to history the user already has — stale-tracking never
         // would, because the transcript did not change, the arithmetic did.
-        let first = token_usage_sync_core(&db.conn, &EventEmitter::Noop, TokenUsageSyncMode::Incremental)
-            .await
-            .expect("first sync");
+        let first = token_usage_sync_core(
+            &db.conn,
+            &EventEmitter::Noop,
+            TokenUsageSyncMode::Incremental,
+        )
+        .await
+        .expect("first sync");
         assert_eq!(first.scanned, 1);
         assert_eq!(first.skipped, 0, "a schema change must not skip anything");
 
@@ -1952,9 +1990,13 @@ mod tests {
         );
 
         // Second pass: the marker matches, so incremental is incremental again.
-        let second = token_usage_sync_core(&db.conn, &EventEmitter::Noop, TokenUsageSyncMode::Incremental)
-            .await
-            .expect("second sync");
+        let second = token_usage_sync_core(
+            &db.conn,
+            &EventEmitter::Noop,
+            TokenUsageSyncMode::Incremental,
+        )
+        .await
+        .expect("second sync");
         assert_eq!(second.skipped, 1, "the marker must not be sticky");
     }
 
@@ -1992,14 +2034,20 @@ mod tests {
         )
         .await
         .expect("seed facts");
-        assert!(!usage_service::list_sync_candidates(&db.conn).await.expect("c")[0].is_stale());
+        assert!(!usage_service::list_sync_candidates(&db.conn)
+            .await
+            .expect("c")[0]
+            .is_stale());
 
         // The schema change selects it, the parse comes back with nothing, and
         // the lost-source guard keeps the old rows rather than erasing them.
-        let first =
-            token_usage_sync_core(&db.conn, &EventEmitter::Noop, TokenUsageSyncMode::Incremental)
-                .await
-                .expect("first sync");
+        let first = token_usage_sync_core(
+            &db.conn,
+            &EventEmitter::Noop,
+            TokenUsageSyncMode::Incremental,
+        )
+        .await
+        .expect("first sync");
         assert_eq!(first.lost, 1, "the empty parse must not be written through");
         assert_eq!(
             first.failed, 0,
@@ -2018,10 +2066,13 @@ mod tests {
         // agent's whole transcript tree on every pass, failed identically, and
         // reported it — forever, because nothing here counts attempts. The
         // stamp settles instead, so the case closes after one look.
-        let second =
-            token_usage_sync_core(&db.conn, &EventEmitter::Noop, TokenUsageSyncMode::Incremental)
-                .await
-                .expect("second sync");
+        let second = token_usage_sync_core(
+            &db.conn,
+            &EventEmitter::Noop,
+            TokenUsageSyncMode::Incremental,
+        )
+        .await
+        .expect("second sync");
         assert_eq!(second.skipped, 1, "a settled conversation is not revisited");
         assert_eq!(second.lost, 0);
         assert_eq!(second.failed, 0);
@@ -2033,10 +2084,13 @@ mod tests {
         usage_service::mark_stale_for_reparse(&db.conn, conv)
             .await
             .expect("re-import");
-        let third =
-            token_usage_sync_core(&db.conn, &EventEmitter::Noop, TokenUsageSyncMode::Incremental)
-                .await
-                .expect("third sync");
+        let third = token_usage_sync_core(
+            &db.conn,
+            &EventEmitter::Noop,
+            TokenUsageSyncMode::Incremental,
+        )
+        .await
+        .expect("third sync");
         assert_eq!(third.lost, 1, "a re-import earns one more attempt");
         assert_eq!(
             usage_service::fetch_facts(&db.conn, &FactQuery::default(), 100)
@@ -2175,10 +2229,13 @@ mod tests {
             .await
             .expect("install failure trigger");
 
-        let first =
-            token_usage_sync_core(&db.conn, &EventEmitter::Noop, TokenUsageSyncMode::Incremental)
-                .await
-                .expect("schema rebuild");
+        let first = token_usage_sync_core(
+            &db.conn,
+            &EventEmitter::Noop,
+            TokenUsageSyncMode::Incremental,
+        )
+        .await
+        .expect("schema rebuild");
         assert_eq!(first.failed, 1);
         assert_eq!(first.lost, 0);
         let after_failure = usage_service::list_sync_candidates(&db.conn)

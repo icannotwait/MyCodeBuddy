@@ -3872,7 +3872,7 @@ mod tests {
                 crate::db::test_helpers::historical_completion_protocol_db_before_v2_only().await
             };
             if !install_v2_only_triggers {
-                crate::db::migration::install_for_historical_completion_fixture(&db)
+                crate::db::migration::install_for_historical_completion_fixture(&db.conn)
                     .await
                     .expect("install orchestration binding migration for historical fixture");
             }

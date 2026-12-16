@@ -16,15 +16,18 @@
 //! updates below guard against its own races, not against another process.
 
 use chrono::{DateTime, Utc};
-use sea_orm::ExprTrait;
 use sea_orm::sea_query::Expr;
+use sea_orm::ExprTrait;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, Condition, ConnectionTrait,
     DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
 };
 
+use crate::db::entities::personal_agent::{self as agent, BotKind};
 use crate::db::entities::personal_agent_action::{self as action, ActionState};
-use crate::db::entities::personal_agent_batch::{self as batch, BatchKind, BatchStatus, BatchTrigger};
+use crate::db::entities::personal_agent_batch::{
+    self as batch, BatchKind, BatchStatus, BatchTrigger,
+};
 use crate::db::entities::personal_agent_dispatch::{self as dispatch, DispatchMode, DispatchState};
 use crate::db::entities::personal_agent_event::{self as event, EventState};
 use crate::db::entities::personal_agent_item::{self as item, ItemKind, ItemStatus, WaitsFor};
@@ -33,7 +36,6 @@ use crate::db::entities::personal_agent_notice::{
 };
 use crate::db::entities::personal_agent_segment::{self as segment, SegmentReason};
 use crate::db::entities::personal_agent_timeline::{self as timeline, OwnerStatus, TimelineKind};
-use crate::db::entities::personal_agent::{self as agent, BotKind};
 use crate::db::error::DbError;
 use crate::models::personal_agent::{TimelineCursor, TimelineRow, TurnAt};
 
@@ -67,7 +69,10 @@ pub async fn get_bot(conn: &DatabaseConnection, id: i32) -> Result<Option<agent:
 
 /// An assistant by id, deleted or not (a message names its sender even
 /// after it is gone).
-pub async fn get_bot_any(conn: &DatabaseConnection, id: i32) -> Result<Option<agent::Model>, DbError> {
+pub async fn get_bot_any(
+    conn: &DatabaseConnection,
+    id: i32,
+) -> Result<Option<agent::Model>, DbError> {
     Ok(agent::Entity::find_by_id(id).one(conn).await?)
 }
 
@@ -369,7 +374,10 @@ pub async fn mark_workdir_ready(
 ) -> Result<bool, DbError> {
     let res = agent::Entity::update_many()
         .col_expr(agent::Column::WorkdirReady, Expr::value(true))
-        .col_expr(agent::Column::SeedPersona, Expr::value(Option::<String>::None))
+        .col_expr(
+            agent::Column::SeedPersona,
+            Expr::value(Option::<String>::None),
+        )
         .filter(agent::Column::Id.eq(id))
         .filter(agent::Column::SeedVersion.eq(version))
         .exec(conn)
@@ -396,7 +404,10 @@ pub async fn fill_missing_brains(
     let mut filled = Vec::new();
     for id in missing {
         let res = agent::Entity::update_many()
-            .col_expr(agent::Column::AgentType, Expr::value(brain.agent_type.clone()))
+            .col_expr(
+                agent::Column::AgentType,
+                Expr::value(brain.agent_type.clone()),
+            )
             .col_expr(
                 agent::Column::AgentOptions,
                 Expr::value(brain.agent_options_json.clone()),
@@ -561,7 +572,10 @@ pub async fn import_workers(
             Some(existing) => {
                 let mut update = agent::Entity::update_many()
                     .col_expr(agent::Column::Name, Expr::value(name))
-                    .col_expr(agent::Column::WorkAgentType, Expr::value(row.work.agent_type))
+                    .col_expr(
+                        agent::Column::WorkAgentType,
+                        Expr::value(row.work.agent_type),
+                    )
                     .col_expr(
                         agent::Column::WorkAgentOptions,
                         Expr::value(row.work.agent_options_json),
@@ -871,14 +885,26 @@ pub async fn save_bot(
     if let Some(b) = write.brain {
         update = update
             .col_expr(agent::Column::AgentType, Expr::value(Some(b.agent_type)))
-            .col_expr(agent::Column::AgentOptions, Expr::value(Some(b.agent_options_json)))
-            .col_expr(agent::Column::LabelSnapshot, Expr::value(Some(b.label_snapshot_json)));
+            .col_expr(
+                agent::Column::AgentOptions,
+                Expr::value(Some(b.agent_options_json)),
+            )
+            .col_expr(
+                agent::Column::LabelSnapshot,
+                Expr::value(Some(b.label_snapshot_json)),
+            );
     }
     if let Some(w) = write.work {
         update = update
             .col_expr(agent::Column::WorkAgentType, Expr::value(w.agent_type))
-            .col_expr(agent::Column::WorkAgentOptions, Expr::value(w.agent_options_json))
-            .col_expr(agent::Column::WorkLabelSnapshot, Expr::value(w.label_snapshot_json));
+            .col_expr(
+                agent::Column::WorkAgentOptions,
+                Expr::value(w.agent_options_json),
+            )
+            .col_expr(
+                agent::Column::WorkLabelSnapshot,
+                Expr::value(w.label_snapshot_json),
+            );
     }
     if let Some(v) = write.work_instructions {
         update = update.col_expr(
@@ -1009,7 +1035,10 @@ pub async fn end_segment(
         .col_expr(segment::Column::EndedAt, Expr::value(Utc::now()))
         .col_expr(segment::Column::EndReason, Expr::value(reason))
         .col_expr(segment::Column::UsageAtEnd, Expr::value(usage_json))
-        .col_expr(segment::Column::PendingReason, Expr::value(Option::<SegmentReason>::None))
+        .col_expr(
+            segment::Column::PendingReason,
+            Expr::value(Option::<SegmentReason>::None),
+        )
         .filter(segment::Column::Id.eq(id))
         .filter(segment::Column::EndedAt.is_null())
         .exec(conn)
@@ -1056,7 +1085,10 @@ pub async fn set_segment_options(
     agent_options_json: String,
 ) -> Result<(), DbError> {
     segment::Entity::update_many()
-        .col_expr(segment::Column::AgentOptions, Expr::value(agent_options_json))
+        .col_expr(
+            segment::Column::AgentOptions,
+            Expr::value(agent_options_json),
+        )
         .filter(segment::Column::Id.eq(id))
         .exec(conn)
         .await?;
@@ -1186,7 +1218,10 @@ pub async fn create_batch_with(
     Ok(row.insert(conn).await?)
 }
 
-pub async fn get_batch(conn: &DatabaseConnection, id: i32) -> Result<Option<batch::Model>, DbError> {
+pub async fn get_batch(
+    conn: &DatabaseConnection,
+    id: i32,
+) -> Result<Option<batch::Model>, DbError> {
     Ok(batch::Entity::find_by_id(id).one(conn).await?)
 }
 
@@ -1319,10 +1354,9 @@ pub fn to_row(m: timeline::Model) -> TimelineRow {
         updated_at: m.updated_at,
         ordered: m.kind == TimelineKind::Reply && m.turn_reply_id == Some(m.id),
         turn_at: match (m.turn_reply_id, m.turn_step) {
-            (Some(reply), Some(n)) if reply != m.id && n >= 0 => Some(TurnAt {
-                reply,
-                n: n as u32,
-            }),
+            (Some(reply), Some(n)) if reply != m.id && n >= 0 => {
+                Some(TurnAt { reply, n: n as u32 })
+            }
             _ => None,
         },
     }
@@ -1415,12 +1449,10 @@ impl NewRow {
         }
         match self.kind {
             TimelineKind::Question | TimelineKind::Permission => false,
-            TimelineKind::Dispatch => {
-                !data.is_some_and(|d| {
-                    !serde_json::Value::is_null(&d["check_for"])
-                        || !serde_json::Value::is_null(&d["pr_fix"])
-                })
-            }
+            TimelineKind::Dispatch => !data.is_some_and(|d| {
+                !serde_json::Value::is_null(&d["check_for"])
+                    || !serde_json::Value::is_null(&d["pr_fix"])
+            }),
             _ => true,
         }
     }
@@ -1506,9 +1538,8 @@ pub async fn check_cards_of(
     round: i32,
     since: DateTime<Utc>,
 ) -> Result<Vec<timeline::Model>, DbError> {
-    let at = |key: &str| {
-        format!("(CASE WHEN json_valid(data) THEN json_extract(data, '$.{key}') END)")
-    };
+    let at =
+        |key: &str| format!("(CASE WHEN json_valid(data) THEN json_extract(data, '$.{key}') END)");
     let cards = || {
         timeline::Entity::find()
             .filter(timeline::Column::Kind.eq(TimelineKind::Dispatch))
@@ -1656,7 +1687,6 @@ pub async fn insert_resent_row(
     Ok(Some(inserted))
 }
 
-
 /// What a reminder card handed to the assistant writes with the owner's
 /// message, in its transaction (M0-4): the card answered, the message's id
 /// on it (`hand_row_id`), the matter waiting on the assistant.
@@ -1727,7 +1757,8 @@ pub async fn insert_row_writing(
             map.insert("hand_row_id".into(), inserted.id.into());
         }
     }
-    let at = |key: &str| format!("(CASE WHEN json_valid(data) THEN json_extract(data, '$.{key}') END)");
+    let at =
+        |key: &str| format!("(CASE WHEN json_valid(data) THEN json_extract(data, '$.{key}') END)");
     let mut write = timeline::Entity::update_many()
         .col_expr(timeline::Column::UpdatedAt, Expr::value(now))
         .col_expr(timeline::Column::Data, Expr::value(Some(data.to_string())))
@@ -1748,7 +1779,10 @@ pub async fn insert_row_writing(
     let written = write.exec(&txn).await?;
     let mut claimed_last = true;
     if written.rows_affected == 1 {
-        if let Some(CardGuard::HandAgain { last: Some(last), .. }) = guard {
+        if let Some(CardGuard::HandAgain {
+            last: Some(last), ..
+        }) = guard
+        {
             claimed_last = timeline::Entity::update_many()
                 .col_expr(
                     timeline::Column::Data,
@@ -1818,7 +1852,10 @@ pub async fn insert_row_writing(
     Ok((inserted, other))
 }
 
-pub async fn get_row(conn: &DatabaseConnection, id: i32) -> Result<Option<timeline::Model>, DbError> {
+pub async fn get_row(
+    conn: &DatabaseConnection,
+    id: i32,
+) -> Result<Option<timeline::Model>, DbError> {
     Ok(timeline::Entity::find_by_id(id).one(conn).await?)
 }
 
@@ -2503,9 +2540,7 @@ pub async fn pending_prompt_rows(
 ) -> Result<Vec<timeline::Model>, DbError> {
     Ok(timeline::Entity::find()
         .filter(timeline::Column::BotId.eq(bot))
-        .filter(
-            timeline::Column::Kind.is_in([TimelineKind::Question, TimelineKind::Permission]),
-        )
+        .filter(timeline::Column::Kind.is_in([TimelineKind::Question, TimelineKind::Permission]))
         .filter(Expr::cust("json_extract(data, '$.state') = 'pending'"))
         .order_by_asc(timeline::Column::Id)
         .limit(50)
@@ -2608,7 +2643,12 @@ pub async fn insert_event(
         Ok(_) => Ok(true),
         // Two arrivals racing past the check above: the unique index decides,
         // and the loser is the duplicate.
-        Err(e) if matches!(e.sql_err(), Some(sea_orm::SqlErr::UniqueConstraintViolation(_))) => {
+        Err(e)
+            if matches!(
+                e.sql_err(),
+                Some(sea_orm::SqlErr::UniqueConstraintViolation(_))
+            ) =>
+        {
             Ok(false)
         }
         Err(e) => Err(e.into()),
@@ -2777,7 +2817,10 @@ pub async fn get_event_of(
 }
 
 /// The events a batch holds now.
-async fn delivered_event_ids(conn: &DatabaseConnection, batch_id: i32) -> Result<Vec<i32>, DbError> {
+async fn delivered_event_ids(
+    conn: &DatabaseConnection,
+    batch_id: i32,
+) -> Result<Vec<i32>, DbError> {
     Ok(event::Entity::find()
         .filter(event::Column::BatchId.eq(batch_id))
         .filter(event::Column::State.eq(EventState::Delivered))
@@ -2878,7 +2921,10 @@ pub async fn finish_batch_events(conn: &DatabaseConnection, batch_id: i32) -> Re
 /// the same event most likely means it is what kills the turn.
 ///
 /// Returns the ids put back.
-pub async fn requeue_batch_events(conn: &DatabaseConnection, batch_id: i32) -> Result<Vec<i32>, DbError> {
+pub async fn requeue_batch_events(
+    conn: &DatabaseConnection,
+    batch_id: i32,
+) -> Result<Vec<i32>, DbError> {
     let now = Utc::now();
     let back: Vec<i32> = event::Entity::find()
         .filter(event::Column::BatchId.eq(batch_id))
@@ -2897,7 +2943,10 @@ pub async fn requeue_batch_events(conn: &DatabaseConnection, batch_id: i32) -> R
         .col_expr(event::Column::State, Expr::value(EventState::Pending))
         .col_expr(event::Column::BatchId, Expr::value(Option::<i32>::None))
         .col_expr(event::Column::RequeuedFrom, Expr::value(batch_id))
-        .col_expr(event::Column::Requeues, Expr::col(event::Column::Requeues).add(1))
+        .col_expr(
+            event::Column::Requeues,
+            Expr::col(event::Column::Requeues).add(1),
+        )
         .col_expr(event::Column::UpdatedAt, Expr::value(now))
         .filter(event::Column::Id.is_in(back.clone()))
         .filter(event::Column::State.eq(EventState::Delivered))
@@ -2910,7 +2959,10 @@ pub async fn requeue_batch_events(conn: &DatabaseConnection, batch_id: i32) -> R
 
 /// A batch that never reached the agent: its events wait again, as if never
 /// handed out (no requeue counted). Returns the ids put back.
-pub async fn revert_batch_events(conn: &DatabaseConnection, batch_id: i32) -> Result<Vec<i32>, DbError> {
+pub async fn revert_batch_events(
+    conn: &DatabaseConnection,
+    batch_id: i32,
+) -> Result<Vec<i32>, DbError> {
     let back = delivered_event_ids(conn, batch_id).await?;
     if back.is_empty() {
         return Ok(back);
@@ -2931,7 +2983,10 @@ pub async fn revert_batch_events(conn: &DatabaseConnection, batch_id: i32) -> Re
 /// (its ledger is inherited, its note written), and `requeues` is NOT
 /// counted: giving way is not a failure, and the one requeue a failure gets
 /// stays available. Returns the ids put back.
-pub async fn yield_batch_events(conn: &DatabaseConnection, batch_id: i32) -> Result<Vec<i32>, DbError> {
+pub async fn yield_batch_events(
+    conn: &DatabaseConnection,
+    batch_id: i32,
+) -> Result<Vec<i32>, DbError> {
     let back = delivered_event_ids(conn, batch_id).await?;
     if back.is_empty() {
         return Ok(back);
@@ -2988,7 +3043,12 @@ pub async fn insert_event_with_row(
     .await;
     let ev = match inserted {
         Ok(ev) => ev,
-        Err(e) if matches!(e.sql_err(), Some(sea_orm::SqlErr::UniqueConstraintViolation(_))) => {
+        Err(e)
+            if matches!(
+                e.sql_err(),
+                Some(sea_orm::SqlErr::UniqueConstraintViolation(_))
+            ) =>
+        {
             txn.rollback().await?;
             return Ok(None);
         }
@@ -3085,7 +3145,10 @@ pub async fn insert_nudge(
     // First statement, a write (of nothing new): the message as it is now
     // stays so until this ends.
     let held = message::Entity::update_many()
-        .col_expr(message::Column::UpdatedAt, Expr::col(message::Column::UpdatedAt))
+        .col_expr(
+            message::Column::UpdatedAt,
+            Expr::col(message::Column::UpdatedAt),
+        )
         .filter(message::Column::Id.eq(message_id))
         .filter(message::Column::FromBotId.eq(from))
         .filter(message::Column::ToBotId.eq(to))
@@ -3423,7 +3486,9 @@ pub fn closing_exprs(
         item::Column::ClosedBy,
         Expr::cust_with_values(
             format!("CASE WHEN {WAS_OPEN} THEN ? ELSE closed_by END"),
-            [sea_orm::Value::from(closing.map(|c| c.by.as_str().to_string()))],
+            [sea_orm::Value::from(
+                closing.map(|c| c.by.as_str().to_string()),
+            )],
         ),
     );
     update.col_expr(
@@ -3719,12 +3784,18 @@ pub async fn update_item_with(
     // waits for).
     let sets_time = write.time.is_some() || write.status == Some(ItemStatus::Dropped);
     let linked = |m: &item::Model| {
-        (m.answer_state.as_deref() == Some("linked")).then_some(m.answer_row_id).flatten()
+        (m.answer_state.as_deref() == Some("linked"))
+            .then_some(m.answer_row_id)
+            .flatten()
     };
     // Read before the transaction, as the keys above are; read again in it
     // after the write, for a link made in between.
     let answered_before = if sets_time {
-        item::Entity::find_by_id(id).one(conn).await?.as_ref().and_then(linked)
+        item::Entity::find_by_id(id)
+            .one(conn)
+            .await?
+            .as_ref()
+            .and_then(linked)
     } else {
         None
     };
@@ -4179,9 +4250,18 @@ pub async fn swap_mention(
         .filter(item::Column::Status.is_in([ItemStatus::Open, ItemStatus::Waiting]));
     if let Some(s) = status {
         // Closed by its mentions: used up (done) or past its end (dropped).
-        let how = if s == ItemStatus::Done { "used_up" } else { "expired" };
+        let how = if s == ItemStatus::Done {
+            "used_up"
+        } else {
+            "expired"
+        };
         update = update.col_expr(item::Column::Status, Expr::value(s));
-        update = closing_exprs(update, s, Some(Closing::new(Closer::Codeg, how)), Utc::now());
+        update = closing_exprs(
+            update,
+            s,
+            Some(Closing::new(Closer::Codeg, how)),
+            Utc::now(),
+        );
     }
     Ok(update.exec(conn).await?.rows_affected > 0)
 }
@@ -4544,7 +4624,9 @@ pub async fn create_dispatch_ledgered(
         Ok(_) => {}
         Err(e) if is_unique_violation(&e) => {
             txn.rollback().await?;
-            return Ok(Ledgered::Earlier(Box::new(colliding_entry(conn, slot).await?)));
+            return Ok(Ledgered::Earlier(Box::new(
+                colliding_entry(conn, slot).await?,
+            )));
         }
         Err(e) => {
             let _ = txn.rollback().await;
@@ -4632,7 +4714,9 @@ async fn hand_over_in(
         let still = work_task::Entity::find()
             .filter(work_task::Column::Id.eq(task))
             .filter(work_task::Column::RunSeq.eq(run))
-            .filter(work_task::Column::Status.is_in([WorkTaskStatus::Failed, WorkTaskStatus::Canceled]))
+            .filter(
+                work_task::Column::Status.is_in([WorkTaskStatus::Failed, WorkTaskStatus::Canceled]),
+            )
             .filter(work_task::Column::DeletedAt.is_null())
             .count(txn)
             .await?;
@@ -4646,13 +4730,16 @@ async fn hand_over_in(
         Some(Closing::new(Closer::Codeg, "replaced")),
         now,
     )
-        .col_expr(item::Column::Status, Expr::value(ItemStatus::Done))
-        .col_expr(item::Column::WaitsFor, Expr::value(Option::<WaitsFor>::None))
-        .col_expr(item::Column::UpdatedAt, Expr::value(now))
-        .filter(item::Column::DispatchId.eq(h.predecessor))
-        .filter(item::Column::Status.is_in([ItemStatus::Open, ItemStatus::Waiting]))
-        .exec(txn)
-        .await?;
+    .col_expr(item::Column::Status, Expr::value(ItemStatus::Done))
+    .col_expr(
+        item::Column::WaitsFor,
+        Expr::value(Option::<WaitsFor>::None),
+    )
+    .col_expr(item::Column::UpdatedAt, Expr::value(now))
+    .filter(item::Column::DispatchId.eq(h.predecessor))
+    .filter(item::Column::Status.is_in([ItemStatus::Open, ItemStatus::Waiting]))
+    .exec(txn)
+    .await?;
     item::ActiveModel {
         id: NotSet,
         kind: Set(ItemKind::Dispatch),
@@ -4695,7 +4782,10 @@ pub async fn release_claim(
     let now = Utc::now();
     let txn = conn.begin().await?;
     let res = dispatch::Entity::update_many()
-        .col_expr(dispatch::Column::ReplacedBy, Expr::value(Option::<i32>::None))
+        .col_expr(
+            dispatch::Column::ReplacedBy,
+            Expr::value(Option::<i32>::None),
+        )
         .col_expr(dispatch::Column::UpdatedAt, Expr::value(now))
         .filter(dispatch::Column::Id.eq(id))
         .filter(dispatch::Column::ReplacedBy.eq(by))
@@ -4714,11 +4804,13 @@ pub async fn release_claim(
             // Done with it — or given up when it was stopped, which a new
             // round of the same work moves on like done.
             .filter(
-                Condition::any().add(item::Column::Status.eq(ItemStatus::Done)).add(
-                    Condition::all()
-                        .add(item::Column::Status.eq(ItemStatus::Dropped))
-                        .add(item::Column::ClosedHow.eq("stopped")),
-                ),
+                Condition::any()
+                    .add(item::Column::Status.eq(ItemStatus::Done))
+                    .add(
+                        Condition::all()
+                            .add(item::Column::Status.eq(ItemStatus::Dropped))
+                            .add(item::Column::ClosedHow.eq("stopped")),
+                    ),
             )
             .exec(&txn)
             .await?;
@@ -4831,10 +4923,13 @@ async fn refused_handover(conn: &DatabaseConnection, h: &Handover) -> DbError {
             None if !matches!(
                 d.state,
                 DispatchState::Failed | DispatchState::Interrupted | DispatchState::Canceled
-            ) => DbError::Conflict(format!(
-                "dispatch d{p} is {} now, not failed or stopped: nothing to take over",
-                sea_orm::ActiveEnum::to_value(&d.state)
-            )),
+            ) =>
+            {
+                DbError::Conflict(format!(
+                    "dispatch d{p} is {} now, not failed or stopped: nothing to take over",
+                    sea_orm::ActiveEnum::to_value(&d.state)
+                ))
+            }
             None if pending_followup(conn, p).await => DbError::Conflict(format!(
                 "dispatch d{p} has a follow-up on its way; let it run, or wait for it"
             )),
@@ -4865,7 +4960,10 @@ pub async fn ledger_entries(
         .await?)
 }
 
-pub async fn get_op(conn: &DatabaseConnection, op_id: &str) -> Result<Option<action::Model>, DbError> {
+pub async fn get_op(
+    conn: &DatabaseConnection,
+    op_id: &str,
+) -> Result<Option<action::Model>, DbError> {
     // An operation id is unique across all assistants.
     Ok(action::Entity::find()
         .filter(action::Column::OpId.eq(op_id))
@@ -4922,9 +5020,9 @@ pub async fn record_done_op(
     .await;
     match inserted {
         Ok(e) => Ok(Ledgered::New(e)),
-        Err(e) if is_unique_violation(&e) => {
-            Ok(Ledgered::Earlier(Box::new(colliding_entry(conn, slot).await?)))
-        }
+        Err(e) if is_unique_violation(&e) => Ok(Ledgered::Earlier(Box::new(
+            colliding_entry(conn, slot).await?,
+        ))),
         Err(e) => Err(e.into()),
     }
 }
@@ -4932,7 +5030,10 @@ pub async fn record_done_op(
 /// Write an operation's intent (`prepared`) before it runs. `Earlier` when
 /// its slot is taken — the same call in the same batch, or the same
 /// operation id.
-pub async fn begin_op(conn: &DatabaseConnection, new: NewOp) -> Result<Ledgered<action::Model>, DbError> {
+pub async fn begin_op(
+    conn: &DatabaseConnection,
+    new: NewOp,
+) -> Result<Ledgered<action::Model>, DbError> {
     require_bot(new.bot_id)?;
     let now = Utc::now();
     let inserted = action::ActiveModel {
@@ -4957,9 +5058,9 @@ pub async fn begin_op(conn: &DatabaseConnection, new: NewOp) -> Result<Ledgered<
     .await;
     match inserted {
         Ok(e) => Ok(Ledgered::New(e)),
-        Err(e) if is_unique_violation(&e) => {
-            Ok(Ledgered::Earlier(Box::new(colliding_entry(conn, &new.slot).await?)))
-        }
+        Err(e) if is_unique_violation(&e) => Ok(Ledgered::Earlier(Box::new(
+            colliding_entry(conn, &new.slot).await?,
+        ))),
         Err(e) => Err(e.into()),
     }
 }
@@ -5061,7 +5162,10 @@ pub async fn op_rearm(
         .col_expr(action::Column::OpId, Expr::value(new_op_id.to_string()))
         .col_expr(action::Column::Payload, Expr::value(payload.to_string()))
         .col_expr(action::Column::Target, Expr::value(target.to_string()))
-        .col_expr(action::Column::Observed, Expr::value(Option::<String>::None))
+        .col_expr(
+            action::Column::Observed,
+            Expr::value(Option::<String>::None),
+        )
         .col_expr(action::Column::RefId, Expr::value(Option::<String>::None))
         .col_expr(action::Column::State, Expr::value(ActionState::Prepared))
         .col_expr(
@@ -5091,7 +5195,11 @@ pub async fn op_set_target(
     Ok(())
 }
 
-pub async fn op_set_notice(conn: &DatabaseConnection, op_id: &str, notice_id: i32) -> Result<(), DbError> {
+pub async fn op_set_notice(
+    conn: &DatabaseConnection,
+    op_id: &str,
+    notice_id: i32,
+) -> Result<(), DbError> {
     action::Entity::update_many()
         .col_expr(action::Column::NoticeId, Expr::value(notice_id))
         .col_expr(action::Column::UpdatedAt, Expr::value(Utc::now()))
@@ -5117,7 +5225,10 @@ pub async fn ops_in_states(
 }
 
 /// The operations a card ran, oldest first.
-pub async fn ops_of_notice(conn: &DatabaseConnection, notice_id: i32) -> Result<Vec<action::Model>, DbError> {
+pub async fn ops_of_notice(
+    conn: &DatabaseConnection,
+    notice_id: i32,
+) -> Result<Vec<action::Model>, DbError> {
     Ok(action::Entity::find()
         .filter(action::Column::NoticeId.eq(notice_id))
         .order_by_asc(action::Column::Id)
@@ -5183,7 +5294,10 @@ pub async fn create_notice_with_row(
     Ok((made, card))
 }
 
-pub async fn get_notice(conn: &DatabaseConnection, id: i32) -> Result<Option<notice::Model>, DbError> {
+pub async fn get_notice(
+    conn: &DatabaseConnection,
+    id: i32,
+) -> Result<Option<notice::Model>, DbError> {
     Ok(notice::Entity::find_by_id(id).one(conn).await?)
 }
 
@@ -5432,15 +5546,22 @@ pub async fn bind_work_task_in(
         return Ok(Bind::Bound);
     }
     let d = dispatch::Entity::find_by_id(dispatch_id).one(txn).await?;
-    Ok(match d.and_then(|d| d.work_task_id.filter(|_| {
-        matches!(
-            d.state,
-            DispatchState::Queued | DispatchState::Running | DispatchState::WaitingInput | DispatchState::Review
-        )
-    })) {
-        Some(t) => Bind::Already(t),
-        None => Bind::Stopped,
-    })
+    Ok(
+        match d.and_then(|d| {
+            d.work_task_id.filter(|_| {
+                matches!(
+                    d.state,
+                    DispatchState::Queued
+                        | DispatchState::Running
+                        | DispatchState::WaitingInput
+                        | DispatchState::Review
+                )
+            })
+        }) {
+            Some(t) => Bind::Already(t),
+            None => Bind::Stopped,
+        },
+    )
 }
 
 /// Drop dispatch `id`'s link to `conversation_id` — the row its start made for
@@ -5531,7 +5652,10 @@ pub async fn update_dispatch(
         update = update.col_expr(dispatch::Column::PrFix, Expr::value(v));
     }
     if write.bump_turns {
-        update = update.col_expr(dispatch::Column::Turns, Expr::col(dispatch::Column::Turns).add(1));
+        update = update.col_expr(
+            dispatch::Column::Turns,
+            Expr::col(dispatch::Column::Turns).add(1),
+        );
     }
     if update.exec(conn).await?.rows_affected == 0 {
         return Ok(None);
@@ -5864,7 +5988,10 @@ pub async fn claim_failed_work(
     // First statement, a write (of nothing new): from here nothing below
     // changes before the transaction ends.
     let held = dispatch::Entity::update_many()
-        .col_expr(dispatch::Column::UpdatedAt, Expr::col(dispatch::Column::UpdatedAt))
+        .col_expr(
+            dispatch::Column::UpdatedAt,
+            Expr::col(dispatch::Column::UpdatedAt),
+        )
         .filter(dispatch::Column::Id.eq(dispatch_id))
         .filter(dispatch::Column::BotId.eq(bot))
         .filter(dispatch::Column::UpdatedAt.eq(seen))
@@ -6007,7 +6134,9 @@ pub async fn count_active_conversation_dispatches(
     Ok(dispatch::Entity::find()
         .filter(dispatch::Column::BotId.eq(bot))
         .filter(dispatch::Column::Mode.is_in([DispatchMode::Chat, DispatchMode::Session]))
-        .filter(dispatch::Column::State.is_in([DispatchState::Running, DispatchState::WaitingInput]))
+        .filter(
+            dispatch::Column::State.is_in([DispatchState::Running, DispatchState::WaitingInput]),
+        )
         .count(conn)
         .await?)
 }
@@ -6078,9 +6207,15 @@ pub async fn create_ask(
     // the card. Its round over (stopped, followed up): no card, no event.
     if let Some(r) = round {
         let mut still = dispatch::Entity::update_many()
-            .col_expr(dispatch::Column::UpdatedAt, Expr::col(dispatch::Column::UpdatedAt))
+            .col_expr(
+                dispatch::Column::UpdatedAt,
+                Expr::col(dispatch::Column::UpdatedAt),
+            )
             .filter(dispatch::Column::Id.eq(r.dispatch_id))
-            .filter(dispatch::Column::State.is_in([DispatchState::Running, DispatchState::WaitingInput]))
+            .filter(
+                dispatch::Column::State
+                    .is_in([DispatchState::Running, DispatchState::WaitingInput]),
+            )
             .filter(dispatch::Column::ConnectionId.eq(r.connection_id));
         still = match r.op {
             Some(op) => still.filter(dispatch::Column::RoundOpId.eq(op)),
@@ -6232,7 +6367,9 @@ pub async fn ask_rows_with_feedback(
         .filter(Expr::cust("json_extract(data, '$.notice') = 'ask'"))
         .filter(Expr::cust("json_extract(data, '$.state') = 'answered'"))
         .filter(Expr::cust("json_extract(data, '$.feedback') IS NOT NULL"))
-        .filter(Expr::cust("COALESCE(json_extract(data, '$.feedback_sent'), 0) = 0"))
+        .filter(Expr::cust(
+            "COALESCE(json_extract(data, '$.feedback_sent'), 0) = 0",
+        ))
         .filter(Expr::cust("json_extract(data, '$.mirror_of') IS NULL"))
         .order_by_asc(timeline::Column::Id)
         .limit(50)
@@ -6259,7 +6396,10 @@ pub async fn ask_rows_of_dispatches(
 
 /// How many operations have ids starting with `prefix` (an automatic
 /// retry's are `pa-retry-<dispatch>-`).
-pub async fn count_ops_with_prefix(conn: &DatabaseConnection, prefix: &str) -> Result<u64, DbError> {
+pub async fn count_ops_with_prefix(
+    conn: &DatabaseConnection,
+    prefix: &str,
+) -> Result<u64, DbError> {
     let pattern = format!("{}%", prefix.replace('%', "").replace('_', "\\_"));
     Ok(action::Entity::find()
         .filter(Expr::cust_with_values(

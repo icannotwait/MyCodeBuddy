@@ -28,9 +28,6 @@ pub mod clipboard;
 pub use codeg_acp::commands::codex_catalog;
 /// The ✨ commit message generator (both runtimes).
 pub mod commit_message;
-/// The ✨ pull request title and description generator of a task's delivery
-/// (both runtimes).
-pub mod pr_text;
 /// Computer use: sharing windows, the helper, the agent reads — the desktop
 /// app's, and codeg-server's where it is let share the screen it runs on.
 pub mod computer;
@@ -38,10 +35,13 @@ pub mod computer;
 /// the shared codeg-mcp plumbing reads them.
 pub mod computer_tools;
 pub mod config_sync;
+/// The ✨ pull request title and description generator of a task's delivery
+/// (both runtimes).
+pub mod pr_text;
 pub use codeg_core::commands::conversation_ops;
+pub mod conversation_experience;
 pub mod conversation_tags;
 pub mod conversations;
-pub mod conversation_experience;
 #[cfg(test)]
 mod conversations_manager_tests;
 /// "New folder" in the directory browser (both runtimes).
@@ -64,7 +64,6 @@ pub mod file_io;
 pub mod folder_commands;
 pub mod folder_links;
 pub use codeg_core::commands::folders;
-pub use codeg_work::commands::forge;
 /// The `ui-render` skill and the agents it is enabled for (Skill Packs > UI).
 pub use codeg_harness::commands::generative_ui;
 /// The Harness browse commands (Discover) and the SpaceRing image proxy
@@ -81,37 +80,38 @@ pub use codeg_harness::commands::harness_plugins;
 pub use codeg_harness::commands::harness_skills;
 /// The update check of what was installed from Harness (both runtimes).
 pub use codeg_harness::commands::harness_updates;
+pub use codeg_work::commands::forge;
 /// Folder commands set to run on the desktop's own machine ("Run on this
 /// computer"), even from a remote-desktop window. Desktop-only by design.
 #[cfg(feature = "tauri-runtime")]
 pub mod local_command;
-pub use codeg_core::commands::logging;
 pub use codeg_acp::commands::mcp;
 /// The MCP engine behind the Harness page: the per-agent inventory, the
 /// operations that change an agent's MCP servers, and the write lock every
 /// writer of those files takes.
 pub use codeg_acp::commands::mcp_engine;
+pub use codeg_core::commands::logging;
 pub mod mcp_service;
 pub use codeg_acp::commands::model_provider;
-pub use codeg_harness::commands::office_tools;
-pub use codeg_core::commands::officecli;
 /// OpenCode 2's provider credentials, through OpenCode's own API (both
 /// runtimes).
 pub use codeg_acp::commands::opencode_credentials;
+pub use codeg_core::commands::officecli;
+pub use codeg_harness::commands::office_tools;
 pub mod open_in;
-/// The personal agent's page (both runtimes).
-pub use codeg_personal_agent::commands::personal_agent;
 #[cfg(feature = "tauri-runtime")]
 pub use codeg_core::commands::notification;
+/// The personal agent's page (both runtimes).
+pub use codeg_personal_agent::commands::personal_agent;
 pub mod pet;
 pub mod project_boot;
 pub mod question;
-pub mod roundtable;
 pub mod quick_messages;
 #[cfg(feature = "tauri-runtime")]
 pub mod remote_proxy;
 #[cfg(feature = "tauri-runtime")]
 pub mod remote_workspace;
+pub mod roundtable;
 pub use codeg_harness::commands::science;
 pub mod session_info;
 /// The desktop's SRN account (`srn_*`). Desktop-only by design: the account

@@ -49,7 +49,9 @@ use codeg_protocol::computer::protocol::{
     HelperError, HelperErrorCode, RawAct, RawCapture, ScreenGeometry, ScreenRules, WindowAction,
     WindowPoint,
 };
-use codeg_protocol::computer::types::{ActEffect, PointerButton, Rect, ScrollDirection, ScrollUnit};
+use codeg_protocol::computer::types::{
+    ActEffect, PointerButton, Rect, ScrollDirection, ScrollUnit,
+};
 
 /// How long the driver may take to capture the whole screen.
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -104,8 +106,10 @@ pub async fn windows(rules: &ScreenRules) -> Result<Vec<ScreenWindow>, HelperErr
     #[cfg(target_os = "macos")]
     {
         tokio::task::spawn_blocking(move || {
-            let mut apps: std::collections::HashMap<u32, codeg_protocol::computer::protocol::RawApp> =
-                Default::default();
+            let mut apps: std::collections::HashMap<
+                u32,
+                codeg_protocol::computer::protocol::RawApp,
+            > = Default::default();
             window_server_windows()
                 .into_iter()
                 .map(|(id, pid, layer, bounds)| {
@@ -736,7 +740,10 @@ pub async fn act(
         }
     };
     let mut args = args;
-    at_the_front(&mut args, codeg_protocol::computer::keys::Platform::current());
+    at_the_front(
+        &mut args,
+        codeg_protocol::computer::keys::Platform::current(),
+    );
     ready()?;
     let result = driver.call(tool, args, timeout).await?;
     if result.is_error {

@@ -1740,11 +1740,13 @@ impl super::host::EngineHost {
         )
         .await
         {
-            Ok(r) => tracing::debug!(target: "codeg_lib::personal_agent::overview", 
+            Ok(r) => tracing::debug!(target: "codeg_lib::personal_agent::overview",
                 "[personal_agent] usage synced: {} conversation(s)",
                 r.synced
             ),
-            Err(e) => tracing::debug!(target: "codeg_lib::personal_agent::overview", "[personal_agent] usage sync skipped: {e}"),
+            Err(e) => {
+                tracing::debug!(target: "codeg_lib::personal_agent::overview", "[personal_agent] usage sync skipped: {e}")
+            }
         }
     }
 

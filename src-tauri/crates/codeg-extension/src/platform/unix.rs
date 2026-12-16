@@ -150,10 +150,7 @@ fn set_mode_without_read(path: &Path) -> Result<(), ModeFailure> {
             fs::remove_dir(path)?;
             // Ours is gone: whatever is at `path` if this fails (say another
             // caller's directory, `AlreadyExists`) is not ours to remove.
-            mkdir_with_private_umask(path).map_err(|error| ModeFailure {
-                error,
-                ours: false,
-            })?;
+            mkdir_with_private_umask(path).map_err(|error| ModeFailure { error, ours: false })?;
             Ok(set_dir_mode(&open_dir_nofollow(path, libc::O_RDONLY)?)?)
         }
         Err(error) => Err(error.into()),

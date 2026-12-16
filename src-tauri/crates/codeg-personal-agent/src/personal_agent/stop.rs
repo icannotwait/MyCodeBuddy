@@ -21,7 +21,9 @@ use serde_json::{json, Value};
 
 use super::dispatch::LIVE_STATES;
 use super::engine::PersonalAgentEngine;
-use crate::db::entities::personal_agent_dispatch::{self as dispatch_entity, DispatchMode, DispatchState};
+use crate::db::entities::personal_agent_dispatch::{
+    self as dispatch_entity, DispatchMode, DispatchState,
+};
 use crate::db::entities::personal_agent_item::{self as item_entity, ItemStatus, WaitsFor};
 use crate::db::entities::personal_agent_notice as notice_entity;
 use crate::db::entities::personal_agent_routine_run::{self as run_entity, RunOutcome};
@@ -308,7 +310,8 @@ impl PersonalAgentEngine {
         }
         // codeg's own checks (7.5, 10.3) are told to their own progress,
         // not booked as the assistant's work.
-        let check = self.check_round_of(d.id).await.is_some() || self.fact_check_of(d.id).await.is_some();
+        let check =
+            self.check_round_of(d.id).await.is_some() || self.fact_check_of(d.id).await.is_some();
         let facts = self.stop_card_facts(d).await;
         let txn = self.db.conn.begin().await.map_err(|e| e.to_string())?;
         let booked = self.stop_in(&txn, bot, d, by, expect, check, &facts).await;
@@ -331,7 +334,8 @@ impl PersonalAgentEngine {
             StopOutcome::Stopped { by, .. } | StopOutcome::AlreadyStopped { by } => by.clone(),
             _ => unreachable!("only stops are committed"),
         };
-        self.finish_stop(&updated, &by, run, op, booked, check).await;
+        self.finish_stop(&updated, &by, run, op, booked, check)
+            .await;
         Ok(outcome)
     }
 
@@ -366,15 +370,29 @@ impl PersonalAgentEngine {
         expect: StopExpect,
         check: bool,
         facts: &CardFacts,
-    ) -> Result<Option<(StopOutcome, dispatch_entity::Model, Option<i32>, Option<String>, Booked)>, DbError>
-    {
+    ) -> Result<
+        Option<(
+            StopOutcome,
+            dispatch_entity::Model,
+            Option<i32>,
+            Option<String>,
+            Booked,
+        )>,
+        DbError,
+    > {
         let now = Utc::now();
         // First statement, a write: the transaction holds the write lock from
         // here, so nothing read below changes before it commits.
         let mut write = dispatch_entity::Entity::update_many()
-            .col_expr(dispatch_entity::Column::State, Expr::value(DispatchState::Canceled))
+            .col_expr(
+                dispatch_entity::Column::State,
+                Expr::value(DispatchState::Canceled),
+            )
             .col_expr(dispatch_entity::Column::Error, Expr::value(Some(by.note())))
-            .col_expr(dispatch_entity::Column::Followup, Expr::value(None::<String>))
+            .col_expr(
+                dispatch_entity::Column::Followup,
+                Expr::value(None::<String>),
+            )
             .col_expr(dispatch_entity::Column::FinishedAt, Expr::value(Some(now)))
             .col_expr(dispatch_entity::Column::UpdatedAt, Expr::value(now))
             .filter(dispatch_entity::Column::Id.eq(d.id))
@@ -400,7 +418,9 @@ impl PersonalAgentEngine {
         let mut run = None;
         if updated.mode == DispatchMode::Task {
             if let Some(task_id) = updated.work_task_id {
-                let task = work_task_entity::Entity::find_by_id(task_id).one(txn).await?;
+                let task = work_task_entity::Entity::find_by_id(task_id)
+                    .one(txn)
+                    .await?;
                 // Put back to do (same run, not queued yet): only the version
                 // the card read tells it apart.
                 let todo_version = match &task {
@@ -424,19 +444,26 @@ impl PersonalAgentEngine {
                 match canceled {
                     Some(r) => run = Some(r),
                     None => {
-                        let t = work_task_entity::Entity::find_by_id(task_id).one(txn).await?;
+                        let t = work_task_entity::Entity::find_by_id(task_id)
+                            .one(txn)
+                            .await?;
                         match t {
                             Some(t) if t.status == WorkTaskStatus::Canceled => {
                                 run = Some(t.run_seq);
-                                let record = wts::latest_cancel_of_run(txn, task_id, t.run_seq).await?;
+                                let record =
+                                    wts::latest_cancel_of_run(txn, task_id, t.run_seq).await?;
                                 // The owner canceled it on the board first: that
                                 // is the stop, said so everywhere.
-                                if record.as_ref().and_then(board_stop_of) == Some(StoppedBy::OwnerOnBoard)
+                                if record.as_ref().and_then(board_stop_of)
+                                    == Some(StoppedBy::OwnerOnBoard)
                                 {
                                     by = StoppedBy::OwnerOnBoard;
                                     already = true;
                                     dispatch_entity::Entity::update_many()
-                                        .col_expr(dispatch_entity::Column::Error, Expr::value(Some(by.note())))
+                                        .col_expr(
+                                            dispatch_entity::Column::Error,
+                                            Expr::value(Some(by.note())),
+                                        )
                                         .filter(dispatch_entity::Column::Id.eq(d.id))
                                         .exec(txn)
                                         .await?;
@@ -447,10 +474,22 @@ impl PersonalAgentEngine {
                                 if expect.run_seq.is_some_and(|r| r != t.run_seq)
                                     || todo_version.is_some_and(|v| v != t.updated_at) =>
                             {
-                                return Ok(Some((StopOutcome::Changed, updated, None, None, Booked::default())));
+                                return Ok(Some((
+                                    StopOutcome::Changed,
+                                    updated,
+                                    None,
+                                    None,
+                                    Booked::default(),
+                                )));
                             }
                             _ => {
-                                return Ok(Some((StopOutcome::BoardRefused, updated, None, None, Booked::default())));
+                                return Ok(Some((
+                                    StopOutcome::BoardRefused,
+                                    updated,
+                                    None,
+                                    None,
+                                    Booked::default(),
+                                )));
                             }
                         }
                     }
@@ -533,13 +572,17 @@ impl PersonalAgentEngine {
         }
         if let Some(op) = op {
             self.set_live(&op, false).await;
-            self.after_op(&op, &super::ledger::OpOutcome::NotExecuted("stopped".into()))
-                .await;
+            self.after_op(
+                &op,
+                &super::ledger::OpOutcome::NotExecuted("stopped".into()),
+            )
+            .await;
         }
         self.close_stopped_asks(d.id, by).await;
         self.plan_dispatch_moved(d.id).await;
         if check {
-            self.record_progress(d, None, Some(by.note()), "stopped").await;
+            self.record_progress(d, None, Some(by.note()), "stopped")
+                .await;
         }
         self.emit(PersonalAgentChange::Dispatch { id: d.id });
         self.emit(PersonalAgentChange::Status);
@@ -551,7 +594,10 @@ impl PersonalAgentEngine {
     /// one with none is withdrawn, saying who stopped the work.
     pub(super) async fn close_stopped_asks(&self, id: i32, by: &StoppedBy) {
         let bot = self.bot().await;
-        for n in svc::open_asks(&self.db.conn, Some(bot)).await.unwrap_or_default() {
+        for n in svc::open_asks(&self.db.conn, Some(bot))
+            .await
+            .unwrap_or_default()
+        {
             let Some(card) = super::asks::AskCard::read(&n.payload) else {
                 continue;
             };
@@ -663,7 +709,10 @@ pub(super) async fn book_stop(
                 Some(svc::Closing::new(by.closer(), "stopped")),
                 now,
             )
-            .col_expr(item_entity::Column::Status, Expr::value(ItemStatus::Dropped))
+            .col_expr(
+                item_entity::Column::Status,
+                Expr::value(ItemStatus::Dropped),
+            )
             .col_expr(item_entity::Column::WaitsFor, Expr::value(None::<WaitsFor>))
             .col_expr(item_entity::Column::UpdatedAt, Expr::value(now))
             .filter(item_entity::Column::Id.eq(i.id))
@@ -683,7 +732,10 @@ pub(super) async fn book_stop(
     {
         if r.outcome != RunOutcome::Stopped {
             run_entity::Entity::update_many()
-                .col_expr(run_entity::Column::Outcome, Expr::value(RunOutcome::Stopped))
+                .col_expr(
+                    run_entity::Column::Outcome,
+                    Expr::value(RunOutcome::Stopped),
+                )
                 .col_expr(run_entity::Column::EndedAt, Expr::value(Some(now)))
                 .col_expr(run_entity::Column::Note, Expr::value(None::<String>))
                 .filter(run_entity::Column::Id.eq(r.id))
@@ -745,17 +797,15 @@ async fn drop_unsent_feedback(
         .filter(Expr::cust("json_extract(data, '$.notice') = 'ask'"))
         .filter(Expr::cust("json_extract(data, '$.state') = 'answered'"))
         .filter(Expr::cust("json_extract(data, '$.feedback') IS NOT NULL"))
-        .filter(Expr::cust("COALESCE(json_extract(data, '$.feedback_sent'), 0) = 0"))
+        .filter(Expr::cust(
+            "COALESCE(json_extract(data, '$.feedback_sent'), 0) = 0",
+        ))
         .filter(Expr::cust("json_extract(data, '$.mirror_of') IS NULL"))
         .all(txn)
         .await?;
     let mut written = Vec::new();
     for row in rows {
-        let Some(card) = row
-            .data
-            .as_deref()
-            .and_then(super::asks::AskCard::read)
-        else {
+        let Some(card) = row.data.as_deref().and_then(super::asks::AskCard::read) else {
             continue;
         };
         let mark = |v: &mut Value| {
@@ -766,7 +816,9 @@ async fn drop_unsent_feedback(
         };
         let mut targets = vec![row.id];
         targets.extend(card.mirrors.iter().filter_map(|m| {
-            m.get("row_id").and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok())
+            m.get("row_id")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
         }));
         for id in targets {
             let Some(r) = timeline::Entity::find_by_id(id).one(txn).await? else {
@@ -788,7 +840,10 @@ async fn drop_unsent_feedback(
                 written.push(r);
             }
         }
-        if let Some(n) = notice_entity::Entity::find_by_id(card.ask_id).one(txn).await? {
+        if let Some(n) = notice_entity::Entity::find_by_id(card.ask_id)
+            .one(txn)
+            .await?
+        {
             let mut v: Value = serde_json::from_str(&n.payload).unwrap_or_else(|_| json!({}));
             mark(&mut v);
             notice_entity::Entity::update_many()
@@ -800,7 +855,6 @@ async fn drop_unsent_feedback(
     }
     Ok(written)
 }
-
 
 /// The states a board cancel of the owner's is booked from: live, or ended
 /// in a way the board still lets one cancel (failed, interrupted).
@@ -828,7 +882,10 @@ impl PersonalAgentEngine {
             return false;
         };
         // Deleted since, too: the board cancels before it deletes.
-        let task = match work_task_entity::Entity::find_by_id(task_id).one(&self.db.conn).await {
+        let task = match work_task_entity::Entity::find_by_id(task_id)
+            .one(&self.db.conn)
+            .await
+        {
             Ok(Some(t)) if t.status == WorkTaskStatus::Canceled => t,
             _ => return false,
         };
@@ -845,49 +902,62 @@ impl PersonalAgentEngine {
         let by = StoppedBy::OwnerOnBoard;
         let bot = self.bot().await;
         let facts = self.stop_card_facts(d).await;
-        let booked: Result<Option<(dispatch_entity::Model, Option<String>, Booked)>, DbError> = async {
-            let txn = self.db.conn.begin().await?;
-            let now = Utc::now();
-            let wrote = dispatch_entity::Entity::update_many()
-                .col_expr(dispatch_entity::Column::State, Expr::value(DispatchState::Canceled))
-                .col_expr(dispatch_entity::Column::Error, Expr::value(Some(by.note())))
-                .col_expr(dispatch_entity::Column::Followup, Expr::value(None::<String>))
-                .col_expr(dispatch_entity::Column::FinishedAt, Expr::value(Some(now)))
-                .col_expr(dispatch_entity::Column::UpdatedAt, Expr::value(now))
-                .filter(dispatch_entity::Column::Id.eq(d.id))
-                .filter(dispatch_entity::Column::State.is_in(BOARD_CANCELABLE.to_vec()))
-                .exec(&txn)
-                .await?;
-            if wrote.rows_affected != 1 {
-                txn.rollback().await?;
-                return Ok(None);
-            }
-            // Still that run's cancel: queued again meanwhile, it is not.
-            let now_task = work_task_entity::Entity::find_by_id(task_id).one(&txn).await?;
-            if !now_task.is_some_and(|t| t.status == WorkTaskStatus::Canceled && t.run_seq == task.run_seq) {
-                txn.rollback().await?;
-                return Ok(None);
-            }
-            let updated = dispatch_entity::Entity::find_by_id(d.id)
-                .one(&txn)
-                .await?
-                .ok_or_else(|| DbError::NotFound(format!("dispatch d{}", d.id)))?;
-            let mut op = None;
-            if let Some(op_id) = updated.round_op_id.clone() {
-                if svc::op_unattempted_to_not_executed(&txn, &op_id, "stopped").await? {
-                    op = Some(op_id);
+        let booked: Result<Option<(dispatch_entity::Model, Option<String>, Booked)>, DbError> =
+            async {
+                let txn = self.db.conn.begin().await?;
+                let now = Utc::now();
+                let wrote = dispatch_entity::Entity::update_many()
+                    .col_expr(
+                        dispatch_entity::Column::State,
+                        Expr::value(DispatchState::Canceled),
+                    )
+                    .col_expr(dispatch_entity::Column::Error, Expr::value(Some(by.note())))
+                    .col_expr(
+                        dispatch_entity::Column::Followup,
+                        Expr::value(None::<String>),
+                    )
+                    .col_expr(dispatch_entity::Column::FinishedAt, Expr::value(Some(now)))
+                    .col_expr(dispatch_entity::Column::UpdatedAt, Expr::value(now))
+                    .filter(dispatch_entity::Column::Id.eq(d.id))
+                    .filter(dispatch_entity::Column::State.is_in(BOARD_CANCELABLE.to_vec()))
+                    .exec(&txn)
+                    .await?;
+                if wrote.rows_affected != 1 {
+                    txn.rollback().await?;
+                    return Ok(None);
                 }
+                // Still that run's cancel: queued again meanwhile, it is not.
+                let now_task = work_task_entity::Entity::find_by_id(task_id)
+                    .one(&txn)
+                    .await?;
+                if !now_task.is_some_and(|t| {
+                    t.status == WorkTaskStatus::Canceled && t.run_seq == task.run_seq
+                }) {
+                    txn.rollback().await?;
+                    return Ok(None);
+                }
+                let updated = dispatch_entity::Entity::find_by_id(d.id)
+                    .one(&txn)
+                    .await?
+                    .ok_or_else(|| DbError::NotFound(format!("dispatch d{}", d.id)))?;
+                let mut op = None;
+                if let Some(op_id) = updated.round_op_id.clone() {
+                    if svc::op_unattempted_to_not_executed(&txn, &op_id, "stopped").await? {
+                        op = Some(op_id);
+                    }
+                }
+                let booked =
+                    book_stop(&txn, bot, &updated, &by, Some(task.run_seq), &facts).await?;
+                txn.commit().await?;
+                Ok(Some((updated, op, booked)))
             }
-            let booked = book_stop(&txn, bot, &updated, &by, Some(task.run_seq), &facts).await?;
-            txn.commit().await?;
-            Ok(Some((updated, op, booked)))
-        }
-        .await;
+            .await;
         match booked {
             Ok(Some((updated, op, booked))) => {
                 // The board tore its own run down: only the stop's
                 // questions, follow-up and plan are left to settle.
-                self.finish_stop(&updated, &by, None, op, booked, false).await;
+                self.finish_stop(&updated, &by, None, op, booked, false)
+                    .await;
                 true
             }
             Ok(None) => {
@@ -990,7 +1060,10 @@ pub async fn note_owner_cancel(connection_id: &str) -> Result<bool, String> {
     let d = dispatch_entity::Entity::find()
         .filter(dispatch_entity::Column::ConnectionId.eq(connection_id))
         .filter(dispatch_entity::Column::Mode.ne(DispatchMode::Task))
-        .filter(dispatch_entity::Column::State.is_in([DispatchState::Running, DispatchState::WaitingInput]))
+        .filter(
+            dispatch_entity::Column::State
+                .is_in([DispatchState::Running, DispatchState::WaitingInput]),
+        )
         .order_by_desc(dispatch_entity::Column::Id)
         .one(&db.conn)
         .await
@@ -1022,7 +1095,10 @@ impl PersonalAgentEngine {
         dispatch_id: i32,
         card_row: Option<i32>,
     ) -> Option<StoppedBy> {
-        let d = svc::get_dispatch(&self.db.conn, dispatch_id).await.ok().flatten()?;
+        let d = svc::get_dispatch(&self.db.conn, dispatch_id)
+            .await
+            .ok()
+            .flatten()?;
         let by = stopped_by_of(&d)?;
         let stop_card = timeline::Entity::find()
             .filter(timeline::Column::Kind.eq(TimelineKind::Result))
@@ -1062,7 +1138,9 @@ impl PersonalAgentEngine {
     /// work, saying why. Not on the ledger: a second call finds it stopped.
     pub(super) async fn dispatch_stop_call(&self, args: &Value) -> super::tools::ToolOutcome {
         use super::tools::ToolOutcome;
-        let Some(id) = args.get("dispatch_id").and_then(|v| super::marked_id(v, 'd'))
+        let Some(id) = args
+            .get("dispatch_id")
+            .and_then(|v| super::marked_id(v, 'd'))
         else {
             return ToolOutcome::refused("`dispatch_id` is required");
         };
@@ -1092,9 +1170,15 @@ impl PersonalAgentEngine {
             .await
         {
             Ok(o) => o,
-            Err(e) => return ToolOutcome::refused(format!("dispatch d{id} could not be stopped: {e}")),
+            Err(e) => {
+                return ToolOutcome::refused(format!("dispatch d{id} could not be stopped: {e}"))
+            }
         };
-        let now = svc::get_dispatch(&self.db.conn, id).await.ok().flatten().unwrap_or(d);
+        let now = svc::get_dispatch(&self.db.conn, id)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(d);
         let hint = self.resume_hint(&now).await;
         let data = json!({
             "dispatch_id": id,
@@ -1111,7 +1195,11 @@ impl PersonalAgentEngine {
                 data,
             ),
             StopOutcome::AlreadyStopped { by } => ToolOutcome::ok(
-                format!("Dispatch d{id} was stopped already, by {}.{}", by.words(), hint.sentence(id)),
+                format!(
+                    "Dispatch d{id} was stopped already, by {}.{}",
+                    by.words(),
+                    hint.sentence(id)
+                ),
                 data,
             ),
             StopOutcome::PastStopping { state } => ToolOutcome::refused_with(

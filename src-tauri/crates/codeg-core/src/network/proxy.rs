@@ -104,9 +104,7 @@ fn needs_http_prefix(trimmed: &str) -> bool {
 /// Split out from [`apply_system_proxy_settings`] so the decision can be tested
 /// without mutating process env — an env write would race every other test in
 /// the binary.
-pub fn proxy_env_value(
-    settings: &SystemProxySettings,
-) -> Result<Option<String>, AppCommandError> {
+pub fn proxy_env_value(settings: &SystemProxySettings) -> Result<Option<String>, AppCommandError> {
     if !settings.enabled {
         return Ok(None);
     }
@@ -199,9 +197,7 @@ pub fn no_proxy_value<'a>(lists: impl IntoIterator<Item = &'a str>) -> String {
 /// The `NO_PROXY` value these settings export next to the proxy: the loopback
 /// hosts plus the settings' own list. Pure for the same reason as
 /// [`proxy_env_value`].
-pub fn no_proxy_env_value(
-    settings: &SystemProxySettings,
-) -> Result<String, AppCommandError> {
+pub fn no_proxy_env_value(settings: &SystemProxySettings) -> Result<String, AppCommandError> {
     let custom = normalize_no_proxy(settings.no_proxy.as_deref().unwrap_or_default())?;
     Ok(no_proxy_value(custom.as_deref()))
 }

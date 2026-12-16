@@ -186,7 +186,7 @@ impl WebdavClient {
         // The reqwest error is dropped on purpose: its Display carries the
         // full URL, which may embed the username.
         request.send().await.map_err(|err| {
-            tracing::warn!(target: "codeg_lib::network::webdav", 
+            tracing::warn!(target: "codeg_lib::network::webdav",
                 "[WEBDAV] {} /{} failed before a response (timeout: {})",
                 method,
                 rel,

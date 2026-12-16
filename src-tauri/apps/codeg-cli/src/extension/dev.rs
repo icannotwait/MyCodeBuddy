@@ -243,7 +243,10 @@ where
             format!("could not unlink {instance} ({message}); it may still be linked")
         }
     };
-    Err(Failure::interrupted(code, format!("interrupted: {outcome}")))
+    Err(Failure::interrupted(
+        code,
+        format!("interrupted: {outcome}"),
+    ))
 }
 
 #[cfg(test)]
@@ -295,7 +298,14 @@ mod tests {
 
         let mut shown: Vec<u8> = Vec::new();
         let linked = link(&client, "/work/board".to_string(), |preview| {
-            write_preview(preview, false, false, "en", &mut std::io::sink(), &mut shown);
+            write_preview(
+                preview,
+                false,
+                false,
+                "en",
+                &mut std::io::sink(),
+                &mut shown,
+            );
             ask_consent_with(
                 preview,
                 true,

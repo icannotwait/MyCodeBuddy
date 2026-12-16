@@ -1916,7 +1916,10 @@ mod tests {
         let v = read(None);
         assert_eq!(v.groups.needs[0].card_row_id, Some(40));
         assert!(v.ignored_cards.is_empty());
-        let mark = v.groups.needs[0].dismiss.clone().expect("it waits on the owner");
+        let mark = v.groups.needs[0]
+            .dismiss
+            .clone()
+            .expect("it waits on the owner");
         let v = read(Some(mark));
         assert!(v.groups.needs.is_empty());
         assert_eq!(v.ignored_cards, vec![40]);

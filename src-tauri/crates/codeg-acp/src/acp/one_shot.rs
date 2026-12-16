@@ -82,9 +82,7 @@ pub fn is_one_shot_owner(owner_window_label: &str) -> bool {
 ///   whole second request that would carry the entire prompt again.
 ///
 /// `None` for every other agent: none of them takes such options.
-pub fn session_meta(
-    agent_type: AgentType,
-) -> Option<serde_json::Map<String, serde_json::Value>> {
+pub fn session_meta(agent_type: AgentType) -> Option<serde_json::Map<String, serde_json::Value>> {
     let mut meta = crate::acp::connection::claude_raw_sdk_session_meta(
         agent_type,
         &crate::acp::connection::ClaudeSessionOptions::new(false),

@@ -118,13 +118,13 @@ impl MigrationTrait for Migration {
 /// does not apply it twice when those fixtures advance.
 #[cfg(any(test, feature = "test-utils"))]
 pub(crate) async fn install_for_historical_completion_fixture(
-    db: &crate::db::AppDatabase,
+    conn: &sea_orm::DatabaseConnection,
 ) -> Result<(), DbErr> {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use sea_orm::{ConnectionTrait, DbBackend, Statement};
 
-    let manager = SchemaManager::new(&db.conn);
+    let manager = SchemaManager::new(conn);
     if !manager.has_column("folder", "group_id").await? {
         Migration.up(&manager).await?;
     }
@@ -133,13 +133,12 @@ pub(crate) async fn install_for_historical_completion_fixture(
         .duration_since(UNIX_EPOCH)
         .expect("system time after Unix epoch")
         .as_secs() as i64;
-    db.conn
-        .execute(Statement::from_sql_and_values(
-            DbBackend::Sqlite,
-            "INSERT OR IGNORE INTO seaql_migrations (version, applied_at) VALUES (?, ?)",
-            vec!["m20260829_000001_folder_group".into(), applied_at.into()],
-        ))
-        .await?;
+    conn.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "INSERT OR IGNORE INTO seaql_migrations (version, applied_at) VALUES (?, ?)",
+        vec!["m20260829_000001_folder_group".into(), applied_at.into()],
+    ))
+    .await?;
     Ok(())
 }
 

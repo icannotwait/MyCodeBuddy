@@ -11,7 +11,7 @@ fn sql(text: impl Into<String>) -> Statement {
 
 async fn seed_parent_child_and_runs(db: &codeg_lib::db::AppDatabase) {
     db.conn
-        .execute(sql(
+        .execute_raw(sql(
             "INSERT INTO folder \
              (id,name,path,last_opened_at,created_at,updated_at,is_open,sort_order,color,kind) \
              VALUES (1,'repo','/tmp/snapshot','2026-07-21','2026-07-21','2026-07-21',1,1,'inherit','regular')",
@@ -20,7 +20,7 @@ async fn seed_parent_child_and_runs(db: &codeg_lib::db::AppDatabase) {
         .unwrap();
     for (id, kind, parent_id) in [(10, "regular", "NULL"), (20, "delegate", "10")] {
         db.conn
-            .execute(sql(format!(
+            .execute_raw(sql(format!(
                 "INSERT INTO conversation \
                  (id,folder_id,agent_type,status,kind,message_count,title_locked,auto_title_finalized,created_at,updated_at,parent_id) \
                  VALUES ({id},1,'codex','completed','{kind}',0,0,0,'2026-07-21','2026-07-21',{parent_id})"
@@ -50,7 +50,7 @@ async fn seed_parent_child_and_runs(db: &codeg_lib::db::AppDatabase) {
         ),
     ] {
         db.conn
-            .execute(sql(format!(
+            .execute_raw(sql(format!(
                 "INSERT INTO delegation_task_runs \
                  (task_id,root_task_id,previous_task_id,generation,parent_conversation_id,parent_tool_use_id,child_conversation_id,agent_type,admission_class,lineage_root_task_id,history_only,status,started_at,finished_at,tool_call_count,edit_tool_call_count,touched_files_json,touched_files_truncated,additions,deletions,line_counts_complete,card_summary_json,created_at,updated_at) \
                  VALUES ('{task_id}','run-1',{previous_task_id},{generation},10,'tool-{task_id}',20,'codex','normal_revision','run-1',0,'completed','2026-07-21T10:00:00Z','2026-07-21T10:01:00Z',3,1,'[]',0,2,1,1,{summary},'2026-07-21T10:00:00Z','2026-07-21T10:01:00Z')"
@@ -68,7 +68,7 @@ async fn snapshot_is_parent_scoped_and_uses_the_requested_run_not_child_projecti
     // The child conversation is intentionally updated to its later run's
     // projection. A snapshot for run-1 must remain bound to run-1.
     db.conn
-        .execute(sql(
+        .execute_raw(sql(
             "UPDATE conversation SET delegation_call_id='run-2', delegation_task_status='completed', delegation_run_generation=2 WHERE id=20",
         ))
         .await

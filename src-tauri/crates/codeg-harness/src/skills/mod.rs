@@ -461,11 +461,7 @@ pub fn announce(
 
 /// An error stamped with its stable code, the MCP engine's way:
 /// `i18n_key = "errors.<codeInCamelCase>"`, `i18n_params.code` = the code.
-pub fn coded_error(
-    error: AppCommandError,
-    code: &str,
-    detail: Option<String>,
-) -> AppCommandError {
+pub fn coded_error(error: AppCommandError, code: &str, detail: Option<String>) -> AppCommandError {
     crate::commands::mcp_engine::coded_error(error, code, detail)
 }
 

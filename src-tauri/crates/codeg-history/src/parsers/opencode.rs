@@ -496,7 +496,7 @@ impl OpenCodeParser {
                 duration_ms,
                 model: msg_model,
                 completed_at,
-            agent_message_id: None,
+                agent_message_id: None,
             });
         }
 
@@ -1641,7 +1641,8 @@ fn pick_str<'a>(value: Option<&'a serde_json::Value>, keys: &[&str]) -> Option<&
 /// as-is (an empty `oldString` is OpenCode's create-file form of `edit`).
 fn pick_str_verbatim<'a>(value: Option<&'a serde_json::Value>, keys: &[&str]) -> Option<&'a str> {
     let obj = value?;
-    keys.iter().find_map(|key| obj.get(*key).and_then(|v| v.as_str()))
+    keys.iter()
+        .find_map(|key| obj.get(*key).and_then(|v| v.as_str()))
 }
 
 /// Copy `value[from]` into `out[to]` verbatim when present and not null.
@@ -1659,7 +1660,10 @@ fn copy_field(
 }
 
 fn insert_str(out: &mut serde_json::Map<String, serde_json::Value>, key: &str, value: &str) {
-    out.insert(key.to_string(), serde_json::Value::String(value.to_string()));
+    out.insert(
+        key.to_string(),
+        serde_json::Value::String(value.to_string()),
+    );
 }
 
 /// Start line of the first hunk in a unified diff (`@@ -12,7 +12,8 @@` → 12).
@@ -2010,10 +2014,7 @@ pub fn structure_read_output(metadata: Option<&serde_json::Value>) -> Option<Str
                 .and_then(|v| v.as_u64())
                 .filter(|n| *n > 0)
                 .unwrap_or(1);
-            Some(
-                serde_json::json!({ "start_line": start_line, "content": text })
-                    .to_string(),
-            )
+            Some(serde_json::json!({ "start_line": start_line, "content": text }).to_string())
         }
         "directory" => {
             let entries: Vec<&str> = display
@@ -2572,7 +2573,7 @@ fn group_into_turns(messages: Vec<UnifiedMessage>) -> Vec<MessageTurn> {
                 duration_ms: None,
                 model: None,
                 completed_at: msg.completed_at,
-            agent_message_id: None,
+                agent_message_id: None,
             });
             i += 1;
         } else if matches!(msg.role, MessageRole::System) {
@@ -2587,7 +2588,7 @@ fn group_into_turns(messages: Vec<UnifiedMessage>) -> Vec<MessageTurn> {
                 duration_ms: None,
                 model: None,
                 completed_at: msg.completed_at,
-            agent_message_id: None,
+                agent_message_id: None,
             });
             i += 1;
         } else {
@@ -2629,7 +2630,7 @@ fn group_into_turns(messages: Vec<UnifiedMessage>) -> Vec<MessageTurn> {
                 duration_ms,
                 model: turn_model,
                 completed_at,
-            agent_message_id: None,
+                agent_message_id: None,
             });
         }
     }
@@ -4407,7 +4408,10 @@ mod tests {
         // rendered as single-select.
         let call = normalized("question", question_state());
         let input = input_of(&call);
-        assert_eq!(input["questions"][1]["multiSelect"], serde_json::json!(true));
+        assert_eq!(
+            input["questions"][1]["multiSelect"],
+            serde_json::json!(true)
+        );
         // Untouched where the source said nothing, and the rest is verbatim.
         assert!(input["questions"][0].get("multiSelect").is_none());
         assert_eq!(
@@ -4464,7 +4468,8 @@ mod tests {
         // A trimmed result ends an empty last line at its number.
         let trimmed = "Read file /p/c.txt, lines 1-2\n1: a\n2:";
         let structured: serde_json::Value =
-            serde_json::from_str(&super::structure_read_output_text(trimmed).expect("trimmed")).unwrap();
+            serde_json::from_str(&super::structure_read_output_text(trimmed).expect("trimmed"))
+                .unwrap();
         assert_eq!(structured["content"], "a\n");
 
         let empty: serde_json::Value = serde_json::from_str(
@@ -4491,8 +4496,12 @@ mod tests {
         assert_eq!(structured["content"], "b\nc");
         assert!(super::structure_read_output_text("Image read successfully").is_none());
         assert!(super::structure_read_output_text("File not found: /p/x").is_none());
-        assert!(super::structure_read_output_text("Read file /p/a, lines 1-2\n1: a\n3: b").is_none());
-        assert!(super::structure_read_output_text("Read file /p/a, lines 1-3\n1: a\n2: b").is_none());
+        assert!(
+            super::structure_read_output_text("Read file /p/a, lines 1-2\n1: a\n3: b").is_none()
+        );
+        assert!(
+            super::structure_read_output_text("Read file /p/a, lines 1-3\n1: a\n2: b").is_none()
+        );
     }
 
     #[test]
@@ -4597,7 +4606,9 @@ mod tests {
         assert!(super::is_compaction_only(&[compaction(), result()]));
         // Anything the user actually said keeps the message theirs.
         assert!(!super::is_compaction_only(&[
-            ContentBlock::Text { text: "carry on".into() },
+            ContentBlock::Text {
+                text: "carry on".into()
+            },
             compaction(),
         ]));
         // A different tool's pair is not a compaction, and neither is nothing.
@@ -4647,7 +4658,9 @@ mod tests {
     /// renaming one to that must not send it back to the fallback.
     #[test]
     fn only_opencodes_own_generated_name_counts_as_untitled() {
-        assert!(super::is_default_title("New session - 2026-09-16T03:09:14.543Z"));
+        assert!(super::is_default_title(
+            "New session - 2026-09-16T03:09:14.543Z"
+        ));
         assert!(super::is_default_title(
             "Child session - 2026-09-16T03:09:14.543Z"
         ));
@@ -4737,7 +4750,10 @@ mod tests {
             ),
             None
         );
-        assert_eq!(super::resolve_title(None, Some("hi".into())).as_deref(), Some("hi"));
+        assert_eq!(
+            super::resolve_title(None, Some("hi".into())).as_deref(),
+            Some("hi")
+        );
     }
 
     /// The fallback runs the same folding and capping every other agent's
@@ -5050,7 +5066,9 @@ mod tests {
                         .await
                         .expect("open sqlite");
                 for statement in self.statements {
-                    conn.execute_raw(statement).await.expect("fixture statement");
+                    conn.execute_raw(statement)
+                        .await
+                        .expect("fixture statement");
                 }
                 conn.close().await.expect("close sqlite");
             });
@@ -5132,9 +5150,23 @@ mod tests {
             [],
         );
         fx.v2_session("ses_goal", None, Some("ship it"), t0, t0 + 900);
-        fx.v2_message("ses_goal", "m0", 0, "synthetic", t0 + 1, notice("g1", "ship &lt;it&gt; &amp; test", true));
+        fx.v2_message(
+            "ses_goal",
+            "m0",
+            0,
+            "synthetic",
+            t0 + 1,
+            notice("g1", "ship &lt;it&gt; &amp; test", true),
+        );
         fx.v2_message("ses_goal", "m1", 1, "assistant", t0 + 2, reply("round 0"));
-        fx.v2_message("ses_goal", "m2", 2, "synthetic", t0 + 3, notice("g1", "ship &lt;it&gt; &amp; test", false));
+        fx.v2_message(
+            "ses_goal",
+            "m2",
+            2,
+            "synthetic",
+            t0 + 3,
+            notice("g1", "ship &lt;it&gt; &amp; test", false),
+        );
         fx.v2_message("ses_goal", "m3", 3, "assistant", t0 + 4, reply("round 1"));
         fx.v2_message(
             "ses_goal",
@@ -5145,7 +5177,14 @@ mod tests {
             serde_json::json!({ "time": { "created": t0 + 5 }, "text": "say hi", "files": [] }),
         );
         fx.v2_message("ses_goal", "m5", 5, "assistant", t0 + 6, reply("hi"));
-        fx.v2_message("ses_goal", "m6", 6, "synthetic", t0 + 7, notice("g2", "second", true));
+        fx.v2_message(
+            "ses_goal",
+            "m6",
+            6,
+            "synthetic",
+            t0 + 7,
+            notice("g2", "second", true),
+        );
         fx.v2_message("ses_goal", "m7", 7, "assistant", t0 + 8, reply("on it"));
         fx.exec(
             "INSERT INTO kv (key, value, time_created, time_updated) VALUES (?, ?, ?, ?)",
@@ -5225,9 +5264,7 @@ mod tests {
             [],
         );
         fx.v2_session("ses_again", None, None, t0, t0 + 900);
-        let user = |text: &str| {
-            serde_json::json!({ "time": { "created": t0 }, "text": text, "files": [] })
-        };
+        let user = |text: &str| serde_json::json!({ "time": { "created": t0 }, "text": text, "files": [] });
         let mut resume = notice("g5", "again", false);
         resume["text"] = serde_json::Value::String(format!(
             "{}\nThe user resumed the goal.\n",
@@ -5235,7 +5272,14 @@ mod tests {
         ));
         let mut attached = notice("g6", "again", true);
         attached["files"] = serde_json::json!([]);
-        fx.v2_message("ses_again", "a0", 0, "synthetic", t0 + 1, notice("g5", "again", true));
+        fx.v2_message(
+            "ses_again",
+            "a0",
+            0,
+            "synthetic",
+            t0 + 1,
+            notice("g5", "again", true),
+        );
         fx.v2_message("ses_again", "a1", 1, "assistant", t0 + 2, reply("a1"));
         fx.v2_message("ses_again", "a2", 2, "user", t0 + 3, user("hello"));
         fx.v2_message("ses_again", "a3", 3, "assistant", t0 + 4, reply("hey"));
@@ -5306,7 +5350,14 @@ mod tests {
             [],
         );
         fx.v2_session("ses_run", None, None, t0, t0 + 900);
-        fx.v2_message("ses_run", "r0", 0, "synthetic", t0 + 1, notice("g9", "keep going", true));
+        fx.v2_message(
+            "ses_run",
+            "r0",
+            0,
+            "synthetic",
+            t0 + 1,
+            notice("g9", "keep going", true),
+        );
         fx.v2_message("ses_run", "r1", 1, "assistant", t0 + 2, reply("working"));
         fx.exec(
             "INSERT INTO kv (key, value, time_created, time_updated) VALUES (?, ?, ?, ?)",

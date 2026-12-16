@@ -107,10 +107,7 @@ fn locate(
     Err(SkillsIssue::new(codes::NOT_FOUND))
 }
 
-pub fn adopt_blocking(
-    ctx: &SkillsCtx,
-    request: &AdoptRequest,
-) -> (SkillsAdoptResult, Changed) {
+pub fn adopt_blocking(ctx: &SkillsCtx, request: &AdoptRequest) -> (SkillsAdoptResult, Changed) {
     let mut out = result(request, AdoptOutcome::Adopted);
     let id = match crate::commands::acp::validate_skill_id(&request.skill) {
         Ok(id) => id,

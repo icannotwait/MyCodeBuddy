@@ -246,7 +246,13 @@ fn odd_reparse(file: &std::fs::File) -> bool {
         };
         const NAME_SURROGATE: u32 = 0x2000_0000;
         // IO_REPARSE_TAG_NFS, _AF_UNIX, _LX_FIFO, _LX_CHR, _LX_BLK.
-        const SPECIAL: [u32; 5] = [0x8000_0014, 0x8000_0023, 0x8000_0024, 0x8000_0025, 0x8000_0026];
+        const SPECIAL: [u32; 5] = [
+            0x8000_0014,
+            0x8000_0023,
+            0x8000_0024,
+            0x8000_0025,
+            0x8000_0026,
+        ];
         let mut info: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
         // SAFETY: a handle this process holds open, and a struct of the
         // size given.
@@ -339,7 +345,8 @@ fn remove_name(target: &Path) -> std::io::Result<()> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => {
-            let is_link = std::fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink());
+            let is_link =
+                std::fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink());
             if is_link && std::fs::remove_dir(target).is_ok() {
                 return Ok(());
             }
@@ -414,7 +421,10 @@ pub const BOTS_DIR: &str = if crate::db::DEV_DATA {
 /// An assistant's default working directory: the primary's
 /// `<data dir>/personal-agent`, a worker's `<data dir>/personal-agent-bots/<uid>`
 /// (with `-dev` names for a debug desktop build).
-pub fn default_workdir_of_bot(data_dir: &Path, row: &crate::db::entities::personal_agent::Model) -> PathBuf {
+pub fn default_workdir_of_bot(
+    data_dir: &Path,
+    row: &crate::db::entities::personal_agent::Model,
+) -> PathBuf {
     use crate::db::entities::personal_agent::BotKind;
     match (row.kind, row.uid.as_deref()) {
         (BotKind::Worker, Some(uid)) if !uid.trim().is_empty() => data_dir.join(BOTS_DIR).join(uid),
@@ -569,7 +579,10 @@ pub fn normalized(path: &Path) -> PathBuf {
 pub fn plain_path(path: &Path) -> bool {
     path.is_absolute()
         && path.components().all(|c| {
-            !matches!(c, std::path::Component::CurDir | std::path::Component::ParentDir)
+            !matches!(
+                c,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            )
         })
 }
 
@@ -581,7 +594,10 @@ pub fn overlaps(a: &Path, b: &Path) -> bool {
 
 /// An assistant's working directory in effect: the one the owner picked, else
 /// its default.
-pub fn workdir_of_bot(data_dir: &Path, row: &crate::db::entities::personal_agent::Model) -> PathBuf {
+pub fn workdir_of_bot(
+    data_dir: &Path,
+    row: &crate::db::entities::personal_agent::Model,
+) -> PathBuf {
     match row.workdir.as_deref() {
         Some(p) if !p.trim().is_empty() => PathBuf::from(p),
         _ => default_workdir_of_bot(data_dir, row),
@@ -631,7 +647,11 @@ pub struct OutputDoc {
 /// hidden files and folders.
 pub fn list_outputs(dir: &Path) -> Vec<OutputDoc> {
     let mut out: Vec<OutputDoc> = walk_outputs(dir).into_iter().map(|(doc, _)| doc).collect();
-    out.sort_by(|a, b| b.modified_at.cmp(&a.modified_at).then_with(|| a.path.cmp(&b.path)));
+    out.sort_by(|a, b| {
+        b.modified_at
+            .cmp(&a.modified_at)
+            .then_with(|| a.path.cmp(&b.path))
+    });
     out.truncate(OUTPUTS_MAX);
     out
 }
@@ -711,7 +731,11 @@ pub fn read_output(dir: &Path, rel: &str) -> Option<String> {
     let mut at = dir.to_path_buf();
     for part in path.strip_prefix(dir).ok()?.components() {
         at.push(part);
-        if std::fs::symlink_metadata(&at).ok()?.file_type().is_symlink() {
+        if std::fs::symlink_metadata(&at)
+            .ok()?
+            .file_type()
+            .is_symlink()
+        {
             return None;
         }
     }
@@ -767,7 +791,10 @@ pub async fn ensure_bot_workdir(
             (RULES_FILE, super::templates::worker_rules(locale)),
         ]
     } else {
-        vec![(SOUL_FILE, soul.to_string()), (RULES_FILE, rules.to_string())]
+        vec![
+            (SOUL_FILE, soul.to_string()),
+            (RULES_FILE, rules.to_string()),
+        ]
     };
     if !worker {
         files.push((USER_FILE, user.to_string()));
@@ -898,8 +925,7 @@ fn append_line_in_folder(folder: &Path, name: &str, line: &str) -> std::io::Resu
         use std::ffi::CString;
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         use std::os::unix::ffi::OsStrExt;
-        let dir = CString::new(folder.as_os_str().as_bytes())
-            .map_err(|_| refused("not a path"))?;
+        let dir = CString::new(folder.as_os_str().as_bytes()).map_err(|_| refused("not a path"))?;
         let file = CString::new(name).map_err(|_| refused("not a file name"))?;
         // SAFETY: a NUL-terminated path; the descriptor is owned at once.
         let dfd = unsafe {
@@ -994,7 +1020,9 @@ pub async fn has_commit(path: &Path) -> bool {
     if normalized(Path::new(&top)) != normalized(path) {
         return false;
     }
-    git(path, &["rev-parse", "--verify", "-q", "HEAD"]).await.is_ok()
+    git(path, &["rev-parse", "--verify", "-q", "HEAD"])
+        .await
+        .is_ok()
 }
 
 /// A file as the directory's latest commit has it.
@@ -1127,10 +1155,15 @@ async fn git_input(
     if let Some(index) = index {
         cmd.env("GIT_INDEX_FILE", index);
     }
-    cmd.args(["-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false"])
-        .args(args)
-        .current_dir(path)
-        .env("GIT_TERMINAL_PROMPT", "0");
+    cmd.args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.autocrlf=false",
+    ])
+    .args(args)
+    .current_dir(path)
+    .env("GIT_TERMINAL_PROMPT", "0");
     let out = match input {
         // The file itself as git's input, not a pipe: git reads a regular
         // file as it streams one, where it would gather a pipe whole in
@@ -1270,7 +1303,7 @@ pub async fn ensure_guard(path: &Path) {
     // shares that repository's settings: a guard here would turn away the
     // owner's own commits there. Left unguarded, as before.
     if is_linked_worktree(path, &repo).await {
-        tracing::warn!(target: "codeg_lib::personal_agent::workdir", 
+        tracing::warn!(target: "codeg_lib::personal_agent::workdir",
             "[personal_agent] {} is a linked worktree; its commits are not guarded",
             path.display()
         );
@@ -1339,7 +1372,11 @@ async fn is_linked_worktree(path: &Path, repo: &Path) -> bool {
         return false;
     };
     let common = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    let common = if common.is_absolute() { common } else { path.join(common) };
+    let common = if common.is_absolute() {
+        common
+    } else {
+        path.join(common)
+    };
     let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
@@ -1351,7 +1388,12 @@ async fn is_linked_worktree(path: &Path, repo: &Path) -> bool {
 async fn branch_exists(path: &Path, name: &str) -> bool {
     git(
         path,
-        &["rev-parse", "--verify", "-q", &format!("refs/heads/{name}^{{commit}}")],
+        &[
+            "rev-parse",
+            "--verify",
+            "-q",
+            &format!("refs/heads/{name}^{{commit}}"),
+        ],
     )
     .await
     .is_ok()
@@ -1359,9 +1401,12 @@ async fn branch_exists(path: &Path, name: &str) -> bool {
 
 /// Whether the repository has any branch at all.
 async fn has_branches(path: &Path) -> bool {
-    git(path, &["for-each-ref", "--count=1", "--format=x", "refs/heads"])
-        .await
-        .is_ok_and(|o| !o.stdout.is_empty())
+    git(
+        path,
+        &["for-each-ref", "--count=1", "--format=x", "refs/heads"],
+    )
+    .await
+    .is_ok_and(|o| !o.stdout.is_empty())
 }
 
 /// Before codeg commits: HEAD back on codeg's branch when something moved
@@ -1440,15 +1485,29 @@ async fn commit_tree_on(
     let out = git(path, &args).await?;
     let new = String::from_utf8_lossy(&out.stdout).trim().to_string();
     // The old value checked: "" asks that the branch not be there yet.
-    git(path, &["update-ref", "-m", message, target, &new, head.unwrap_or("")]).await?;
+    git(
+        path,
+        &[
+            "update-ref",
+            "-m",
+            message,
+            target,
+            &new,
+            head.unwrap_or(""),
+        ],
+    )
+    .await?;
     Ok(new)
 }
 
 /// The tree of commit `rev`.
 async fn tree_of(path: &Path, rev: &str) -> Option<String> {
-    let out = git(path, &["rev-parse", "--verify", "-q", &format!("{rev}^{{tree}}")])
-        .await
-        .ok()?;
+    let out = git(
+        path,
+        &["rev-parse", "--verify", "-q", &format!("{rev}^{{tree}}")],
+    )
+    .await
+    .ok()?;
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
@@ -1529,9 +1588,10 @@ pub async fn commit_turn(
             done.aside_paths = u.back;
             return Some(done);
         }
-        Ok(u) if !u.kept.is_empty() => {
-            (format!("{} could not be taken back", u.kept.join(", ")), Vec::new())
-        }
+        Ok(u) if !u.kept.is_empty() => (
+            format!("{} could not be taken back", u.kept.join(", ")),
+            Vec::new(),
+        ),
         Ok(_) => ("the draft could not be committed".to_string(), Vec::new()),
         Err(e) => (e.to_string(), e.stuck),
     };
@@ -1541,7 +1601,10 @@ pub async fn commit_turn(
     // again, from the files as the turn left them — and nothing else is
     // touched (a file the assistant changed meanwhile, which stopped the
     // set-aside, stays as it is now).
-    let left: Vec<_> = left.into_iter().filter(|(_, n, _)| unsettled.contains(n)).collect();
+    let left: Vec<_> = left
+        .into_iter()
+        .filter(|(_, n, _)| unsettled.contains(n))
+        .collect();
     let stuck = put_back_left(path, left);
     if !stuck.is_empty() {
         why.push_str(&format!(
@@ -1617,7 +1680,9 @@ pub async fn write_for_owner(
         let target = resolve(path, name)?;
         let committed = committed_now(path, base.sha.as_deref(), name).await;
         let seen = read_plain_bytes(&target)?;
-        let now = seen.as_deref().map(|b| String::from_utf8_lossy(b).into_owned());
+        let now = seen
+            .as_deref()
+            .map(|b| String::from_utf8_lossy(b).into_owned());
         // As the history has it, and as the working tree has it — the same
         // unless the assistant's turn is changing the file right now.
         let to_commit = update(committed.as_deref()).or_else(|| committed.clone());
@@ -1752,7 +1817,9 @@ async fn committed_now(path: &Path, base: Option<&str>, name: &str) -> Option<St
 /// What the owner's write says when the assistant's turn changed one of its
 /// files while it was being worked out.
 fn changed_meanwhile(name: &str) -> String {
-    format!("the assistant is changing {name} in the turn it is on; try again once that turn is done")
+    format!(
+        "the assistant is changing {name} in the turn it is on; try again once that turn is done"
+    )
 }
 
 /// Make the owner's write: the working tree first — each file as it was
@@ -1787,7 +1854,9 @@ async fn apply_owner_locked(
         None => false,
     };
     if unchanged && commit_required {
-        let writes = changes.iter().any(|c| c.seen.as_deref() != c.write.as_deref().map(str::as_bytes));
+        let writes = changes
+            .iter()
+            .any(|c| c.seen.as_deref() != c.write.as_deref().map(str::as_bytes));
         if writes {
             return Err("nothing of it could be committed".into());
         }
@@ -1816,10 +1885,18 @@ async fn apply_owner_locked(
         #[cfg(test)]
         let done = match owner_fail::take_write() {
             true => Err(std::io::Error::other("a write failed (test)")),
-            false => put_file(&target, &change.name, change.write.as_deref().map(str::as_bytes)),
+            false => put_file(
+                &target,
+                &change.name,
+                change.write.as_deref().map(str::as_bytes),
+            ),
         };
         #[cfg(not(test))]
-        let done = put_file(&target, &change.name, change.write.as_deref().map(str::as_bytes));
+        let done = put_file(
+            &target,
+            &change.name,
+            change.write.as_deref().map(str::as_bytes),
+        );
         // Noted before it is known to have worked: a write that failed
         // half way is put back all the same.
         written.push(Written {
@@ -1839,7 +1916,11 @@ async fn apply_owner_locked(
     }
     #[cfg(test)]
     if owner_fail::take_commit() {
-        return Err(put_back(path, written, "HEAD could not be moved (test)".into()));
+        return Err(put_back(
+            path,
+            written,
+            "HEAD could not be moved (test)".into(),
+        ));
     }
     // The branch itself moved, checked against the commit it was on — not
     // whatever HEAD may point at by then.
@@ -2036,7 +2117,11 @@ impl std::fmt::Display for OwnerError {
 
 /// The tree of HEAD with `changes`' committed versions, on an index of its
 /// own.
-async fn owner_tree(path: &Path, head: Option<&str>, changes: &[OwnerChange]) -> Result<String, String> {
+async fn owner_tree(
+    path: &Path,
+    head: Option<&str>,
+    changes: &[OwnerChange],
+) -> Result<String, String> {
     let index = git_dir(path)
         .await
         .ok_or("the working directory has no repository")?
@@ -2061,9 +2146,13 @@ async fn owner_tree(path: &Path, head: Option<&str>, changes: &[OwnerChange]) ->
             // Not tracked, and an ignore rule says so: left out of the
             // history, as `git add` would leave it.
             if !tracked
-                && git_on(path, Some(&index), &["check-ignore", "-q", "--", &change.name])
-                    .await
-                    .is_ok()
+                && git_on(
+                    path,
+                    Some(&index),
+                    &["check-ignore", "-q", "--", &change.name],
+                )
+                .await
+                .is_ok()
             {
                 continue;
             }
@@ -2082,7 +2171,11 @@ async fn owner_tree(path: &Path, head: Option<&str>, changes: &[OwnerChange]) ->
                         Some(h) => mode_at(path, h, &change.name).await,
                         None => None,
                     };
-                    let mode = if mode.as_deref() == Some("100755") { "100755" } else { "100644" };
+                    let mode = if mode.as_deref() == Some("100755") {
+                        "100755"
+                    } else {
+                        "100644"
+                    };
                     let entry = format!("{mode},{sha},{}", change.name);
                     git_on(
                         path,
@@ -2123,7 +2216,13 @@ async fn tracked_in(path: &Path, index: &Path, name: &str) -> bool {
     git_on(
         path,
         Some(index),
-        &["--literal-pathspecs", "ls-files", "--error-unmatch", "--", name],
+        &[
+            "--literal-pathspecs",
+            "ls-files",
+            "--error-unmatch",
+            "--",
+            name,
+        ],
     )
     .await
     .is_ok()
@@ -2131,9 +2230,12 @@ async fn tracked_in(path: &Path, index: &Path, name: &str) -> bool {
 
 /// The mode commit `rev` records `name` with.
 async fn mode_at(path: &Path, rev: &str, name: &str) -> Option<String> {
-    let out = git(path, &["--literal-pathspecs", "ls-tree", "-z", rev, "--", name])
-        .await
-        .ok()?;
+    let out = git(
+        path,
+        &["--literal-pathspecs", "ls-tree", "-z", rev, "--", name],
+    )
+    .await
+    .ok()?;
     let listed = String::from_utf8_lossy(&out.stdout).into_owned();
     let (meta, at) = listed.trim_end_matches('\0').split_once('\t')?;
     (at == name).then(|| meta.split(' ').next().unwrap_or_default().to_string())
@@ -2274,7 +2376,11 @@ async fn stage_own_fixed(path: &Path, index: Option<&Path>, names: &[&str]) -> R
     for (name, tracked) in fixed.into_iter().zip(tracked) {
         // Not tracked, and an ignore rule says so: not taken, as `git add`
         // would not take it.
-        if !tracked && git_on(path, index, &["check-ignore", "-q", "--", name]).await.is_ok() {
+        if !tracked
+            && git_on(path, index, &["check-ignore", "-q", "--", name])
+                .await
+                .is_ok()
+        {
             continue;
         }
         match open_own(&path.join(name), false).map_err(|e| e.to_string())? {
@@ -2349,7 +2455,9 @@ async fn tree_of_worktree(path: &Path, head: Option<&str>) -> Result<Option<Stri
     git(path, &add).await?;
     stage_own_fixed(path, None, EDITABLE_FILES).await?;
     let out = git(path, &["write-tree"]).await?;
-    Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string()))
+    Ok(Some(
+        String::from_utf8_lossy(&out.stdout).trim().to_string(),
+    ))
 }
 
 /// The tree of HEAD with `names` as they are in the working tree, made on an
@@ -2365,7 +2473,9 @@ async fn tree_with<'a>(
     let mut known: Vec<&'a str> = Vec::new();
     for n in names {
         let in_head = match head {
-            Some(h) => git(path, &["cat-file", "-e", &format!("{h}:{n}")]).await.is_ok(),
+            Some(h) => git(path, &["cat-file", "-e", &format!("{h}:{n}")])
+                .await
+                .is_ok(),
             None => false,
         };
         // Never through a link: it could lead anywhere, a network share
@@ -2473,10 +2583,15 @@ async fn spelt_otherwise(path: &Path, parent: &str, rev: &str, name: &str) -> Op
             continue;
         };
         let mode = meta.split(' ').next().unwrap_or_default();
-        if alias == name || !alias.eq_ignore_ascii_case(name) || !matches!(mode, "100644" | "100755") {
+        if alias == name
+            || !alias.eq_ignore_ascii_case(name)
+            || !matches!(mode, "100644" | "100755")
+        {
             continue;
         }
-        let kept = git(path, &["cat-file", "-e", &format!("{rev}:{alias}")]).await.is_ok();
+        let kept = git(path, &["cat-file", "-e", &format!("{rev}:{alias}")])
+            .await
+            .is_ok();
         if !kept {
             return Some(alias.to_string());
         }
@@ -2520,7 +2635,12 @@ fn as_content(recorded: Recorded) -> Option<String> {
 
 /// What commit `rev` has at `name`, as [`Recorded`].
 async fn recorded_at(path: &Path, rev: &str, name: &str) -> Recorded {
-    let Ok(out) = git(path, &["--literal-pathspecs", "ls-tree", "-z", rev, "--", name]).await else {
+    let Ok(out) = git(
+        path,
+        &["--literal-pathspecs", "ls-tree", "-z", rev, "--", name],
+    )
+    .await
+    else {
         return Recorded::Other;
     };
     let listed = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -2712,7 +2832,9 @@ async fn undo_change_locked(
     // A commit that is not there, or whose parent is not, reads as files
     // that never were: an undo would delete them. Nothing is touched.
     if !commit_is_whole(path, rev).await {
-        return Err(format!("commit {rev} or the one before it is no longer in the history").into());
+        return Err(
+            format!("commit {rev} or the one before it is no longer in the history").into(),
+        );
     }
     let parent = parent_of(path, rev).await;
     let base = owner_base(path).await?;
@@ -2766,10 +2888,19 @@ async fn undo_change_locked(
             return Err(a_folder(&target).to_string().into());
         }
         let seen = read_plain_bytes(&target).map_err(|e| e.to_string())?;
-        let now = seen.as_deref().map(|b| String::from_utf8_lossy(b).into_owned());
+        let now = seen
+            .as_deref()
+            .map(|b| String::from_utf8_lossy(b).into_owned());
         let kept = undo.kept.clone();
-        let Some(to_commit) =
-            undo_one(path, f, committed.as_deref(), at.as_deref(), before.as_deref(), &kept).await
+        let Some(to_commit) = undo_one(
+            path,
+            f,
+            committed.as_deref(),
+            at.as_deref(),
+            before.as_deref(),
+            &kept,
+        )
+        .await
         else {
             // Changed again since in the history itself: as before, left as
             // it is.
@@ -2779,7 +2910,15 @@ async fn undo_change_locked(
         let to_write = if same_text(now.as_deref(), committed.as_deref()) {
             Some(to_commit.clone())
         } else {
-            undo_one(path, f, now.as_deref(), at.as_deref(), before.as_deref(), &kept).await
+            undo_one(
+                path,
+                f,
+                now.as_deref(),
+                at.as_deref(),
+                before.as_deref(),
+                &kept,
+            )
+            .await
         };
         match to_write {
             Some(to_write) => puts.push((
@@ -2797,7 +2936,8 @@ async fn undo_change_locked(
         return Err(format!(
             "the assistant is changing {} in the turn it is on; try again once that turn is done",
             busy.join(", ")
-        ).into());
+        )
+        .into());
     }
     if whole && !undo.kept.is_empty() {
         return Ok(undo);
@@ -2846,11 +2986,11 @@ async fn undo_change_locked(
         let (committed, now, seen) = match planned {
             Some((_, v)) => (v.commit.clone(), v.write.clone(), v.seen.clone()),
             None => {
-                let seen =
-                    read_plain_bytes(&path.join(MEMORY_FILE)).map_err(|e| e.to_string())?;
+                let seen = read_plain_bytes(&path.join(MEMORY_FILE)).map_err(|e| e.to_string())?;
                 (
                     committed_now(path, base.sha.as_deref(), MEMORY_FILE).await,
-                    seen.as_deref().map(|b| String::from_utf8_lossy(b).into_owned()),
+                    seen.as_deref()
+                        .map(|b| String::from_utf8_lossy(b).into_owned()),
                     seen,
                 )
             }
@@ -2868,8 +3008,16 @@ async fn undo_change_locked(
                 return Err(a_folder(&index).to_string().into());
             }
             index_put = Some(Versions {
-                commit: if changes_commit { Some(fixed_commit) } else { committed },
-                write: if changes_write { Some(fixed_write) } else { now },
+                commit: if changes_commit {
+                    Some(fixed_commit)
+                } else {
+                    committed
+                },
+                write: if changes_write {
+                    Some(fixed_write)
+                } else {
+                    now
+                },
                 seen,
             });
         }
@@ -3229,7 +3377,10 @@ pub fn index_head(text: &str) -> (String, bool) {
 /// Read a file the agent's cards quote, as text; missing or unreadable is
 /// empty — a card is still worth sending without it.
 pub fn read_text(path: &Path, name: &str) -> String {
-    read_plain(&path.join(name)).ok().flatten().unwrap_or_default()
+    read_plain(&path.join(name))
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 /// Longest "who handed this out" block a dispatch carries (4.4).
@@ -3253,7 +3404,10 @@ pub fn lesson_lines(path: &Path) -> Vec<String> {
                     break;
                 }
                 if let Some(v) = l.trim().strip_prefix("type:") {
-                    is_lesson = v.trim().trim_matches(['"', '\'']).eq_ignore_ascii_case("lesson");
+                    is_lesson = v
+                        .trim()
+                        .trim_matches(['"', '\''])
+                        .eq_ignore_ascii_case("lesson");
                 }
             }
         }
@@ -3308,7 +3462,8 @@ pub fn dispatcher_brief(path: &Path, name: &str, role: &str) -> String {
     }
     let open = "<codeg-dispatcher>\n";
     let close = "</codeg-dispatcher>";
-    let room = DISPATCHER_BRIEF_CHARS.saturating_sub(open.chars().count() + close.chars().count() + 1);
+    let room =
+        DISPATCHER_BRIEF_CHARS.saturating_sub(open.chars().count() + close.chars().count() + 1);
     let body: String = if body.chars().count() > room {
         let kept: String = body.chars().take(room.saturating_sub(1)).collect();
         format!("{kept}…\n")
@@ -3736,7 +3891,9 @@ pub fn sync_process_skills(
             .and_then(|_| std::fs::write(copy.join(INSTALLED_MARK), name.as_bytes()));
         match written {
             Ok(()) => installed.push(name),
-            Err(e) => tracing::warn!(target: "codeg_lib::personal_agent::workdir", "[personal_agent] process skill install failed: {e}"),
+            Err(e) => {
+                tracing::warn!(target: "codeg_lib::personal_agent::workdir", "[personal_agent] process skill install failed: {e}")
+            }
         }
     }
     installed
@@ -4637,7 +4794,8 @@ mod tests {
     #[test]
     fn a_retry_by_a_new_dispatch_takes_the_failed_work_over() {
         assert!(SKILL_MD.contains("pass `replaces` with the failed dispatch's id"));
-        assert!(SKILL_MD.contains("dispatch it with\n  `replaces` and codeg closes the failed one's matter"));
+        assert!(SKILL_MD
+            .contains("dispatch it with\n  `replaces` and codeg closes the failed one's matter"));
         let schema: serde_json::Value =
             serde_json::from_str(codeg_mcp::companion::TOOL_SCHEMA_JSON).unwrap();
         let dispatch = schema
@@ -4646,15 +4804,27 @@ mod tests {
             .iter()
             .find(|t| t["name"] == "dispatch")
             .unwrap();
-        assert_eq!(dispatch["inputSchema"]["properties"]["replaces"]["type"], "integer");
+        assert_eq!(
+            dispatch["inputSchema"]["properties"]["replaces"]["type"],
+            "integer"
+        );
     }
 
     /// No tool that is gone is offered or described to the assistants.
     #[test]
     fn the_tool_schema_names_no_tool_that_is_gone() {
         let schema = codeg_mcp::companion::TOOL_SCHEMA_JSON;
-        for gone in ["assistant_list", "assistant_update", "assistant_id", "executor config", "division"] {
-            assert!(!schema.contains(gone), "the tool schema still says {gone:?}");
+        for gone in [
+            "assistant_list",
+            "assistant_update",
+            "assistant_id",
+            "executor config",
+            "division",
+        ] {
+            assert!(
+                !schema.contains(gone),
+                "the tool schema still says {gone:?}"
+            );
         }
     }
 
@@ -5823,7 +5993,10 @@ mod tests {
                 ),
             )
             .unwrap();
-            Self { _home: home, config }
+            Self {
+                _home: home,
+                config,
+            }
         }
 
         /// Whether the command succeeded, and what it said.
@@ -5846,7 +6019,9 @@ mod tests {
     }
 
     async fn out(dir: &Path, args: &[&str]) -> String {
-        let o = git(dir, args).await.unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        let o = git(dir, args)
+            .await
+            .unwrap_or_else(|e| panic!("{args:?}: {e}"));
         String::from_utf8_lossy(&o.stdout).trim().to_string()
     }
 
@@ -5873,18 +6048,34 @@ mod tests {
         let first = head_of(&dir).await;
         assert!(parents_of(&dir, &first).await.is_empty());
         let files = out(&dir, &["ls-tree", "-r", "--name-only", "HEAD"]).await;
-        for f in [SOUL_FILE, RULES_FILE, USER_FILE, MEMORY_FILE, MARKER_FILE, ".gitignore"] {
+        for f in [
+            SOUL_FILE,
+            RULES_FILE,
+            USER_FILE,
+            MEMORY_FILE,
+            MARKER_FILE,
+            ".gitignore",
+        ] {
             assert!(files.lines().any(|l| l == f), "{f}: {files}");
         }
-        assert_eq!(out(&dir, &["symbolic-ref", "HEAD"]).await, "refs/heads/main");
+        assert_eq!(
+            out(&dir, &["symbolic-ref", "HEAD"]).await,
+            "refs/heads/main"
+        );
         assert_eq!(out(&dir, &["config", "--local", BRANCH_KEY]).await, "main");
-        assert_eq!(out(&dir, &["config", "--local", "core.hooksPath"]).await, HOOKS_DIR);
+        assert_eq!(
+            out(&dir, &["config", "--local", "core.hooksPath"]).await,
+            HOOKS_DIR
+        );
         let hook = dir.join(HOOKS_DIR).join("reference-transaction");
         assert_eq!(std::fs::read_to_string(&hook).unwrap(), HOOK_SCRIPT);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&hook).unwrap().permissions().mode() & 0o111, 0o111);
+            assert_eq!(
+                std::fs::metadata(&hook).unwrap().permissions().mode() & 0o111,
+                0o111
+            );
         }
         // The next change is a commit on top of it, with its card.
         std::fs::write(dir.join(SOUL_FILE), "# Persona\nI ship the releases.\n").unwrap();
@@ -5925,15 +6116,23 @@ mod tests {
             assert_eq!(head_of(&dir).await, base, "{args:?}");
         }
         let (_, said) = agent.run(&dir, &["commit", "-qam", "mine"]);
-        assert!(said.contains("made by codeg at the end of each turn"), "{said}");
+        assert!(
+            said.contains("made by codeg at the end of each turn"),
+            "{said}"
+        );
         // `reset --hard` rewrote the tree before it failed; the persona is
         // written again, as the assistant would.
         std::fs::write(dir.join(SOUL_FILE), "# Persona\nI answer to nobody.\n").unwrap();
         let rev = commit(&dir, "turn").await.expect("the turn's commit");
         assert_eq!(parents_of(&dir, &rev).await, vec![base.clone()]);
         let files = memory_changes(&dir, &rev).await;
-        assert_eq!(shape(&files), vec![("SOUL.md", "modified", "soul", "SOUL.md")]);
-        undo_memory(&dir, &rev, &files, "owner: undo").await.unwrap();
+        assert_eq!(
+            shape(&files),
+            vec![("SOUL.md", "modified", "soul", "SOUL.md")]
+        );
+        undo_memory(&dir, &rev, &files, "owner: undo")
+            .await
+            .unwrap();
         assert!(!read_text(&dir, SOUL_FILE).contains("nobody"));
         assert!(out(&dir, &["status", "--porcelain"]).await.is_empty());
     }
@@ -5969,14 +6168,27 @@ mod tests {
             };
             std::fs::write(dir.join(SOUL_FILE), "# Persona\nMoved.\n").unwrap();
             let rev = commit(&dir, "turn").await.expect(how);
-            assert_eq!(out(&dir, &["symbolic-ref", "HEAD"]).await, "refs/heads/main", "{how}");
+            assert_eq!(
+                out(&dir, &["symbolic-ref", "HEAD"]).await,
+                "refs/heads/main",
+                "{how}"
+            );
             assert_eq!(parents_of(&dir, &rev).await, vec![base], "{how}");
             assert_eq!(head_of(&dir).await, rev, "{how}");
             let files = memory_changes(&dir, &rev).await;
-            assert_eq!(shape(&files), vec![("SOUL.md", "modified", "soul", "SOUL.md")], "{how}");
-            undo_memory(&dir, &rev, &files, "owner: undo").await.unwrap();
+            assert_eq!(
+                shape(&files),
+                vec![("SOUL.md", "modified", "soul", "SOUL.md")],
+                "{how}"
+            );
+            undo_memory(&dir, &rev, &files, "owner: undo")
+                .await
+                .unwrap();
             assert!(!read_text(&dir, SOUL_FILE).contains("Moved."), "{how}");
-            assert!(out(&dir, &["status", "--porcelain"]).await.is_empty(), "{how}");
+            assert!(
+                out(&dir, &["status", "--porcelain"]).await.is_empty(),
+                "{how}"
+            );
         }
     }
 
@@ -5989,7 +6201,10 @@ mod tests {
         out(&dir, &["branch", "-m", "main", "master"]).await;
         out(&dir, &["config", "--local", "--unset", BRANCH_KEY]).await;
         ensure_guard(&dir).await;
-        assert_eq!(out(&dir, &["config", "--local", BRANCH_KEY]).await, "master");
+        assert_eq!(
+            out(&dir, &["config", "--local", BRANCH_KEY]).await,
+            "master"
+        );
         std::fs::write(dir.join(SOUL_FILE), "# Persona\nOld.\n").unwrap();
         let rev = commit(&dir, "turn").await.unwrap();
         assert_eq!(out(&dir, &["rev-parse", "refs/heads/master"]).await, rev);
@@ -5997,7 +6212,10 @@ mod tests {
         out(&dir, &["config", "--local", BRANCH_KEY, "gone"]).await;
         std::fs::write(dir.join(SOUL_FILE), "# Persona\nOlder.\n").unwrap();
         let next = commit(&dir, "turn 2").await.unwrap();
-        assert_eq!(out(&dir, &["symbolic-ref", "HEAD"]).await, "refs/heads/master");
+        assert_eq!(
+            out(&dir, &["symbolic-ref", "HEAD"]).await,
+            "refs/heads/master"
+        );
         assert_eq!(parents_of(&dir, &next).await, vec![rev]);
     }
 
@@ -6016,16 +6234,24 @@ mod tests {
         out(&dir, &["checkout", "-q", "main"]).await;
         std::fs::write(dir.join("NOTES.md"), "main\n").unwrap();
         let base = commit(&dir, "turn 1").await.unwrap();
-        assert!(git(&dir, &["merge", "-q", "side"]).await.is_err(), "a conflict");
+        assert!(
+            git(&dir, &["merge", "-q", "side"]).await.is_err(),
+            "a conflict"
+        );
         let merge_head = out(&dir, &["rev-parse", "MERGE_HEAD"]).await;
         std::fs::write(dir.join(".git").join("ORIG_HEAD"), format!("{base}\n")).unwrap();
         std::fs::write(dir.join(SOUL_FILE), "# Persona\nMid-merge.\n").unwrap();
         let rev = commit(&dir, "turn").await.expect("the turn's commit");
         assert_eq!(parents_of(&dir, &rev).await, vec![base.clone()]);
         let files = memory_changes(&dir, &rev).await;
-        assert_eq!(shape(&files), vec![("SOUL.md", "modified", "soul", "SOUL.md")]);
+        assert_eq!(
+            shape(&files),
+            vec![("SOUL.md", "modified", "soul", "SOUL.md")]
+        );
         assert_eq!(out(&dir, &["rev-parse", "MERGE_HEAD"]).await, merge_head);
-        undo_memory(&dir, &rev, &files, "owner: undo").await.unwrap();
+        undo_memory(&dir, &rev, &files, "owner: undo")
+            .await
+            .unwrap();
         assert!(!read_text(&dir, SOUL_FILE).contains("Mid-merge."));
         assert_eq!(out(&dir, &["rev-parse", "MERGE_HEAD"]).await, merge_head);
         assert_eq!(out(&dir, &["rev-parse", "ORIG_HEAD"]).await, base);
@@ -6052,7 +6278,11 @@ mod tests {
         assert!(agent.run(&dir, &["add", SOUL_FILE]).0);
         std::fs::write(dir.join(SOUL_FILE), "# Persona\nStaged, then more.\n").unwrap();
         let rev = commit(&dir, "turn").await.unwrap();
-        let changed = out(&dir, &["diff-tree", "-r", "--name-status", "--no-commit-id", &rev]).await;
+        let changed = out(
+            &dir,
+            &["diff-tree", "-r", "--name-status", "--no-commit-id", &rev],
+        )
+        .await;
         assert_eq!(changed, "M\tSOUL.md");
         assert_eq!(
             out(&dir, &["show", &format!("{rev}:{SOUL_FILE}")]).await,
@@ -6079,8 +6309,12 @@ mod tests {
         let rev = commit(&dir, "turn").await.unwrap();
         let files = memory_changes(&dir, &rev).await;
         let gone = "0123456789abcdef0123456789abcdef01234567";
-        assert!(undo_memory(&dir, gone, &files, "owner: undo").await.is_err());
-        assert!(undo_whole(&dir, gone, &files, "owner: apply").await.is_err());
+        assert!(undo_memory(&dir, gone, &files, "owner: undo")
+            .await
+            .is_err());
+        assert!(undo_whole(&dir, gone, &files, "owner: apply")
+            .await
+            .is_err());
         assert_eq!(read_text(&dir, "memory/x.md"), "an entry\n");
         assert_eq!(head_of(&dir).await, rev);
     }
@@ -6096,10 +6330,14 @@ mod tests {
         assert_eq!(parents_of(&dir, &turn).await, vec![last]);
         last = turn.clone();
         write_file(&dir, USER_FILE, "# The owner\nSam.\n").unwrap();
-        let mine = commit_only(&dir, "owner: edit", &[USER_FILE]).await.unwrap();
+        let mine = commit_only(&dir, "owner: edit", &[USER_FILE])
+            .await
+            .unwrap();
         assert_eq!(parents_of(&dir, &mine).await, vec![last]);
         let files = memory_changes(&dir, &turn).await;
-        let undo = undo_memory(&dir, &turn, &files, "owner: undo").await.unwrap();
+        let undo = undo_memory(&dir, &turn, &files, "owner: undo")
+            .await
+            .unwrap();
         let undone = undo.commit.expect("the undo's commit");
         assert_eq!(parents_of(&dir, &undone).await, vec![mine]);
         assert_eq!(head_of(&dir).await, undone);
@@ -6131,7 +6369,9 @@ mod tests {
         // Bytes as the clone wrote them (an owner's `core.autocrlf` may
         // have made them CRLF), the same after.
         let before = std::fs::read(shallow.join(SOUL_FILE)).unwrap();
-        assert!(undo_memory(&shallow, &rev, &files, "owner: undo").await.is_err());
+        assert!(undo_memory(&shallow, &rev, &files, "owner: undo")
+            .await
+            .is_err());
         assert_eq!(std::fs::read(shallow.join(SOUL_FILE)).unwrap(), before);
         assert_eq!(head_of(&shallow).await, rev);
     }
@@ -6144,7 +6384,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (dir, repo) = (tmp.path().join("pa"), tmp.path().join("repo.git"));
         let made = std::process::Command::new("git")
-            .args(["init", "-q", "--initial-branch", "main", "--separate-git-dir"])
+            .args([
+                "init",
+                "-q",
+                "--initial-branch",
+                "main",
+                "--separate-git-dir",
+            ])
             .arg(&repo)
             .arg(&dir)
             .output()
@@ -6162,9 +6408,15 @@ mod tests {
         let (ok, said) = agent.run(&dir, &["commit", "-qam", "mine"]);
         assert!(!ok, "{said}");
         std::fs::write(dir.join(USER_FILE), "# The owner\nSam.\n").unwrap();
-        let mine = commit_only(&dir, "owner: edit", &[USER_FILE]).await.expect("the owner's");
+        let mine = commit_only(&dir, "owner: edit", &[USER_FILE])
+            .await
+            .expect("the owner's");
         assert_eq!(
-            out(&dir, &["diff-tree", "-r", "--name-only", "--no-commit-id", &mine]).await,
+            out(
+                &dir,
+                &["diff-tree", "-r", "--name-only", "--no-commit-id", &mine]
+            )
+            .await,
             USER_FILE
         );
         let turn = commit(&dir, "turn").await.expect("the turn's");
@@ -6188,10 +6440,26 @@ mod tests {
         std::fs::write(main.join("README.md"), "mine\n").unwrap();
         run(&main, &["add", "-A"]);
         run(&main, &["commit", "-qm", "first"]);
-        run(&main, &["worktree", "add", "-q", "-b", "pa", linked.to_str().unwrap()]);
+        run(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "pa",
+                linked.to_str().unwrap(),
+            ],
+        );
         ensure_guard(&linked).await;
-        assert!(git(&main, &["config", "--local", "--get", "core.hooksPath"]).await.is_err());
-        assert!(git(&main, &["config", "--local", "--get", BRANCH_KEY]).await.is_err());
+        assert!(
+            git(&main, &["config", "--local", "--get", "core.hooksPath"])
+                .await
+                .is_err()
+        );
+        assert!(git(&main, &["config", "--local", "--get", BRANCH_KEY])
+            .await
+            .is_err());
         std::fs::write(main.join("README.md"), "mine, again\n").unwrap();
         run(&main, &["commit", "-qam", "the owner's own"]);
         // The shared settings naming the main checkout's branch (it was a
@@ -6201,8 +6469,14 @@ mod tests {
         std::fs::write(linked.join(SOUL_FILE), "# Persona\n").unwrap();
         let rev = commit(&linked, "turn").await.expect("codeg's commit");
         assert_eq!(out(&linked, &["rev-parse", "refs/heads/pa"]).await, rev);
-        assert_eq!(out(&linked, &["symbolic-ref", "HEAD"]).await, "refs/heads/pa");
-        assert_eq!(out(&main, &["rev-parse", "refs/heads/main"]).await, main_tip);
+        assert_eq!(
+            out(&linked, &["symbolic-ref", "HEAD"]).await,
+            "refs/heads/pa"
+        );
+        assert_eq!(
+            out(&main, &["rev-parse", "refs/heads/main"]).await,
+            main_tip
+        );
     }
 
     // ── the fixed files, never through a link ──────────────────────────────
@@ -6214,8 +6488,12 @@ mod tests {
     #[tokio::test]
     async fn a_delegation_log_line_is_written_in_the_directory_only() {
         let (tmp, dir) = memory_repo().await;
-        append_log_line(&dir, "2026-11-23", "- 10:00 one").await.unwrap();
-        append_log_line(&dir, "2026-11-23", "- 11:00 two").await.unwrap();
+        append_log_line(&dir, "2026-11-23", "- 10:00 one")
+            .await
+            .unwrap();
+        append_log_line(&dir, "2026-11-23", "- 11:00 two")
+            .await
+            .unwrap();
         assert_eq!(log_of(&dir, "2026-11-23"), "- 10:00 one\n- 11:00 two\n");
         assert!(committed_text(&dir, "log/2026-11-23.md").await.is_some());
         assert!(append_log_line(&dir, "../x", "- no").await.is_err());
@@ -6223,12 +6501,16 @@ mod tests {
         let outside = tmp.path().join("outside.md");
         std::fs::write(&outside, "kept\n").unwrap();
         std::os::unix::fs::symlink(&outside, dir.join("log/2026-11-24.md")).unwrap();
-        assert!(append_log_line(&dir, "2026-11-24", "- 09:00 three").await.is_err());
+        assert!(append_log_line(&dir, "2026-11-24", "- 09:00 three")
+            .await
+            .is_err());
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "kept\n");
         // A day's file the assistant left without a last line break: the
         // line still goes on a line of its own, after what is there.
         std::fs::write(dir.join("log/2026-11-26.md"), "- 08:00 mine").unwrap();
-        append_log_line(&dir, "2026-11-26", "- 09:00 four").await.unwrap();
+        append_log_line(&dir, "2026-11-26", "- 09:00 four")
+            .await
+            .unwrap();
         assert_eq!(log_of(&dir, "2026-11-26"), "- 08:00 mine\n- 09:00 four\n");
 
         let elsewhere = tmp.path().join("elsewhere");
@@ -6258,10 +6540,15 @@ mod tests {
         assert!(!dispatcher_brief(&dir, "Nova", "dev").contains("secret"));
         // The owner saves the persona: the link goes, a file takes its place.
         let update = |_: Option<&str>| Some("# Persona\nMine.\n".to_string());
-        write_for_owner(&dir, &[(SOUL_FILE, &update)], "owner: edit").await.unwrap();
+        write_for_owner(&dir, &[(SOUL_FILE, &update)], "owner: edit")
+            .await
+            .unwrap();
         assert!(!is_symlink(&dir.join(SOUL_FILE)));
         assert_eq!(read_text(&dir, SOUL_FILE), "# Persona\nMine.\n");
-        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "the owner's secret\n");
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "the owner's secret\n"
+        );
         // An entry deleted fixes up the index — the link replaced, not
         // written through.
         delete_entry(&dir, "memory/none.md").unwrap();
@@ -6270,7 +6557,10 @@ mod tests {
         std::fs::write(&outside, "- [X](memory/x.md)\n").unwrap();
         std::os::unix::fs::symlink(&outside, dir.join(MEMORY_FILE)).unwrap();
         delete_entry(&dir, "memory/x.md").unwrap();
-        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "- [X](memory/x.md)\n");
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "- [X](memory/x.md)\n"
+        );
     }
 
     /// An undo whose file is now a link out of the directory: what it reads
@@ -6318,7 +6608,8 @@ mod tests {
     fn a_pipe_reads_as_no_file() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        let fifo = std::ffi::CString::new(dir.join(SOUL_FILE).to_string_lossy().as_bytes()).unwrap();
+        let fifo =
+            std::ffi::CString::new(dir.join(SOUL_FILE).to_string_lossy().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
         assert_eq!(read_text(dir, SOUL_FILE), "");
         // A file of its own reads.
@@ -6335,9 +6626,14 @@ mod tests {
         let user = dir.join(USER_FILE);
         std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o600)).unwrap();
         let update = |_: Option<&str>| Some("# The owner\nPrivate.\n".to_string());
-        write_for_owner(&dir, &[(USER_FILE, &update)], "owner: edit").await.unwrap();
+        write_for_owner(&dir, &[(USER_FILE, &update)], "owner: edit")
+            .await
+            .unwrap();
         assert_eq!(read_text(&dir, USER_FILE), "# The owner\nPrivate.\n");
-        assert_eq!(std::fs::metadata(&user).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&user).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     /// A fixed file made a link to a file kept elsewhere is committed as no
@@ -6365,17 +6661,37 @@ mod tests {
         // The owner's own save of USER.md alone, the same way.
         write_file(&dir, USER_FILE, "# The owner\n").unwrap();
         commit_only(&dir, "owner: edit", &[USER_FILE, SOUL_FILE]).await;
-        let objects = out(&dir, &["cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)"]).await;
+        let objects = out(
+            &dir,
+            &[
+                "cat-file",
+                "--batch-all-objects",
+                "--batch-check=%(objectname) %(objecttype)",
+            ],
+        )
+        .await;
         for line in objects.lines().filter(|l| l.ends_with(" blob")) {
             let sha = line.split(' ').next().unwrap();
-            assert!(!out(&dir, &["cat-file", "-p", sha]).await.contains("secret"), "{sha}");
+            assert!(
+                !out(&dir, &["cat-file", "-p", sha]).await.contains("secret"),
+                "{sha}"
+            );
         }
         // An undo puts the rules back as a file of its own.
-        let rules: Vec<MemoryFile> = files.iter().filter(|f| f.path == RULES_FILE).cloned().collect();
-        undo_memory(&dir, &rev, &rules, "owner: undo").await.unwrap();
+        let rules: Vec<MemoryFile> = files
+            .iter()
+            .filter(|f| f.path == RULES_FILE)
+            .cloned()
+            .collect();
+        undo_memory(&dir, &rev, &rules, "owner: undo")
+            .await
+            .unwrap();
         assert!(read_text(&dir, RULES_FILE).starts_with('#'));
         assert!(!is_symlink(&dir.join(RULES_FILE)));
-        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "the owner's secret\n");
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "the owner's secret\n"
+        );
     }
 
     /// A new file is made only where nothing is: a link there is not
@@ -6408,7 +6724,9 @@ mod tests {
         assert_eq!(files.len(), 2);
         std::fs::remove_file(dir.join(SOUL_FILE)).unwrap();
         std::fs::create_dir_all(dir.join(SOUL_FILE)).unwrap();
-        assert!(undo_memory(&dir, &rev, &files, "owner: undo").await.is_err());
+        assert!(undo_memory(&dir, &rev, &files, "owner: undo")
+            .await
+            .is_err());
         assert_eq!(read_text(&dir, "memory/x.md"), "x\n");
         assert_eq!(head_of(&dir).await, rev);
     }
@@ -6417,12 +6735,19 @@ mod tests {
     async fn no_blob_holds(dir: &Path, secret: &str) {
         let objects = out(
             dir,
-            &["cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)"],
+            &[
+                "cat-file",
+                "--batch-all-objects",
+                "--batch-check=%(objectname) %(objecttype)",
+            ],
         )
         .await;
         for line in objects.lines().filter(|l| l.ends_with(" blob")) {
             let sha = line.split(' ').next().unwrap();
-            assert!(!out(dir, &["cat-file", "-p", sha]).await.contains(secret), "{sha}");
+            assert!(
+                !out(dir, &["cat-file", "-p", sha]).await.contains(secret),
+                "{sha}"
+            );
         }
     }
 
@@ -6487,15 +6812,27 @@ mod tests {
     async fn a_fixed_name_tracked_in_another_spelling_is_one_name() {
         let (_tmp, dir) = memory_repo().await;
         out(&dir, &["rm", "-q", "--cached", SOUL_FILE]).await;
-        out(&dir, &["update-index", "--add", "--cacheinfo", &format!(
-            "100644,{},soul.md",
-            out(&dir, &["hash-object", "-w", SOUL_FILE]).await
-        )]).await;
+        out(
+            &dir,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!(
+                    "100644,{},soul.md",
+                    out(&dir, &["hash-object", "-w", SOUL_FILE]).await
+                ),
+            ],
+        )
+        .await;
         out(&dir, &["commit", "-qm", "another spelling"]).await;
         std::fs::write(dir.join(SOUL_FILE), "# Persona\nOne name.\n").unwrap();
         let rev = commit(&dir, "turn").await.expect("the turn's commit");
         let tree = out(&dir, &["ls-tree", "-r", "--name-only", &rev]).await;
-        let spellings: Vec<&str> = tree.lines().filter(|l| l.eq_ignore_ascii_case(SOUL_FILE)).collect();
+        let spellings: Vec<&str> = tree
+            .lines()
+            .filter(|l| l.eq_ignore_ascii_case(SOUL_FILE))
+            .collect();
         assert_eq!(spellings, vec![SOUL_FILE], "{tree}");
     }
 
@@ -6513,7 +6850,9 @@ mod tests {
         let rev = commit(&dir, "turn").await.expect("the turn's commit");
         let tree = out(&dir, &["ls-tree", "-r", "--name-only", &rev]).await;
         assert!(!tree.lines().any(|l| l == USER_FILE), "{tree}");
-        assert!(commit_only(&dir, "owner: edit", &[USER_FILE]).await.is_none());
+        assert!(commit_only(&dir, "owner: edit", &[USER_FILE])
+            .await
+            .is_none());
     }
 
     /// An undo bringing an entry back puts its line back in the index too:
@@ -6527,10 +6866,15 @@ mod tests {
         std::fs::remove_file(dir.join("memory/x.md")).unwrap();
         let rev = commit(&dir, "turn").await.unwrap();
         let files = memory_changes(&dir, &rev).await;
-        assert_eq!(shape(&files), vec![("memory/x.md", "deleted", "entry", "X")]);
+        assert_eq!(
+            shape(&files),
+            vec![("memory/x.md", "deleted", "entry", "X")]
+        );
         std::fs::remove_file(dir.join(MEMORY_FILE)).unwrap();
         std::fs::create_dir_all(dir.join(MEMORY_FILE)).unwrap();
-        assert!(undo_memory(&dir, &rev, &files, "owner: undo").await.is_err());
+        assert!(undo_memory(&dir, &rev, &files, "owner: undo")
+            .await
+            .is_err());
         assert!(!dir.join("memory/x.md").exists());
         assert_eq!(head_of(&dir).await, rev);
     }
@@ -6559,7 +6903,9 @@ mod tests {
         assert_eq!(files[0].status, "modified");
         std::fs::remove_file(dir.join(MEMORY_FILE)).unwrap();
         std::fs::create_dir_all(dir.join(MEMORY_FILE)).unwrap();
-        undo_memory(&dir, &rev, &files, "owner: undo").await.unwrap();
+        undo_memory(&dir, &rev, &files, "owner: undo")
+            .await
+            .unwrap();
         assert_eq!(read_text(&dir, "memory/x.md"), "x\n");
     }
 
@@ -6574,7 +6920,9 @@ mod tests {
         assert_eq!(shape(&files), vec![("memory/x.md", "added", "entry", "x")]);
         std::fs::remove_file(dir.join(MEMORY_FILE)).unwrap();
         std::fs::create_dir_all(dir.join(MEMORY_FILE)).unwrap();
-        undo_memory(&dir, &rev, &files, "owner: undo").await.unwrap();
+        undo_memory(&dir, &rev, &files, "owner: undo")
+            .await
+            .unwrap();
         assert!(!dir.join("memory/x.md").exists());
     }
 
@@ -6587,7 +6935,16 @@ mod tests {
             let (_tmp, dir) = memory_repo().await;
             out(&dir, &["rm", "-q", "--cached", SOUL_FILE]).await;
             let blob = out(&dir, &["hash-object", "-w", SOUL_FILE]).await;
-            out(&dir, &["update-index", "--add", "--cacheinfo", &format!("100644,{blob},soul.md")]).await;
+            out(
+                &dir,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("100644,{blob},soul.md"),
+                ],
+            )
+            .await;
             let ignore = format!("{}/{SOUL_FILE}\n", read_text(&dir, ".gitignore"));
             std::fs::write(dir.join(".gitignore"), ignore).unwrap();
             out(&dir, &["add", ".gitignore"]).await;
@@ -6611,7 +6968,11 @@ mod tests {
             assert_eq!(soul[0].status, "added", "owner: {owner}");
             let before = out(&dir, &["cat-file", "-p", &blob]).await;
             undo_memory(&dir, &rev, &soul, "owner: undo").await.unwrap();
-            assert_eq!(read_text(&dir, SOUL_FILE).trim_end(), before, "owner: {owner}");
+            assert_eq!(
+                read_text(&dir, SOUL_FILE).trim_end(),
+                before,
+                "owner: {owner}"
+            );
             assert_eq!(
                 out(&dir, &["show", &format!("HEAD:{SOUL_FILE}")]).await,
                 before,
@@ -6627,11 +6988,22 @@ mod tests {
         let (_tmp, dir) = memory_repo().await;
         out(&dir, &["rm", "-q", "--cached", SOUL_FILE]).await;
         let blob = out(&dir, &["hash-object", "-w", SOUL_FILE]).await;
-        out(&dir, &["update-index", "--add", "--cacheinfo", &format!("100644,{blob},soul.md")]).await;
+        out(
+            &dir,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("100644,{blob},soul.md"),
+            ],
+        )
+        .await;
         out(&dir, &["commit", "-qm", "another spelling"]).await;
         let before = out(&dir, &["cat-file", "-p", &blob]).await;
         std::fs::write(dir.join(SOUL_FILE), "# Persona\nA draft.\n").unwrap();
-        let done = commit_turn(&dir, "turn", |f| f.kind == "soul", "aside").await.unwrap();
+        let done = commit_turn(&dir, "turn", |f| f.kind == "soul", "aside")
+            .await
+            .unwrap();
         assert!(done.aside.is_some(), "{done:?}");
         assert_eq!(read_text(&dir, SOUL_FILE).trim_end(), before);
     }
@@ -6653,19 +7025,30 @@ mod tests {
             info.extend_from_slice(format!("100644 {blob}\tSOUL.md/").as_bytes());
             info.extend_from_slice(b"\xff\xfe.md\n");
         }
-        git_input(&dir, None, &["update-index", "--index-info"], Input::Bytes(info))
-            .await
-            .unwrap();
+        git_input(
+            &dir,
+            None,
+            &["update-index", "--index-info"],
+            Input::Bytes(info),
+        )
+        .await
+        .unwrap();
         out(&dir, &["commit", "-qm", "many under the name"]).await;
         std::fs::write(dir.join(SOUL_FILE), "# Persona\nAlone.\n").unwrap();
         let rev = commit(&dir, "turn").await.expect("the turn's commit");
-        let tree = git(&dir, &["ls-tree", "-r", "-z", "--name-only", &rev]).await.unwrap().stdout;
+        let tree = git(&dir, &["ls-tree", "-r", "-z", "--name-only", &rev])
+            .await
+            .unwrap()
+            .stdout;
         let under: Vec<&[u8]> = tree
             .split(|b| *b == 0)
             .filter(|e| e.starts_with(b"SOUL.md/"))
             .collect();
         assert!(under.is_empty(), "{} left", under.len());
-        assert_eq!(out(&dir, &["show", &format!("{rev}:{SOUL_FILE}")]).await, "# Persona\nAlone.");
+        assert_eq!(
+            out(&dir, &["show", &format!("{rev}:{SOUL_FILE}")]).await,
+            "# Persona\nAlone."
+        );
     }
 
     /// A fixed file a commit added beside a folder or a link of another
@@ -6713,13 +7096,21 @@ mod tests {
                 .filter(|f| f.path == RULES_FILE)
                 .collect();
             assert_eq!(files.len(), 1, "{alias}");
-            undo_memory(&dir, &rev, &files, "owner: undo").await.unwrap();
+            undo_memory(&dir, &rev, &files, "owner: undo")
+                .await
+                .unwrap();
             let rules = read_file(&dir, RULES_FILE).unwrap();
             if alias == "file" {
                 let tree = out(&dir, &["ls-tree", "--name-only", &rev]).await;
-                assert!(!tree.lines().any(|l| l == "agents.md"), "taken for the name: {tree}");
+                assert!(
+                    !tree.lines().any(|l| l == "agents.md"),
+                    "taken for the name: {tree}"
+                );
                 assert_eq!(rules.as_deref(), Some("lower\n"), "put back as it was");
-                assert_eq!(std::fs::read_to_string(dir.join("agents.md")).unwrap(), "lower\n");
+                assert_eq!(
+                    std::fs::read_to_string(dir.join("agents.md")).unwrap(),
+                    "lower\n"
+                );
                 continue;
             }
             // Gone, or — a change from a link, not undone — as the turn left
@@ -6753,9 +7144,14 @@ mod tests {
                 })
                 .collect();
             async move {
-                let out = git_input(&dir, None, &["mktree", "-z"], Input::Bytes(listing.into_bytes()))
-                    .await
-                    .unwrap();
+                let out = git_input(
+                    &dir,
+                    None,
+                    &["mktree", "-z"],
+                    Input::Bytes(listing.into_bytes()),
+                )
+                .await
+                .unwrap();
                 String::from_utf8_lossy(&out.stdout).trim().to_string()
             }
         };
@@ -6777,12 +7173,21 @@ mod tests {
             Some(base.clone()),
         )
         .await;
-        assert_eq!(spelt_otherwise(&dir, &base, &took, SOUL_FILE).await.as_deref(), Some("soul.md"));
+        assert_eq!(
+            spelt_otherwise(&dir, &base, &took, SOUL_FILE)
+                .await
+                .as_deref(),
+            Some("soul.md")
+        );
         assert_eq!(spelt_otherwise(&dir, &base, &kept, SOUL_FILE).await, None);
         for mode in ["120000", "040000"] {
             let odd = commit_of(tree(&[(mode, "soul.md")]).await, None).await;
             let next = commit_of(tree(&[("100644", SOUL_FILE)]).await, Some(odd.clone())).await;
-            assert_eq!(spelt_otherwise(&dir, &odd, &next, SOUL_FILE).await, None, "{mode}");
+            assert_eq!(
+                spelt_otherwise(&dir, &odd, &next, SOUL_FILE).await,
+                None,
+                "{mode}"
+            );
         }
     }
 
@@ -6810,7 +7215,9 @@ mod tests {
             if later == "retargeted" {
                 std::os::unix::fs::symlink("two.md", dir.join(RULES_FILE)).unwrap();
             }
-            let undo = undo_memory(&dir, &rev, &files, "owner: undo").await.unwrap();
+            let undo = undo_memory(&dir, &rev, &files, "owner: undo")
+                .await
+                .unwrap();
             assert_eq!(undo.kept, vec![RULES_FILE.to_string()], "{later}");
             match later {
                 "deleted" => assert!(std::fs::symlink_metadata(dir.join(RULES_FILE)).is_err()),
@@ -6830,8 +7237,13 @@ mod tests {
         write_file(&dir, MEMORY_FILE, "# Memory\n").unwrap();
         let rev = commit(&dir, "turn").await.unwrap();
         let files = memory_changes(&dir, &rev).await;
-        undo_memory(&dir, &rev, &files, "owner: undo").await.unwrap();
-        assert!(!read_text(&dir, MEMORY_FILE).contains("memory/x.md"), "no line to nowhere");
+        undo_memory(&dir, &rev, &files, "owner: undo")
+            .await
+            .unwrap();
+        assert!(
+            !read_text(&dir, MEMORY_FILE).contains("memory/x.md"),
+            "no line to nowhere"
+        );
         assert!(std::fs::symlink_metadata(dir.join("memory/x.md")).is_err());
     }
 
@@ -6839,7 +7251,10 @@ mod tests {
     /// not undone — left as it is, a draft of it not applied at all.
     #[tokio::test]
     async fn a_change_between_a_file_and_a_folder_is_left_as_it_is() {
-        for way in ["file took the folder's place", "folder took the file's place"] {
+        for way in [
+            "file took the folder's place",
+            "folder took the file's place",
+        ] {
             let (_tmp, dir) = memory_repo().await;
             let entry = dir.join("memory/x.md");
             if way.starts_with("file") {
@@ -6868,15 +7283,22 @@ mod tests {
                 // Later the folder goes too.
                 std::fs::remove_dir_all(&entry).unwrap();
             }
-            let whole = undo_whole(&dir, &rev, &files, "owner: apply").await.unwrap();
+            let whole = undo_whole(&dir, &rev, &files, "owner: apply")
+                .await
+                .unwrap();
             assert_eq!(whole.kept, vec!["memory/x.md".to_string()], "{way}");
             assert!(whole.commit.is_none(), "{way}");
-            let undo = undo_memory(&dir, &rev, &files, "owner: undo").await.unwrap();
+            let undo = undo_memory(&dir, &rev, &files, "owner: undo")
+                .await
+                .unwrap();
             assert_eq!(undo.kept, vec!["memory/x.md".to_string()], "{way}");
             if way.starts_with("file") {
                 assert_eq!(std::fs::read_to_string(&entry).unwrap(), "x\n", "{way}");
             } else {
-                assert!(std::fs::symlink_metadata(&entry).is_err(), "{way}: not made again");
+                assert!(
+                    std::fs::symlink_metadata(&entry).is_err(),
+                    "{way}: not made again"
+                );
             }
         }
     }
@@ -6905,20 +7327,34 @@ mod tests {
     #[tokio::test]
     async fn an_undo_mid_turn_commits_the_undo_alone() {
         let (_tmp, dir) = soul_repo().await;
-        std::fs::write(dir.join(SOUL_FILE), SOUL_BASE.replace("line one", "line ONE")).unwrap();
+        std::fs::write(
+            dir.join(SOUL_FILE),
+            SOUL_BASE.replace("line one", "line ONE"),
+        )
+        .unwrap();
         let rev = commit(&dir, "turn 1").await.unwrap();
         let files = memory_changes(&dir, &rev).await;
         // The next turn, mid-way: another line changed, not committed.
         std::fs::write(
             dir.join(SOUL_FILE),
-            SOUL_BASE.replace("line one", "line ONE").replace("line three", "line THREE"),
+            SOUL_BASE
+                .replace("line one", "line ONE")
+                .replace("line three", "line THREE"),
         )
         .unwrap();
-        let undo = undo_memory(&dir, &rev, &files, "owner: undo").await.unwrap();
+        let undo = undo_memory(&dir, &rev, &files, "owner: undo")
+            .await
+            .unwrap();
         let mine = undo.commit.expect("the undo's commit");
         let diff = diff_of(&dir, &mine).await;
-        assert!(diff.contains("-line ONE") && diff.contains("+line one"), "{diff}");
-        assert!(!diff.contains("THREE"), "the assistant's line is not the owner's: {diff}");
+        assert!(
+            diff.contains("-line ONE") && diff.contains("+line one"),
+            "{diff}"
+        );
+        assert!(
+            !diff.contains("THREE"),
+            "the assistant's line is not the owner's: {diff}"
+        );
         assert_eq!(
             read_text(&dir, SOUL_FILE),
             SOUL_BASE.replace("line three", "line THREE"),
@@ -6926,7 +7362,10 @@ mod tests {
         );
         let turn = commit(&dir, "turn 2").await.expect("the turn's own commit");
         let diff = diff_of(&dir, &turn).await;
-        assert!(diff.contains("+line THREE") && !diff.contains("line ONE"), "{diff}");
+        assert!(
+            diff.contains("+line THREE") && !diff.contains("line ONE"),
+            "{diff}"
+        );
     }
 
     /// A draft applied while the turn changes the same file: the draft's
@@ -6935,22 +7374,40 @@ mod tests {
     async fn a_draft_applied_mid_turn_is_the_draft_alone() {
         let (_tmp, dir) = soul_repo().await;
         std::fs::write(dir.join(SOUL_FILE), SOUL_BASE.replace("line one", "tidied")).unwrap();
-        let done = commit_turn(&dir, "tidy", |f| f.kind == "soul", "aside").await.unwrap();
+        let done = commit_turn(&dir, "tidy", |f| f.kind == "soul", "aside")
+            .await
+            .unwrap();
         let aside = done.aside.expect("set aside");
         assert_eq!(read_text(&dir, SOUL_FILE), SOUL_BASE);
         let files = memory_changes(&dir, &aside).await;
-        std::fs::write(dir.join(SOUL_FILE), SOUL_BASE.replace("line three", "the turn's")).unwrap();
-        let applied = undo_whole(&dir, &aside, &files, "owner: apply").await.unwrap();
+        std::fs::write(
+            dir.join(SOUL_FILE),
+            SOUL_BASE.replace("line three", "the turn's"),
+        )
+        .unwrap();
+        let applied = undo_whole(&dir, &aside, &files, "owner: apply")
+            .await
+            .unwrap();
         let commit_rev = applied.commit.expect("the draft's commit");
         let diff = diff_of(&dir, &commit_rev).await;
-        assert!(diff.contains("+tidied") && !diff.contains("the turn's"), "{diff}");
+        assert!(
+            diff.contains("+tidied") && !diff.contains("the turn's"),
+            "{diff}"
+        );
         assert_eq!(
             read_text(&dir, SOUL_FILE),
-            SOUL_BASE.replace("line one", "tidied").replace("line three", "the turn's")
+            SOUL_BASE
+                .replace("line one", "tidied")
+                .replace("line three", "the turn's")
         );
         let back = memory_changes(&dir, &commit_rev).await;
-        undo_memory(&dir, &commit_rev, &back, "owner: undo").await.unwrap();
-        assert_eq!(read_text(&dir, SOUL_FILE), SOUL_BASE.replace("line three", "the turn's"));
+        undo_memory(&dir, &commit_rev, &back, "owner: undo")
+            .await
+            .unwrap();
+        assert_eq!(
+            read_text(&dir, SOUL_FILE),
+            SOUL_BASE.replace("line three", "the turn's")
+        );
     }
 
     /// An entry deleted, and what to call the owner changed, while the turn
@@ -6965,21 +7422,45 @@ mod tests {
         commit(&dir, "turn 0").await.unwrap();
         // Mid-turn: the assistant adds an index line and a line about the owner.
         write_file(&dir, "memory/new.md", "new\n").unwrap();
-        write_file(&dir, MEMORY_FILE, "# Memory\n- [Old](memory/old.md)\n- [New](memory/new.md)\n").unwrap();
-        write_file(&dir, USER_FILE, "# The owner\nName: Sam\n\nLikes: tea, and jazz\n").unwrap();
-        delete_entry_for_owner(&dir, "memory/old.md", "owner: delete").await.unwrap();
+        write_file(
+            &dir,
+            MEMORY_FILE,
+            "# Memory\n- [Old](memory/old.md)\n- [New](memory/new.md)\n",
+        )
+        .unwrap();
+        write_file(
+            &dir,
+            USER_FILE,
+            "# The owner\nName: Sam\n\nLikes: tea, and jazz\n",
+        )
+        .unwrap();
+        delete_entry_for_owner(&dir, "memory/old.md", "owner: delete")
+            .await
+            .unwrap();
         let deleted = head_of(&dir).await;
         let diff = diff_of(&dir, &deleted).await;
-        assert!(diff.contains("-- [Old](memory/old.md)") && !diff.contains("New"), "{diff}");
-        assert_eq!(read_text(&dir, MEMORY_FILE), "# Memory\n- [New](memory/new.md)\n");
+        assert!(
+            diff.contains("-- [Old](memory/old.md)") && !diff.contains("New"),
+            "{diff}"
+        );
+        assert_eq!(
+            read_text(&dir, MEMORY_FILE),
+            "# Memory\n- [New](memory/new.md)\n"
+        );
         let rename = |text: Option<&str>| text.map(|t| t.replace("Name: Sam", "Name: Sammy"));
         let edited = write_for_owner(&dir, &[(USER_FILE, &rename)], "owner: name")
             .await
             .unwrap()
             .expect("the owner's commit");
         let diff = diff_of(&dir, &edited).await;
-        assert!(diff.contains("+Name: Sammy") && !diff.contains("jazz"), "{diff}");
-        assert_eq!(read_text(&dir, USER_FILE), "# The owner\nName: Sammy\n\nLikes: tea, and jazz\n");
+        assert!(
+            diff.contains("+Name: Sammy") && !diff.contains("jazz"),
+            "{diff}"
+        );
+        assert_eq!(
+            read_text(&dir, USER_FILE),
+            "# The owner\nName: Sammy\n\nLikes: tea, and jazz\n"
+        );
         let turn = commit(&dir, "turn 1").await.unwrap();
         let files = memory_changes(&dir, &turn).await;
         assert!(files.iter().any(|f| f.path == "memory/new.md"));
@@ -7000,12 +7481,20 @@ mod tests {
     async fn an_undo_that_collides_with_the_turn_waits_for_it() {
         let (_tmp, dir) = soul_repo().await;
         write_file(&dir, "memory/x.md", "x\n").unwrap();
-        std::fs::write(dir.join(SOUL_FILE), SOUL_BASE.replace("line one", "line ONE")).unwrap();
+        std::fs::write(
+            dir.join(SOUL_FILE),
+            SOUL_BASE.replace("line one", "line ONE"),
+        )
+        .unwrap();
         let rev = commit(&dir, "turn 1").await.unwrap();
         let files = memory_changes(&dir, &rev).await;
         assert_eq!(files.len(), 2);
         // The turn rewrites the very line the undo would put back.
-        std::fs::write(dir.join(SOUL_FILE), SOUL_BASE.replace("line one", "line 1!")).unwrap();
+        std::fs::write(
+            dir.join(SOUL_FILE),
+            SOUL_BASE.replace("line one", "line 1!"),
+        )
+        .unwrap();
         let head = head_of(&dir).await;
         for whole in [false, true] {
             let tried = if whole {
@@ -7017,12 +7506,17 @@ mod tests {
             assert!(why.contains("SOUL.md") && why.contains("turn"), "{why}");
             assert_eq!(head_of(&dir).await, head);
             assert_eq!(read_text(&dir, "memory/x.md"), "x\n");
-            assert_eq!(read_text(&dir, SOUL_FILE), SOUL_BASE.replace("line one", "line 1!"));
+            assert_eq!(
+                read_text(&dir, SOUL_FILE),
+                SOUL_BASE.replace("line one", "line 1!")
+            );
         }
         // The turn's own change committed: the undo now fits (or keeps what
         // does not, as it always has).
         commit(&dir, "turn 2").await.unwrap();
-        let undo = undo_memory(&dir, &rev, &files, "owner: undo").await.unwrap();
+        let undo = undo_memory(&dir, &rev, &files, "owner: undo")
+            .await
+            .unwrap();
         assert!(undo.back.contains(&"memory/x.md".to_string()), "{undo:?}");
     }
 
@@ -7041,14 +7535,28 @@ mod tests {
                 "HEAD" => owner_fail::commit(),
                 _ => owner_fail::write_at(1),
             }
-            assert!(undo_memory(&dir, &rev, &files, "owner: undo").await.is_err(), "{fail}");
+            assert!(
+                undo_memory(&dir, &rev, &files, "owner: undo")
+                    .await
+                    .is_err(),
+                "{fail}"
+            );
             assert_eq!(head_of(&dir).await, head, "{fail}");
             assert_eq!(read_text(&dir, "memory/x.md"), "x\n", "{fail}");
-            assert_eq!(read_text(&dir, MEMORY_FILE), "# Memory\n- [X](memory/x.md)\n", "{fail}");
-            assert!(out(&dir, &["status", "--porcelain"]).await.is_empty(), "{fail}");
+            assert_eq!(
+                read_text(&dir, MEMORY_FILE),
+                "# Memory\n- [X](memory/x.md)\n",
+                "{fail}"
+            );
+            assert!(
+                out(&dir, &["status", "--porcelain"]).await.is_empty(),
+                "{fail}"
+            );
         }
         // Nothing left over: the undo goes through after.
-        undo_memory(&dir, &rev, &files, "owner: undo").await.unwrap();
+        undo_memory(&dir, &rev, &files, "owner: undo")
+            .await
+            .unwrap();
         assert!(!dir.join("memory/x.md").exists());
     }
 
@@ -7073,7 +7581,11 @@ mod tests {
         std::fs::remove_file(&lock).unwrap();
         std::fs::write(dir.join(SOUL_FILE), "# Persona\nNext.\n").unwrap();
         let turn = commit(&dir, "turn 1").await.unwrap();
-        let changed = out(&dir, &["diff-tree", "-r", "--name-status", "--no-commit-id", &turn]).await;
+        let changed = out(
+            &dir,
+            &["diff-tree", "-r", "--name-status", "--no-commit-id", &turn],
+        )
+        .await;
         assert_eq!(changed, "M\tSOUL.md");
         assert_eq!(read_text(&dir, USER_FILE), "# The owner\nSam.\n");
     }
@@ -7094,7 +7606,11 @@ mod tests {
             assert!(done.aside.is_none(), "{fail}");
             assert!(done.not_aside_why.is_some(), "{fail}");
             assert_eq!(read_text(&dir, "memory/x.md"), "x\n", "{fail}");
-            assert_eq!(read_text(&dir, MEMORY_FILE), "# Memory\n- [X](memory/x.md)\n", "{fail}");
+            assert_eq!(
+                read_text(&dir, MEMORY_FILE),
+                "# Memory\n- [X](memory/x.md)\n",
+                "{fail}"
+            );
             // The next turn's card shows nothing the set-aside wrote.
             assert!(commit(&dir, "turn 2").await.is_none(), "{fail}");
         }
@@ -7112,13 +7628,19 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            out(&dir, &["diff-tree", "-r", "--name-only", "--no-commit-id", &mine]).await,
+            out(
+                &dir,
+                &["diff-tree", "-r", "--name-only", "--no-commit-id", &mine]
+            )
+            .await,
             SOUL_FILE
         );
         let turn = commit(&dir, "turn").await.unwrap();
         let files = memory_changes(&dir, &turn).await;
         assert_eq!(shape(&files), vec![("memory/x.md", "added", "entry", "x")]);
-        undo_memory(&dir, &turn, &files, "owner: undo").await.unwrap();
+        undo_memory(&dir, &turn, &files, "owner: undo")
+            .await
+            .unwrap();
         assert_eq!(read_text(&dir, SOUL_FILE), "# Persona\nThe owner's.\n");
     }
 
@@ -7139,7 +7661,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("USER.md"), "{err}");
-        assert_eq!(read_text(&dir, USER_FILE), "# The owner\nName: Sam\nLikes: tea\n");
+        assert_eq!(
+            read_text(&dir, USER_FILE),
+            "# The owner\nName: Sam\nLikes: tea\n"
+        );
         assert_eq!(head_of(&dir).await, head);
     }
 
@@ -7151,16 +7676,28 @@ mod tests {
         let (_tmp, dir) = memory_repo().await;
         write_file(&dir, "memory/a.md", "a\n").unwrap();
         write_file(&dir, "memory/b.md", "b\n").unwrap();
-        write_file(&dir, MEMORY_FILE, "# Memory\n- [A](memory/a.md)\n- [B](memory/b.md)\n").unwrap();
+        write_file(
+            &dir,
+            MEMORY_FILE,
+            "# Memory\n- [A](memory/a.md)\n- [B](memory/b.md)\n",
+        )
+        .unwrap();
         commit(&dir, "turn 0").await.unwrap();
         out(&dir, &["checkout", "-q", "--orphan", "loose"]).await;
-        delete_entry_for_owner(&dir, "memory/a.md", "owner: delete").await.unwrap();
-        assert_eq!(out(&dir, &["symbolic-ref", "HEAD"]).await, "refs/heads/main");
+        delete_entry_for_owner(&dir, "memory/a.md", "owner: delete")
+            .await
+            .unwrap();
+        assert_eq!(
+            out(&dir, &["symbolic-ref", "HEAD"]).await,
+            "refs/heads/main"
+        );
         assert_eq!(
             out(&dir, &["show", &format!("HEAD:{MEMORY_FILE}")]).await,
             "# Memory\n- [B](memory/b.md)"
         );
-        assert!(git(&dir, &["cat-file", "-e", "HEAD:memory/b.md"]).await.is_ok());
+        assert!(git(&dir, &["cat-file", "-e", "HEAD:memory/b.md"])
+            .await
+            .is_ok());
     }
 
     /// An owner's save of a file untracked and ignored: written, never
@@ -7173,9 +7710,13 @@ mod tests {
         std::fs::write(dir.join(".gitignore"), ignore).unwrap();
         commit(&dir, "turn 0").await.unwrap();
         let update = |_: Option<&str>| Some("# The owner\nPrivate.\n".to_string());
-        write_for_owner(&dir, &[(USER_FILE, &update)], "owner: edit").await.unwrap();
+        write_for_owner(&dir, &[(USER_FILE, &update)], "owner: edit")
+            .await
+            .unwrap();
         assert_eq!(read_text(&dir, USER_FILE), "# The owner\nPrivate.\n");
-        assert!(git(&dir, &["cat-file", "-e", &format!("HEAD:{USER_FILE}")]).await.is_err());
+        assert!(git(&dir, &["cat-file", "-e", &format!("HEAD:{USER_FILE}")])
+            .await
+            .is_err());
     }
 
     /// A write that fails, the entries' folder made a link out meanwhile:
@@ -7197,9 +7738,14 @@ mod tests {
             std::fs::rename(d.join(MEMORY_DIR), d.join("memory.real")).unwrap();
             std::os::unix::fs::symlink(&o, d.join(MEMORY_DIR)).unwrap();
         });
-        let err = undo_memory(&dir, &rev, &files, "owner: undo").await.unwrap_err();
+        let err = undo_memory(&dir, &rev, &files, "owner: undo")
+            .await
+            .unwrap_err();
         assert!(err.contains("not put back"), "{err}");
-        assert_eq!(std::fs::read_to_string(outside.join("x.md")).unwrap(), "outside\n");
+        assert_eq!(
+            std::fs::read_to_string(outside.join("x.md")).unwrap(),
+            "outside\n"
+        );
     }
 
     /// A skill approved as committed loads where the working tree keeps it
@@ -7210,7 +7756,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let text = "---\nname: ship\ndescription: ship\n---\n# Ship\n";
-        write_file(dir, "process-skills/ship/SKILL.md", &text.replace('\n', "\r\n")).unwrap();
+        write_file(
+            dir,
+            "process-skills/ship/SKILL.md",
+            &text.replace('\n', "\r\n"),
+        )
+        .unwrap();
         let approved = SkillSwitches {
             off: Default::default(),
             approved: [("ship".to_string(), content_hash(text))].into(),
@@ -7228,14 +7779,24 @@ mod tests {
         let d = dir.clone();
         owner_fail::between(move || {
             let o = std::process::Command::new("git")
-                .args(["-c", "core.hooksPath=/dev/null", "symbolic-ref", "HEAD", "refs/heads/other"])
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "symbolic-ref",
+                    "HEAD",
+                    "refs/heads/other",
+                ])
                 .current_dir(&d)
                 .output()
                 .unwrap();
             assert!(o.status.success());
         });
         let update = |_: Option<&str>| Some("# The owner\nSam.\n".to_string());
-        assert!(write_for_owner(&dir, &[(USER_FILE, &update)], "owner: edit").await.is_err());
+        assert!(
+            write_for_owner(&dir, &[(USER_FILE, &update)], "owner: edit")
+                .await
+                .is_err()
+        );
         assert_eq!(out(&dir, &["rev-parse", "refs/heads/main"]).await, head);
         assert_eq!(out(&dir, &["rev-parse", "refs/heads/other"]).await, head);
     }
@@ -7264,7 +7825,16 @@ mod tests {
         let (_tmp, dir) = memory_repo().await;
         out(&dir, &["rm", "-q", "--cached", SOUL_FILE]).await;
         let blob = out(&dir, &["hash-object", "-w", SOUL_FILE]).await;
-        out(&dir, &["update-index", "--add", "--cacheinfo", &format!("100644,{blob},soul.md")]).await;
+        out(
+            &dir,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("100644,{blob},soul.md"),
+            ],
+        )
+        .await;
         let ignore = format!("{}/{SOUL_FILE}\n", read_text(&dir, ".gitignore"));
         std::fs::write(dir.join(".gitignore"), ignore).unwrap();
         out(&dir, &["add", ".gitignore"]).await;
@@ -7274,9 +7844,15 @@ mod tests {
             .await
             .unwrap()
             .expect("committed");
-        assert_eq!(out(&dir, &["show", &format!("{rev}:{SOUL_FILE}")]).await, "# Persona\nThe owner's.");
+        assert_eq!(
+            out(&dir, &["show", &format!("{rev}:{SOUL_FILE}")]).await,
+            "# Persona\nThe owner's."
+        );
         let tree = out(&dir, &["ls-tree", "--name-only", &rev]).await;
-        let spellings: Vec<&str> = tree.lines().filter(|l| l.eq_ignore_ascii_case(SOUL_FILE)).collect();
+        let spellings: Vec<&str> = tree
+            .lines()
+            .filter(|l| l.eq_ignore_ascii_case(SOUL_FILE))
+            .collect();
         assert_eq!(spellings, vec![SOUL_FILE], "{tree}");
     }
 
@@ -7296,11 +7872,20 @@ mod tests {
         // file the history no longer takes.
         std::fs::remove_file(dir.join(skill)).unwrap();
         let head = head_of(&dir).await;
-        let done = commit_turn(&dir, "turn 2", |f| f.kind == "skill", "aside").await.unwrap();
+        let done = commit_turn(&dir, "turn 2", |f| f.kind == "skill", "aside")
+            .await
+            .unwrap();
         assert!(done.aside.is_none(), "no commit set it aside: {done:?}");
-        assert_eq!(head_of(&dir).await, done.rev, "the turn's commit, nothing after");
+        assert_eq!(
+            head_of(&dir).await,
+            done.rev,
+            "the turn's commit, nothing after"
+        );
         assert_ne!(done.rev, head);
-        assert!(read_file(&dir, skill).unwrap().is_none(), "as the turn left it");
+        assert!(
+            read_file(&dir, skill).unwrap().is_none(),
+            "as the turn left it"
+        );
     }
 
     /// A set-aside of a skill alone that cannot be committed leaves the
@@ -7319,7 +7904,9 @@ mod tests {
         owner_fail::between(move || {
             write_file(&d, MEMORY_FILE, "# Memory\n- meanwhile\n").unwrap();
         });
-        let done = commit_turn(&dir, "turn 2", |f| f.kind == "skill", "aside").await.unwrap();
+        let done = commit_turn(&dir, "turn 2", |f| f.kind == "skill", "aside")
+            .await
+            .unwrap();
         assert!(done.aside.is_none());
         assert_eq!(read_text(&dir, MEMORY_FILE), "# Memory\n- meanwhile\n");
         assert!(read_file(&dir, skill).unwrap().is_none());
@@ -7333,7 +7920,9 @@ mod tests {
         let rev = commit(&dir, "turn").await.unwrap();
         let files = memory_changes(&dir, &rev).await;
         owner_fail::commit();
-        assert!(undo_memory(&dir, &rev, &files, "owner: undo").await.is_err());
+        assert!(undo_memory(&dir, &rev, &files, "owner: undo")
+            .await
+            .is_err());
         assert_eq!(read_text(&dir, "memory/a, b.md"), "ab\n");
     }
 
@@ -7351,7 +7940,9 @@ mod tests {
         owner_fail::on_fail(move || {
             write_file(&d, "memory/x.md", "the assistant's, since\n").unwrap();
         });
-        let err = undo_memory(&dir, &rev, &files, "owner: undo").await.unwrap_err();
+        let err = undo_memory(&dir, &rev, &files, "owner: undo")
+            .await
+            .unwrap_err();
         assert!(err.contains("memory/x.md"), "{err}");
         assert_eq!(read_text(&dir, "memory/x.md"), "the assistant's, since\n");
     }
@@ -7407,10 +7998,15 @@ mod tests {
         assert_eq!(memory_changes(&dir, &rev).await[0].status, "deleted");
         no_blob_holds(&dir, "secret").await;
         let update = |_: Option<&str>| Some("# Persona\nMine.\n".to_string());
-        write_for_owner(&dir, &[(SOUL_FILE, &update)], "owner: edit").await.unwrap();
+        write_for_owner(&dir, &[(SOUL_FILE, &update)], "owner: edit")
+            .await
+            .unwrap();
         assert!(!is_symlink(&dir.join(SOUL_FILE)));
         assert_eq!(read_text(&dir, SOUL_FILE), "# Persona\nMine.\n");
-        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "the owner's secret\n");
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "the owner's secret\n"
+        );
     }
 
     /// A junction at a fixed name reads as no file, its folder outside is
@@ -7436,7 +8032,9 @@ mod tests {
         assert!(!tree.lines().any(|l| l.starts_with("SOUL.md")), "{tree}");
         no_blob_holds(&dir, "secret").await;
         let update = |_: Option<&str>| Some("# Persona\nMine.\n".to_string());
-        write_for_owner(&dir, &[(SOUL_FILE, &update)], "owner: edit").await.unwrap();
+        write_for_owner(&dir, &[(SOUL_FILE, &update)], "owner: edit")
+            .await
+            .unwrap();
         assert_eq!(read_text(&dir, SOUL_FILE), "# Persona\nMine.\n");
         assert_eq!(
             std::fs::read_to_string(outside.join("inside.md")).unwrap(),
@@ -7462,7 +8060,9 @@ mod tests {
         icacls(&["/grant", "*S-1-5-32-545:(R)"]);
         let before = icacls(&[]);
         let update = |_: Option<&str>| Some("# The owner\nPrivate.\n".to_string());
-        write_for_owner(&dir, &[(USER_FILE, &update)], "owner: edit").await.unwrap();
+        write_for_owner(&dir, &[(USER_FILE, &update)], "owner: edit")
+            .await
+            .unwrap();
         assert_eq!(read_text(&dir, USER_FILE), "# The owner\nPrivate.\n");
         assert_eq!(icacls(&[]), before);
     }
@@ -7478,8 +8078,14 @@ mod tests {
         std::fs::create_dir_all(dir.join("child")).unwrap();
         std::fs::create_dir_all(root.join("aliases")).unwrap();
         std::os::unix::fs::symlink(dir.join("child"), root.join("aliases").join("link")).unwrap();
-        assert_eq!(normalized(&root.join("aliases").join("link").join("..")), dir);
-        assert!(overlaps(&root.join("aliases").join("link").join(".."), &dir));
+        assert_eq!(
+            normalized(&root.join("aliases").join("link").join("..")),
+            dir
+        );
+        assert!(overlaps(
+            &root.join("aliases").join("link").join(".."),
+            &dir
+        ));
         assert_eq!(
             normalized(&root.join("missing").join("..").join("worker").join("new")),
             dir.join("new")

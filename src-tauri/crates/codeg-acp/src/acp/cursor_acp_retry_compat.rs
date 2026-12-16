@@ -704,7 +704,7 @@ pub fn maybe_apply(platform_dir: &Path, version: &str) -> CompatPatchStatus {
     let content = match std::fs::read_to_string(&bundle_path) {
         Ok(content) => content,
         Err(err) => {
-            tracing::warn!(target: "codeg_lib::acp::cursor_acp_retry_compat", 
+            tracing::warn!(target: "codeg_lib::acp::cursor_acp_retry_compat",
                 "Cursor ACP retry compatibility patch: read failed (version={}, bundle={}, err={})",
                 normalized,
                 bundle_path.display(),
@@ -760,7 +760,7 @@ pub fn maybe_apply(platform_dir: &Path, version: &str) -> CompatPatchStatus {
         // Report the mismatch instead, so it stays inside the attempt budget
         // and the log names something a maintainer can act on.
         None if legacy_codeg_policy().is_match(&content) => {
-            tracing::error!(target: "codeg_lib::acp::cursor_acp_retry_compat", 
+            tracing::error!(target: "codeg_lib::acp::cursor_acp_retry_compat",
                 "Cursor ACP retry compatibility patch: bundle carries codeg's earlier \
                  wrong-local splice but no repair could be planned \
                  (version={}, bundle={})",
@@ -815,7 +815,7 @@ pub fn maybe_apply(platform_dir: &Path, version: &str) -> CompatPatchStatus {
             (Cow::Owned(patched), status)
         }
         FollowUpPlan::Unrecognised => {
-            tracing::warn!(target: "codeg_lib::acp::cursor_acp_retry_compat", 
+            tracing::warn!(target: "codeg_lib::acp::cursor_acp_retry_compat",
                 "Cursor ACP retry compatibility patch: the run closure the completion \
                  drain reuses was not recognised, so follow-up actions keep the user \
                  message's retry policy (version={}, bundle={})",
@@ -832,7 +832,7 @@ pub fn maybe_apply(platform_dir: &Path, version: &str) -> CompatPatchStatus {
     }
 
     if let Err(err) = write_atomically(&bundle_path, &patched) {
-        tracing::warn!(target: "codeg_lib::acp::cursor_acp_retry_compat", 
+        tracing::warn!(target: "codeg_lib::acp::cursor_acp_retry_compat",
             "Cursor ACP retry compatibility patch: write failed (version={}, bundle={}, err={})",
             normalized,
             bundle_path.display(),
@@ -1012,13 +1012,13 @@ fn normalize_version_label(version: &str) -> String {
 
 fn log_status(status: CompatPatchStatus, version: &str, bundle: Option<&Path>) {
     match bundle {
-        Some(path) => tracing::info!(target: "codeg_lib::acp::cursor_acp_retry_compat", 
+        Some(path) => tracing::info!(target: "codeg_lib::acp::cursor_acp_retry_compat",
             "Cursor ACP retry compatibility patch: {} (version={}, bundle={})",
             status.log_label(),
             version,
             path.display()
         ),
-        None => tracing::info!(target: "codeg_lib::acp::cursor_acp_retry_compat", 
+        None => tracing::info!(target: "codeg_lib::acp::cursor_acp_retry_compat",
             "Cursor ACP retry compatibility patch: {} (version={})",
             status.log_label(),
             version

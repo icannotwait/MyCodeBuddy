@@ -18,7 +18,6 @@
 use sea_orm::{ConnectionTrait, DbBackend, Statement, Value};
 use sea_orm_migration::prelude::*;
 
-
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
@@ -352,15 +351,18 @@ pub mod legacy {
                         .unwrap_or_default();
                     let config: CodexModelConfig =
                         serde_json::from_value(Value::Object(obj)).unwrap_or_default();
-                    let mut ids: Vec<String> =
-                        config.customs.into_iter().map(|c| c.slug).collect();
+                    let mut ids: Vec<String> = config.customs.into_iter().map(|c| c.slug).collect();
                     ids.extend(selected);
                     ids.extend(config.default);
                     return ids;
                 }
                 if let Some(models) = obj.get("models").and_then(Value::as_array) {
                     let mut ids: Vec<String> = models.iter().filter_map(legacy_slug).collect();
-                    ids.extend(obj.get("default").and_then(Value::as_str).map(str::to_owned));
+                    ids.extend(
+                        obj.get("default")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                    );
                     return ids;
                 }
                 Vec::new()

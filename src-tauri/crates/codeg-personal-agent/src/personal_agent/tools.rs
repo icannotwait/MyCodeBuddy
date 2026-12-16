@@ -30,7 +30,8 @@ use crate::models::personal_agent::PersonalAgentChange;
 pub use crate::acp::pa_bridge::ToolOutcome;
 
 fn int(args: &Value, key: &str) -> Option<i64> {
-    args.get(key).and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()))
+    args.get(key)
+        .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()))
 }
 
 /// `suggest: true` (6.7): the call is only the assistant's idea — `Some`
@@ -99,9 +100,7 @@ pub async fn call(parent_connection_id: &str, tool: &str, args: Value) -> ToolOu
         return ToolOutcome::refused(crate::acp::pa_bridge::NOT_RUNNING);
     };
     let Some(engine) = host.engine_by_connection(parent_connection_id).await else {
-        return ToolOutcome::refused(
-            "these tools belong to an assistant's current session only",
-        );
+        return ToolOutcome::refused("these tools belong to an assistant's current session only");
     };
     answer(&engine, tool, args).await
 }
@@ -152,8 +151,11 @@ async fn answer(engine: &Arc<PersonalAgentEngine>, tool: &str, args: Value) -> T
                 .await
                 .unwrap_or_default();
             // Open in the workspace, and kept an eye on (`prefs.projects`).
-            let open: std::collections::HashSet<i32> =
-                super::projects::eligible_projects(db).await.iter().map(|f| f.id).collect();
+            let open: std::collections::HashSet<i32> = super::projects::eligible_projects(db)
+                .await
+                .iter()
+                .map(|f| f.id)
+                .collect();
             let scope = engine.prefs().await.projects;
             let rows: Vec<Value> = folders
                 .iter()
@@ -306,7 +308,10 @@ async fn answer(engine: &Arc<PersonalAgentEngine>, tool: &str, args: Value) -> T
             }
         }
         "dispatch_followup" => {
-            let Some(id) = args.get("dispatch_id").and_then(|v| super::marked_id(v, 'd')) else {
+            let Some(id) = args
+                .get("dispatch_id")
+                .and_then(|v| super::marked_id(v, 'd'))
+            else {
                 return ToolOutcome::refused("`dispatch_id` is required");
             };
             let message = string(&args, "message").unwrap_or_default();
@@ -369,9 +374,9 @@ async fn answer(engine: &Arc<PersonalAgentEngine>, tool: &str, args: Value) -> T
             let intent = string(&args, "intent");
             let followup = {
                 let engine = engine.clone();
-                tokio::spawn(async move {
-                    engine.followup_or_confirm(id, message, intent, auth).await
-                })
+                tokio::spawn(
+                    async move { engine.followup_or_confirm(id, message, intent, auth).await },
+                )
             };
             match followup.await.unwrap_or_else(|e| Err(e.to_string())) {
                 Ok(Ok(text)) => ToolOutcome::ok(text, json!({ "dispatch_id": id })),
@@ -381,12 +386,15 @@ async fn answer(engine: &Arc<PersonalAgentEngine>, tool: &str, args: Value) -> T
         }
         "dispatch_answer" => engine.dispatch_answer_call(&args).await,
         "dispatch_wait" => {
-            let Some(id) = args.get("dispatch_id").and_then(|v| super::marked_id(v, 'd')) else {
+            let Some(id) = args
+                .get("dispatch_id")
+                .and_then(|v| super::marked_id(v, 'd'))
+            else {
                 return ToolOutcome::refused("`dispatch_id` is required");
             };
             // Not told: as long as one call waits. 0: a look, no wait.
-            let wait = int(&args, "wait_ms")
-                .map(|ms| std::time::Duration::from_millis(ms.max(0) as u64));
+            let wait =
+                int(&args, "wait_ms").map(|ms| std::time::Duration::from_millis(ms.max(0) as u64));
             engine.dispatch_wait(id, wait).await
         }
         "dispatch_stop" => engine.dispatch_stop_call(&args).await,
@@ -457,7 +465,10 @@ async fn answer(engine: &Arc<PersonalAgentEngine>, tool: &str, args: Value) -> T
                 Err(e) => ToolOutcome::refused(e),
                 Ok(Ok(sent)) => {
                     let m = &sent.message;
-                    let thread = m.thread_id.map(|t| format!(" on thread t{t}")).unwrap_or_default();
+                    let thread = m
+                        .thread_id
+                        .map(|t| format!(" on thread t{t}"))
+                        .unwrap_or_default();
                     let text = if sent.earlier {
                         format!(
                             "Already sent: the turn this delivery repeats sent this same message, \
@@ -499,7 +510,9 @@ async fn answer(engine: &Arc<PersonalAgentEngine>, tool: &str, args: Value) -> T
                     )
                 }
             };
-            let items = svc::list_items(&db.conn, bot, &statuses, 100).await.unwrap_or_default();
+            let items = svc::list_items(&db.conn, bot, &statuses, 100)
+                .await
+                .unwrap_or_default();
             let tz = engine.owner_tz().await;
             let now = super::clock::now();
             let mut rows = Vec::new();
@@ -652,7 +665,9 @@ async fn answer(engine: &Arc<PersonalAgentEngine>, tool: &str, args: Value) -> T
                 Some("waiting") => Some(ItemStatus::Waiting),
                 Some("done") => Some(ItemStatus::Done),
                 Some("dropped") => Some(ItemStatus::Dropped),
-                Some(_) => return ToolOutcome::refused("`status` must be open, waiting, done or dropped"),
+                Some(_) => {
+                    return ToolOutcome::refused("`status` must be open, waiting, done or dropped")
+                }
             };
             let waits_for = match string(&args, "waits_for").as_deref() {
                 None => None,
@@ -661,22 +676,23 @@ async fn answer(engine: &Arc<PersonalAgentEngine>, tool: &str, args: Value) -> T
                 Some("time") => Some(WaitsFor::Time),
                 Some("external") => Some(WaitsFor::External),
                 Some(_) => {
-                    return ToolOutcome::refused("`waits_for` must be owner, agent, time or external")
+                    return ToolOutcome::refused(
+                        "`waits_for` must be owner, agent, time or external",
+                    )
                 }
             };
             let summary = string(&args, "summary").map(|s| s.chars().take(500).collect::<String>());
-            let on_done = string(&args, "on_done").map(|s| s.chars().take(2_000).collect::<String>());
+            let on_done =
+                string(&args, "on_done").map(|s| s.chars().take(2_000).collect::<String>());
             let (tz, mornings) = engine.owner_day().await;
             let now = super::clock::now();
             let item_id = match given(&args, "item_id") {
                 None => None,
                 Some(v) => match super::marked_id(v, 'i') {
                     Some(id) => Some(id),
-                    None => {
-                        return ToolOutcome::refused(
-                            "`item_id` is the matter's number (i7 is 7); leave it out to add a new one",
-                        )
-                    }
+                    None => return ToolOutcome::refused(
+                        "`item_id` is the matter's number (i7 is 7); leave it out to add a new one",
+                    ),
                 },
             };
             match item_id {
@@ -707,10 +723,11 @@ async fn answer(engine: &Arc<PersonalAgentEngine>, tool: &str, args: Value) -> T
                         }
                         _ => {}
                     }
-                    let mut time = match reminders::time_from_args(&args, Some(&item), tz, now, mornings) {
-                        Ok(t) => t,
-                        Err(e) => return ToolOutcome::refused(e),
-                    };
+                    let mut time =
+                        match reminders::time_from_args(&args, Some(&item), tz, now, mornings) {
+                            Ok(t) => t,
+                            Err(e) => return ToolOutcome::refused(e),
+                        };
                     let mut status = status;
                     let mut waits_for = waits_for;
                     let mut again = None;
@@ -723,7 +740,10 @@ async fn answer(engine: &Arc<PersonalAgentEngine>, tool: &str, args: Value) -> T
                             waits_for.get_or_insert(WaitsFor::Time);
                         }
                     }
-                    let new_due = time.as_ref().and_then(|t| t.due_at).filter(|d| Some(*d) != item.due_at);
+                    let new_due = time
+                        .as_ref()
+                        .and_then(|t| t.due_at)
+                        .filter(|d| Some(*d) != item.due_at);
                     if new_due.is_some() && waits_for.is_none() {
                         waits_for = Some(WaitsFor::Time);
                     }
@@ -746,8 +766,12 @@ async fn answer(engine: &Arc<PersonalAgentEngine>, tool: &str, args: Value) -> T
                                 on_done: on_done.map(Some),
                                 time: time.clone(),
                                 closing: match status {
-                                    Some(ItemStatus::Done) => Some(svc::Closing::new(svc::Closer::Agent, "done")),
-                                    Some(ItemStatus::Dropped) => Some(svc::Closing::new(svc::Closer::Agent, "dropped")),
+                                    Some(ItemStatus::Done) => {
+                                        Some(svc::Closing::new(svc::Closer::Agent, "done"))
+                                    }
+                                    Some(ItemStatus::Dropped) => {
+                                        Some(svc::Closing::new(svc::Closer::Agent, "dropped"))
+                                    }
                                     _ => None,
                                 },
                                 answer: None,
@@ -758,7 +782,12 @@ async fn answer(engine: &Arc<PersonalAgentEngine>, tool: &str, args: Value) -> T
                         .await;
                     match updated {
                         Ok(i) => {
-                            let mut text = format!("Updated i{}: {} · {}", i.id, i.summary, enum_str(&i.status));
+                            let mut text = format!(
+                                "Updated i{}: {} · {}",
+                                i.id,
+                                i.summary,
+                                enum_str(&i.status)
+                            );
                             if let Some(t) = again {
                                 text.push_str(&format!(
                                     " — done for this time; it comes up again {}",
@@ -869,7 +898,12 @@ async fn answer(engine: &Arc<PersonalAgentEngine>, tool: &str, args: Value) -> T
                         Ok(i) => {
                             engine.emit(PersonalAgentChange::Item { id: i.id });
                             ToolOutcome::ok(
-                                format!("Added i{}: {}{}", i.id, i.summary, time_answer(&i, tz, now)),
+                                format!(
+                                    "Added i{}: {}{}",
+                                    i.id,
+                                    i.summary,
+                                    time_answer(&i, tz, now)
+                                ),
                                 item_answer(&i, tz, now),
                             )
                         }
@@ -881,7 +915,9 @@ async fn answer(engine: &Arc<PersonalAgentEngine>, tool: &str, args: Value) -> T
         "timeline_read" => {
             let limit = int(&args, "limit").unwrap_or(20).clamp(1, 100) as u64;
             let before = int(&args, "before_id").and_then(as_i32);
-            let (rows, has_older) = svc::page(&db.conn, bot, before, limit).await.unwrap_or_default();
+            let (rows, has_older) = svc::page(&db.conn, bot, before, limit)
+                .await
+                .unwrap_or_default();
             let mut lines = Vec::new();
             let mut out = Vec::new();
             for r in rows.into_iter().rev() {
@@ -998,7 +1034,10 @@ fn has_time_args(args: &Value) -> bool {
 
 /// What a dispatch call answers: the new dispatch, or — the call repeating
 /// one a re-delivered turn already made — the dispatch it made then.
-fn dispatched(d: &crate::db::entities::personal_agent_dispatch::Model, earlier: bool) -> ToolOutcome {
+fn dispatched(
+    d: &crate::db::entities::personal_agent_dispatch::Model,
+    earlier: bool,
+) -> ToolOutcome {
     let text = if earlier {
         format!(
             "Already dispatched: the turn this delivery repeats made this same dispatch, d{} \
@@ -1020,13 +1059,18 @@ fn dispatched(d: &crate::db::entities::personal_agent_dispatch::Model, earlier: 
                 .unwrap_or_default(),
         )
     };
-    ToolOutcome::ok(text, json!({ "dispatch_id": d.id, "state": d.state, "earlier": earlier }))
+    ToolOutcome::ok(
+        text,
+        json!({ "dispatch_id": d.id, "state": d.state, "earlier": earlier }),
+    )
 }
 
 /// Tests: `timeline_read` as the agent would call it.
 #[cfg(test)]
 pub async fn timeline_read_for_test(engine: &Arc<PersonalAgentEngine>) -> String {
-    answer(engine, "timeline_read", json!({ "limit": 50 })).await.text
+    answer(engine, "timeline_read", json!({ "limit": 50 }))
+        .await
+        .text
 }
 
 /// Tests: `item_update` as the agent would call it.
@@ -1037,6 +1081,10 @@ pub async fn item_update_for_test(engine: &Arc<PersonalAgentEngine>, args: Value
 
 /// Tests: any tool as the agent would call it.
 #[cfg(test)]
-pub async fn call_for_test(engine: &Arc<PersonalAgentEngine>, tool: &str, args: Value) -> ToolOutcome {
+pub async fn call_for_test(
+    engine: &Arc<PersonalAgentEngine>,
+    tool: &str,
+    args: Value,
+) -> ToolOutcome {
     answer(engine, tool, args).await
 }

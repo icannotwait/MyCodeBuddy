@@ -16,12 +16,12 @@ use serde_json::{json, Value};
 use tokio::time::Instant;
 
 use codeg_protocol::cli_run::output_schema::check_shape;
+use codeg_protocol::cli_run::policy::PermissionPolicy;
 use codeg_protocol::cli_run::service::MAX_PROMPT_BYTES;
 use codeg_protocol::cli_run::wire::{
     capability, CancelReason, ErrorInfo, EventBody, EventsRequest, EventsResponse, PromptBlock,
     ReserveResponse, RunEvent, StartRequest, StartResponse, Subtype,
 };
-use codeg_protocol::cli_run::policy::PermissionPolicy;
 
 use super::args::{GlobalArgs, RunArgs, Target};
 use super::connect::{self, Connection, Env};

@@ -25,8 +25,9 @@ use crate::acp::delegation_shape::{
 };
 // The delegation-shape recognizers moved to `acp::delegation_shape`; these
 // keep their old paths working.
-pub use crate::acp::delegation_shape::{is_delegation_invocation, ARGS_WRAPPER_KEYS};
 use crate::acp::delegation::types::{DelegationError, DelegationOutcome, DelegationSuccess};
+pub use crate::acp::delegation_shape::{is_delegation_invocation, ARGS_WRAPPER_KEYS};
+use crate::acp::emit::emit_with_state;
 use crate::acp::internal_bus::InternalEventBus;
 use crate::acp::manager::ConnectionManager;
 use crate::acp::session_state::{SessionState, TurnStatusWriter};
@@ -36,7 +37,6 @@ use crate::db::entities::conversation::ConversationStatus;
 use crate::db::error::DbError;
 use crate::db::service::{conversation_service, tool_approval_service};
 use crate::logging::throttle::{LagLogThrottle, LAG_LOG_WINDOW};
-use crate::acp::emit::emit_with_state;
 use crate::web::event_bridge::EventEmitter;
 use tokio::sync::RwLock;
 
@@ -193,7 +193,7 @@ async fn handle_event_with_retry(
     match handle_event(db_conn, manager, envelope, broker, known).await {
         Ok(()) => return,
         Err(e) => {
-            tracing::warn!(target: "codeg_lib::acp::lifecycle", 
+            tracing::warn!(target: "codeg_lib::acp::lifecycle",
                 "[lifecycle][WARN] handle_event failed (attempt 1, will retry) for {:?}: {e}",
                 envelope.payload
             );
@@ -207,7 +207,7 @@ async fn handle_event_with_retry(
                 let attempt_num = attempt + 2;
                 let is_last = attempt + 1 == HANDLE_EVENT_RETRY_BACKOFFS.len();
                 let level = if is_last { "ERROR" } else { "WARN" };
-                tracing::warn!(target: "codeg_lib::acp::lifecycle", 
+                tracing::warn!(target: "codeg_lib::acp::lifecycle",
                     "[lifecycle][{level}] handle_event failed (attempt {attempt_num}{}) \
                      for {:?}: {e}",
                     if is_last {
@@ -388,7 +388,11 @@ pub async fn handle_event(
             }
             Ok(())
         }
-        AcpEvent::TurnComplete { origin, stop_reason, .. } => {
+        AcpEvent::TurnComplete {
+            origin,
+            stop_reason,
+            ..
+        } => {
             // Centralized status transition: when the agent reports the turn
             // is done, flip the conversation row and re-broadcast the change
             // as `ConversationStatusChanged`. This lives in the lifecycle
@@ -532,13 +536,9 @@ pub async fn handle_event(
                     return Ok(());
                 };
                 let continues: Vec<String> = current.external_id.into_iter().collect();
-                let preserved = conversation_service::bind_external_id(
-                    db_conn,
-                    cid,
-                    transcript_id,
-                    &continues,
-                )
-                .await?;
+                let preserved =
+                    conversation_service::bind_external_id(db_conn, cid, transcript_id, &continues)
+                        .await?;
                 crate::commands::conversation_ops::emit_conversation_upsert(&emitter, db_conn, cid)
                     .await;
                 crate::commands::conversation_ops::emit_preserved_conversation(
@@ -588,7 +588,7 @@ async fn forward_turn_complete_to_broker(
     let row = match conversation_service::get_by_id(db_conn, conversation_id).await {
         Ok(r) => r,
         Err(e) => {
-            tracing::error!(target: "codeg_lib::acp::lifecycle", 
+            tracing::error!(target: "codeg_lib::acp::lifecycle",
                 "[delegation][lifecycle] couldn't fetch child conversation \
                  {conversation_id} for outcome routing: {e}"
             );
@@ -600,7 +600,7 @@ async fn forward_turn_complete_to_broker(
         None => return, // not a delegation child; nothing to do.
     };
     if row.parent_tool_use_id.is_none() {
-        tracing::info!(target: "codeg_lib::acp::lifecycle", 
+        tracing::info!(target: "codeg_lib::acp::lifecycle",
             "[delegation][lifecycle] conversation {conversation_id} has \
              delegation_call_id but no parent_tool_use_id; dropping"
         );
@@ -693,7 +693,7 @@ async fn try_cache_link(
     // `ConversationLinked` is emitted by `send_prompt_linked` from the
     // connection's own send path, well before any disconnect.
     let Some((state, emitter)) = manager.get_state_and_emitter(connection_id).await else {
-        tracing::warn!(target: "codeg_lib::acp::lifecycle", 
+        tracing::warn!(target: "codeg_lib::acp::lifecycle",
             "[lifecycle][WARN] ConversationLinked for unknown connection {connection_id}; \
              skipping cache (terminal-status hand-off will no-op)"
         );
@@ -1348,7 +1348,7 @@ async fn register_delegation_tool_call_from_event(
             .tombstone_pending_tool_call(&envelope.connection_id, tool_call_id)
             .await;
         if removed {
-            tracing::info!(target: "codeg_lib::acp::lifecycle", 
+            tracing::info!(target: "codeg_lib::acp::lifecycle",
                 "[delegation] tombstoned stale parent tool_call_id={tool_call_id} on conn={} (terminal status={status})",
                 envelope.connection_id
             );
@@ -1404,7 +1404,7 @@ async fn register_delegation_tool_call_from_event(
         return;
     }
     let match_key = extract_delegation_match_key(raw_input);
-    tracing::info!(target: "codeg_lib::acp::lifecycle", 
+    tracing::info!(target: "codeg_lib::acp::lifecycle",
         "[delegation] registering parent tool_call_id={tool_call_id} on conn={} (keyed={}, cursor_mcp_candidate={})",
         envelope.connection_id,
         match_key.is_some(),
@@ -1463,8 +1463,13 @@ mod child_turn_outcome_tests {
             other => panic!("expected a failure, got {other:?}"),
         }
 
-        match child_turn_outcome("end_turn", Some("done".into()), None, 7, AgentType::ClaudeCode)
-        {
+        match child_turn_outcome(
+            "end_turn",
+            Some("done".into()),
+            None,
+            7,
+            AgentType::ClaudeCode,
+        ) {
             DelegationOutcome::Ok(success) => assert_eq!(success.text, "done"),
             other => panic!("expected a success, got {other:?}"),
         }
@@ -1516,9 +1521,7 @@ mod delegation_title_tests {
             assert_eq!(key.task, "review");
         }
         // An invalid id is no key at all (the listener refuses the call).
-        assert!(
-            extract_delegation_match_key(Some(r#"{"assistant_id":0,"task":"x"}"#)).is_none()
-        );
+        assert!(extract_delegation_match_key(Some(r#"{"assistant_id":0,"task":"x"}"#)).is_none());
     }
 
     #[test]
@@ -1639,7 +1642,8 @@ mod delegation_title_tests {
     fn code_mode_key_accepts_escape_free_quoted_task() {
         // A quoted string with no backslashes evaluates byte-identically, so
         // it keys like a template would.
-        let code = r#"tools["codeg-mcp"].delegate_to_agent({ agent_type: "codex", task: "plain task" })"#;
+        let code =
+            r#"tools["codeg-mcp"].delegate_to_agent({ agent_type: "codex", task: "plain task" })"#;
         let raw = serde_json::json!({ "code": code }).to_string();
         let key = extract_delegation_match_key(Some(&raw)).expect("quoted key parses");
         assert_eq!(key.task, "plain task");
@@ -1865,7 +1869,10 @@ mod delegation_title_tests {
         // After a call that runs first, a slash changes nothing.
         let after = r#"const r = await tools["codeg-mcp"].delegate_to_agent({ agent_type: "codex", task: "t" }); return r.ms / 1000"#;
         let raw = serde_json::json!({ "code": after }).to_string();
-        assert_eq!(extract_delegation_match_key(Some(&raw)).expect("keys").task, "t");
+        assert_eq!(
+            extract_delegation_match_key(Some(&raw)).expect("keys").task,
+            "t"
+        );
 
         // After a call that may not run, it hides whether another site exists.
         let unsure = r#"if (bad) { await tools["codeg-mcp"].delegate_to_agent({ agent_type: "codex", task: "t" }) } const n = 4 / 2"#;
@@ -2008,7 +2015,8 @@ mod delegation_title_tests {
         // resolve to Assistant(…) on the MCP side; no Agent(…) guess may key.
         let bare = r#"tools["codeg-mcp"].delegate_to_agent({ assistant_id: 3, task: `t` })"#;
         let quoted = r#"tools["codeg-mcp"].delegate_to_agent({ "assistant_id": 3, task: `t` })"#;
-        let quoted_value = r#"tools["codeg-mcp"].delegate_to_agent({ "assistant_id": "3", task: `t` })"#;
+        let quoted_value =
+            r#"tools["codeg-mcp"].delegate_to_agent({ "assistant_id": "3", task: `t` })"#;
         for code in [bare, quoted, quoted_value] {
             let raw = serde_json::json!({ "code": code }).to_string();
             assert!(
@@ -2019,8 +2027,7 @@ mod delegation_title_tests {
         }
         // Computed key and spread are unknowable syntax: the transparency
         // pre-pass degrades the whole region.
-        let computed =
-            r#"tools["codeg-mcp"].delegate_to_agent({ ["assistant_id"]: 3, agent_type: "codex", task: `t` })"#;
+        let computed = r#"tools["codeg-mcp"].delegate_to_agent({ ["assistant_id"]: 3, agent_type: "codex", task: `t` })"#;
         let spread = r#"tools["codeg-mcp"].delegate_to_agent({ ...base, task: `t` })"#;
         for code in [computed, spread] {
             let raw = serde_json::json!({ "code": code }).to_string();
@@ -2071,19 +2078,22 @@ mod delegation_title_tests {
         // The JS runtime TV-normalizes bare line terminators in template
         // literals to a single LF (CRLF and CR included); the key must be
         // built from the COOKED text the MCP listener receives.
-        let code = "tools[\"codeg-mcp\"].delegate_to_agent({ agent_type: \"codex\", task: `a\r\nb\rc` })";
+        let code =
+            "tools[\"codeg-mcp\"].delegate_to_agent({ agent_type: \"codex\", task: `a\r\nb\rc` })";
         let raw = serde_json::json!({ "code": code }).to_string();
         let key = extract_delegation_match_key(Some(&raw)).expect("crlf key parses");
         assert_eq!(key.task, "a\nb\nc");
 
         // U+2028/U+2029 are JS line terminators but NOT TV-normalized
         // (ECMA-262 rewrites only CR and CRLF); they pass through verbatim.
-        let ls = "tools[\"codeg-mcp\"].delegate_to_agent({ agent_type: \"codex\", task: `a\u{2028}b` })";
+        let ls =
+            "tools[\"codeg-mcp\"].delegate_to_agent({ agent_type: \"codex\", task: `a\u{2028}b` })";
         let raw = serde_json::json!({ "code": ls }).to_string();
         let key = extract_delegation_match_key(Some(&raw)).expect("LS key parses");
         assert_eq!(key.task, "a\u{2028}b");
 
-        let ps = "tools[\"codeg-mcp\"].delegate_to_agent({ agent_type: \"codex\", task: `a\u{2029}b` })";
+        let ps =
+            "tools[\"codeg-mcp\"].delegate_to_agent({ agent_type: \"codex\", task: `a\u{2029}b` })";
         let raw = serde_json::json!({ "code": ps }).to_string();
         let key = extract_delegation_match_key(Some(&raw)).expect("PS key parses");
         assert_eq!(key.task, "a\u{2029}b");
@@ -2663,11 +2673,10 @@ mod delegation_registration_tests {
         // Claiming the entry empties the summary again.
         b.take_matching_tool_call("parent-conn", &codex_key("review 对拍"))
             .await;
-        assert!(
-            b.unmatched_pending_key_summaries("parent-conn")
-                .await
-                .is_empty()
-        );
+        assert!(b
+            .unmatched_pending_key_summaries("parent-conn")
+            .await
+            .is_empty());
     }
 }
 
@@ -2912,7 +2921,7 @@ pub fn lifecycle_subscriber_task(
                             metrics
                                 .worker_queue_full_count
                                 .fetch_add(1, Ordering::Relaxed);
-                            tracing::warn!(target: "codeg_lib::acp::lifecycle", 
+                            tracing::warn!(target: "codeg_lib::acp::lifecycle",
                                 "[lifecycle][WARN] worker queue full for \
                                  {conn_id}, awaiting drain (back-pressure)"
                             );
@@ -2955,7 +2964,7 @@ pub fn lifecycle_subscriber_task(
                         b.note_blocking_changed();
                     }
                     if let Some(s) = lag_throttle.record(skipped) {
-                        tracing::warn!(target: "codeg_lib::acp::lifecycle", 
+                        tracing::warn!(target: "codeg_lib::acp::lifecycle",
                             "[lifecycle][WARN] internal bus lagged: dropped {} events across \
                              {} occurrence(s) in the last {}s (emit rate exceeded broadcast capacity)",
                             s.dropped,
@@ -3950,7 +3959,10 @@ mod tests {
         let env = EventEnvelope {
             seq: 1,
             connection_id: "c1".to_string(),
-            payload: AcpEvent::ContentDelta { text: "hi".into(), parent_tool_use_id: None },
+            payload: AcpEvent::ContentDelta {
+                text: "hi".into(),
+                parent_tool_use_id: None,
+            },
         };
         handle_event(&db.conn, &mgr, &env, None, None)
             .await

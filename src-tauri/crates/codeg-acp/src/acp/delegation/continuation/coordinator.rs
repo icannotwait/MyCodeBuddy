@@ -26,11 +26,11 @@ use crate::acp::delegation::metrics::DelegationMetrics;
 use crate::acp::delegation::types::{
     DelegationStatusBatch, DelegationWakeReason, ParentTurnEndReason,
 };
+use crate::acp::emit::emit_with_state;
 use crate::acp::error::AcpError;
 use crate::acp::manager::ConnectionManager;
 use crate::acp::termination::{AcpTerminationSummaryV1, ParentEndContext};
 use crate::acp::types::AcpEvent;
-use crate::acp::emit::emit_with_state;
 
 #[allow(
     dead_code,

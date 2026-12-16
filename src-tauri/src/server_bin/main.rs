@@ -118,7 +118,13 @@ fn main() -> ExitCode {
     // (`cli_run::shim`): the matching one, whatever else is on their PATH.
     if let Some(cli) = codeg_lib::update::runtime::self_exe()
         .parent()
-        .map(|dir| dir.join(if cfg!(windows) { "codeg-cli.exe" } else { "codeg-cli" }))
+        .map(|dir| {
+            dir.join(if cfg!(windows) {
+                "codeg-cli.exe"
+            } else {
+                "codeg-cli"
+            })
+        })
         .filter(|p| p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
     {
         std::env::set_var(codeg_lib::cli_run::shim::CLI_ENV, cli);
@@ -348,9 +354,7 @@ async fn async_main(
         // bearer credential and must never enter the durable log files or the
         // in-app log viewer. `eprintln!` bypasses the tracing sinks (file +
         // ring buffer); only the local terminal / Docker stderr sees it.
-        eprintln!(
-            "[SERVER] No CODEG_TOKEN set; generated an access token (persisted): {token}"
-        );
+        eprintln!("[SERVER] No CODEG_TOKEN set; generated an access token (persisted): {token}");
         eprintln!("[SERVER] Pin your own by setting the CODEG_TOKEN environment variable.");
     }
 
@@ -386,7 +390,8 @@ async fn async_main(
         data_dir.clone(),
         codeg_lib::cli_run::wire::RuntimeKind::Server,
     );
-    let cli_access = codeg_lib::cli_run::listener::CliAccess::new(cli_runs.clone(), data_dir.clone());
+    let cli_access =
+        codeg_lib::cli_run::listener::CliAccess::new(cli_runs.clone(), data_dir.clone());
     // The extension system (mirrors lib.rs setup), dormant while the switch is
     // off: built before anything that could launch an agent or answer a
     // command, its bridges into the lower crates installed first, its loopback
@@ -427,23 +432,20 @@ async fn async_main(
             data_dir.clone(),
         )
     };
-    let internal_sessions = match codeg_lib::auto_title::InternalAgentSessionRegistry::load(
-        db.conn.clone(),
-        &data_dir,
+    let internal_sessions =
+        match codeg_lib::auto_title::InternalAgentSessionRegistry::load(db.conn.clone(), &data_dir)
+            .await
+        {
+            Ok(registry) => registry,
+            Err(error) => {
+                tracing::error!("[SERVER] failed to load internal session registry: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+    if let Err(error) = codeg_lib::roundtable::RoundtableSessionRegistry::install_process_discovery(
+        &internal_sessions,
     )
     .await
-    {
-        Ok(registry) => registry,
-        Err(error) => {
-            tracing::error!("[SERVER] failed to load internal session registry: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    if let Err(error) =
-        codeg_lib::roundtable::RoundtableSessionRegistry::install_process_discovery(
-            &internal_sessions,
-        )
-        .await
     {
         tracing::error!("[SERVER] roundtable registry recovery failed: {error}");
         return ExitCode::FAILURE;
@@ -477,7 +479,9 @@ async fn async_main(
         codeg_lib::commands::conversation_experience::load_settings_from(&db.conn)
             .await
             .map(|settings| settings.reference_search_limit)
-            .unwrap_or(codeg_lib::commands::conversation_experience::DEFAULT_REFERENCE_SEARCH_LIMIT);
+            .unwrap_or(
+                codeg_lib::commands::conversation_experience::DEFAULT_REFERENCE_SEARCH_LIMIT,
+            );
     let reference_search_registry = codeg_lib::reference_search::ReferenceSearchRegistry::new(
         reference_search_limit,
         Arc::new(
@@ -489,7 +493,8 @@ async fn async_main(
     tokio::spawn(codeg_lib::reference_search::run_reference_search_sweeper(
         Arc::clone(&reference_search_registry),
     ));
-    let delegation_metrics = Arc::new(codeg_lib::acp::delegation::metrics::DelegationMetrics::default());
+    let delegation_metrics =
+        Arc::new(codeg_lib::acp::delegation::metrics::DelegationMetrics::default());
     let continuation_coordinator =
         codeg_lib::acp::delegation::continuation::coordinator::production_coordinator(
             Arc::new(
@@ -1025,9 +1030,11 @@ async fn async_main(
     // Publish runtime state so the settings page (served by us) shows
     // the truth — running on `actual_port` with this token — instead of
     // the placeholder "stopped" that triggers the stale-port banner.
-    state
-        .web_server_state
-        .mark_externally_running(advertised_host.clone(), actual_port, token.clone());
+    state.web_server_state.mark_externally_running(
+        advertised_host.clone(),
+        actual_port,
+        token.clone(),
+    );
     let addresses = addresses_for_bind(&advertised_host, actual_port);
 
     // Token on stderr ONLY (bearer credential — keep it out of the log files

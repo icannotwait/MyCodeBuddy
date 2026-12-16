@@ -435,8 +435,12 @@ pub async fn sign_out(runtime_env: &BTreeMap<String, String>) -> Result<(), AcpE
     let _ = child.kill().await;
     let _ = child.wait().await;
     match &outcome {
-        Ok(()) => tracing::info!(target: "codeg_lib::acp::antigravity_login", "[ACP][Antigravity] signed out through agy acp"),
-        Err(error) => tracing::warn!(target: "codeg_lib::acp::antigravity_login", "[ACP][Antigravity] sign-out failed: {error}"),
+        Ok(()) => {
+            tracing::info!(target: "codeg_lib::acp::antigravity_login", "[ACP][Antigravity] signed out through agy acp")
+        }
+        Err(error) => {
+            tracing::warn!(target: "codeg_lib::acp::antigravity_login", "[ACP][Antigravity] sign-out failed: {error}")
+        }
     }
     outcome
 }
@@ -863,7 +867,10 @@ mod tests {
         }
         drop(tx);
         let error = wait_for_url(&mut lines).await.unwrap_err().to_string();
-        assert!(error.contains("run 'agy login' to sign in again"), "{error}");
+        assert!(
+            error.contains("run 'agy login' to sign in again"),
+            "{error}"
+        );
     }
 
     /// Sign-in resolves the distribution's own command name, not a hard-coded

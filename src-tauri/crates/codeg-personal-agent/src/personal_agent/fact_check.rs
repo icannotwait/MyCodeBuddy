@@ -557,7 +557,7 @@ impl PersonalAgentEngine {
         let (notice, card) = match made {
             Ok(m) => m,
             Err(e) => {
-                tracing::warn!(target: "codeg_lib::personal_agent::fact_check", 
+                tracing::warn!(target: "codeg_lib::personal_agent::fact_check",
                     "[personal_agent] check #{}: card not written: {e}",
                     check.id
                 );
@@ -725,7 +725,7 @@ impl PersonalAgentEngine {
                     tracing::warn!(target: "codeg_lib::personal_agent::fact_check", "[personal_agent] check #{}: not marked told: {e}", done.id);
                 }
             }
-            (card, told) => tracing::warn!(target: "codeg_lib::personal_agent::fact_check", 
+            (card, told) => tracing::warn!(target: "codeg_lib::personal_agent::fact_check",
                 "[personal_agent] check #{}: not all told yet, told again later ({})",
                 done.id,
                 [card.err(), told.err()]

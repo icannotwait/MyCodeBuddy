@@ -630,7 +630,7 @@ impl LocalBackend {
     /// replaced one. Throw it away once so the next call fetches a clean copy;
     /// a second failure is reported as it is.
     async fn driver_rejected(&self, e: HelperError) -> BackendError {
-        tracing::error!(target: "codeg_lib::computer::local", 
+        tracing::error!(target: "codeg_lib::computer::local",
             "[computer] the helper rejected the cached cua-driver: {}",
             e.message
         );
@@ -1025,7 +1025,7 @@ async fn launch(path: &std::path::Path) -> Result<Arc<Connection>, BackendError>
             // helper was never meant to share it with — is a forger.
             if let Some(verified) = &verified {
                 if !verified.still_peer() {
-                    tracing::error!(target: "codeg_lib::computer::local", 
+                    tracing::error!(target: "codeg_lib::computer::local",
                         "[computer] a process other than the checked helper wrote to its \
                          socket; dropping the connection"
                     );

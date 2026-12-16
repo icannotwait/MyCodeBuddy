@@ -29,8 +29,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use super::service_url::{ServiceCandidate, ServiceScanner};
-use codeg_protocol::browser::types::{DetectedService, ServiceSource, SERVICE_DETECTED_EVENT};
 use crate::web::event_bridge::{emit_event, EventEmitter};
+use codeg_protocol::browser::types::{DetectedService, ServiceSource, SERVICE_DETECTED_EVENT};
 
 /// How long one connection attempt waits. Loopback either answers at once or
 /// refuses at once; this only has to cover a server mid-`accept` backlog.
@@ -314,7 +314,7 @@ fn announce(emitter: &EventEmitter, service: DetectedService) {
         // after the real server comes up must get its chance.
         return;
     }
-    tracing::debug!(target: "codeg_lib::browser::services", 
+    tracing::debug!(target: "codeg_lib::browser::services",
         "[SVC] detected {} from terminal {} ({:?})",
         service.origin,
         service.terminal_id,

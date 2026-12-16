@@ -2891,8 +2891,7 @@ mod tests {
     /// them: one it does not name, it does not know it can change.
     #[test]
     fn prefs_update_names_every_preference() {
-        let tools: Value =
-            serde_json::from_str(codeg_mcp::companion::TOOL_SCHEMA_JSON).unwrap();
+        let tools: Value = serde_json::from_str(codeg_mcp::companion::TOOL_SCHEMA_JSON).unwrap();
         let text = tools
             .as_array()
             .unwrap()

@@ -99,7 +99,7 @@ pub fn load(path: &Path) -> Kept {
     match serde_json::from_slice::<Kept>(&bytes) {
         Ok(kept) if kept.format == FORMAT => kept,
         Ok(kept) => {
-            tracing::debug!(target: "codeg_lib::harness::updates::store", 
+            tracing::debug!(target: "codeg_lib::harness::updates::store",
                 "[harness] {} is of format {}: read as never checked",
                 path.display(),
                 kept.format
@@ -123,7 +123,9 @@ fn save(path: &Path, kept: &Kept) {
                 tracing::warn!(target: "codeg_lib::harness::updates::store", "[harness] update check result not kept: {error}");
             }
         }
-        Err(error) => tracing::warn!(target: "codeg_lib::harness::updates::store", "[harness] update check result not kept: {error}"),
+        Err(error) => {
+            tracing::warn!(target: "codeg_lib::harness::updates::store", "[harness] update check result not kept: {error}")
+        }
     }
 }
 

@@ -101,7 +101,7 @@ pub fn parse_cursor_ask_questions(params: &Value) -> Result<Vec<CursorAskQuestio
         return Err("cursor/ask_question has no questions".to_string());
     }
     if arr.len() > MAX_QUESTIONS {
-        tracing::warn!(target: "codeg_lib::acp::cursor_ext", 
+        tracing::warn!(target: "codeg_lib::acp::cursor_ext",
             "[cursor ask] dropping {} question(s) past the max of {MAX_QUESTIONS}",
             arr.len() - MAX_QUESTIONS
         );
@@ -135,7 +135,7 @@ pub fn parse_cursor_ask_questions(params: &Value) -> Result<Vec<CursorAskQuestio
             .and_then(|v| v.as_array())
             .ok_or_else(|| format!("questions[{qi}] is missing an `options` array"))?;
         if opts.len() > MAX_OPTIONS {
-            tracing::warn!(target: "codeg_lib::acp::cursor_ext", 
+            tracing::warn!(target: "codeg_lib::acp::cursor_ext",
                 "[cursor ask] questions[{qi}] has {} options; truncating to {MAX_OPTIONS}",
                 opts.len()
             );

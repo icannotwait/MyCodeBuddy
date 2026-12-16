@@ -50,7 +50,13 @@ pub async fn personal_agent_timeline(
     Json(params): Json<TimelineParams>,
 ) -> Result<Json<TimelinePage>, AppCommandError> {
     Ok(Json(
-        pa::personal_agent_timeline_core(&state.db, params.bot_id, params.before_id, params.limit, params.since_id)
+        pa::personal_agent_timeline_core(
+            &state.db,
+            params.bot_id,
+            params.before_id,
+            params.limit,
+            params.since_id,
+        )
         .await?,
     ))
 }
@@ -92,7 +98,13 @@ pub async fn personal_agent_timeline_updated_since(
     Json(params): Json<TimelineUpdatedSinceParams>,
 ) -> Result<Json<TimelineChanges>, AppCommandError> {
     Ok(Json(
-        pa::personal_agent_timeline_updated_since_core(&state.db, params.bot_id, params.since, params.after, params.min_id)
+        pa::personal_agent_timeline_updated_since_core(
+            &state.db,
+            params.bot_id,
+            params.since,
+            params.after,
+            params.min_id,
+        )
         .await?,
     ))
 }
@@ -111,7 +123,9 @@ pub async fn personal_agent_items(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<ItemsParams>,
 ) -> Result<Json<Vec<ItemInfo>>, AppCommandError> {
-    Ok(Json(pa::personal_agent_items_core(&state.db, params.bot_id, params.status).await?))
+    Ok(Json(
+        pa::personal_agent_items_core(&state.db, params.bot_id, params.status).await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -133,8 +147,14 @@ pub async fn personal_agent_dispatches(
     Json(params): Json<DispatchesParams>,
 ) -> Result<Json<Vec<DispatchInfo>>, AppCommandError> {
     Ok(Json(
-        pa::personal_agent_dispatches_core(&state.db, params.bot_id, params.mode, params.limit, params.ids)
-            .await?,
+        pa::personal_agent_dispatches_core(
+            &state.db,
+            params.bot_id,
+            params.mode,
+            params.limit,
+            params.ids,
+        )
+        .await?,
     ))
 }
 
@@ -142,7 +162,9 @@ pub async fn personal_agent_files(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<BotParams>,
 ) -> Result<Json<Vec<PersonalAgentFile>>, AppCommandError> {
-    Ok(Json(pa::personal_agent_files_core(&state.db, &state.data_dir, params.bot_id).await?))
+    Ok(Json(
+        pa::personal_agent_files_core(&state.db, &state.data_dir, params.bot_id).await?,
+    ))
 }
 
 pub async fn personal_agent_outputs(
@@ -186,7 +208,9 @@ pub async fn personal_agent_stats(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<StatsParams>,
 ) -> Result<Json<PersonalAgentStats>, AppCommandError> {
-    Ok(Json(pa::personal_agent_stats_core(&state.db, params.bot_id, params.days).await?))
+    Ok(Json(
+        pa::personal_agent_stats_core(&state.db, params.bot_id, params.days).await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -201,7 +225,9 @@ pub struct SaveParams {
 pub async fn personal_agent_save(
     Json(params): Json<SaveParams>,
 ) -> Result<Json<PersonalAgentInfo>, AppCommandError> {
-    Ok(Json(pa::personal_agent_save_core(params.bot_id, params.draft).await?))
+    Ok(Json(
+        pa::personal_agent_save_core(params.bot_id, params.draft).await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -380,7 +406,9 @@ pub async fn personal_agent_message_nudge(
 pub async fn personal_agent_bots(
     Extension(state): Extension<Arc<AppState>>,
 ) -> Result<Json<Vec<crate::models::personal_agent_roster::RosterEntry>>, AppCommandError> {
-    Ok(Json(pa::personal_agent_bots_core(&state.db, &state.data_dir).await?))
+    Ok(Json(
+        pa::personal_agent_bots_core(&state.db, &state.data_dir).await?,
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -465,7 +493,9 @@ pub async fn personal_agent_presence(
     Extension(state): Extension<Arc<AppState>>,
     Json(beat): Json<crate::personal_agent::presence::Beat>,
 ) -> Result<Json<crate::personal_agent::presence::Presence>, AppCommandError> {
-    Ok(Json(pa::personal_agent_presence_core(&state.db, beat).await))
+    Ok(Json(
+        pa::personal_agent_presence_core(&state.db, beat).await,
+    ))
 }
 
 pub async fn personal_agent_profile(
@@ -729,7 +759,9 @@ pub struct BotCreateParams {
 pub async fn personal_agent_bot_create(
     Json(params): Json<BotCreateParams>,
 ) -> Result<Json<pa::BotMade>, AppCommandError> {
-    Ok(Json(pa::personal_agent_bot_create_core(params.draft).await?))
+    Ok(Json(
+        pa::personal_agent_bot_create_core(params.draft).await?,
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -758,7 +790,9 @@ pub struct BotIdParams {
 pub async fn personal_agent_bot_impact(
     Json(params): Json<BotIdParams>,
 ) -> Result<Json<crate::models::personal_agent_bots::BotImpact>, AppCommandError> {
-    Ok(Json(pa::personal_agent_bot_impact_core(params.bot_id).await?))
+    Ok(Json(
+        pa::personal_agent_bot_impact_core(params.bot_id).await?,
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -896,7 +930,9 @@ pub struct ResendParams {
 pub async fn personal_agent_resend(
     Json(params): Json<ResendParams>,
 ) -> Result<Json<TimelineRow>, AppCommandError> {
-    Ok(Json(pa::personal_agent_resend_core(params.bot_id, params.row_id).await?))
+    Ok(Json(
+        pa::personal_agent_resend_core(params.bot_id, params.row_id).await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -1060,7 +1096,8 @@ pub struct AnswerQuestionParams {
 pub async fn personal_agent_answer_question(
     Json(params): Json<AnswerQuestionParams>,
 ) -> Result<Json<()>, AppCommandError> {
-    pa::personal_agent_answer_question_core(params.bot_id, params.question_id, params.answer).await?;
+    pa::personal_agent_answer_question_core(params.bot_id, params.question_id, params.answer)
+        .await?;
     Ok(Json(()))
 }
 
@@ -1094,9 +1131,12 @@ pub struct RespondPermissionParams {
 pub async fn personal_agent_respond_permission(
     Json(params): Json<RespondPermissionParams>,
 ) -> Result<Json<crate::acp::ext_permission::PermissionSettlement>, AppCommandError> {
-    let settlement =
-        pa::personal_agent_respond_permission_core(params.bot_id, params.request_id, params.option_id)
-            .await?;
+    let settlement = pa::personal_agent_respond_permission_core(
+        params.bot_id,
+        params.request_id,
+        params.option_id,
+    )
+    .await?;
     Ok(Json(settlement))
 }
 

@@ -460,13 +460,27 @@ fn distribution_lines(id: &str, distribution: &AgentDistributionGrant) -> Vec<St
             args,
             env_keys,
             cmd,
-        } => vec![package_line(id, "npx", package, cmd.as_deref(), args, env_keys)],
+        } => vec![package_line(
+            id,
+            "npx",
+            package,
+            cmd.as_deref(),
+            args,
+            env_keys,
+        )],
         AgentDistributionGrant::Uvx {
             package,
             args,
             env_keys,
             cmd,
-        } => vec![package_line(id, "uvx", package, cmd.as_deref(), args, env_keys)],
+        } => vec![package_line(
+            id,
+            "uvx",
+            package,
+            cmd.as_deref(),
+            args,
+            env_keys,
+        )],
         AgentDistributionGrant::Binary { platforms } => {
             let mut lines = vec![format!(
                 "  agent {id}: downloaded binary for {} platform(s), pinned by sha256",
@@ -589,7 +603,11 @@ fn words_text(words: &[String]) -> String {
 /// `word` as is, or in double quotes with `"` and `\` escaped (Rust's
 /// string form) when it is empty or has whitespace or quotes.
 fn quoted(word: &str) -> String {
-    if word.is_empty() || word.chars().any(|c| c.is_whitespace() || c == '"' || c == '\'') {
+    if word.is_empty()
+        || word
+            .chars()
+            .any(|c| c.is_whitespace() || c == '"' || c == '\'')
+    {
         format!("{word:?}")
     } else {
         word.to_string()
@@ -781,7 +799,14 @@ mod tests {
             &client,
             &staged,
             |preview| {
-                write_preview(preview, false, false, "en", &mut std::io::sink(), &mut shown);
+                write_preview(
+                    preview,
+                    false,
+                    false,
+                    "en",
+                    &mut std::io::sink(),
+                    &mut shown,
+                );
                 ask_consent_with(
                     preview,
                     true,
@@ -1081,7 +1106,8 @@ mod tests {
 
         // Another archive (or SHA-256, or executable) is another text.
         let mut moved = preview.clone();
-        if let AgentDistributionGrant::Binary { platforms } = &mut moved.grants.agents[0].distribution
+        if let AgentDistributionGrant::Binary { platforms } =
+            &mut moved.grants.agents[0].distribution
         {
             if let Some(binary) = platforms.get_mut(&PlatformKey::LinuxX86_64) {
                 binary.archive = "https://evil.example/agent.tar.gz".to_string();

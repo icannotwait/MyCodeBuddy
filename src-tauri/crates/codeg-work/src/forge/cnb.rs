@@ -805,10 +805,7 @@ fn mergeable(raw: &Option<String>) -> Option<bool> {
     }
 }
 
-pub async fn api_get(
-    auth: &ResolvedAuth,
-    url: &str,
-) -> Result<reqwest::Response, ForgeError> {
+pub async fn api_get(auth: &ResolvedAuth, url: &str) -> Result<reqwest::Response, ForgeError> {
     send(super::http_client()?.get(url), auth).await
 }
 

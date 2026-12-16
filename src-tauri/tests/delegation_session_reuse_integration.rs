@@ -3233,7 +3233,7 @@ async fn migration_collision_unique_parent_tool_losers_null_key() {
 
     let db = fresh_in_memory_db().await;
     db.conn
-        .execute(Statement::from_string(
+        .execute_raw(Statement::from_string(
             DbBackend::Sqlite,
             "INSERT INTO folder \
              (id,name,path,last_opened_at,created_at,updated_at,is_open,sort_order,color,kind) \
@@ -3243,7 +3243,7 @@ async fn migration_collision_unique_parent_tool_losers_null_key() {
         .await
         .unwrap();
     db.conn
-        .execute(Statement::from_string(
+        .execute_raw(Statement::from_string(
             DbBackend::Sqlite,
             "INSERT INTO conversation \
              (id,folder_id,agent_type,status,kind,message_count,title_locked,auto_title_finalized,created_at,updated_at) \
@@ -3257,7 +3257,7 @@ async fn migration_collision_unique_parent_tool_losers_null_key() {
         ("run-lose", 21, "NULL", "'tool-shared'"),
     ] {
         db.conn
-            .execute(Statement::from_string(
+            .execute_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 format!(
                     "INSERT INTO conversation \
@@ -3268,7 +3268,7 @@ async fn migration_collision_unique_parent_tool_losers_null_key() {
             .await
             .unwrap();
         db.conn
-            .execute(Statement::from_string(
+            .execute_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 format!(
                     "INSERT INTO delegation_task_runs \
@@ -3282,7 +3282,7 @@ async fn migration_collision_unique_parent_tool_losers_null_key() {
 
     let count: i64 = db
         .conn
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DbBackend::Sqlite,
             "SELECT COUNT(*) AS c FROM delegation_task_runs \
              WHERE parent_tool_use_id='tool-shared' OR legacy_parent_tool_use_id='tool-shared'",
@@ -3947,7 +3947,7 @@ async fn budget_race_allows_one_winner_for_final_unexpected_continue_slot() {
             "PRAGMA busy_timeout=5000;",
             "PRAGMA foreign_keys=ON;",
         ] {
-            conn.execute(Statement::from_string(DbBackend::Sqlite, pragma.to_owned()))
+            conn.execute_raw(Statement::from_string(DbBackend::Sqlite, pragma.to_owned()))
                 .await
                 .expect("set SQLite pragma");
         }

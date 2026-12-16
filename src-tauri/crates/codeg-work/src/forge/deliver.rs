@@ -61,7 +61,11 @@ fn git_failure_message(err: AppCommandError) -> String {
         .map(str::trim)
         .filter(|d| !d.is_empty())
     {
-        Some(detail) => format!("{}: {}", err.message, truncate_chars(&redact_userinfo(detail))),
+        Some(detail) => format!(
+            "{}: {}",
+            err.message,
+            truncate_chars(&redact_userinfo(detail))
+        ),
         None => err.message,
     }
 }
@@ -371,9 +375,7 @@ impl ForgeDeliveryApi for ForgeDelivery {
             ForgeProvider::GitLab => {
                 gitlab::find_merge_requests(&auth, ctx.owner_repo, head_branch).await
             }
-            ForgeProvider::Gitea => {
-                gitea::find_pulls(&auth, ctx.owner_repo, head_branch).await
-            }
+            ForgeProvider::Gitea => gitea::find_pulls(&auth, ctx.owner_repo, head_branch).await,
             ForgeProvider::Cnb => cnb::find_pulls(&auth, ctx.owner_repo, head_branch).await,
         }
         .map_err(|e| e.to_string())
@@ -387,9 +389,7 @@ impl ForgeDeliveryApi for ForgeDelivery {
         let auth = resolve(ctx).await?;
         match ctx.provider {
             ForgeProvider::GitHub => create_pull(&auth, ctx.owner_repo, req).await,
-            ForgeProvider::GitLab => {
-                gitlab::create_merge_request(&auth, ctx.owner_repo, req).await
-            }
+            ForgeProvider::GitLab => gitlab::create_merge_request(&auth, ctx.owner_repo, req).await,
             ForgeProvider::Gitea => gitea::create_pull(&auth, ctx.owner_repo, req).await,
             ForgeProvider::Cnb => cnb::create_pull(&auth, ctx.owner_repo, req).await,
         }
@@ -400,9 +400,7 @@ impl ForgeDeliveryApi for ForgeDelivery {
         let auth = resolve(ctx).await?;
         match ctx.provider {
             ForgeProvider::GitHub => get_pull(&auth, ctx.owner_repo, number).await,
-            ForgeProvider::GitLab => {
-                gitlab::get_merge_request(&auth, ctx.owner_repo, number).await
-            }
+            ForgeProvider::GitLab => gitlab::get_merge_request(&auth, ctx.owner_repo, number).await,
             ForgeProvider::Gitea => gitea::get_pull(&auth, ctx.owner_repo, number).await,
             ForgeProvider::Cnb => cnb::get_pull(&auth, ctx.owner_repo, number).await,
         }
@@ -478,7 +476,9 @@ impl ForgeDeliveryApi for ForgeDelivery {
     ) -> Result<String, String> {
         let auth = resolve(ctx).await?;
         match ctx.provider {
-            ForgeProvider::GitHub => create_issue_comment(&auth, ctx.owner_repo, number, body).await,
+            ForgeProvider::GitHub => {
+                create_issue_comment(&auth, ctx.owner_repo, number, body).await
+            }
             ForgeProvider::GitLab => gitlab::create_note(&auth, ctx.owner_repo, kind, number, body)
                 .await
                 // The write-back wants the LINK; the composer wants the whole
@@ -500,9 +500,14 @@ impl ForgeDeliveryApi for ForgeDelivery {
 }
 
 async fn resolve(ctx: &DeliveryCtx<'_>) -> Result<ResolvedAuth, String> {
-    super::resolve_forge_auth(ctx.conn, ctx.provider, ctx.server_host, Some(ctx.account_id))
-        .await
-        .map_err(|e| e.to_string())
+    super::resolve_forge_auth(
+        ctx.conn,
+        ctx.provider,
+        ctx.server_host,
+        Some(ctx.account_id),
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// `GET /repos/{o}/{r}/pulls?head={owner}:{branch}&state=all`.
@@ -551,7 +556,9 @@ pub async fn get_pull(
     let repo = super::normalize_repo(owner_repo)
         .ok_or_else(|| ForgeError::Invalid(format!("bad repository path: {owner_repo}")))?;
     if number <= 0 {
-        return Err(ForgeError::Invalid(format!("bad work item number: {number}")));
+        return Err(ForgeError::Invalid(format!(
+            "bad work item number: {number}"
+        )));
     }
     let url = format!("{}/repos/{repo}/pulls/{number}", auth.api_base);
     let raw: RawPull = github::api_get(auth, &url)
@@ -675,8 +682,7 @@ async fn push_work_branch(
 ) -> Result<(), String> {
     // Everything here is interpolated into a URL or a refspec. Validate
     // BEFORE building either.
-    let repo = super::normalize_repo(repo)
-        .ok_or_else(|| format!("bad repository path: {repo}"))?;
+    let repo = super::normalize_repo(repo).ok_or_else(|| format!("bad repository path: {repo}"))?;
     let refspec = push_refspec(commit, remote_branch)?;
     let url = format!("{}/{}.git", web_origin(auth), repo);
 
@@ -744,13 +750,18 @@ async fn fetch_base_tip(
     ensure_pushable_branch(base_branch).ok()?;
     let url = format!("{}/{}.git", web_origin(auth), ctx.owner_repo);
     let mut cmd = crate::process::tokio_command("git");
-    cmd.args(["fetch", "--quiet", &url, &format!("refs/heads/{base_branch}")])
-        .current_dir(worktree_path)
-        .stdin(std::process::Stdio::null());
+    cmd.args([
+        "fetch",
+        "--quiet",
+        &url,
+        &format!("refs/heads/{base_branch}"),
+    ])
+    .current_dir(worktree_path)
+    .stdin(std::process::Stdio::null());
     with_credentials(&mut cmd, ctx, auth);
     let fetched = cmd.output().await.ok()?;
     if !fetched.status.success() {
-        tracing::info!(target: "codeg_lib::forge::deliver", 
+        tracing::info!(target: "codeg_lib::forge::deliver",
             "[forge] could not read the remote base branch: {}",
             String::from_utf8_lossy(&fetched.stderr).trim()
         );
@@ -1018,7 +1029,10 @@ pub fn normalize_pr_title(title: &str) -> Option<String> {
 /// (line endings, NULs, surrounding blank space) and capped at
 /// [`PR_BODY_CAP`]. `None` = blank.
 pub fn normalize_pr_body(body: &str) -> Option<String> {
-    let text = body.replace("\r\n", "\n").replace('\r', "\n").replace('\0', "");
+    let text = body
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\0', "");
     let text = text.trim();
     if text.is_empty() {
         return None;
@@ -1071,7 +1085,10 @@ pub fn comment_footer() -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskOutcome<'a> {
     /// Landed on the base branch of the local checkout.
-    Merged { commit: &'a str, base_branch: &'a str },
+    Merged {
+        commit: &'a str,
+        base_branch: &'a str,
+    },
     /// Published as a pull request — a new one for an issue, the item's own
     /// for a pull request (whose task always pushes back onto it).
     Delivered { pr_url: &'a str },
@@ -1131,7 +1148,10 @@ pub fn writeback_comment_body(
         if !status.is_empty() {
             status.push(' ');
         }
-        status.push_str(&format!("{thing} was handled together with {}.", and_list(&others)));
+        status.push_str(&format!(
+            "{thing} was handled together with {}.",
+            and_list(&others)
+        ));
     }
     let mut parts: Vec<String> = Vec::new();
     if let Some(reply) = reply {
@@ -1161,7 +1181,10 @@ fn outcome_sentence(
     };
     let noun = provider.change_noun();
     match outcome {
-        TaskOutcome::Merged { commit, base_branch } => {
+        TaskOutcome::Merged {
+            commit,
+            base_branch,
+        } => {
             let short: String = commit.chars().take(7).collect();
             // "merged locally … not pushed yet": this landed in the triggering
             // user's own checkout, so to everyone else reading the thread the
@@ -1331,11 +1354,13 @@ mod tests {
         let echoed = "fatal: unable to access \
              'https://me:s3cret@git.example.com/team/app.git/': The requested URL returned \
              error: 403";
-        let flattened = git_failure_message(
-            AppCommandError::network("git push failed").with_detail(echoed),
-        );
+        let flattened =
+            git_failure_message(AppCommandError::network("git push failed").with_detail(echoed));
         assert!(!flattened.contains("s3cret"), "{flattened}");
-        assert!(flattened.contains("https://***@git.example.com/team/app.git/"), "{flattened}");
+        assert!(
+            flattened.contains("https://***@git.example.com/team/app.git/"),
+            "{flattened}"
+        );
         // The rest of git's sentence has to survive the scrub intact.
         assert!(flattened.contains("returned error: 403"), "{flattened}");
     }
@@ -1395,13 +1420,7 @@ mod tests {
     fn same_head_against_another_base_is_not_adopted() {
         let wrong_base = pr(1, "abc123", "task/7", "release/1.x", "acme/app");
         assert_eq!(
-            adopt_pull_request(
-                vec![wrong_base],
-                "abc123",
-                "task/7",
-                "main",
-                "acme/app"
-            ),
+            adopt_pull_request(vec![wrong_base], "abc123", "task/7", "main", "acme/app"),
             PrAdoption::NoMatch
         );
     }
@@ -1425,13 +1444,33 @@ mod tests {
     fn near_misses_are_never_adopted_and_a_blocked_pair_is_named() {
         let expected = ("abc123", "task/7", "main", "acme/app");
         let cases = vec![
-            ("another branch", pr(4, "abc123", "task/8", "main", "acme/app"), false),
-            ("a fork's branch", pr(5, "abc123", "task/7", "main", "someone/app"), false),
-            ("head repo missing", pr(6, "abc123", "task/7", "main", ""), false),
-            ("another base", pr(7, "abc123", "task/7", "release/1.x", "acme/app"), false),
+            (
+                "another branch",
+                pr(4, "abc123", "task/8", "main", "acme/app"),
+                false,
+            ),
+            (
+                "a fork's branch",
+                pr(5, "abc123", "task/7", "main", "someone/app"),
+                false,
+            ),
+            (
+                "head repo missing",
+                pr(6, "abc123", "task/7", "main", ""),
+                false,
+            ),
+            (
+                "another base",
+                pr(7, "abc123", "task/7", "release/1.x", "acme/app"),
+                false,
+            ),
             // Same branch, same base, different commit: the head/base pair is
             // taken, so creating would earn a 422 rather than a pull request.
-            ("head OID moved", pr(3, "def456", "task/7", "main", "acme/app"), true),
+            (
+                "head OID moved",
+                pr(3, "def456", "task/7", "main", "acme/app"),
+                true,
+            ),
         ];
         for (label, candidate, blocked) in cases {
             let verdict = adopt_pull_request(
@@ -1489,7 +1528,10 @@ mod tests {
     #[test]
     fn branch_names_that_could_forge_a_refspec_are_rejected() {
         for bad in ["--force", "a:b", "with space", "-x", ""] {
-            assert!(ensure_pushable_branch(bad).is_err(), "{bad} must be rejected");
+            assert!(
+                ensure_pushable_branch(bad).is_err(),
+                "{bad} must be rejected"
+            );
         }
         assert!(ensure_pushable_branch("task/12").is_ok());
     }
@@ -1641,7 +1683,9 @@ mod tests {
                 post(|| async {
                     (
                         axum::http::StatusCode::UNPROCESSABLE_ENTITY,
-                        Json(serde_json::json!({ "message": "No commits between main and task/7" })),
+                        Json(
+                            serde_json::json!({ "message": "No commits between main and task/7" }),
+                        ),
                     )
                 }),
             )
@@ -1682,7 +1726,10 @@ mod tests {
         let merged = find_pulls(&auth, "acme/app", "merged").await.unwrap();
         assert!(merged[0].merged, "merged_at must set the merged flag");
 
-        assert!(find_pulls(&auth, "acme/app", "nothing").await.unwrap().is_empty());
+        assert!(find_pulls(&auth, "acme/app", "nothing")
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
@@ -1853,9 +1900,11 @@ mod tests {
 
         // A GitLab user is told about a MERGE request — being told they have a
         // pull request reads like the wrong tool answered.
-        let err = pull_is_workable(ForgeProvider::GitLab, &merged, "acme/app")
-            .expect_err("merged");
-        assert!(err.contains("merge request #7") && !err.contains("pull"), "{err}");
+        let err = pull_is_workable(ForgeProvider::GitLab, &merged, "acme/app").expect_err("merged");
+        assert!(
+            err.contains("merge request #7") && !err.contains("pull"),
+            "{err}"
+        );
     }
 
     /// A pull request by number is what turns "PR #7" into something
@@ -1865,7 +1914,10 @@ mod tests {
         let (api_base, _, _, _) = mock_api().await;
         let auth = auth_for(api_base);
         let pr = get_pull(&auth, "Acme/App", 7).await.expect("pull");
-        assert_eq!((pr.number, pr.head_ref.as_str(), pr.base_ref.as_str()), (7, "task/7", "main"));
+        assert_eq!(
+            (pr.number, pr.head_ref.as_str(), pr.base_ref.as_str()),
+            (7, "task/7", "main")
+        );
         assert_eq!(pr.head_repo, "Acme/App");
         assert!(!pr.merged && pr.state == "open");
 
@@ -1888,8 +1940,12 @@ mod tests {
         assert_eq!(sent["body"], "done");
 
         // A path that cannot be a repository never reaches the network.
-        assert!(create_issue_comment(&auth, "not-a-repo", 7, "x").await.is_err());
-        assert!(create_issue_comment(&auth, "acme/app", 0, "x").await.is_err());
+        assert!(create_issue_comment(&auth, "not-a-repo", 7, "x")
+            .await
+            .is_err());
+        assert!(create_issue_comment(&auth, "acme/app", 0, "x")
+            .await
+            .is_err());
     }
 
     /// Without a reply the comment is the outcome line alone, in numbers and
@@ -1935,7 +1991,9 @@ mod tests {
             let onto = writeback_comment_body(
                 provider,
                 ForgeItemKind::Change,
-                &TaskOutcome::Delivered { pr_url: "https://x/pull/7" },
+                &TaskOutcome::Delivered {
+                    pr_url: "https://x/pull/7",
+                },
                 Some((2, 5, 1)),
                 &[],
                 None,
@@ -1952,9 +2010,19 @@ mod tests {
 
         // An acceptance whose worktree was gone must NOT claim the task made
         // no changes while printing the counters that say otherwise.
-        let gone = body(&TaskOutcome::Accepted { nothing_to_land: false }, Some((3, 42, 7)));
+        let gone = body(
+            &TaskOutcome::Accepted {
+                nothing_to_land: false,
+            },
+            Some((3, 42, 7)),
+        );
         assert_eq!(gone, "The work was not merged (3 files, +42/-7).");
-        let empty = body(&TaskOutcome::Accepted { nothing_to_land: true }, None);
+        let empty = body(
+            &TaskOutcome::Accepted {
+                nothing_to_land: true,
+            },
+            None,
+        );
         assert_eq!(empty, "No code changes were made.");
     }
 
@@ -1983,7 +2051,10 @@ mod tests {
         );
         let no_footer =
             writeback_comment_body(gh, issue, &delivered, None, &[], Some("Done."), false);
-        assert_eq!(no_footer, "Done.\n\nDelivered in https://github.com/acme/app/pull/42.");
+        assert_eq!(
+            no_footer,
+            "Done.\n\nDelivered in https://github.com/acme/app/pull/42."
+        );
         // A blank reply is no reply.
         let blank = writeback_comment_body(gh, issue, &delivered, None, &[], Some(" \n "), true);
         assert!(blank.starts_with("Delivered in"), "{blank}");
@@ -1992,7 +2063,10 @@ mod tests {
         let alone = writeback_comment_body(gh, issue, &delivered, None, &[], None, true);
         assert_eq!(
             alone,
-            format!("Delivered in https://github.com/acme/app/pull/42.\n\n---\n{}", comment_footer())
+            format!(
+                "Delivered in https://github.com/acme/app/pull/42.\n\n---\n{}",
+                comment_footer()
+            )
         );
     }
 
@@ -2008,7 +2082,10 @@ mod tests {
             (9, "https://github.com/acme/app/issues/9"),
         ];
         let body = issues_pull_request_body(&items, &[3, 9], 12, None);
-        assert!(body.starts_with("Closes #3\nCloses #9\n\nRelated to #5\n\nPrepared by"), "{body}");
+        assert!(
+            body.starts_with("Closes #3\nCloses #9\n\nRelated to #5\n\nPrepared by"),
+            "{body}"
+        );
         assert!(body.contains("work task `12`"), "{body}");
         assert!(!body.contains("#12"), "autolinkable task id: {body}");
         assert!(
@@ -2019,13 +2096,22 @@ mod tests {
             "{body}"
         );
         assert!(body.ends_with("written by external authors."), "{body}");
-        assert!(!body.contains("Closes #3, "), "never a list after one keyword");
+        assert!(
+            !body.contains("Closes #3, "),
+            "never a list after one keyword"
+        );
 
         let all = issues_pull_request_body(&items, &[3, 5, 9], 12, None);
-        assert!(all.starts_with("Closes #3\nCloses #5\nCloses #9\n\nPrepared by"), "{all}");
+        assert!(
+            all.starts_with("Closes #3\nCloses #5\nCloses #9\n\nPrepared by"),
+            "{all}"
+        );
         assert!(!all.contains("Related to"), "{all}");
         let none = issues_pull_request_body(&items, &[], 12, None);
-        assert!(none.starts_with("Related to #3, #5, #9\n\nPrepared by"), "{none}");
+        assert!(
+            none.starts_with("Related to #3, #5, #9\n\nPrepared by"),
+            "{none}"
+        );
         assert!(!none.contains("Closes"), "{none}");
     }
 
@@ -2057,7 +2143,10 @@ mod tests {
         }
 
         let local = local_pull_request_body(12, None, Some("Adds a cache."));
-        assert!(local.starts_with("Adds a cache.\n\n---\n\nPrepared by"), "{local}");
+        assert!(
+            local.starts_with("Adds a cache.\n\n---\n\nPrepared by"),
+            "{local}"
+        );
 
         let items = [
             (3, "https://github.com/acme/app/issues/3"),
@@ -2071,7 +2160,10 @@ mod tests {
             ),
             "{several}"
         );
-        assert!(several.ends_with("written by external authors."), "{several}");
+        assert!(
+            several.ends_with("written by external authors."),
+            "{several}"
+        );
         let related = issues_pull_request_body(&items, &[], 12, Some("Notes."));
         assert!(
             related.starts_with("Notes.\n\nRelated to #3, #5, #9\n\n---\n\nPrepared by"),
@@ -2132,13 +2224,18 @@ mod tests {
             format!("{alone} This issue was handled together with #3 and #9.")
         );
         let lower = together.to_lowercase();
-        assert!(!lower.contains("close") && !lower.contains("fixed"), "{together}");
+        assert!(
+            !lower.contains("close") && !lower.contains("fixed"),
+            "{together}"
+        );
         // With a reply and nothing landed, the line still says who else the
         // task handled, on its own.
         let accepted = writeback_comment_body(
             gh,
             ForgeItemKind::Issue,
-            &TaskOutcome::Accepted { nothing_to_land: true },
+            &TaskOutcome::Accepted {
+                nothing_to_land: true,
+            },
             None,
             &[3, 5, 9],
             Some("Does not reproduce."),
@@ -2163,7 +2260,11 @@ mod tests {
     /// says what the task found, in words the user approved — it says nothing.
     #[test]
     fn a_finish_that_landed_nothing_is_never_a_verdict_on_the_item() {
-        for provider in [ForgeProvider::GitHub, ForgeProvider::GitLab, ForgeProvider::Gitea] {
+        for provider in [
+            ForgeProvider::GitHub,
+            ForgeProvider::GitLab,
+            ForgeProvider::Gitea,
+        ] {
             let noun = provider.change_noun();
             for item in [ForgeItemKind::Issue, ForgeItemKind::Change] {
                 for nothing_to_land in [true, false] {
@@ -2196,7 +2297,9 @@ mod tests {
                         (ForgeItemKind::Change, false) => {
                             assert_eq!(
                                 body,
-                                format!("The work was not pushed to this {noun} (3 files, +42/-7).")
+                                format!(
+                                    "The work was not pushed to this {noun} (3 files, +42/-7)."
+                                )
                             );
                         }
                         (ForgeItemKind::Issue, true) => {

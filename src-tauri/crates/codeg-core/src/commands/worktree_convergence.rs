@@ -75,7 +75,9 @@ pub async fn converge_db(
                 );
             }
         }
-        Err(e) => tracing::warn!(target: "codeg_lib::commands::worktree_convergence", "[worktree] tab cleanup failed for folder {wt_id}: {e}"),
+        Err(e) => {
+            tracing::warn!(target: "codeg_lib::commands::worktree_convergence", "[worktree] tab cleanup failed for folder {wt_id}: {e}")
+        }
     }
 
     // An id that is already soft-deleted (a retried cleanup) or never existed

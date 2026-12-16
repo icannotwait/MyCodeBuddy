@@ -234,8 +234,8 @@ fn scan_rollout(
             }
             _ => continue,
         }
-        let Some(thread_id) = string_id(payload.get("thread_id"))
-            .or_else(|| string_id(payload.get("session_id")))
+        let Some(thread_id) =
+            string_id(payload.get("thread_id")).or_else(|| string_id(payload.get("session_id")))
         else {
             continue;
         };
@@ -637,9 +637,27 @@ mod tests {
             dir.path(),
             &format!("rollout-2026-10-26T10-00-00-{root}.jsonl"),
             &[
-                usage_row("2026-10-26T10:00:01Z", root, root, "turn-1", "resp_1", 2000, 0, 20),
+                usage_row(
+                    "2026-10-26T10:00:01Z",
+                    root,
+                    root,
+                    "turn-1",
+                    "resp_1",
+                    2000,
+                    0,
+                    20,
+                ),
                 spawn_activity("2026-10-26T10:00:01Z", root, child),
-                usage_row("2026-10-26T10:00:05Z", root, root, "turn-1", "resp_5", 1234, 1000, 56),
+                usage_row(
+                    "2026-10-26T10:00:05Z",
+                    root,
+                    root,
+                    "turn-1",
+                    "resp_5",
+                    1234,
+                    1000,
+                    56,
+                ),
             ],
         );
         // The child spawns a grandchild of its own, which the root's stream
@@ -648,22 +666,67 @@ mod tests {
             dir.path(),
             &format!("rollout-2026-10-26T10-00-01-{child}.jsonl"),
             &[
-                usage_row("2026-10-26T10:00:02Z", child, root, "turn-1", "resp_2", 2000, 0, 20),
+                usage_row(
+                    "2026-10-26T10:00:02Z",
+                    child,
+                    root,
+                    "turn-1",
+                    "resp_2",
+                    2000,
+                    0,
+                    20,
+                ),
                 spawn_call("2026-10-26T10:00:02Z", child, &[grandchild]),
-                usage_row("2026-10-26T10:00:04Z", child, root, "turn-1", "resp_4", 1234, 1000, 56),
-                usage_row("2026-10-26T10:00:40Z", child, root, "turn-1", "resp_7", 300, 0, 10),
+                usage_row(
+                    "2026-10-26T10:00:04Z",
+                    child,
+                    root,
+                    "turn-1",
+                    "resp_4",
+                    1234,
+                    1000,
+                    56,
+                ),
+                usage_row(
+                    "2026-10-26T10:00:40Z",
+                    child,
+                    root,
+                    "turn-1",
+                    "resp_7",
+                    300,
+                    0,
+                    10,
+                ),
             ],
         );
         write_named_rollout(
             dir.path(),
             &format!("rollout-2026-10-26T10-00-02-{grandchild}.jsonl"),
-            &[usage_row("2026-10-26T10:00:03Z", grandchild, root, "turn-1", "resp_3", 777, 0, 33)],
+            &[usage_row(
+                "2026-10-26T10:00:03Z",
+                grandchild,
+                root,
+                "turn-1",
+                "resp_3",
+                777,
+                0,
+                33,
+            )],
         );
         // A later turn the thread recorded after moving onto a new rollout.
         write_named_rollout(
             dir.path(),
             &format!("rollout-2026-10-26T10-01-00-{root}_{reverted}.jsonl"),
-            &[usage_row("2026-10-26T10:01:02Z", root, root, "turn-2", "resp_6", 500, 400, 5)],
+            &[usage_row(
+                "2026-10-26T10:01:02Z",
+                root,
+                root,
+                "turn-2",
+                "resp_6",
+                500,
+                400,
+                5,
+            )],
         );
 
         let mut turns = vec![
@@ -690,10 +753,28 @@ mod tests {
         let fork = "01a178a3-5f1d-7aa2-b4cb-daf7491a84f6";
         let fork_child = "01a178a3-5f77-71a0-9554-d2998025e6bb";
         let parent_rows = [
-            usage_row("2026-10-26T10:00:01Z", parent, parent, "p-turn", "resp_12", 2000, 0, 20),
+            usage_row(
+                "2026-10-26T10:00:01Z",
+                parent,
+                parent,
+                "p-turn",
+                "resp_12",
+                2000,
+                0,
+                20,
+            ),
             spawn_activity("2026-10-26T10:00:01Z", parent, parent_child),
             spawn_call("2026-10-26T10:00:01Z", parent, &[parent_child]),
-            usage_row("2026-10-26T10:00:03Z", parent, parent, "p-turn", "resp_14", 1234, 1000, 56),
+            usage_row(
+                "2026-10-26T10:00:03Z",
+                parent,
+                parent,
+                "p-turn",
+                "resp_14",
+                1234,
+                1000,
+                56,
+            ),
         ];
         write_named_rollout(
             dir.path(),
@@ -718,9 +799,27 @@ mod tests {
         // rows and its spawns, still stamped with the parent's thread.
         let mut fork_rows = parent_rows.to_vec();
         fork_rows.extend([
-            usage_row("2026-10-26T10:05:01Z", fork, fork, "f-turn", "resp_15", 2000, 0, 20),
+            usage_row(
+                "2026-10-26T10:05:01Z",
+                fork,
+                fork,
+                "f-turn",
+                "resp_15",
+                2000,
+                0,
+                20,
+            ),
             spawn_activity("2026-10-26T10:05:01Z", fork, fork_child),
-            usage_row("2026-10-26T10:05:03Z", fork, fork, "f-turn", "resp_17", 1234, 1000, 56),
+            usage_row(
+                "2026-10-26T10:05:03Z",
+                fork,
+                fork,
+                "f-turn",
+                "resp_17",
+                1234,
+                1000,
+                56,
+            ),
         ]);
         write_named_rollout(
             dir.path(),
@@ -745,7 +844,10 @@ mod tests {
         let mut fork_turns = vec![assistant("2026-10-26T10:05:00Z", "2026-10-26T10:05:10Z")];
         let fork_total = enrich_turns(dir.path(), &[fork.to_string()], &mut fork_turns).unwrap();
         assert_eq!(summed(&fork_total), 2020 + 1290 + 810);
-        assert_eq!(summed(fork_turns[0].usage.as_ref().unwrap()), 2020 + 1290 + 810);
+        assert_eq!(
+            summed(fork_turns[0].usage.as_ref().unwrap()),
+            2020 + 1290 + 810
+        );
 
         let mut parent_turns = vec![assistant("2026-10-26T10:00:00Z", "2026-10-26T10:00:10Z")];
         let parent_total =
@@ -763,7 +865,16 @@ mod tests {
             dir.path(),
             &format!("rollout-2026-10-26T10-00-00-{ours}.jsonl"),
             &[
-                usage_row("2026-10-26T10:00:01Z", ours, ours, "turn-1", "resp_1", 100, 0, 10),
+                usage_row(
+                    "2026-10-26T10:00:01Z",
+                    ours,
+                    ours,
+                    "turn-1",
+                    "resp_1",
+                    100,
+                    0,
+                    10,
+                ),
                 spawn_activity("2026-10-26T10:00:01Z", ours, stranger),
             ],
         );
@@ -771,7 +882,16 @@ mod tests {
         write_named_rollout(
             dir.path(),
             &format!("rollout-2026-10-26T10-00-01-{stranger}.jsonl"),
-            &[usage_row("2026-10-26T10:00:02Z", stranger, theirs, "turn-x", "resp_2", 900, 0, 90)],
+            &[usage_row(
+                "2026-10-26T10:00:02Z",
+                stranger,
+                theirs,
+                "turn-x",
+                "resp_2",
+                900,
+                0,
+                90,
+            )],
         );
 
         let mut turns = vec![assistant("2026-10-26T10:00:00Z", "2026-10-26T10:00:10Z")];
@@ -795,7 +915,16 @@ mod tests {
             &format!("rollout-2026-10-26T10-00-00-{session}.jsonl"),
             &[
                 noise,
-                usage_row("2026-10-26T10:00:02Z", session, session, "turn-1", "resp_1", 40, 0, 2),
+                usage_row(
+                    "2026-10-26T10:00:02Z",
+                    session,
+                    session,
+                    "turn-1",
+                    "resp_1",
+                    40,
+                    0,
+                    2,
+                ),
             ],
         );
         let mut turns = vec![assistant("2026-10-26T10:00:00Z", "2026-10-26T10:00:10Z")];

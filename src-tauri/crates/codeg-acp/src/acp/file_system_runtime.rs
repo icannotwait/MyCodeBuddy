@@ -31,7 +31,9 @@ pub enum FileSystemRuntimeError {
 impl FileSystemRuntimeError {
     pub fn into_rpc_error(self) -> agent_client_protocol::Error {
         match self {
-            Self::InvalidParams(message) => agent_client_protocol::Error::invalid_params().data(message),
+            Self::InvalidParams(message) => {
+                agent_client_protocol::Error::invalid_params().data(message)
+            }
             Self::Internal(message) => agent_client_protocol::util::internal_error(message),
         }
     }
@@ -164,7 +166,7 @@ impl FsAccessPolicy {
                 ..Self::unrestricted()
             },
             Some(other) => {
-                tracing::warn!(target: "codeg_lib::acp::file_system_runtime", 
+                tracing::warn!(target: "codeg_lib::acp::file_system_runtime",
                     "[ACP] unrecognized {FS_POLICY_ENV}={other:?}; falling back to \"default\""
                 );
                 Self::permissive(workspace_root, agent_type, runtime_env)
@@ -255,7 +257,7 @@ fn extra_write_roots(runtime_env: &BTreeMap<String, String>) -> Vec<PathBuf> {
             if path.is_absolute() {
                 return true;
             }
-            tracing::warn!(target: "codeg_lib::acp::file_system_runtime", 
+            tracing::warn!(target: "codeg_lib::acp::file_system_runtime",
                 "[ACP] ignoring relative {FS_EXTRA_ROOTS_ENV} entry {}; use an absolute path",
                 path.display()
             );
@@ -529,12 +531,15 @@ fn resolve_root_slot(slot: &RootSlot, runtime_env: &BTreeMap<String, String>) ->
         // all, which `child_home_dir` has already warned about — treat the slot
         // as unresolvable rather than substituting codeg's answer for it.
         let base = if *expands {
-            expand_home_prefix(&value.to_string_lossy(), child_home_dir(runtime_env).as_ref())
+            expand_home_prefix(
+                &value.to_string_lossy(),
+                child_home_dir(runtime_env).as_ref(),
+            )
         } else {
             PathBuf::from(value)
         };
         if !base.is_absolute() {
-            tracing::warn!(target: "codeg_lib::acp::file_system_runtime", 
+            tracing::warn!(target: "codeg_lib::acp::file_system_runtime",
                 "[ACP] relative {key}={} cannot be used as an fs write root; \
                  the agent's own directory is NOT writable this launch. \
                  Use an absolute path (or {FS_EXTRA_ROOTS_ENV}).",
@@ -559,7 +564,7 @@ fn resolve_root_slot(slot: &RootSlot, runtime_env: &BTreeMap<String, String>) ->
         // `CODEG_ACP_FS_EXTRA_ROOTS` can still name a narrower directory inside
         // it.
         if is_over_broad_root(&root, runtime_env) {
-            tracing::warn!(target: "codeg_lib::acp::file_system_runtime", 
+            tracing::warn!(target: "codeg_lib::acp::file_system_runtime",
                 "[ACP] {key}={} resolves to the home directory or the filesystem \
                  root, which is too broad to authorize; the agent's own directory \
                  is NOT writable this launch. Use a subdirectory (or \
@@ -587,7 +592,7 @@ fn resolve_root_slot(slot: &RootSlot, runtime_env: &BTreeMap<String, String>) ->
     // own home included when the child's home is set one level above it, so it
     // answers to the same rule as a relocation does.
     if is_over_broad_root(&root, runtime_env) {
-        tracing::warn!(target: "codeg_lib::acp::file_system_runtime", 
+        tracing::warn!(target: "codeg_lib::acp::file_system_runtime",
             "[ACP] the agent's default directory {} is the home directory or the \
              filesystem root, which is too broad to authorize; the agent's own \
              directory is NOT writable this launch",
@@ -620,7 +625,7 @@ fn renamed_dir(
     match (components.next(), components.next()) {
         (Some(Component::Normal(only)), None) if only == name.as_os_str() => Some(name),
         _ => {
-            tracing::warn!(target: "codeg_lib::acp::file_system_runtime", 
+            tracing::warn!(target: "codeg_lib::acp::file_system_runtime",
                 "[ACP] {key}={} is not a plain directory name, so the agent's own \
                  directory cannot be located and is NOT writable this launch",
                 name.to_string_lossy()
@@ -689,7 +694,7 @@ pub fn child_home_dir(runtime_env: &BTreeMap<String, String>) -> Option<PathBuf>
         // differ. Refuse rather than guess; the user can still name the directory
         // via `CODEG_ACP_FS_EXTRA_ROOTS`.
         Some(value) if value.is_empty() => {
-            tracing::warn!(target: "codeg_lib::acp::file_system_runtime", 
+            tracing::warn!(target: "codeg_lib::acp::file_system_runtime",
                 "[ACP] {HOME_KEY} is removed for this launch, so the agent's own \
                  directory cannot be located and is NOT writable; \
                  set {FS_EXTRA_ROOTS_ENV} if it needs to be"
@@ -708,7 +713,7 @@ pub fn child_home_dir(runtime_env: &BTreeMap<String, String>) -> Option<PathBuf>
             // fail closed instead of guessing.
             #[cfg(windows)]
             if runtime_env.contains_key("HOMEDRIVE") || runtime_env.contains_key("HOMEPATH") {
-                tracing::warn!(target: "codeg_lib::acp::file_system_runtime", 
+                tracing::warn!(target: "codeg_lib::acp::file_system_runtime",
                     "[ACP] HOMEDRIVE/HOMEPATH are relocated without {HOME_KEY}; \
                      the agent's own directory cannot be located and is NOT writable"
                 );
@@ -722,7 +727,7 @@ pub fn child_home_dir(runtime_env: &BTreeMap<String, String>) -> Option<PathBuf>
     // absolutized against codeg's cwd — the same widening as a relative agent
     // home, so refuse it the same way.
     if !home.is_absolute() {
-        tracing::warn!(target: "codeg_lib::acp::file_system_runtime", 
+        tracing::warn!(target: "codeg_lib::acp::file_system_runtime",
             "[ACP] relative {HOME_KEY}={} cannot anchor the fs write roots; \
              the agent's own directory is NOT writable this launch",
             home.display()
@@ -863,7 +868,10 @@ fn agent_root_slots(agent_type: AgentType) -> &'static [RootSlot] {
         // `resolve_cursor_config_from` prefers CURSOR_CONFIG_DIR verbatim and
         // only then `<XDG_CONFIG_HOME>/cursor` — order matters.
         AgentType::Cursor => &[RootSlot {
-            candidates: &[("CURSOR_CONFIG_DIR", "", VERBATIM), ("XDG_CONFIG_HOME", "cursor", VERBATIM)],
+            candidates: &[
+                ("CURSOR_CONFIG_DIR", "", VERBATIM),
+                ("XDG_CONFIG_HOME", "cursor", VERBATIM),
+            ],
             trims: false,
             default_rel: &[".cursor"],
             dir_name_env: None,
@@ -883,7 +891,10 @@ fn agent_root_slots(agent_type: AgentType) -> &'static [RootSlot] {
         }],
         // `cline_data_dir_for_env`: `CLINE_DATA_DIR`, else `<CLINE_DIR>/data`.
         AgentType::Cline => &[RootSlot {
-            candidates: &[("CLINE_DATA_DIR", "", VERBATIM), ("CLINE_DIR", "data", VERBATIM)],
+            candidates: &[
+                ("CLINE_DATA_DIR", "", VERBATIM),
+                ("CLINE_DIR", "data", VERBATIM),
+            ],
             trims: true,
             default_rel: &[".cline", "data"],
             dir_name_env: None,
@@ -1411,7 +1422,7 @@ fn map_io_error(action: &str, path: &Path, err: std::io::Error) -> FileSystemRun
 fn log_if_slow(operation: &str, path: &Path, started_at: Instant) {
     let elapsed = started_at.elapsed();
     if elapsed.as_millis() >= FS_SLOW_OPERATION_MS {
-        tracing::info!(target: "codeg_lib::acp::file_system_runtime", 
+        tracing::info!(target: "codeg_lib::acp::file_system_runtime",
             "[ACP] {operation} slow path={} elapsed_ms={}",
             path.display(),
             elapsed.as_millis()
@@ -1506,10 +1517,7 @@ mod tests {
 
         let write_err = invalid_params(
             runtime
-                .write_text_file(
-                    WriteTextFileRequest::new("sid", &outside, "nope"),
-                    None,
-                )
+                .write_text_file(WriteTextFileRequest::new("sid", &outside, "nope"), None)
                 .await
                 .expect_err("strict should reject an outside write"),
         );
@@ -1578,10 +1586,7 @@ mod tests {
         let runtime = FileSystemRuntime::with_policy(reads_open_writes_confined_to(&workspace));
         let message = invalid_params(
             runtime
-                .write_text_file(
-                    WriteTextFileRequest::new("sid", &target, "stray"),
-                    None,
-                )
+                .write_text_file(WriteTextFileRequest::new("sid", &target, "stray"), None)
                 .await
                 .expect_err("write outside every root should be rejected"),
         );
@@ -1610,11 +1615,7 @@ mod tests {
         let message = invalid_params(
             runtime
                 .write_text_file(
-                    WriteTextFileRequest::new(
-                        "sid",
-                        link.join("pwned.txt"),
-                        "pwned",
-                    ),
+                    WriteTextFileRequest::new("sid", link.join("pwned.txt"), "pwned"),
                     None,
                 )
                 .await
@@ -1639,10 +1640,7 @@ mod tests {
 
         let runtime = FileSystemRuntime::with_policy(FsAccessPolicy::unrestricted());
         runtime
-            .write_text_file(
-                WriteTextFileRequest::new("sid", &target, "free"),
-                None,
-            )
+            .write_text_file(WriteTextFileRequest::new("sid", &target, "free"), None)
             .await
             .expect("unrestricted write should succeed");
         assert_eq!(fs::read_to_string(&target).expect("read back"), "free");
@@ -1703,10 +1701,7 @@ mod tests {
         ));
 
         runtime
-            .write_text_file(
-                WriteTextFileRequest::new("sid", &plan, "# Plan\n"),
-                None,
-            )
+            .write_text_file(WriteTextFileRequest::new("sid", &plan, "# Plan\n"), None)
             .await
             .expect("grok must be able to write its own plan file");
         assert_eq!(fs::read_to_string(&plan).expect("read back"), "# Plan\n");
@@ -1794,10 +1789,7 @@ mod tests {
 
         // Once the model writes the plan, it reads back as usual.
         runtime
-            .write_text_file(
-                WriteTextFileRequest::new("sid", &plan, "# Plan\n"),
-                None,
-            )
+            .write_text_file(WriteTextFileRequest::new("sid", &plan, "# Plan\n"), None)
             .await
             .expect("kimi must be able to write its own plan file");
         let response = runtime
@@ -2047,10 +2039,7 @@ mod tests {
             &BTreeMap::new(),
         ));
         runtime
-            .write_text_file(
-                WriteTextFileRequest::new("sid", &target, "payload"),
-                None,
-            )
+            .write_text_file(WriteTextFileRequest::new("sid", &target, "payload"), None)
             .await
             .expect("temp dir should be writable under the default policy");
         assert_eq!(fs::read_to_string(&target).expect("read back"), "payload");
@@ -2284,7 +2273,10 @@ mod tests {
             return; // no real subdirectory to build the alias from
         };
 
-        for value in [format!("~/{subdir}/.."), format!("{}/{subdir}/..", home.display())] {
+        for value in [
+            format!("~/{subdir}/.."),
+            format!("{}/{subdir}/..", home.display()),
+        ] {
             let runtime_env = BTreeMap::from([("GEMINI_HOME".to_string(), value.clone())]);
             let roots = agent_data_roots(AgentType::Antigravity, &runtime_env);
             for root in &roots {
@@ -2672,11 +2664,7 @@ mod tests {
         });
         assert!(runtime
             .write_text_file(
-                WriteTextFileRequest::new(
-                    "sid",
-                    outside.join("x.txt"),
-                    "nope"
-                ),
+                WriteTextFileRequest::new("sid", outside.join("x.txt"), "nope"),
                 None,
             )
             .await
@@ -3245,10 +3233,7 @@ mod tests {
 
         let runtime = FileSystemRuntime::new(workspace.clone());
         runtime
-            .write_text_file(
-                WriteTextFileRequest::new("sid", &file, "new-content"),
-                None,
-            )
+            .write_text_file(WriteTextFileRequest::new("sid", &file, "new-content"), None)
             .await
             .expect("write file");
 

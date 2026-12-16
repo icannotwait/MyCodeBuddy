@@ -92,7 +92,7 @@ impl HostToolsPolicy {
             None | Some("") | Some("default") => Self::Default,
             Some(HOST_TOOLS_AGENT) => Self::Agent,
             Some(other) => {
-                tracing::warn!(target: "codeg_lib::acp::host_tools_policy", 
+                tracing::warn!(target: "codeg_lib::acp::host_tools_policy",
                     "[ACP] unrecognized {HOST_TOOLS_ENV}={other:?}; falling back to \"default\""
                 );
                 Self::Default

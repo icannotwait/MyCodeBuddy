@@ -782,7 +782,8 @@ pub async fn read_sessions(
     let total = stale.len();
     let conn = &db.conn;
     let mut parsed = stream::iter(stale.into_iter().map(|(id, at)| async move {
-        let detail = crate::commands::conversation_ops::get_folder_conversation_core(conn, id).await;
+        let detail =
+            crate::commands::conversation_ops::get_folder_conversation_core(conn, id).await;
         (id, at, detail)
     }))
     .buffered(PARSE_CONCURRENCY);

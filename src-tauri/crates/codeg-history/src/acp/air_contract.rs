@@ -60,20 +60,14 @@ pub fn speaks_air_contract(agent_type: AgentType) -> bool {
 /// marker legitimately arrives as `{"jetbrains":{"air":{"asyncTasks":…}}}`.
 /// Records whose SHAPE is versioned (`sessionFailure`, `recommendedValue`)
 /// keep their own version checks at their readers.
-pub fn air_meta_value<'a>(
-    meta: Option<&'a Map<String, Value>>,
-    key: &str,
-) -> Option<&'a Value> {
+pub fn air_meta_value<'a>(meta: Option<&'a Map<String, Value>>, key: &str) -> Option<&'a Value> {
     meta?.get("jetbrains")?.get("air")?.get(key)
 }
 
 /// A moved session-level key: the legacy top-level spelling first (what every
 /// adapter before claude 0.82.0 / codex 2.0.0 writes, and what one resolved
 /// off PATH may still write), then the AIR namespace.
-pub fn legacy_or_air<'a>(
-    meta: Option<&'a Map<String, Value>>,
-    key: &str,
-) -> Option<&'a Value> {
+pub fn legacy_or_air<'a>(meta: Option<&'a Map<String, Value>>, key: &str) -> Option<&'a Value> {
     meta.and_then(|m| m.get(key))
         .or_else(|| air_meta_value(meta, key))
 }

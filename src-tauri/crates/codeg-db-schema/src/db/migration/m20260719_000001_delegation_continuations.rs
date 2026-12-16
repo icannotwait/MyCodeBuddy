@@ -80,14 +80,14 @@ mod tests {
     }
 
     async fn seed_parent_conversation(db: &sea_orm::DatabaseConnection) {
-        db.execute(sql(
+        db.execute_raw(sql(
             "INSERT INTO folder \
              (id,name,path,last_opened_at,created_at,updated_at,is_open,sort_order,color,kind) \
              VALUES (1,'repo','C:/repo','2026-07-19','2026-07-19','2026-07-19',1,1,'inherit','regular')",
         ))
         .await
         .unwrap();
-        db.execute(sql(
+        db.execute_raw(sql(
             "INSERT INTO conversation \
              (id,folder_id,agent_type,status,kind,message_count,title_locked,auto_title_finalized,created_at,updated_at) \
              VALUES (1,1,'codex','completed','regular',0,0,0,'2026-07-19','2026-07-19')",
@@ -119,7 +119,7 @@ mod tests {
         Migrator::up(&db, None).await.unwrap();
         seed_parent_conversation(&db).await;
 
-        db.execute(continuation_insert(
+        db.execute_raw(continuation_insert(
             "continuation-1",
             1,
             "waiting",
@@ -129,7 +129,7 @@ mod tests {
         .await
         .unwrap();
         assert!(db
-            .execute(continuation_insert(
+            .execute_raw(continuation_insert(
                 "continuation-2",
                 2,
                 "arming",
@@ -139,12 +139,12 @@ mod tests {
             .await
             .is_err());
 
-        db.execute(sql(
+        db.execute_raw(sql(
             "UPDATE delegation_continuations SET state = 'completed' WHERE continuation_id = 'continuation-1'",
         ))
         .await
         .unwrap();
-        db.execute(continuation_insert(
+        db.execute_raw(continuation_insert(
             "continuation-2",
             2,
             "arming",
@@ -155,7 +155,7 @@ mod tests {
         .unwrap();
 
         assert!(db
-            .execute(continuation_insert(
+            .execute_raw(continuation_insert(
                 "continuation-3",
                 2,
                 "completed",
@@ -165,7 +165,7 @@ mod tests {
             .await
             .is_err());
         assert!(db
-            .execute(continuation_insert(
+            .execute_raw(continuation_insert(
                 "continuation-3",
                 3,
                 "completed",
@@ -175,7 +175,7 @@ mod tests {
             .await
             .is_err());
         assert!(db
-            .execute(continuation_insert(
+            .execute_raw(continuation_insert(
                 "continuation-3",
                 3,
                 "completed",
@@ -194,7 +194,7 @@ mod tests {
         Migration.down(&SchemaManager::new(&db)).await.unwrap();
 
         assert!(db
-            .query_one(sql("SELECT 1 FROM delegation_continuations"))
+            .query_one_raw(sql("SELECT 1 FROM delegation_continuations"))
             .await
             .is_err());
     }

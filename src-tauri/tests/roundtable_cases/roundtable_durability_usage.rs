@@ -173,7 +173,7 @@ async fn late_usage_does_not_move_the_room() {
     .await
     .expect("idempotent archive");
     let archived = conn
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DbBackend::Sqlite,
             "SELECT COUNT(*) AS count, MAX(ledger_seq) AS version FROM rt_usage_archive",
         ))
@@ -214,7 +214,7 @@ async fn storage_fix_late_usage_cursor_and_attempt_scope() {
 
     let (dir, conn, store, first) = super::roundtable_acceptance::usage_fixture().await;
     let room = conn
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DbBackend::Sqlite,
             "SELECT room_id,principal_id FROM rt_rooms",
         ))
@@ -232,7 +232,7 @@ async fn storage_fix_late_usage_cursor_and_attempt_scope() {
         },
     );
     let other = conn
-        .query_one(Statement::from_sql_and_values(
+        .query_one_raw(Statement::from_sql_and_values(
             DbBackend::Sqlite,
             "SELECT attempt_id FROM rt_attempts WHERE attempt_id<>?",
             [first.to_string().into()],
@@ -257,7 +257,7 @@ async fn storage_fix_late_usage_cursor_and_attempt_scope() {
     )
     .await
     .unwrap();
-    conn.execute(Statement::from_sql_and_values(DbBackend::Sqlite,
+    conn.execute_raw(Statement::from_sql_and_values(DbBackend::Sqlite,
         "INSERT INTO rt_measurements(room_id,measurement_id,ledger_seq,sampled_active_ms,sampled_at_utc,kind) VALUES(?,'time-100',100,1000,'2026-10-05T00:00:00Z','active')",
         [room_id.clone().into()])).await.unwrap();
     let before = service
@@ -354,14 +354,14 @@ async fn storage_fix_shutdown_projection_contains_confirmed_cleanup() {
     )
     .await
     .unwrap();
-    conn.execute(Statement::from_string(
+    conn.execute_raw(Statement::from_string(
         DbBackend::Sqlite,
         "UPDATE rt_attempts SET state='active',cleanup_state='pending'",
     ))
     .await
     .unwrap();
     let bindings = conn
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             DbBackend::Sqlite,
             "SELECT room_id,incarnation FROM rt_bindings",
         ))

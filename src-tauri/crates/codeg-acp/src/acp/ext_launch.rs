@@ -1856,10 +1856,7 @@ mod tests {
         }];
         let wire = with_pending_instructions(&first, own.clone());
         assert_eq!(wire.len(), 2);
-        assert_eq!(
-            &wire[0],
-            &PromptInputBlock::Text { text: frame }
-        );
+        assert_eq!(&wire[0], &PromptInputBlock::Text { text: frame });
         // The second prompt finds nothing waiting.
         let second = std::mem::take(&mut state.write().await.pending_extension_instructions);
         assert!(second.is_empty());

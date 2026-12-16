@@ -78,9 +78,12 @@ pub(crate) fn plan_roundtable_process(
             "policy_unenforceable",
         ));
     }
-    if prepared.plan.argv.iter().any(|arg| {
-        is_npx_path(Path::new(arg)) || arg.eq_ignore_ascii_case("npx")
-    }) {
+    if prepared
+        .plan
+        .argv
+        .iter()
+        .any(|arg| is_npx_path(Path::new(arg)) || arg.eq_ignore_ascii_case("npx"))
+    {
         return Err(rt_error(
             ErrorCode::PolicyUnenforceable,
             "policy_unenforceable",

@@ -12,7 +12,9 @@ use serde_json::{json, Value};
 use super::dispatch::{DispatchAuth, FollowupAuth};
 use super::engine::PersonalAgentEngine;
 use super::refusal::{keys, Refusal};
-use crate::db::entities::personal_agent_dispatch::{self as dispatch_entity, DispatchMode, DispatchState};
+use crate::db::entities::personal_agent_dispatch::{
+    self as dispatch_entity, DispatchMode, DispatchState,
+};
 use crate::db::entities::personal_agent_message::MessageState;
 use crate::db::entities::personal_agent_notice::{self as notice_entity, NoticeKind, NoticeState};
 use crate::db::entities::personal_agent_watch::WatchState;
@@ -203,8 +205,13 @@ impl PersonalAgentEngine {
         let handed = self.hand_claimed(&d).await;
         match &handed {
             Ok(()) => {
-                self.settle_failed_cards(&d, seen, &claim, Some(("handed", json!({ "error": null }))))
-                    .await
+                self.settle_failed_cards(
+                    &d,
+                    seen,
+                    &claim,
+                    Some(("handed", json!({ "error": null }))),
+                )
+                .await
             }
             Err(_) => self.settle_failed_cards(&d, seen, &claim, None).await,
         }
@@ -259,14 +266,17 @@ impl PersonalAgentEngine {
             .await
             .map_err(|e| e.to_string())?
             .filter(|w| w.bot_id == bot)
-            .ok_or_else(|| Refusal::new(keys::GONE, format!("no watched pull request #{watch_id}")))?;
+            .ok_or_else(|| {
+                Refusal::new(keys::GONE, format!("no watched pull request #{watch_id}"))
+            })?;
         // Asked for at this head already: what its card came to — the
         // owner's merge again of it, once there is one.
         let subject = format!("watch-merge:{}:{}", w.id, head.to_ascii_lowercase());
         let again_subject = format!("{subject}{}", super::forge_acts::WATCH_MERGE_AGAIN);
-        let again_card = svc::notice_of_subject(&self.db.conn, bot, NoticeKind::Forge, &again_subject)
-            .await
-            .map_err(|e| e.to_string())?;
+        let again_card =
+            svc::notice_of_subject(&self.db.conn, bot, NoticeKind::Forge, &again_subject)
+                .await
+                .map_err(|e| e.to_string())?;
         let first = match again_card {
             Some(_) => None,
             None => svc::notice_of_subject(&self.db.conn, bot, NoticeKind::Forge, &subject)
@@ -281,9 +291,9 @@ impl PersonalAgentEngine {
         // Declined at this head, and pressed now: the owner's say this time
         // — a merge of their own, on a card of its own (the declined one
         // stays as it was).
-        let again = first
-            .as_ref()
-            .is_some_and(|n| n.state == NoticeState::Dismissed && phase_of(n).as_deref() == Some("approve"));
+        let again = first.as_ref().is_some_and(|n| {
+            n.state == NoticeState::Dismissed && phase_of(n).as_deref() == Some("approve")
+        });
         if let Some(n) = again_card.or(first).filter(|_| !again) {
             // As the first press read it: waiting for the owner's approval,
             // or a merge on its way — in doubt (its outcome unknown) all the
@@ -335,9 +345,15 @@ impl PersonalAgentEngine {
             super::forge_acts::WatchMerge::Merging(id, Some(why)) => {
                 json!({ "outcome": "failed", "notice_id": id, "why": why })
             }
-            super::forge_acts::WatchMerge::Asked(id) => json!({ "outcome": "asked", "notice_id": id }),
-            super::forge_acts::WatchMerge::Refused(why) => json!({ "outcome": "refused", "why": why }),
-            super::forge_acts::WatchMerge::Unread(why) => json!({ "outcome": "unread", "why": why }),
+            super::forge_acts::WatchMerge::Asked(id) => {
+                json!({ "outcome": "asked", "notice_id": id })
+            }
+            super::forge_acts::WatchMerge::Refused(why) => {
+                json!({ "outcome": "refused", "why": why })
+            }
+            super::forge_acts::WatchMerge::Unread(why) => {
+                json!({ "outcome": "unread", "why": why })
+            }
             // Its head moved since.
             super::forge_acts::WatchMerge::Not => json!({ "outcome": "changed" }),
         };
@@ -392,7 +408,12 @@ impl PersonalAgentEngine {
             .await
             .map_err(|e| e.to_string())?
             .filter(|i| i.kind == crate::db::entities::personal_agent_item::ItemKind::Message)
-            .ok_or_else(|| Refusal::new(keys::GONE, format!("no matter i{item_id} waiting on a message")))?;
+            .ok_or_else(|| {
+                Refusal::new(
+                    keys::GONE,
+                    format!("no matter i{item_id} waiting on a message"),
+                )
+            })?;
         let id = super::today::message_source(&self.db, &item)
             .await
             .sent

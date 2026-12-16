@@ -185,12 +185,7 @@ impl PackManifest {
     /// is gone leaves the list (the pack may put its own there); one equal
     /// to the pack's skill is recorded as the pack's; any other is left
     /// exactly as it is and stays unresolved. Returns whether it stays.
-    pub fn settle_unresolved(
-        &mut self,
-        ctx: &SkillsCtx,
-        id: &str,
-        expected: Option<&str>,
-    ) -> bool {
+    pub fn settle_unresolved(&mut self, ctx: &SkillsCtx, id: &str, expected: Option<&str>) -> bool {
         if !self.unresolved.contains(id) {
             return false;
         }
@@ -684,7 +679,7 @@ pub fn refresh_copies(ctx: &SkillsCtx, id: &str) -> Vec<String> {
                 Err(failure) => problems.push(format!("{}: {failure}", path.display())),
             },
             Entry::CodegCopy { matches: false, .. } => {
-                tracing::info!(target: "codeg_lib::skills::packs", 
+                tracing::info!(target: "codeg_lib::skills::packs",
                     "[Skills] {} was changed on the agent's side; it keeps the older {id}",
                     path.display()
                 );

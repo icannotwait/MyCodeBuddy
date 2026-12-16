@@ -37,9 +37,11 @@ mod tests {
             Ok::<_, AppCommandError>(())
         });
         // The caller gives up before the act is through.
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(20), call)
-            .await
-            .is_err());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), call)
+                .await
+                .is_err()
+        );
         go.send(()).unwrap();
         for _ in 0..200 {
             if done.load(Ordering::SeqCst) {

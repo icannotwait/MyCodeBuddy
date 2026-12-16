@@ -247,10 +247,7 @@ pub enum ReplyMessage {
 
 /// Read a user message as a reply to `calls`, recording the answers on them.
 /// Idempotent, so the twin records of one message may both pass through here.
-pub fn take_reply(
-    text: &str,
-    calls: &mut HashMap<String, AsyncQuestionCall>,
-) -> ReplyMessage {
+pub fn take_reply(text: &str, calls: &mut HashMap<String, AsyncQuestionCall>) -> ReplyMessage {
     let Some(replies) = parse_replies(text) else {
         return ReplyMessage::NotAReply;
     };

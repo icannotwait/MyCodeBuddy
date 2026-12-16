@@ -115,11 +115,7 @@ impl OpenCodeAdapter {
     /// With this OpenCode (at this version, when known) and this MCP lock:
     /// for tests.
     #[cfg(test)]
-    pub fn sandboxed(
-        program: Option<PathBuf>,
-        version: Option<&str>,
-        mcp_lock: PathBuf,
-    ) -> Self {
+    pub fn sandboxed(program: Option<PathBuf>, version: Option<&str>, mcp_lock: PathBuf) -> Self {
         Self {
             locate: Locate::Fixed {
                 program,

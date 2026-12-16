@@ -581,7 +581,7 @@ async fn design_binding_migration_keeps_legacy_rows_unbound_and_is_reversible() 
     // This schema stops before later conversation columns such as
     // assistant_id, so the current entity insert cannot seed the parent.
     db.conn
-        .execute(Statement::from_string(
+        .execute_raw(Statement::from_string(
             DbBackend::Sqlite,
             format!(
                 "INSERT INTO conversation (id, folder_id, title_locked, agent_type, status, kind, \
@@ -593,7 +593,7 @@ async fn design_binding_migration_keeps_legacy_rows_unbound_and_is_reversible() 
         .await
         .expect("legacy conversation");
     let parent = 1;
-    db.conn.execute(Statement::from_sql_and_values(DbBackend::Sqlite,
+    db.conn.execute_raw(Statement::from_sql_and_values(DbBackend::Sqlite,
         "INSERT INTO simple_workflows (parent_conversation_id, plan_rel_path, progress_rel_path, created_at, updated_at) VALUES (?, 'docs/plan.md', 'progress.md', '2026-10-03T00:00:00Z', '2026-10-03T00:00:00Z')",
         [parent.into()])).await.unwrap();
     Migrator::up(&db.conn, Some(1)).await.unwrap();
@@ -608,7 +608,7 @@ async fn design_binding_migration_keeps_legacy_rows_unbound_and_is_reversible() 
     // columns this frozen schema does not have. The migration only needs a
     // bound design path so down/up can prove the column is reversible.
     db.conn
-        .execute(Statement::from_string(
+        .execute_raw(Statement::from_string(
             DbBackend::Sqlite,
             "UPDATE simple_workflows SET design_rel_path = 'docs/design.md' \
              WHERE parent_conversation_id = 1"
@@ -625,7 +625,7 @@ async fn design_binding_migration_keeps_legacy_rows_unbound_and_is_reversible() 
     Migrator::down(&db.conn, Some(1)).await.unwrap();
     let row = db
         .conn
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DbBackend::Sqlite,
             "SELECT plan_rel_path FROM simple_workflows".to_string(),
         ))

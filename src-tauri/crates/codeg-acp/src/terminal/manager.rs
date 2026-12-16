@@ -12,8 +12,8 @@ use super::shell_flavor::ShellFamily;
 use super::types::{TerminalEvent, TerminalInfo, TerminalSnapshot};
 use crate::browser::service_url::ServiceScanner;
 use crate::browser::services::ServiceWatch;
-use codeg_protocol::browser::types::ServiceSource;
 use crate::web::event_bridge::EventEmitter;
+use codeg_protocol::browser::types::ServiceSource;
 
 /// How much recent PTY output a terminal keeps for re-attaching viewers. Sized
 /// to cover a screenful of `ls -R` or a compile log, not a whole session: this
@@ -822,7 +822,7 @@ impl TerminalManager {
                 )),
                 Ok(None) => {}
                 Err(err) => {
-                    tracing::error!(target: "codeg_lib::terminal::manager", 
+                    tracing::error!(target: "codeg_lib::terminal::manager",
                         "[TERM] failed to query child status for terminal {}: {}",
                         id,
                         err
@@ -1801,8 +1801,8 @@ mod tests {
     #[cfg(not(target_os = "windows"))]
     #[tokio::test]
     async fn a_server_announced_in_a_terminal_reaches_the_frontend() {
-        use codeg_protocol::browser::types::SERVICE_DETECTED_EVENT;
         use crate::web::event_bridge::WebEventBroadcaster;
+        use codeg_protocol::browser::types::SERVICE_DETECTED_EVENT;
         use std::time::Duration;
 
         // Something really listening, so the probe has something to find.

@@ -34,11 +34,10 @@ pub use canvas::{CanvasBoard, CanvasBoardSummary, CanvasMutation, CanvasNode, Ca
 pub use chat_channel::{ChannelStatusInfo, ChatChannelInfo, ChatChannelMessageLogInfo};
 pub use conversation::{
     AgentConversationCount, AgentStats, ConversationBranchTag, ConversationDetail,
-    ConversationSelection,
-    ConversationOutline, ConversationSummary, ConversationTagDetail, ConversationTurnsPage,
-    DbConversationDetail, DbConversationSummary, FolderInfo, ImportFolderOutcome, ImportResult,
-    ImportSelectedResult, ScanFolder, ScanResult, ScanSession, ScanSessionStatus,
-    SelectedSessionKey, SessionStats, SidebarData,
+    ConversationOutline, ConversationSelection, ConversationSummary, ConversationTagDetail,
+    ConversationTurnsPage, DbConversationDetail, DbConversationSummary, FolderInfo,
+    ImportFolderOutcome, ImportResult, ImportSelectedResult, ScanFolder, ScanResult, ScanSession,
+    ScanSessionStatus, SelectedSessionKey, SessionStats, SidebarData,
 };
 pub use folder::{
     FolderCommandInfo, FolderDetail, FolderGroupDetail, FolderHistoryEntry, OpenedTab,
@@ -52,11 +51,21 @@ pub use quick_message::QuickMessageInfo;
 pub use remote_workspace_connection::{
     RemoteWorkspaceConnectionInfo, RemoteWorkspaceHeader, ToHeaderMap,
 };
+pub use system::{
+    AvailableTerminalShells, GitCredentials, GitDetectResult, GitHubAccount,
+    GitHubAccountsSettings, GitHubTokenValidation, GitSettings, SystemLanguageSettings,
+    SystemProxySettings, SystemTerminalSettings, TerminalShellOption,
+};
+#[cfg(feature = "tauri-runtime")]
+pub use system::{
+    CloseWindowBehavior, SystemAutostartSettings, SystemCloseBehaviorSettings,
+    SystemCloseBehaviorSettingsView, SystemRenderingSettings,
+};
 pub use token_usage::{
     TokenUsageBreakdownItem, TokenUsageBucket, TokenUsageConversationItem, TokenUsageFacets,
-    TokenUsageFilter, TokenUsageFolderFacet, TokenUsageHeatCell, TokenUsagePoint,
-    TokenUsageReport, TokenUsageStreak, TokenUsageSyncProgress, TokenUsageSyncResult,
-    TokenUsageSyncStatus, TokenUsageTotals,
+    TokenUsageFilter, TokenUsageFolderFacet, TokenUsageHeatCell, TokenUsagePoint, TokenUsageReport,
+    TokenUsageStreak, TokenUsageSyncProgress, TokenUsageSyncResult, TokenUsageSyncStatus,
+    TokenUsageTotals,
 };
 pub use work_task::{
     FollowUpIntent, WorkTaskBackgroundWait, WorkTaskChangedFile, WorkTaskConfig, WorkTaskDraft,
@@ -64,14 +73,4 @@ pub use work_task::{
     WorkTaskMergeOp, WorkTaskMergeState, WorkTaskPreflight, WorkTaskQueuedMerge, WorkTaskSource,
     WorkTaskStatus, WorkTaskTemplateDraft, WorkTaskTemplateInfo, WorkTaskUncommittedFile,
     DELIVERABLE_REPORT, STAGE_PROMPT_ALL,
-};
-#[cfg(feature = "tauri-runtime")]
-pub use system::{
-    CloseWindowBehavior, SystemAutostartSettings, SystemCloseBehaviorSettings,
-    SystemCloseBehaviorSettingsView, SystemRenderingSettings,
-};
-pub use system::{
-    AvailableTerminalShells, GitCredentials, GitDetectResult, GitHubAccount,
-    GitHubAccountsSettings, GitHubTokenValidation, GitSettings, SystemLanguageSettings,
-    SystemProxySettings, SystemTerminalSettings, TerminalShellOption,
 };

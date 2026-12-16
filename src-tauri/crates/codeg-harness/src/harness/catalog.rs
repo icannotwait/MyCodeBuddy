@@ -297,11 +297,7 @@ impl Harness {
     }
 
     /// GETs a JSON answer from a path Codeg wrote, with `query` appended.
-    pub async fn json(
-        &self,
-        path: &str,
-        query: &[(&str, &str)],
-    ) -> Result<Value, HarnessError> {
+    pub async fn json(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, HarnessError> {
         let mut url = self.origin.join(path)?;
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query);

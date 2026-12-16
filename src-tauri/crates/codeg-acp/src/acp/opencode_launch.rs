@@ -67,12 +67,7 @@ pub async fn pre_v2_runtime(bin: &Path, cached_version: Option<&str>) -> Option<
 /// settings; a binary from PATH is the user's own, so the message offers both
 /// codeg's managed copy (which takes precedence once installed) and upgrading
 /// their install.
-pub fn runtime_outdated_message(
-    version: &str,
-    bin: &Path,
-    managed: bool,
-    pinned: &str,
-) -> String {
+pub fn runtime_outdated_message(version: &str, bin: &Path, managed: bool, pinned: &str) -> String {
     if managed {
         format!(
             "OpenCode {version} is no longer supported: this version of Codeg runs OpenCode 2. \

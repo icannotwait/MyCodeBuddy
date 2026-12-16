@@ -1817,7 +1817,9 @@ impl PersonalAgentEngine {
             Ok(false) => return Ok(false),
             // A turn whose connection is gone already is stopped as it is;
             // what it set going is stopped all the same.
-            Err(e) => tracing::info!(target: "codeg_lib::personal_agent::messages", "[personal_agent] stopping the turn: {e}"),
+            Err(e) => {
+                tracing::info!(target: "codeg_lib::personal_agent::messages", "[personal_agent] stopping the turn: {e}")
+            }
         }
         // What that turn set going, by its batch: never another's.
         self.stop_scope(StopScope::Batch(batch), true).await?;

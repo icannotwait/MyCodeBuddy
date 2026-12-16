@@ -82,13 +82,13 @@ mod tests {
             .position(|m| m.name().contains("event_driven_delegation_join"))
             .expect("join migration registered");
         Migrator::up(&db, Some(target as u32)).await.unwrap();
-        db.execute(sql(
+        db.execute_raw(sql(
             "INSERT INTO folder (id,name,path,last_opened_at,created_at,updated_at,is_open,sort_order,color,kind) \
              VALUES (1,'repo','C:/repo','2026-07-17','2026-07-17','2026-07-17',1,1,'inherit','regular')",
         ))
         .await
         .unwrap();
-        db.execute(sql(
+        db.execute_raw(sql(
             "INSERT INTO conversation \
              (id,folder_id,agent_type,status,kind,message_count,title_locked,auto_title_finalized,created_at,updated_at) \
              VALUES (1,1,'codex','completed','regular',0,0,0,'2026-07-17','2026-07-17')",
@@ -98,7 +98,7 @@ mod tests {
         Migrator::up(&db, None).await.unwrap();
 
         let row = db
-            .query_one(sql(
+            .query_one_raw(sql(
                 "SELECT delegation_tool_call_count AS tools, delegation_touched_files_json AS files \
                  FROM conversation WHERE id=1",
             ))
@@ -108,7 +108,7 @@ mod tests {
         assert_eq!(row.try_get::<Option<i64>>("", "tools").unwrap(), None);
         assert_eq!(row.try_get::<Option<String>>("", "files").unwrap(), None);
 
-        db.execute(sql(
+        db.execute_raw(sql(
             "INSERT INTO conversation \
              (id,folder_id,agent_type,status,kind,message_count,title_locked,auto_title_finalized,created_at,updated_at, \
               parent_id,parent_tool_use_id,delegation_call_id,delegation_task_status,delegation_started_at) \
@@ -124,8 +124,8 @@ mod tests {
                  VALUES ('{request_id}','task-1',1,2,'{child_tool_call_id}','open','choose','2026-07-17')"
             ))
         };
-        db.execute(insert("r1", "tc-1")).await.unwrap();
-        assert!(db.execute(insert("r2", "tc-2")).await.is_err());
-        assert!(db.execute(insert("r3", "tc-1")).await.is_err());
+        db.execute_raw(insert("r1", "tc-1")).await.unwrap();
+        assert!(db.execute_raw(insert("r2", "tc-2")).await.is_err());
+        assert!(db.execute_raw(insert("r3", "tc-1")).await.is_err());
     }
 }

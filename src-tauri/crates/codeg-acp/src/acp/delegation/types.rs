@@ -20,10 +20,10 @@ use crate::acp::delegation::recovery_policy::{
 };
 
 pub use codeg_protocol::acp::delegation::types::{
-    AgentDelegationDefaults, AssistantRef, BlockedKind, BlockedOn, DelegationAssistant,
-    DelegationError, DelegationOutcome, DelegationProgress, DelegationRequest, DelegationSuccess,
-    DelegationTarget, DelegationTargetError, LAST_STEP_CAP, MAX_STEP_MARKS, ResumeDelegationRequest,
-    StepMark, TaskStatus, TokenUsage, delegation_target_from_args,
+    delegation_target_from_args, AgentDelegationDefaults, AssistantRef, BlockedKind, BlockedOn,
+    DelegationAssistant, DelegationError, DelegationOutcome, DelegationProgress, DelegationRequest,
+    DelegationSuccess, DelegationTarget, DelegationTargetError, ResumeDelegationRequest, StepMark,
+    TaskStatus, TokenUsage, LAST_STEP_CAP, MAX_STEP_MARKS,
 };
 
 pub(crate) fn is_canonical_uuid(value: &str) -> bool {
@@ -1013,4 +1013,3 @@ impl CompletionMutationContext {
         self.actor_identity.clone()
     }
 }
-

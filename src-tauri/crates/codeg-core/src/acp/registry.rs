@@ -1,4 +1,3 @@
-
 pub use codeg_history::acp::registry::*;
 
 use crate::models::agent::AgentType;
@@ -383,7 +382,6 @@ pub fn all_acp_agents() -> Vec<AgentType> {
     agents
 }
 
-
 pub fn from_registry_id(id: &str) -> Option<AgentType> {
     match id {
         "claude-acp" => Some(AgentType::ClaudeCode),
@@ -512,7 +510,6 @@ pub fn binary_system_dirs(agent_type: AgentType) -> &'static [&'static str] {
 /// Docs anchor explaining the adapter/vendor-CLI split. The zh mirror carries
 /// the same explicit `{#acp-adapters}` anchor.
 const ACP_ADAPTER_DOCS_URL: &str = "https://docs.codeg.app/guide/supported-agents#acp-adapters";
-
 
 /// The oldest pi codeg supports with the pinned pi-acp. Opening a session needs
 /// pi 0.81.0: pi-acp 0.0.34 asks pi for the current model's thinking levels

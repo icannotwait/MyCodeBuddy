@@ -389,7 +389,9 @@ impl PersonalAgentEngine {
             match self.fire_one(&item, tz, now).await {
                 Ok(Some(AtDue::Act)) => woke = true,
                 Ok(_) => {}
-                Err(e) => tracing::warn!(target: "codeg_lib::personal_agent::reminders", "[personal_agent] matter i{} did not fire: {e}", item.id),
+                Err(e) => {
+                    tracing::warn!(target: "codeg_lib::personal_agent::reminders", "[personal_agent] matter i{} did not fire: {e}", item.id)
+                }
             }
         }
         if woke {
@@ -454,7 +456,7 @@ impl PersonalAgentEngine {
             {
                 Ok(Some(c)) if moved => self.emit_item(c.item.id),
                 Ok(_) => {}
-                Err(e) => tracing::warn!(target: "codeg_lib::personal_agent::reminders", 
+                Err(e) => tracing::warn!(target: "codeg_lib::personal_agent::reminders",
                     "[personal_agent] matter i{} kept its time in the old zone: {e}",
                     item.id
                 ),

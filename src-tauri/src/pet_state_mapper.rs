@@ -666,9 +666,6 @@ mod tests {
                 session_id: "s".into(),
                 stop_reason: "cancelled".into(),
                 agent_type: "codex".into(),
-                mark_awaiting_reply: false,
-                provider_turn_id: None,
-                termination_source: None,
             },
         ));
         assert_eq!(compute_pet_state(&s), PetState::Idle);
@@ -757,10 +754,6 @@ mod tests {
                 session_id: "s1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
-                mark_awaiting_reply: false,
-
-                termination_source: None,
-                provider_turn_id: None,
             },
         ));
         s.apply(&env(
@@ -839,10 +832,6 @@ mod tests {
                 session_id: "s1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
-                mark_awaiting_reply: false,
-
-                termination_source: None,
-                provider_turn_id: None,
             },
         ));
         s.apply(&env(
@@ -904,10 +893,6 @@ mod tests {
                 session_id: "s1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
-                mark_awaiting_reply: false,
-
-                termination_source: None,
-                provider_turn_id: None,
             },
         ));
 
@@ -1323,9 +1308,6 @@ mod tests {
                 session_id: "s".into(),
                 stop_reason: "cancelled".into(),
                 agent_type: "codex".into(),
-                mark_awaiting_reply: false,
-                provider_turn_id: None,
-                termination_source: None,
             },
             AcpEvent::StatusChanged {
                 status: ConnectionStatus::Disconnected,
@@ -1374,10 +1356,6 @@ mod tests {
                 session_id: "s".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
-                mark_awaiting_reply: false,
-
-                termination_source: None,
-                provider_turn_id: None,
             },
             AcpEvent::ConversationStatusChanged {
                 conversation_id: 1,
@@ -1601,10 +1579,6 @@ mod tests {
                 session_id: "s".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
-                mark_awaiting_reply: false,
-
-                termination_source: None,
-                provider_turn_id: None,
             },
         );
 

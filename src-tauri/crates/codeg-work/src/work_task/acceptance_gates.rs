@@ -331,7 +331,10 @@ mod tests {
     /// accepted round whose worktree changed, a round gone stale.
     #[tokio::test]
     async fn with_no_personal_agent_the_rounds_are_written_all_the_same() {
-        assert!(pa_hooks::hooks().is_none(), "no test installs the process's hooks");
+        assert!(
+            pa_hooks::hooks().is_none(),
+            "no test installs the process's hooks"
+        );
         let db = fresh_in_memory_db().await;
         let r = round_in(&db, VerificationState::Accepted).await;
         delivered(&db, r.id, "abc123").await;

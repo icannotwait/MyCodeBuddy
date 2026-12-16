@@ -49,7 +49,9 @@ use super::host::EngineHost;
 use super::reach::{glimpse, News, NotifyLink, What};
 use super::tools::ToolOutcome;
 use crate::db::entities::folder::{self, FolderKind};
-use crate::db::entities::personal_agent_dispatch::{self as dispatch_entity, DispatchMode, DispatchState};
+use crate::db::entities::personal_agent_dispatch::{
+    self as dispatch_entity, DispatchMode, DispatchState,
+};
 use crate::db::entities::personal_agent_item::{self as item_entity, ItemKind, ItemStatus};
 use crate::db::entities::personal_agent_notice::{
     self as notice_entity, NoticeKind, NoticeLevel, NoticeState,
@@ -63,9 +65,7 @@ use crate::db::service::personal_agent_service::{NewNotice, NewRow};
 use crate::db::service::personal_agent_verification_service as vsvc;
 use crate::db::AppDatabase;
 use crate::models::personal_agent::{PersonalAgentChange, TimelineRow};
-use crate::models::personal_agent_prefs::{
-    AccountView, Level, Prefs,
-};
+use crate::models::personal_agent_prefs::{AccountView, Level, Prefs};
 
 /// The rules codeg scans for.
 pub const SCANNED: &[&str] = &[
@@ -205,8 +205,7 @@ async fn rule_record(db: &AppDatabase, rule: &str) -> Value {
 }
 
 async fn write_record(db: &AppDatabase, rule: &str, record: &Value) {
-    if let Err(e) = rsvc::set_data(&db.conn, rule, rsvc::RULE_ITSELF, record, clock::now()).await
-    {
+    if let Err(e) = rsvc::set_data(&db.conn, rule, rsvc::RULE_ITSELF, record, clock::now()).await {
         tracing::warn!(target: "codeg_lib::personal_agent::rules", "[personal-agent] rule {rule}: its record was not written: {e}");
     }
 }
@@ -346,8 +345,9 @@ pub fn rule_of_card(n: &notice_entity::Model, data: &Value) -> Option<&'static s
         NoticeKind::Changed => (payload["why"].as_str() == Some("suggest")
             || data["why"].as_str() == Some("suggest"))
         .then_some("suggest"),
-        NoticeKind::Forge => (payload["call"]["why"].as_str() == Some("suggest"))
-            .then_some("suggest"),
+        NoticeKind::Forge => {
+            (payload["call"]["why"].as_str() == Some("suggest")).then_some("suggest")
+        }
         _ => None,
     }
 }
@@ -441,7 +441,11 @@ fn pr_project(object: &str) -> Option<i32> {
 pub(super) fn pr_ident(html_url: &str) -> Option<String> {
     use sha1::{Digest, Sha1};
     let url = html_url.trim();
-    let url = url.split(['?', '#']).next().unwrap_or("").trim_end_matches('/');
+    let url = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
     if url.is_empty() {
         return None;
     }
@@ -542,7 +546,10 @@ async fn claim_pr_reviews(
 }
 
 fn project_name(f: &folder::Model) -> String {
-    f.alias.clone().filter(|a| !a.trim().is_empty()).unwrap_or_else(|| f.name.clone())
+    f.alias
+        .clone()
+        .filter(|a| !a.trim().is_empty())
+        .unwrap_or_else(|| f.name.clone())
 }
 
 /// Run `fut`, or give up after `limit`.
@@ -636,7 +643,10 @@ impl EngineHost {
             let payload: Value = serde_json::from_str(&n.payload).unwrap_or(Value::Null);
             let rule = payload["rule"].as_str().unwrap_or_default();
             if !ALL.contains(&rule) {
-                let engine = self.engine_for(n.bot_id).await.unwrap_or_else(|| self.primary.clone());
+                let engine = self
+                    .engine_for(n.bot_id)
+                    .await
+                    .unwrap_or_else(|| self.primary.clone());
                 engine.expire_rule_card(&n).await;
                 continue;
             }
@@ -646,7 +656,9 @@ impl EngineHost {
                 }
             }
         }
-        let records = rsvc::of_rule(&self.db.conn, "pr_review").await.unwrap_or_default();
+        let records = rsvc::of_rule(&self.db.conn, "pr_review")
+            .await
+            .unwrap_or_default();
         for rec in &records {
             let Some(p) = pr_project(&rec.object) else {
                 continue;
@@ -661,7 +673,10 @@ impl EngineHost {
             }
         }
         // A project deleted: nothing of it to keep.
-        let projects: HashSet<i32> = records.iter().filter_map(|r| pr_project(&r.object)).collect();
+        let projects: HashSet<i32> = records
+            .iter()
+            .filter_map(|r| pr_project(&r.object))
+            .collect();
         for p in projects {
             let alive = folder::Entity::find_by_id(p)
                 .one(&self.db.conn)
@@ -721,7 +736,10 @@ impl EngineHost {
                     }
                 }
             }
-            if let Err(e) = engine.raise_rule_card(&f, &look.prefs, lowered, look.now).await {
+            if let Err(e) = engine
+                .raise_rule_card(&f, &look.prefs, lowered, look.now)
+                .await
+            {
                 tracing::warn!(target: "codeg_lib::personal_agent::rules", "[personal-agent] rule {rule}: no card for {}: {e}", f.object);
             }
         }
@@ -729,18 +747,30 @@ impl EngineHost {
 
     /// The bot whose card a dispatched task's thing is: its dispatcher's
     /// (still on the roster), else the primary.
-    async fn owner_of_dispatch(&self, dispatch_id: Option<i32>, primary: i32) -> (i32, Option<dispatch_entity::Model>) {
+    async fn owner_of_dispatch(
+        &self,
+        dispatch_id: Option<i32>,
+        primary: i32,
+    ) -> (i32, Option<dispatch_entity::Model>) {
         let Some(id) = dispatch_id else {
             return (primary, None);
         };
         match svc::get_dispatch(&self.db.conn, id).await.ok().flatten() {
             Some(d) => {
                 let alive = match d.bot_id {
-                    Some(b) => svc::get_bot(&self.db.conn, b).await.ok().flatten().is_some(),
+                    Some(b) => svc::get_bot(&self.db.conn, b)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some(),
                     None => false,
                 };
                 (
-                    if alive { d.bot_id.unwrap_or(primary) } else { primary },
+                    if alive {
+                        d.bot_id.unwrap_or(primary)
+                    } else {
+                        primary
+                    },
                     Some(d),
                 )
             }
@@ -1113,7 +1143,10 @@ impl EngineHost {
                 }
             }
         }
-        for rec in rsvc::of_rule(&self.db.conn, "pr_review").await.unwrap_or_default() {
+        for rec in rsvc::of_rule(&self.db.conn, "pr_review")
+            .await
+            .unwrap_or_default()
+        {
             if seen_now.contains(&rec.object) {
                 continue;
             }
@@ -1205,11 +1238,12 @@ impl EngineHost {
                 continue;
             }
             let object = format!("folder:{}", f.id);
-            let changed = match bounded(GIT_TIMEOUT, crate::work_task::git::has_changes(&f.path)).await {
-                Some(Ok(c)) => c,
-                // Not a repository, or git could not say: nothing known.
-                _ => continue,
-            };
+            let changed =
+                match bounded(GIT_TIMEOUT, crate::work_task::git::has_changes(&f.path)).await {
+                    Some(Ok(c)) => c,
+                    // Not a repository, or git could not say: nothing known.
+                    _ => continue,
+                };
             looked.insert(object.clone());
             if !changed {
                 let _ = rsvc::forget(&self.db.conn, "uncommitted", &object).await;
@@ -1245,11 +1279,17 @@ impl EngineHost {
             });
         }
         // What was not looked at this time is kept, its cards too.
-        for rec in rsvc::of_rule(&self.db.conn, "uncommitted").await.unwrap_or_default() {
+        for rec in rsvc::of_rule(&self.db.conn, "uncommitted")
+            .await
+            .unwrap_or_default()
+        {
             if rec.object.is_empty() || looked.contains(&rec.object) {
                 continue;
             }
-            let id = rec.object.strip_prefix("folder:").and_then(|i| i.parse::<i32>().ok());
+            let id = rec
+                .object
+                .strip_prefix("folder:")
+                .and_then(|i| i.parse::<i32>().ok());
             match id.and_then(|i| folders.iter().find(|f| f.id == i)) {
                 // Not looked at this time (past the limit, or git could not
                 // say): it stands as it was.
@@ -1346,7 +1386,9 @@ impl EngineHost {
                 continue;
             };
             let behind = bounded(GIT_TIMEOUT, async {
-                let tip = crate::work_task::git::rev_parse(&f.path, &base).await.ok()?;
+                let tip = crate::work_task::git::rev_parse(&f.path, &base)
+                    .await
+                    .ok()?;
                 if crate::work_task::git::is_ancestor(&f.path, &tip, &branch)
                     .await
                     .ok()?
@@ -1361,7 +1403,9 @@ impl EngineHost {
             })
             .await
             .flatten();
-            let (bot, d) = self.owner_of_dispatch(Some(dispatch_id), look.primary).await;
+            let (bot, d) = self
+                .owner_of_dispatch(Some(dispatch_id), look.primary)
+                .await;
             match behind {
                 Some((tip, true)) => out.push(Found {
                     rule: "behind",
@@ -1396,7 +1440,6 @@ impl EngineHost {
         }
         Some(out)
     }
-
 }
 
 // ── the cards ───────────────────────────────────────────────────────────────
@@ -1740,14 +1783,17 @@ impl PersonalAgentEngine {
             && match claim {
                 None => true,
                 Some((_, seen)) => {
-                    payload["episode"].as_str() != Some(seen.timestamp_millis().to_string().as_str())
+                    payload["episode"].as_str()
+                        != Some(seen.timestamp_millis().to_string().as_str())
                 }
             };
         // A board task's: still failed, in the run the card was raised for —
         // and run again only as read here.
         let mut task_seen = None;
         if acting_on_failure && of_task {
-            let task = facts["task_id"].as_i64().and_then(|v| i32::try_from(v).ok());
+            let task = facts["task_id"]
+                .as_i64()
+                .and_then(|v| i32::try_from(v).ok());
             let now = match task {
                 Some(t) => crate::db::service::work_task_service::get_model(&self.db.conn, t)
                     .await
@@ -1899,7 +1945,7 @@ impl PersonalAgentEngine {
                         )
                         .await
                         {
-                            tracing::warn!(target: "codeg_lib::personal_agent::rules", 
+                            tracing::warn!(target: "codeg_lib::personal_agent::rules",
                                 "[personal-agent] the result card of #{d} not marked handed: {e}"
                             );
                         }
@@ -1965,7 +2011,9 @@ impl PersonalAgentEngine {
     /// The failure a "failed" rule card's facts name, as its claim is keyed
     /// (6.5): the work and its version, while it is still failed.
     pub(super) async fn failed_claim_of(&self, facts: &Value) -> Option<(i32, DateTime<Utc>)> {
-        let id = facts["dispatch_id"].as_i64().and_then(|v| i32::try_from(v).ok())?;
+        let id = facts["dispatch_id"]
+            .as_i64()
+            .and_then(|v| i32::try_from(v).ok())?;
         let d = svc::get_dispatch(&self.db.conn, id).await.ok().flatten()?;
         matches!(d.state, DispatchState::Failed | DispatchState::Interrupted)
             .then_some((d.id, d.updated_at))
@@ -1986,7 +2034,10 @@ impl PersonalAgentEngine {
             None => {
                 // Failed work named as the owner knows it: its board task.
                 let mut facts = facts.clone();
-                if let Some(id) = facts["dispatch_id"].as_i64().and_then(|v| i32::try_from(v).ok()) {
+                if let Some(id) = facts["dispatch_id"]
+                    .as_i64()
+                    .and_then(|v| i32::try_from(v).ok())
+                {
                     if let Ok(Some(d)) = svc::get_dispatch(&self.db.conn, id).await {
                         facts["task_id"] = json!(d.work_task_id);
                     }
@@ -2001,8 +2052,15 @@ impl PersonalAgentEngine {
         let mut handed = data_of_row(row.data.as_deref());
         handed["state"] = "handed".into();
         handed["error"] = Value::Null;
-        self.queue_owner_message(text, Vec::new(), Some(row_id), super::engine::Origin::Written, None, Some(handed))
-            .await?;
+        self.queue_owner_message(
+            text,
+            Vec::new(),
+            Some(row_id),
+            super::engine::Origin::Written,
+            None,
+            Some(handed),
+        )
+        .await?;
         Ok(("handed".into(), json!({})))
     }
 
@@ -2126,14 +2184,20 @@ impl PersonalAgentEngine {
             .collect();
         // One with nothing in its bundle: what it was started with.
         if sources.is_empty() && d.notes.is_none() {
-            sources.push(crate::db::service::personal_agent_handoff_service::NewSource {
-                kind: crate::db::entities::personal_agent_handoff_source::SourceKind::Initiative,
-                author: d.bot_id.map(|b| format!("bot:{b}")).unwrap_or_else(|| "codeg".into()),
-                input_ref: super::handoff::NOTES_REF.into(),
-                body: d.prompt.clone(),
-                blocks: None,
-                at: d.created_at,
-            });
+            sources.push(
+                crate::db::service::personal_agent_handoff_service::NewSource {
+                    kind:
+                        crate::db::entities::personal_agent_handoff_source::SourceKind::Initiative,
+                    author: d
+                        .bot_id
+                        .map(|b| format!("bot:{b}"))
+                        .unwrap_or_else(|| "codeg".into()),
+                    input_ref: super::handoff::NOTES_REF.into(),
+                    body: d.prompt.clone(),
+                    blocks: None,
+                    at: d.created_at,
+                },
+            );
         }
         let request = super::dispatch::DispatchRequest {
             mode: d.mode,
@@ -2192,9 +2256,11 @@ impl PersonalAgentEngine {
         if self.accept_on_request(&d, &task).await {
             Ok(Some(("checking".into(), json!({ "dispatch_id": d.id }))))
         } else {
-            Err("its check could not start yet (the worktree is not ready, or the owner's \
+            Err(
+                "its check could not start yet (the worktree is not ready, or the owner's \
                  update is still on its way to the work); try again in a minute"
-                .into())
+                    .into(),
+            )
         }
     }
 
@@ -2268,8 +2334,8 @@ impl PersonalAgentEngine {
                 .unwrap_or_else(|| json!({})),
             None => json!({}),
         };
-        let rule = rule_of_card(notice, &row_data)
-            .ok_or("this card has no kind to stop suggesting")?;
+        let rule =
+            rule_of_card(notice, &row_data).ok_or("this card has no kind to stop suggesting")?;
         if notice.state != NoticeState::Open {
             return Err("this card was answered already".into());
         }
@@ -2442,7 +2508,11 @@ mod tests {
         // A new one after acting: yes.
         assert!(may_raise(&[card(NoticeState::Acted, "a", 1)], "b", now));
         // Dismissed: the topic is quiet a week, then may come again.
-        assert!(!may_raise(&[card(NoticeState::Dismissed, "a", 2)], "b", now));
+        assert!(!may_raise(
+            &[card(NoticeState::Dismissed, "a", 2)],
+            "b",
+            now
+        ));
         assert!(!may_raise(&[card(NoticeState::Muted, "a", 6)], "b", now));
         assert!(may_raise(&[card(NoticeState::Dismissed, "a", 8)], "b", now));
     }
@@ -2472,11 +2542,28 @@ mod tests {
         let id = |u: &str| pr_ident(u).unwrap();
         let a = id("https://git.example:8443/team/app/-/merge_requests/7");
         assert_eq!(a.len(), 12);
-        assert_eq!(id("https://Git.EXAMPLE:8443/team/app/-/merge_requests/7/"), a);
-        assert_eq!(id(" https://git.example:8443/team/app/-/merge_requests/7?tab=diffs#note_1 "), a);
-        assert_ne!(id("https://git.example/team/app/-/merge_requests/7"), a, "another port, another instance");
-        assert_ne!(id("https://git.example:8443/team/App/-/merge_requests/7"), a, "the path is the forge's");
-        assert_ne!(id("https://git.example:8443/team/app/-/merge_requests/8"), a);
+        assert_eq!(
+            id("https://Git.EXAMPLE:8443/team/app/-/merge_requests/7/"),
+            a
+        );
+        assert_eq!(
+            id(" https://git.example:8443/team/app/-/merge_requests/7?tab=diffs#note_1 "),
+            a
+        );
+        assert_ne!(
+            id("https://git.example/team/app/-/merge_requests/7"),
+            a,
+            "another port, another instance"
+        );
+        assert_ne!(
+            id("https://git.example:8443/team/App/-/merge_requests/7"),
+            a,
+            "the path is the forge's"
+        );
+        assert_ne!(
+            id("https://git.example:8443/team/app/-/merge_requests/8"),
+            a
+        );
         assert_eq!(pr_ident(""), None);
         assert_eq!(pr_ident("  /?x"), None);
         assert_eq!(pr_project("pr:12:7:abc"), Some(12));
@@ -2490,13 +2577,19 @@ mod tests {
             "failed",
             &json!({ "dispatch_id": 45, "title": "Fix the login page" }),
         );
-        assert!(t.contains("\"Fix the login page\"") && !t.contains("45"), "{t}");
+        assert!(
+            t.contains("\"Fix the login page\"") && !t.contains("45"),
+            "{t}"
+        );
         let t = hand_text(
             "failed",
             &json!({ "dispatch_id": 45, "task_id": 18, "title": "Fix the login page" }),
         );
         assert!(t.contains("board task #18") && !t.contains("45"), "{t}");
-        let t = hand_text("pr_review", &json!({ "number": 7, "project": "codeg", "url": "u" }));
+        let t = hand_text(
+            "pr_review",
+            &json!({ "number": 7, "project": "codeg", "url": "u" }),
+        );
         assert!(t.contains("#7") && t.contains("codeg"));
     }
 }

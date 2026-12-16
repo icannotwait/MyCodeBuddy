@@ -114,7 +114,7 @@ mod tests {
             None => "NULL".to_string(),
         };
         // folder id 1 is inserted by the backfill test before seeding rows.
-        conn.execute(sql(&format!(
+        conn.execute_raw(sql(&format!(
             "INSERT INTO conversation \
              (id, folder_id, agent_type, status, kind, message_count, title_locked, \
               created_at, updated_at, parent_id) VALUES \
@@ -127,7 +127,7 @@ mod tests {
 
     async fn task_status(conn: &sea_orm::DatabaseConnection, id: i32) -> Option<String> {
         let row = conn
-            .query_one(sql(&format!(
+            .query_one_raw(sql(&format!(
                 "SELECT delegation_task_status AS s FROM conversation WHERE id = {id}"
             )))
             .await
@@ -146,7 +146,7 @@ mod tests {
             .expect("migration registered");
         Migrator::up(&conn, Some(idx as u32)).await.unwrap();
 
-        conn.execute(sql(
+        conn.execute_raw(sql(
             "INSERT INTO folder \
              (id, name, path, last_opened_at, created_at, updated_at, is_open, sort_order, color, kind) \
              VALUES (1, 'repo', '/tmp/route-rel', '2026-01-01 00:00:00', '2026-01-01 00:00:00', \

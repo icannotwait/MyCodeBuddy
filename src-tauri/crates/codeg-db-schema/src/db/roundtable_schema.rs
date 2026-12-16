@@ -22,6 +22,11 @@ pub enum DurabilityProfile {
 pub const RECORDED_DURABILITY: &str = "process_crash_recovery";
 pub const LOGICAL_MODEL: &str = "v1.1-10.1";
 
+/// Renew-ahead prepaid slice, in milliseconds. The lease-table CHECK
+/// constraints must use this same cap; `prepaid_cap_tests` locks that in.
+/// The app re-exports this as `roundtable::PREPAID_SLICE_MS`.
+pub const PREPAID_SLICE_MS: u64 = 10_000;
+
 /// Creation order is parent-before-child. Drop uses the reverse.
 pub const TABLES: &[&str] = &[
     "rt_rooms",
@@ -639,10 +644,7 @@ mod prepaid_cap_tests {
             .iter()
             .find(|statement| statement.contains("TABLE IF NOT EXISTS rt_active_time_leases("))
             .unwrap();
-        let cap = format!(
-            "prepaid_ms<={})",
-            crate::roundtable::resources::PREPAID_SLICE_MS
-        );
+        let cap = format!("prepaid_ms<={})", PREPAID_SLICE_MS);
         assert!(lease.contains(&cap), "{lease}");
     }
 

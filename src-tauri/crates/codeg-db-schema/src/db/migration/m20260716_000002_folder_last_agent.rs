@@ -44,13 +44,13 @@ mod tests {
         let conn = Database::connect("sqlite::memory:")
             .await
             .expect("open sqlite");
-        conn.execute(Statement::from_string(
+        conn.execute_raw(Statement::from_string(
             DbBackend::Sqlite,
             "CREATE TABLE folder (id INTEGER PRIMARY KEY, name TEXT NOT NULL)".to_string(),
         ))
         .await
         .expect("create old schema");
-        conn.execute(Statement::from_string(
+        conn.execute_raw(Statement::from_string(
             DbBackend::Sqlite,
             "INSERT INTO folder (id, name) VALUES (1, 'repo')".to_string(),
         ))

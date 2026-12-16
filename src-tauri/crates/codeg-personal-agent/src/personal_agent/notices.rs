@@ -29,13 +29,13 @@ use super::dispatch::{work_of, DispatchAuth, DispatchRequest, FollowupAuth, Vali
 use super::engine::{enum_str, PersonalAgentEngine};
 use super::ledger;
 use super::messages::{MessageAuth, ResolvedMessage};
-use crate::db::service::personal_agent_handoff_service::NewSource;
 use crate::db::entities::personal_agent_dispatch::{DispatchMode, DispatchState};
-use crate::db::entities::work_task::WorkTaskStatus;
 use crate::db::entities::personal_agent_notice::{
     self as notice_entity, NoticeKind, NoticeLevel, NoticeState,
 };
 use crate::db::entities::personal_agent_timeline::TimelineKind;
+use crate::db::entities::work_task::WorkTaskStatus;
+use crate::db::service::personal_agent_handoff_service::NewSource;
 use crate::db::service::personal_agent_service as svc;
 use crate::db::service::personal_agent_service::{NewNotice, NewRow};
 use crate::models::personal_agent::{PersonalAgentChange, TimelineRow};
@@ -123,7 +123,8 @@ impl PersonalAgentEngine {
         batch_id: Option<i32>,
         detail: Option<String>,
     ) -> Result<i32, String> {
-        self.dispatch_card(v, batch_id, detail, None, "proposal").await
+        self.dispatch_card(v, batch_id, detail, None, "proposal")
+            .await
     }
 
     /// Record a checked dispatch — or, when the owner asked to confirm
@@ -151,7 +152,9 @@ impl PersonalAgentEngine {
                 .await
                 .map_err(|e| e.to_string())?
                 .iter()
-                .any(|e| e.state == crate::db::entities::personal_agent_action::ActionState::Committed)
+                .any(|e| {
+                    e.state == crate::db::entities::personal_agent_action::ActionState::Committed
+                })
             {
                 // Recording it again answers with it, and makes nothing.
                 return self.record_dispatch(v, auth.clone()).await.map(Ok);
@@ -297,12 +300,21 @@ impl PersonalAgentEngine {
         sources: Vec<NewSource>,
         reason: String,
     ) -> super::tools::ToolOutcome {
-        let subject = format!("suggest:{}:sources", ledger::followup_key(dispatch_id, None));
+        let subject = format!(
+            "suggest:{}:sources",
+            ledger::followup_key(dispatch_id, None)
+        );
         if let Some(o) = self.declined_lately(&subject).await {
             return o;
         }
         match self
-            .addition_card(dispatch_id, sources, Some(reason), Some(subject), "proposal")
+            .addition_card(
+                dispatch_id,
+                sources,
+                Some(reason),
+                Some(subject),
+                "proposal",
+            )
             .await
         {
             Ok(id) => {
@@ -382,7 +394,9 @@ impl PersonalAgentEngine {
                     .is_ok_and(|t| {
                         matches!(
                             t.status,
-                            WorkTaskStatus::Todo | WorkTaskStatus::Queued | WorkTaskStatus::Preparing
+                            WorkTaskStatus::Todo
+                                | WorkTaskStatus::Queued
+                                | WorkTaskStatus::Preparing
                         )
                     }),
                 None => true,
@@ -551,7 +565,11 @@ impl PersonalAgentEngine {
     /// The assistant's suggestion (`suggest`, 6.7) of a dispatch: on a card
     /// as written, run only if the owner accepts. One like it open, or
     /// declined within the week, is not raised again.
-    pub(super) async fn suggest_dispatch(&self, v: ValidDispatch, reason: String) -> super::tools::ToolOutcome {
+    pub(super) async fn suggest_dispatch(
+        &self,
+        v: ValidDispatch,
+        reason: String,
+    ) -> super::tools::ToolOutcome {
         let key = v.ledger_key();
         let subject = format!("suggest:{key}");
         if let Some(o) = self.declined_lately(&subject).await {
@@ -582,13 +600,23 @@ impl PersonalAgentEngine {
         if message.trim().is_empty() {
             return super::tools::ToolOutcome::refused("`message` is required");
         }
-        let subject = format!("suggest:{}", ledger::followup_key(dispatch_id, intent.as_deref()));
+        let subject = format!(
+            "suggest:{}",
+            ledger::followup_key(dispatch_id, intent.as_deref())
+        );
         if let Some(o) = self.declined_lately(&subject).await {
             return o;
         }
         let batch = self.current_batch().await;
         match self
-            .propose_followup(dispatch_id, message, intent, batch, Some(subject), Some(reason))
+            .propose_followup(
+                dispatch_id,
+                message,
+                intent,
+                batch,
+                Some(subject),
+                Some(reason),
+            )
             .await
         {
             Ok(id) => {
@@ -840,61 +868,58 @@ impl PersonalAgentEngine {
             .await?;
         // Phase two: run it under the card's own operation id.
         let ran = match &proposal {
-            ProposalAction::Dispatch { request, lineage } => match self
-                .validate_dispatch(request)
-                .await
-                .map(|mut v| {
+            ProposalAction::Dispatch { request, lineage } => {
+                match self.validate_dispatch(request).await.map(|mut v| {
                     v.lineage = lineage.clone();
                     v
                 }) {
-                Ok(valid) => match self
-                    .record_dispatch(valid, DispatchAuth::Card { notice_id })
-                    .await
-                    .map_err(|e| self.for_the_owner(e))
-                {
-                    Ok(made) => {
-                        let result = json!({ "dispatch_id": made.dispatch.id });
-                        // Made earlier (the same card's run on record): the
-                        // card settles here; a new one settled with it.
-                        if made.earlier {
-                            self.settle_card_state(
-                                notice_id,
-                                &[NoticeState::Acting],
-                                NoticeState::Acted,
-                                "acted",
-                                result.clone(),
-                                None,
-                            )
-                            .await;
+                    Ok(valid) => match self
+                        .record_dispatch(valid, DispatchAuth::Card { notice_id })
+                        .await
+                        .map_err(|e| self.for_the_owner(e))
+                    {
+                        Ok(made) => {
+                            let result = json!({ "dispatch_id": made.dispatch.id });
+                            // Made earlier (the same card's run on record): the
+                            // card settles here; a new one settled with it.
+                            if made.earlier {
+                                self.settle_card_state(
+                                    notice_id,
+                                    &[NoticeState::Acting],
+                                    NoticeState::Acted,
+                                    "acted",
+                                    result.clone(),
+                                    None,
+                                )
+                                .await;
+                            }
+                            Ok(Some(result))
                         }
-                        Ok(Some(result))
-                    }
+                        Err(e) => Err(e),
+                    },
                     Err(e) => Err(e),
-                },
-                Err(e) => Err(e),
-            },
+                }
+            }
             ProposalAction::Followup {
                 dispatch_id,
                 sources,
                 ..
-            } if !sources.is_empty() => {
-                match self.add_to_dispatch(*dispatch_id, sources).await {
-                    Ok(_) => {
-                        let result = json!({ "dispatch_id": dispatch_id });
-                        self.settle_card_state(
-                            notice_id,
-                            &[NoticeState::Acting],
-                            NoticeState::Acted,
-                            "acted",
-                            result.clone(),
-                            None,
-                        )
-                        .await;
-                        Ok(Some(result))
-                    }
-                    Err(e) => Err(e),
+            } if !sources.is_empty() => match self.add_to_dispatch(*dispatch_id, sources).await {
+                Ok(_) => {
+                    let result = json!({ "dispatch_id": dispatch_id });
+                    self.settle_card_state(
+                        notice_id,
+                        &[NoticeState::Acting],
+                        NoticeState::Acted,
+                        "acted",
+                        result.clone(),
+                        None,
+                    )
+                    .await;
+                    Ok(Some(result))
                 }
-            }
+                Err(e) => Err(e),
+            },
             ProposalAction::Followup {
                 dispatch_id,
                 message,
@@ -1085,12 +1110,17 @@ impl PersonalAgentEngine {
                  it was not sent again."
             ),
             (_, "approved") if confirm => match (proposal, result) {
-                (ProposalAction::Dispatch { .. }, Some(r)) if r.get("dispatch_id").is_some() => format!(
-                    "The owner confirmed your {what}; it now runs as dispatch d{}.",
-                    r["dispatch_id"]
-                ),
+                (ProposalAction::Dispatch { .. }, Some(r)) if r.get("dispatch_id").is_some() => {
+                    format!(
+                        "The owner confirmed your {what}; it now runs as dispatch d{}.",
+                        r["dispatch_id"]
+                    )
+                }
                 (ProposalAction::Message { .. }, Some(r)) if r.get("message_id").is_some() => {
-                    format!("The owner confirmed your {what}; it was sent as m{}.", r["message_id"])
+                    format!(
+                        "The owner confirmed your {what}; it was sent as m{}.",
+                        r["message_id"]
+                    )
                 }
                 _ => format!("The owner confirmed your {what}; it went out."),
             },

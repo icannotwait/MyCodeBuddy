@@ -152,14 +152,15 @@ async fn install_inner(
             Ok(STILL_RUNNING_EXIT_CODE)
         }
         _ => {
-            let error = state
-                .error
-                .clone()
-                .unwrap_or_else(|| codeg_protocol::cli_run::wire::ErrorInfo {
-                    code: "install_failed".into(),
-                    message: format!("{} could not be installed", state.agent),
-                    next_steps: Vec::new(),
-                });
+            let error =
+                state
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| codeg_protocol::cli_run::wire::ErrorInfo {
+                        code: "install_failed".into(),
+                        message: format!("{} could not be installed", state.agent),
+                        next_steps: Vec::new(),
+                    });
             out.error_lines(&error.message, &error.next_steps);
             Ok(match error.code.as_str() {
                 "bad_version" | "unknown_agent" | "not_installable" => {

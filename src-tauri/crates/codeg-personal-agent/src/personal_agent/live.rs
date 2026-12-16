@@ -320,7 +320,9 @@ async fn needs_of(
             let why = payload["why"].as_str().or(payload["call"]["why"].as_str());
             let suggested = why == Some("suggest")
                 || (n.kind == NoticeKind::Proposal
-                    && n.subject_key.as_deref().is_some_and(|k| k.starts_with("suggest:")));
+                    && n.subject_key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("suggest:")));
             let kind = match n.kind {
                 NoticeKind::Proposal if !suggested => "confirm",
                 NoticeKind::Changed if !suggested => "changed",
@@ -487,7 +489,9 @@ async fn needs_of(
             has_message: false,
             notice_updated_at: own.map(|n| n.updated_at),
         };
-        if card.is_some_and(|n| ignored.contains(&super::activity_dismiss::card_mark(n.id, n.updated_at))) {
+        if card.is_some_and(|n| {
+            ignored.contains(&super::activity_dismiss::card_mark(n.id, n.updated_at))
+        }) {
             ignored_needs.push(need);
         } else {
             needs.push(need);
@@ -1113,10 +1117,15 @@ impl EngineHost {
         // What waits on the owner now: what is new reaches them (1.13).
         self.reach_needs(&row, &needs).await;
         let busy = live.work == WorkState::Busy;
-        let send = self.live.lock().slots.get(&bot).is_none_or(|s| match &s.sent {
-            Some((last, at)) => !same_but_times(last, &live) || at.elapsed() >= RESEND_SAME,
-            None => true,
-        });
+        let send = self
+            .live
+            .lock()
+            .slots
+            .get(&bot)
+            .is_none_or(|s| match &s.sent {
+                Some((last, at)) => !same_but_times(last, &live) || at.elapsed() >= RESEND_SAME,
+                None => true,
+            });
         if send {
             {
                 let mut h = self.live.lock();

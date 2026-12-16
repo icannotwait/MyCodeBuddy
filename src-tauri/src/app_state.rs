@@ -43,9 +43,8 @@ pub struct AppState {
     /// requests here. v1 uses the default `DelegationConfig`; settings UI
     /// hot-swaps via `delegation_broker.set_config`.
     pub delegation_broker: Arc<DelegationBroker>,
-    pub continuation_coordinator: Arc<
-        crate::acp::delegation::continuation::coordinator::DelegationContinuationCoordinator,
-    >,
+    pub continuation_coordinator:
+        Arc<crate::acp::delegation::continuation::coordinator::DelegationContinuationCoordinator>,
     pub delegation_metrics: Arc<crate::acp::delegation::metrics::DelegationMetrics>,
     pub completion_outbox_dispatcher:
         Arc<crate::acp::delegation::event_emitter::CompletionOutboxDispatcher>,
@@ -196,10 +195,9 @@ pub fn build_delegation_stack(
     }) as Arc<dyn ConnectionSpawner>;
     let depth_lookup =
         Arc::new(DbDepthLookup { db: db_arc.clone() }) as Arc<dyn ConversationDepthLookup>;
-    let agent_availability = Arc::new(crate::acp::connection::DbAgentAvailabilityLookup {
-        db: db_arc.clone(),
-    })
-        as Arc<dyn crate::acp::connection::AgentAvailabilityLookup>;
+    let agent_availability =
+        Arc::new(crate::acp::connection::DbAgentAvailabilityLookup { db: db_arc.clone() })
+            as Arc<dyn crate::acp::connection::AgentAvailabilityLookup>;
     let assistants = Arc::new(crate::personal_agent::assistant_lookup::DbAssistantLookup {
         db: db_arc.clone(),
         data_dir: assistants_dir,
@@ -254,7 +252,15 @@ pub fn build_delegation_stack(
     });
 
     (
-        broker, tokens, socket_path, feedback, ask, sessions, authoring, browser, computer,
+        broker,
+        tokens,
+        socket_path,
+        feedback,
+        ask,
+        sessions,
+        authoring,
+        browser,
+        computer,
     )
 }
 
@@ -301,7 +307,8 @@ impl AppState {
             data_dir.clone(),
             crate::cli_run::wire::RuntimeKind::Server,
         );
-        let cli_access = crate::cli_run::listener::CliAccess::new(cli_runs.clone(), data_dir.clone());
+        let cli_access =
+            crate::cli_run::listener::CliAccess::new(cli_runs.clone(), data_dir.clone());
         let (
             delegation_broker,
             delegation_tokens,
@@ -313,11 +320,9 @@ impl AppState {
             browser_tools_config,
             computer_tools_config,
         ) = build_delegation_stack(&connection_manager, db.conn.clone(), data_dir.clone());
-        let internal_sessions = crate::auto_title::InternalAgentSessionRegistry::empty(
-            db.conn.clone(),
-            &data_dir,
-        )
-        .expect("test internal sessions");
+        let internal_sessions =
+            crate::auto_title::InternalAgentSessionRegistry::empty(db.conn.clone(), &data_dir)
+                .expect("test internal sessions");
         let conversation_experience_gate = Arc::new(
             crate::commands::conversation_experience::ConversationExperienceMutationGate::default(),
         );

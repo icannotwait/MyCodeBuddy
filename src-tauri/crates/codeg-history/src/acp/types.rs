@@ -196,9 +196,7 @@ pub fn attachment_names_from_prompt(blocks: &[PromptInputBlock]) -> Option<Strin
         .filter_map(|b| match b {
             PromptInputBlock::ResourceLink { name, .. } => Some(name.clone()),
             PromptInputBlock::Resource { uri, .. } => Some(attachment_display_name(uri)),
-            PromptInputBlock::Image { uri, .. } => {
-                uri.as_deref().map(attachment_display_name)
-            }
+            PromptInputBlock::Image { uri, .. } => uri.as_deref().map(attachment_display_name),
             PromptInputBlock::Text { .. } => None,
         })
         .filter(|name| !name.trim().is_empty())
@@ -377,7 +375,9 @@ pub fn prompt_block_from_wire(item: &serde_json::Value) -> Option<PromptInputBlo
             let uri = string(resource, "uri");
             let mime_type = mime(resource);
             let blob = string(resource, "blob");
-            let is_image = mime_type.as_deref().is_some_and(|m| m.starts_with("image/"));
+            let is_image = mime_type
+                .as_deref()
+                .is_some_and(|m| m.starts_with("image/"));
             // Nothing to show: no uri to name it by, and no bytes to draw it
             // from. (Kept identical to `acp_native::prompt_block_from_content`,
             // the typed reader for the same content off the replay channel.)

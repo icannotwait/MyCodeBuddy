@@ -659,10 +659,7 @@ impl HelperState {
         }
         #[cfg(all(target_os = "linux", feature = "exec"))]
         ops::mark_out_of_sight(&mut windows).await;
-        #[cfg(not(any(
-            target_os = "macos",
-            all(target_os = "linux", feature = "exec")
-        )))]
+        #[cfg(not(any(target_os = "macos", all(target_os = "linux", feature = "exec"))))]
         let _ = &mut windows;
         windows
     }

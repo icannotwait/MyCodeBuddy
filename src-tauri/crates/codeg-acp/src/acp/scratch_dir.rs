@@ -306,7 +306,7 @@ fn choose_root(ambient: &Path) -> PathBuf {
 fn warn_no_root_fits(root: &Path) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        tracing::warn!(target: "codeg_lib::acp::scratch_dir", 
+        tracing::warn!(target: "codeg_lib::acp::scratch_dir",
             "[ACP][scratch] {} leaves a child under {CHILD_SOCKET_RESERVE} bytes for a \
              unix socket name (AF_UNIX paths cap at {} here); an agent that binds a \
              socket in its temp dir may fail to start. Set {ROOT_ENV} to a shorter \
@@ -492,7 +492,7 @@ impl LaunchScratch {
 impl Drop for LaunchScratch {
     fn drop(&mut self) {
         if !self.released {
-            tracing::warn!(target: "codeg_lib::acp::scratch_dir", 
+            tracing::warn!(target: "codeg_lib::acp::scratch_dir",
                 "[ACP][scratch] {} was dropped without release (a cancelled \
                  request, or a connection that never reported a reap); \
                  cleaning up anyway",
@@ -511,7 +511,7 @@ impl Drop for LaunchScratch {
                 // every in-session sweep, which is the one outcome worse than a
                 // failed delete: the sweep is now its only remaining chance.
                 if let Err(e) = remove_dir_robust(&path) {
-                    tracing::warn!(target: "codeg_lib::acp::scratch_dir", 
+                    tracing::warn!(target: "codeg_lib::acp::scratch_dir",
                         "[ACP][scratch] could not remove {} off-runtime: {e}; \
                          left for the sweep",
                         path.display()
@@ -538,7 +538,7 @@ async fn remove_with_retries(name: String, path: PathBuf) {
                 // Give the name up even though the directory survives: the
                 // launch is over, so holding it in the registry would only
                 // hide it from the sweep that is now its best chance.
-                tracing::warn!(target: "codeg_lib::acp::scratch_dir", 
+                tracing::warn!(target: "codeg_lib::acp::scratch_dir",
                     "[ACP][scratch] giving up on {} after {attempt} attempts: {e}; \
                      left for the sweep",
                     path.display()
@@ -570,7 +570,7 @@ pub fn create(agent: AgentType) -> Option<LaunchScratch> {
     }
     let root = scratch_root();
     if let Err(e) = create_root(&root) {
-        tracing::warn!(target: "codeg_lib::acp::scratch_dir", 
+        tracing::warn!(target: "codeg_lib::acp::scratch_dir",
             "[ACP][scratch] cannot create {}: {e}; launching on the system temp dir",
             root.display()
         );
@@ -598,7 +598,7 @@ pub fn create(agent: AgentType) -> Option<LaunchScratch> {
             }
             Err(e) => {
                 unregister(&name);
-                tracing::warn!(target: "codeg_lib::acp::scratch_dir", 
+                tracing::warn!(target: "codeg_lib::acp::scratch_dir",
                     "[ACP][scratch] cannot create {}: {e}; launching on the system temp dir",
                     path.display()
                 );
@@ -818,7 +818,7 @@ fn sweep_foreign_orphans_in(roots: &[PathBuf], temp_dir: &Path) {
         }
         let path = entry.path();
         if holds_temp_dir(&path, temp_dir) {
-            tracing::info!(target: "codeg_lib::acp::scratch_dir", 
+            tracing::info!(target: "codeg_lib::acp::scratch_dir",
                 "[ACP][scratch] leaving orphan {} from dead pid {pid} in place: \
                  this process's own temp dir {} is inside it",
                 path.display(),
@@ -827,7 +827,7 @@ fn sweep_foreign_orphans_in(roots: &[PathBuf], temp_dir: &Path) {
             continue;
         }
         if remove_dir_robust(&path).is_ok() {
-            tracing::info!(target: "codeg_lib::acp::scratch_dir", 
+            tracing::info!(target: "codeg_lib::acp::scratch_dir",
                 "[ACP][scratch] reclaimed orphan {} from dead pid {pid}",
                 path.display()
             );

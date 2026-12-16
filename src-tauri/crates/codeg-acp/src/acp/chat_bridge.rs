@@ -92,7 +92,9 @@ mod tests {
 
         let bridge = mgr.chat_channel().expect("installed");
         bridge.spawn_sync_conversation_title_until_current(db.conn.clone(), 7);
-        bridge.sync_conversation_title_to_channels(&db.conn, 8).await;
+        bridge
+            .sync_conversation_title_to_channels(&db.conn, 8)
+            .await;
 
         assert_eq!(*first.spawned.lock().unwrap(), vec![7]);
         assert_eq!(*first.synced.lock().unwrap(), vec![8]);

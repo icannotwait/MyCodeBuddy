@@ -29,9 +29,9 @@
 use async_trait::async_trait;
 use std::sync::Arc;
 
+use crate::acp::emit::{emit_with_state, emit_with_state_gated};
 use crate::acp::manager::ConnectionManager;
 use crate::acp::types::AcpEvent;
-use crate::acp::emit::{emit_with_state, emit_with_state_gated};
 
 /// Top-level key under which delegation state lives on a tool call's
 /// `meta` object. Single source of truth — both the writer and the
@@ -436,7 +436,17 @@ mod tests {
 
     #[test]
     fn build_meta_with_error_code() {
-        let v = build_delegation_meta("failed", None, Some(7), Some("timeout"), None, None, None, None, None);
+        let v = build_delegation_meta(
+            "failed",
+            None,
+            Some(7),
+            Some("timeout"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
         let inner = v.get(DELEGATION_META_KEY).unwrap().as_object().unwrap();
         assert_eq!(inner.get("status").unwrap().as_str().unwrap(), "failed");
         assert_eq!(
@@ -492,7 +502,10 @@ mod tests {
         let writer = ConnectionManagerMetaWriter {
             manager: manager.clone(),
         };
-        let state = manager.get_state("p1").await.expect("test connection state");
+        let state = manager
+            .get_state("p1")
+            .await
+            .expect("test connection state");
 
         // While the parent's `delegate_to_agent` call is live, the write lands.
         state.write().await.apply_event(&AcpEvent::ToolCall {
@@ -531,7 +544,17 @@ mod tests {
             .write_meta(
                 "p1",
                 "tu-1",
-                build_delegation_meta("completed", None, Some(9), None, None, None, None, None, None),
+                build_delegation_meta(
+                    "completed",
+                    None,
+                    Some(9),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
             )
             .await;
         assert!(

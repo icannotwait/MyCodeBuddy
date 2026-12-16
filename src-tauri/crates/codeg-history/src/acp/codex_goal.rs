@@ -144,10 +144,7 @@ pub fn goal_marker(goal: &Value) -> Option<CodexGoalMarker> {
 ///   not emit a duplicate close card.
 /// - `goal:null` closes the currently-open run by objective (and forgets it);
 ///   with no open run it is a no-op (avoids a blank standalone card).
-pub fn next_goal_marker(
-    open_goal: &mut Option<String>,
-    goal: &Value,
-) -> Option<CodexGoalMarker> {
+pub fn next_goal_marker(open_goal: &mut Option<String>, goal: &Value) -> Option<CodexGoalMarker> {
     if goal.is_null() {
         return open_goal.take().map(|objective| cleared_marker(&objective));
     }

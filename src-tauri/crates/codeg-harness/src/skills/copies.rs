@@ -210,11 +210,7 @@ pub struct StagedRemoval {
     target: PathBuf,
 }
 
-pub fn stage_removal(
-    ctx: &SkillsCtx,
-    target: &Path,
-    skill: &str,
-) -> io::Result<StagedRemoval> {
+pub fn stage_removal(ctx: &SkillsCtx, target: &Path, skill: &str) -> io::Result<StagedRemoval> {
     let op = start_op_with(OpFile {
         kind: OpKind::Remove,
         target: target.to_string_lossy().into_owned(),
@@ -265,11 +261,7 @@ pub struct StagedSwap {
 /// in staging until [`commit`]; any failure on the way puts it back — and
 /// when putting it back fails too, it stays in staging with its journal
 /// (`CopyFailure::kept`), never deleted.
-pub fn swap_in(
-    ctx: &SkillsCtx,
-    target: &Path,
-    skill: &str,
-) -> Result<StagedSwap, CopyFailure> {
+pub fn swap_in(ctx: &SkillsCtx, target: &Path, skill: &str) -> Result<StagedSwap, CopyFailure> {
     let source = ctx.skill_path(skill);
     let old_hash = hash_skill_dir(target, skill).map_err(CopyFailure::clean)?;
     let op = start_op(target, skill, OpKind::Swap).map_err(CopyFailure::clean)?;

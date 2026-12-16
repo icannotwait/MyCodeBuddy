@@ -61,7 +61,7 @@ pub fn servers_for_session(
     for raw in &view.entries {
         let entry = to_entry(&spec, raw, &view.disabled_names);
         let Some(definition) = entry.definition else {
-            tracing::warn!(target: "codeg_lib::commands::mcp_engine::session", 
+            tracing::warn!(target: "codeg_lib::commands::mcp_engine::session",
                 agent = %agent_type,
                 server = %entry.key,
                 problems = ?entry.problems.iter().map(|p| p.code.as_str()).collect::<Vec<_>>(),

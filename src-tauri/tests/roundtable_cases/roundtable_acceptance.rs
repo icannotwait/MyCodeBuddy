@@ -301,7 +301,7 @@ fn input(ready: &Ready, seat: &Seat, deadline_mono: u64) -> AcceptInput {
 
 async fn texts(conn: &DatabaseConnection, sql: &str) -> Vec<String> {
     let rows = conn
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             sql.to_string(),
         ))
@@ -572,7 +572,7 @@ async fn storage_fix_closing_keeps_unlaunched_frozen_member_absent() {
             per_attempt_bytes: SafeInt(32768),
         },
     };
-    ready.conn.execute(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+    ready.conn.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
         "INSERT INTO rt_phase_contexts(room_id,phase_id,snapshot_json,context_json) VALUES(?,?,?,'{}')",
         [ready.room.to_string().into(),ready.phase.to_string().into(),serde_json::to_string(&snapshot).unwrap().into()])).await.unwrap();
     let close = CloseInput {
@@ -836,7 +836,7 @@ async fn storage_fix_accept_uses_canonical_candidate() {
     ready.candidate_id = Hash256::sha256(&candidate).to_hex();
     ready
         .conn
-        .execute(Statement::from_sql_and_values(
+        .execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
             "UPDATE rt_submissions SET candidate_ref = ?, payload_hash = ?",
             vec![
@@ -904,7 +904,7 @@ async fn storage_fix_publish_rejects_stopped_room() {
 #[tokio::test]
 async fn storage_fix_old_attempt_does_not_close_open_turn() {
     let ready = ready_open().await;
-    ready.conn.execute(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+    ready.conn.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
         "INSERT INTO rt_attempts SELECT room_id, ?, turn_id, 0, binding_id, fence, dispatch_state,
          'failed', admitted_at, finished_at, finish_reason, prompt_hash, delivery_hash,
          'confirmed', diagnostic_ref, residual_remote_work FROM rt_attempts WHERE attempt_id=?",
@@ -993,7 +993,7 @@ pub(crate) async fn usage_fixture() -> (
     // smaller acceptance-only fixtures that deliberately use an opaque token.
     ready
         .conn
-        .execute(Statement::from_sql_and_values(
+        .execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
             "UPDATE rt_rooms SET config_ref=?",
             [serde_json::to_string(&resume_config()).unwrap().into()],
@@ -1195,7 +1195,7 @@ async fn storage_fix_restart_input_is_queued_and_total_quota_precedes_revocation
     config["quotas"]["interjection_byte_limit"] = json!(5);
     ready
         .conn
-        .execute(Statement::from_sql_and_values(
+        .execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
             "UPDATE rt_rooms SET config_ref=?",
             vec![config.to_string().into()],
@@ -1292,12 +1292,12 @@ async fn storage_fix_retry_synthesis_reserves_one_slot_from_room_not_old_phase()
     };
     for (salt, old_remaining) in [(11600, 0), (11800, 1000)] {
         let ready = ready(salt, &[("moderator", 2, "failed")], 1, 1, 10).await;
-        ready.conn.execute(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+        ready.conn.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
             "UPDATE rt_rooms SET status='paused',blocked_reason='synthesis_failed',remaining_active_ms=100,config_ref=?",
             [serde_json::to_string(&resume_config()).unwrap().into()])).await.unwrap();
         ready
             .conn
-            .execute(Statement::from_sql_and_values(
+            .execute_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Sqlite,
                 "UPDATE rt_phases SET phase_index=1,snapshot_ref='synthesis',remaining_ms=?",
                 [old_remaining.into()],
@@ -1393,7 +1393,7 @@ async fn storage_fix_restart_preserves_future_minimum_and_rejects_short_room_bef
     let ready = ready(12000, &[("member", 0, "failed")], 2, 2, 10).await;
     ready
         .conn
-        .execute(Statement::from_sql_and_values(
+        .execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
             "UPDATE rt_rooms SET remaining_active_ms=199,config_ref=?",
             [serde_json::to_string(&resume_config()).unwrap().into()],
@@ -1957,7 +1957,7 @@ async fn lifecycle_controls_preserve_lease_through_real_cleanup() {
         config.budgets.room_budget = roundtable_protocol::DurationMs(1_800_000);
         ready
             .conn
-            .execute(Statement::from_sql_and_values(
+            .execute_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Sqlite,
                 "UPDATE rt_rooms SET config_ref=?",
                 vec![serde_json::to_string(&config).unwrap().into()],

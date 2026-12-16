@@ -1228,7 +1228,9 @@ impl PersonalAgentEngine {
                     write.signal_cursor = Some(-1);
                 }
             }
-            Err(e) => tracing::warn!(target: "codeg_lib::personal_agent::routines", "[personal_agent] routine #{}: forge not read: {e}", r.id),
+            Err(e) => {
+                tracing::warn!(target: "codeg_lib::personal_agent::routines", "[personal_agent] routine #{}: forge not read: {e}", r.id)
+            }
         }
         let _ = rsvc::update(&self.db.conn, r.id, None, write).await;
     }

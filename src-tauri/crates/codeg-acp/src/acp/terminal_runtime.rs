@@ -296,7 +296,7 @@ impl TerminalInstance {
             .await
             .is_err()
         {
-            tracing::warn!(target: "codeg_lib::acp::terminal_runtime", 
+            tracing::warn!(target: "codeg_lib::acp::terminal_runtime",
                 "[ACP] terminal for session {} did not reap within {:?} of being killed; \
                  the owner task keeps trying",
                 self.session_id,
@@ -424,7 +424,7 @@ async fn own_terminal_process(terminal: Arc<TerminalInstance>, mut child: tokio:
                 Err(err) if is_already_reaped(&err) => {
                     // Gone, but the status died with whoever reaped it. Do NOT
                     // signal `pid` from here on: it is reusable now.
-                    tracing::error!(target: "codeg_lib::acp::terminal_runtime", 
+                    tracing::error!(target: "codeg_lib::acp::terminal_runtime",
                         "[ACP] terminal child was reaped elsewhere; exit status unavailable: {err}"
                     );
                     terminal
@@ -1325,8 +1325,8 @@ mod tests {
     #[cfg(not(target_os = "windows"))]
     #[tokio::test]
     async fn a_server_an_agent_starts_is_announced_to_its_window() {
-        use codeg_protocol::browser::types::{ServiceSource, SERVICE_DETECTED_EVENT};
         use crate::web::event_bridge::{EventEmitter, WebEventBroadcaster};
+        use codeg_protocol::browser::types::{ServiceSource, SERVICE_DETECTED_EVENT};
 
         // Something really listening, so the probe has something to find.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");

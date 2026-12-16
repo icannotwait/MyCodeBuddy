@@ -97,13 +97,21 @@ where
     let _permit = DOWNLOADS.acquire().await.map_err(io_error)?;
     let mut response = download().await?;
     if response.content_length().is_some_and(|n| n > max_bytes) {
-        return Err(ForgeError::Invalid(format!("image exceeds the {max_bytes} byte limit")));
+        return Err(ForgeError::Invalid(format!(
+            "image exceeds the {max_bytes} byte limit"
+        )));
     }
     let declared_svg = response
         .headers()
         .get("content-type")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("image/svg+xml"));
+        .is_some_and(|v| {
+            v.split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .eq_ignore_ascii_case("image/svg+xml")
+        });
     let prepare_root = root.clone();
     let staging = tokio::task::spawn_blocking(move || {
         std::fs::create_dir_all(&prepare_root)?;
@@ -135,7 +143,9 @@ where
                 }
             }
         }
-        tempfile::Builder::new().prefix(".download-").tempdir_in(prepare_root)
+        tempfile::Builder::new()
+            .prefix(".download-")
+            .tempdir_in(prepare_root)
     })
     .await
     .map_err(io_error)?
@@ -147,7 +157,9 @@ where
     let mut bytes = 0u64;
     while let Some(chunk) = response.chunk().await.map_err(io_error)? {
         if chunk.len() as u64 > max_bytes.saturating_sub(bytes) {
-            return Err(ForgeError::Invalid(format!("image exceeds the {max_bytes} byte limit")));
+            return Err(ForgeError::Invalid(format!(
+                "image exceeds the {max_bytes} byte limit"
+            )));
         }
         bytes += chunk.len() as u64;
         prefix.extend_from_slice(&chunk[..chunk.len().min(4096 - prefix.len())]);
@@ -161,7 +173,10 @@ where
         .or_else(|| (declared_svg && bytes > 0).then_some("image/svg+xml"))
         .ok_or_else(|| ForgeError::Invalid("upload is not a supported image".into()))?
         .to_string();
-    let metadata = Metadata { mime_type: mime_type.clone(), bytes };
+    let metadata = Metadata {
+        mime_type: mime_type.clone(),
+        bytes,
+    };
     let json = serde_json::to_vec(&metadata).map_err(io_error)?;
     tokio::fs::write(staging.path().join("metadata.json"), json)
         .await
@@ -193,7 +208,10 @@ fn cached(entry: &Path, max_bytes: u64) -> Option<Metadata> {
     if !actual.is_file()
         || actual.len() != metadata.bytes
         || actual.len() > max_bytes
-        || SystemTime::now().duration_since(actual.modified().ok()?).ok()? > CACHE_TTL
+        || SystemTime::now()
+            .duration_since(actual.modified().ok()?)
+            .ok()?
+            > CACHE_TTL
         || !metadata.mime_type.starts_with("image/")
         || metadata.mime_type.contains(['\r', '\n'])
     {
@@ -209,9 +227,13 @@ fn prune(root: &Path, incoming: u64) -> std::io::Result<()> {
     for item in std::fs::read_dir(root)? {
         let item = item?;
         let name = item.file_name().to_string_lossy().into_owned();
-        if !valid_key(&name) { continue; }
+        if !valid_key(&name) {
+            continue;
+        }
         let path = item.path();
-        let Ok(metadata) = std::fs::metadata(path.join("image")) else { continue; };
+        let Ok(metadata) = std::fs::metadata(path.join("image")) else {
+            continue;
+        };
         let modified = metadata.modified()?;
         if now.duration_since(modified).unwrap_or_default() > CACHE_TTL {
             std::fs::remove_dir_all(path)?;
@@ -223,7 +245,9 @@ fn prune(root: &Path, incoming: u64) -> std::io::Result<()> {
     let mut total: u64 = entries.iter().map(|(_, bytes, _)| bytes).sum();
     let mut count = entries.len();
     for (_, bytes, path) in entries {
-        if total + incoming <= CACHE_MAX_BYTES && count < CACHE_MAX_ENTRIES { break; }
+        if total + incoming <= CACHE_MAX_BYTES && count < CACHE_MAX_ENTRIES {
+            break;
+        }
         std::fs::remove_dir_all(path)?;
         total -= bytes;
         count -= 1;
@@ -236,7 +260,11 @@ fn grant(key: String, path: PathBuf, mime_type: String) -> Result<ForgeImage, Fo
     let mut grants = GRANTS.lock().map_err(io_error)?;
     grants.retain(|_, grant| grant.expires > now);
     if !grants.contains_key(&key) && grants.len() >= CACHE_MAX_ENTRIES {
-        if let Some(oldest) = grants.iter().min_by_key(|(_, grant)| grant.expires).map(|(key, _)| key.clone()) {
+        if let Some(oldest) = grants
+            .iter()
+            .min_by_key(|(_, grant)| grant.expires)
+            .map(|(key, _)| key.clone())
+        {
             grants.remove(&oldest);
         }
     }
@@ -265,7 +293,9 @@ fn valid_key(key: &str) -> bool {
 pub fn valid_image_url(url: &str) -> bool {
     url.strip_prefix(URL_PREFIX)
         .and_then(|rest| rest.split_once("?cap="))
-        .is_some_and(|(key, cap)| valid_key(key) && cap.len() == 36 && uuid::Uuid::parse_str(cap).is_ok())
+        .is_some_and(|(key, cap)| {
+            valid_key(key) && cap.len() == 36 && uuid::Uuid::parse_str(cap).is_ok()
+        })
 }
 
 #[derive(Deserialize)]
@@ -280,9 +310,14 @@ pub async fn serve_image(
     Query(query): Query<ImageQuery>,
 ) -> Response {
     let grant = GRANTS.lock().ok().and_then(|grants| {
-        grants.get(&key).filter(|grant| grant.cap == query.cap && grant.expires > Instant::now()).cloned()
+        grants
+            .get(&key)
+            .filter(|grant| grant.cap == query.cap && grant.expires > Instant::now())
+            .cloned()
     });
-    let Some(grant) = grant else { return StatusCode::NOT_FOUND.into_response(); };
+    let Some(grant) = grant else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     let Ok(file) = tokio::fs::File::open(&grant.path).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -298,7 +333,10 @@ pub async fn serve_image(
         .header("cache-control", "private, max-age=3600")
         .header("x-content-type-options", "nosniff")
         .header("referrer-policy", "no-referrer")
-        .header("content-security-policy", "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'")
+        .header(
+            "content-security-policy",
+            "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'",
+        )
         .body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }

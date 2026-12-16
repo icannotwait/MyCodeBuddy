@@ -616,10 +616,7 @@ struct MigrationRegistration<'a> {
 
 impl Drop for MigrationRegistration<'_> {
     fn drop(&mut self) {
-        self.coordinator
-            .state()
-            .migrations
-            .remove(self.activation);
+        self.coordinator.state().migrations.remove(self.activation);
     }
 }
 

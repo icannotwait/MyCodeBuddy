@@ -411,11 +411,7 @@ pub fn conflicts(
 
 /// The Experts pack's links (and unchanged copies) of `names` that `agent`
 /// — or another agent reading its link directory — has.
-pub fn experts_linked(
-    ctx: &SkillsCtx,
-    agent: AgentType,
-    names: &[String],
-) -> Vec<ExpertLink> {
+pub fn experts_linked(ctx: &SkillsCtx, agent: AgentType, names: &[String]) -> Vec<ExpertLink> {
     conflicts(ctx, None, agent, names).takeover
 }
 
@@ -530,11 +526,7 @@ fn located(ctx: &SkillsCtx, link: &ExpertLink) -> Option<(PathBuf, PathBuf)> {
 /// copy as made) under its name; one that is gone already is `already`,
 /// anything else `changed` and left alone. All or nothing. Caller holds the
 /// skills lock (`ctx` is Codeg's store).
-pub fn unlink_experts(
-    ctx: &SkillsCtx,
-    _held: &SkillsGuard,
-    links: &[ExpertLink],
-) -> ExpertsChange {
+pub fn unlink_experts(ctx: &SkillsCtx, _held: &SkillsGuard, links: &[ExpertLink]) -> ExpertsChange {
     let mut world = World::load(ctx);
     let mut out = ExpertsChange::default();
     let mut plan = Plan::default();
@@ -627,11 +619,7 @@ pub fn held_back_by(ctx: &SkillsCtx, link: &ExpertLink, plugin: &str) -> bool {
 /// copies may stand in, as for any skill. All or nothing. The plugin's own
 /// links go first (its removal). Caller holds the skills lock (`ctx` is
 /// Codeg's store).
-pub fn relink_experts(
-    ctx: &SkillsCtx,
-    _held: &SkillsGuard,
-    links: &[ExpertLink],
-) -> ExpertsChange {
+pub fn relink_experts(ctx: &SkillsCtx, _held: &SkillsGuard, links: &[ExpertLink]) -> ExpertsChange {
     let mut world = World::load(ctx);
     let mut out = ExpertsChange::default();
     let mut plan = Plan::default();

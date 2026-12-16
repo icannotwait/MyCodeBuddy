@@ -486,7 +486,7 @@ impl PersonalAgentEngine {
                 }
             }
             Ok(false) => {}
-            Err(e) => tracing::warn!(target: "codeg_lib::personal_agent::bots", 
+            Err(e) => tracing::warn!(target: "codeg_lib::personal_agent::bots",
                 "[personal-agent] {} was not asked to introduce itself: {e}",
                 display_name(bot)
             ),
@@ -1017,7 +1017,7 @@ impl PersonalAgentEngine {
                 // Not known to be no one else's: kept.
                 let shared = self.workdir_taken(id, &dir).await;
                 if let Ok(Some(other)) = &shared {
-                    tracing::warn!(target: "codeg_lib::personal_agent::bots", 
+                    tracing::warn!(target: "codeg_lib::personal_agent::bots",
                         "[personal-agent] {} kept: it is {other}'s working directory too",
                         dir.display()
                     );
@@ -1103,7 +1103,9 @@ impl PersonalAgentEngine {
                     self.stop_dispatch(d).await;
                 }
             }
-            Err(e) => tracing::warn!(target: "codeg_lib::personal_agent::bots", "[personal_agent] work of #{id} not stopped: {e}"),
+            Err(e) => {
+                tracing::warn!(target: "codeg_lib::personal_agent::bots", "[personal_agent] work of #{id} not stopped: {e}")
+            }
         }
         super::plans::retire_plans_of(&self.db, id).await;
         let name = display_name(row);
@@ -1127,7 +1129,9 @@ impl PersonalAgentEngine {
                     self.return_to_sender(m, &name).await;
                 }
             }
-            Err(e) => tracing::warn!(target: "codeg_lib::personal_agent::bots", "[personal_agent] messages to #{id} not sent back: {e}"),
+            Err(e) => {
+                tracing::warn!(target: "codeg_lib::personal_agent::bots", "[personal_agent] messages to #{id} not sent back: {e}")
+            }
         }
         if let Err(e) = svc::scope_events_of_deleted_primary(&self.db.conn, id).await {
             tracing::warn!(target: "codeg_lib::personal_agent::bots", "[personal_agent] events of #{id} not scoped: {e}");
@@ -1142,15 +1146,17 @@ impl PersonalAgentEngine {
             let _claim = workdir::WORKDIR_CLAIM.lock().await;
             let dir = workdir::default_workdir_of_bot(&self.data_dir, row);
             match self.workdir_taken(id, &dir).await {
-                Ok(Some(other)) => tracing::warn!(target: "codeg_lib::personal_agent::bots", 
+                Ok(Some(other)) => tracing::warn!(target: "codeg_lib::personal_agent::bots",
                     "[personal-agent] {} kept: it is {other}'s working directory too",
                     dir.display()
                 ),
-                Err(e) => tracing::warn!(target: "codeg_lib::personal_agent::bots", "[personal-agent] {} kept: {e}", dir.display()),
+                Err(e) => {
+                    tracing::warn!(target: "codeg_lib::personal_agent::bots", "[personal-agent] {} kept: {e}", dir.display())
+                }
                 Ok(None) => {
                     if workdir::is_workdir(&dir) {
                         if let Err(e) = std::fs::remove_dir_all(&dir) {
-                            tracing::warn!(target: "codeg_lib::personal_agent::bots", 
+                            tracing::warn!(target: "codeg_lib::personal_agent::bots",
                                 "[personal-agent] {} was not removed: {e}",
                                 dir.display()
                             );

@@ -745,7 +745,7 @@ fn sample_intent() -> LaunchIntent {
 async fn table_names(conn: &sea_orm::DatabaseConnection) -> Vec<String> {
     use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
     let rows = conn
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB 'rt_*'".to_owned(),
         ))

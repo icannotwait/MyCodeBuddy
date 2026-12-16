@@ -28,8 +28,8 @@ use std::collections::HashMap;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chrono::Utc;
-use sea_orm::ExprTrait;
 use sea_orm::sea_query::Expr;
+use sea_orm::ExprTrait;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, DatabaseConnection, DbErr, EntityTrait,
     QueryFilter, QueryOrder, Set, SqlErr, TransactionTrait,
@@ -289,7 +289,7 @@ pub fn name_key(name: &str) -> String {
 /// other agent would be worse than not offering it.
 pub fn to_info(m: assistant::Model) -> Option<AssistantInfo> {
     let Some(agent_type) = AgentType::from_wire(&m.agent_type) else {
-        tracing::warn!(target: "codeg_lib::db::service::assistant_service", 
+        tracing::warn!(target: "codeg_lib::db::service::assistant_service",
             "[assistant_service] assistant {} has unknown agent type {:?}; skipping it",
             m.id,
             m.agent_type
@@ -297,7 +297,7 @@ pub fn to_info(m: assistant::Model) -> Option<AssistantInfo> {
         return None;
     };
     let avatar = serde_json::from_str(&m.avatar).unwrap_or_else(|e| {
-        tracing::warn!(target: "codeg_lib::db::service::assistant_service", 
+        tracing::warn!(target: "codeg_lib::db::service::assistant_service",
             "[assistant_service] assistant {} avatar unreadable: {e}",
             m.id
         );
@@ -306,14 +306,14 @@ pub fn to_info(m: assistant::Model) -> Option<AssistantInfo> {
         }
     });
     let agent_options = serde_json::from_str(&m.agent_options).unwrap_or_else(|e| {
-        tracing::warn!(target: "codeg_lib::db::service::assistant_service", 
+        tracing::warn!(target: "codeg_lib::db::service::assistant_service",
             "[assistant_service] assistant {} options unreadable: {e}",
             m.id
         );
         Default::default()
     });
     let label_snapshot = serde_json::from_str(&m.label_snapshot).unwrap_or_else(|e| {
-        tracing::warn!(target: "codeg_lib::db::service::assistant_service", 
+        tracing::warn!(target: "codeg_lib::db::service::assistant_service",
             "[assistant_service] assistant {} option list unreadable: {e}",
             m.id
         );

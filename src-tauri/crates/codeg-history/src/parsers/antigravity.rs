@@ -194,10 +194,7 @@ pub fn resolve_antigravity_cli_dir() -> PathBuf {
 /// - `Ok(true)`：本次成功执行了迁移；
 /// - `Ok(false)`：无需迁移（目标已存在非空 DB、旧会话不存在/为空、或 id 非法）；
 /// - `Err(_)`：迁移过程中发生 SQLite 或文件系统错误。
-pub fn migrate_legacy_session_to_cli(
-    gemini_home: &Path,
-    session_id: &str,
-) -> Result<bool, String> {
+pub fn migrate_legacy_session_to_cli(gemini_home: &Path, session_id: &str) -> Result<bool, String> {
     if !is_safe_session_id(session_id) {
         return Ok(false);
     }
@@ -219,8 +216,12 @@ pub fn migrate_legacy_session_to_cli(
         return Ok(false);
     }
 
-    std::fs::create_dir_all(&cli_conversations)
-        .map_err(|e| format!("创建目标会话目录失败 ({}): {e}", cli_conversations.display()))?;
+    std::fs::create_dir_all(&cli_conversations).map_err(|e| {
+        format!(
+            "创建目标会话目录失败 ({}): {e}",
+            cli_conversations.display()
+        )
+    })?;
 
     let nonce = next_migration_nonce();
     let tmp_db = cli_conversations.join(format!(
@@ -300,12 +301,14 @@ pub fn copy_legacy_sqlite_db(src: &Path, dest: &Path) -> Result<(), String> {
         conn.backup(rusqlite::MAIN_DB, dest, rusqlite::backup::NO_PROGRESS)
     };
 
-    let backup_err = match try_backup(OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-    {
-        Ok(()) => None,
-        Err(_) => try_backup(OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-            .err(),
-    };
+    let backup_err =
+        match try_backup(OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX) {
+            Ok(()) => None,
+            Err(_) => {
+                try_backup(OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+                    .err()
+            }
+        };
 
     if let Some(err) = backup_err {
         let mut wal_os = src.as_os_str().to_os_string();
@@ -327,10 +330,7 @@ pub fn copy_legacy_sqlite_db(src: &Path, dest: &Path) -> Result<(), String> {
     }
 
     if !is_non_empty_file(dest) {
-        return Err(format!(
-            "迁移后的轨迹库为空文件 ({})",
-            dest.display()
-        ));
+        return Err(format!("迁移后的轨迹库为空文件 ({})", dest.display()));
     }
     Ok(())
 }
@@ -1580,7 +1580,11 @@ impl AntigravityParser {
         parsed
     }
 
-    pub fn summary_from(&self, conversation_id: &str, parsed: &SessionParse) -> ConversationSummary {
+    pub fn summary_from(
+        &self,
+        conversation_id: &str,
+        parsed: &SessionParse,
+    ) -> ConversationSummary {
         ConversationSummary {
             id: conversation_id.to_string(),
             agent_type: AgentType::Antigravity,
@@ -1641,7 +1645,10 @@ impl AntigravityParser {
 /// The Agent card's `agent_stats` for one sub-agent, from the child's projected
 /// turns: every tool call it made (with its result) and its thinking / text /
 /// tool activity in arrival order. `None` when the child did nothing yet.
-pub fn subagent_stats(child_turns: &[MessageTurn], launch: &SubagentLaunch) -> Option<AgentExecutionStats> {
+pub fn subagent_stats(
+    child_turns: &[MessageTurn],
+    launch: &SubagentLaunch,
+) -> Option<AgentExecutionStats> {
     // Bounds the card, not the child: a long-running sub-agent can make
     // hundreds of calls, and the full transcript is one click away.
     const MAX_CHILD_TEXT: usize = 4_000;
@@ -1660,7 +1667,10 @@ pub fn subagent_stats(child_turns: &[MessageTurn], launch: &SubagentLaunch) -> O
         .collect();
     let mut tool_calls = Vec::new();
     let mut timeline = Vec::new();
-    for turn in child_turns.iter().filter(|t| matches!(t.role, TurnRole::Assistant)) {
+    for turn in child_turns
+        .iter()
+        .filter(|t| matches!(t.role, TurnRole::Assistant))
+    {
         for block in &turn.blocks {
             match block {
                 ContentBlock::Thinking { text } | ContentBlock::Text { text }
@@ -1901,8 +1911,7 @@ pub fn backfill_last_step_model(steps: &mut [Step], conn: &Connection) -> bool {
     {
         return true;
     }
-    let Some(name) = read_call_model(conn, &metadata.execution_id, metadata.generator_model)
-    else {
+    let Some(name) = read_call_model(conn, &metadata.execution_id, metadata.generator_model) else {
         return false;
     };
     metadata.model_info = Some(ModelInfo {
@@ -2488,9 +2497,9 @@ pub fn project_steps_in(
     // the launch's result is projected, which is before the loop reaches it.
     let mut launches: HashMap<&str, &LaunchedSubagent> = HashMap::new();
     for step in steps {
-        let Some(call) = correlating_call(step).filter(|call| {
-            call.name == INVOKE_SUBAGENT_TOOL_NAME && !call.id.is_empty()
-        }) else {
+        let Some(call) = correlating_call(step)
+            .filter(|call| call.name == INVOKE_SUBAGENT_TOOL_NAME && !call.id.is_empty())
+        else {
             continue;
         };
         if let Some(child) = step.launched_subagent() {
@@ -2638,7 +2647,7 @@ pub fn project_steps_in(
                 duration_ms: None,
                 model: None,
                 completed_at: None,
-            agent_message_id: None,
+                agent_message_id: None,
             });
             parsed.message_count = parsed.message_count.saturating_add(1);
             continue;
@@ -2711,7 +2720,10 @@ pub fn project_steps_in(
         if let Some(usage) = step.metadata.as_ref().and_then(|m| m.model_usage.as_ref()) {
             // Per-step usage SUMS into the turn (cost accounting) while the
             // window gauge tracks only the latest step's input side.
-            pending.usage.input_tokens = pending.usage.input_tokens.saturating_add(usage.input_tokens);
+            pending.usage.input_tokens = pending
+                .usage
+                .input_tokens
+                .saturating_add(usage.input_tokens);
             pending.usage.output_tokens = pending
                 .usage
                 .output_tokens
@@ -2832,8 +2844,8 @@ pub fn project_steps_in(
         // open the child's transcript) and reads as the child's lifecycle —
         // settled with what it reported, or still pending — not as the
         // harness's "Created the following subagent: {…}" receipt.
-        let launch = call
-            .and_then(|call| launches.get(call.id.as_str()).map(|child| (call, *child)));
+        let launch =
+            call.and_then(|call| launches.get(call.id.as_str()).map(|child| (call, *child)));
         let output = match launch {
             Some((call, child)) => {
                 // The launch's card is normally in this turn; a user prompt or a
@@ -3058,7 +3070,10 @@ pub fn subagent_lifecycle_marker(child_id: &str, report: Option<&str>) -> String
         "summary": serde_json::Value::Null,
         "result": report,
     });
-    format!("{}{payload}", crate::parsers::claude::BACKGROUND_TASK_MARKER)
+    format!(
+        "{}{payload}",
+        crate::parsers::claude::BACKGROUND_TASK_MARKER
+    )
 }
 
 /// What a child reported, as its launch card shows it: every message it sent
@@ -3072,9 +3087,7 @@ pub fn subagent_report<'a>(bodies: impl IntoIterator<Item = &'a str>) -> Option<
 /// (a short title the model gives it) its description, `Prompt` its task.
 /// `Model` is kept as the card's model chip. `None` for anything that is not
 /// that shape, so an unrelated tool is never reshaped.
-pub fn canonical_subagent_input(
-    input: &serde_json::Value,
-) -> Option<serde_json::Value> {
+pub fn canonical_subagent_input(input: &serde_json::Value) -> Option<serde_json::Value> {
     let object = input.as_object()?;
     let text = |key: &str| {
         object
@@ -3096,7 +3109,10 @@ pub fn canonical_subagent_input(
         ("model", text("Model")),
     ] {
         if let Some(value) = value {
-            canonical.insert(key.to_string(), serde_json::Value::String(value.to_string()));
+            canonical.insert(
+                key.to_string(),
+                serde_json::Value::String(value.to_string()),
+            );
         }
     }
     Some(serde_json::Value::Object(canonical))
@@ -3213,7 +3229,8 @@ pub fn stamp_subagent_meta(blocks: &mut [ContentBlock], call_id: &str, child_id:
 pub fn tool_use_block(call: &ChatToolCall) -> ContentBlock {
     let raw_input =
         || (!call.arguments_json.trim().is_empty()).then(|| call.arguments_json.clone());
-    let parsed_input = || serde_json::from_str::<serde_json::Value>(call.arguments_json.trim()).ok();
+    let parsed_input =
+        || serde_json::from_str::<serde_json::Value>(call.arguments_json.trim()).ok();
     let (name, input) = if call.name == INVOKE_SUBAGENT_TOOL_NAME {
         // The card is the Agent card whatever the arguments hold — as live,
         // where the name alone decides — with the raw ones kept when they are
@@ -3369,7 +3386,10 @@ pub fn step_outcome(step: &Step) -> Option<StepOutcome> {
         }
         let mut body = String::new();
         if !grep.query.is_empty() {
-            body.push_str(&format!("{} ({} results)\n", grep.query, grep.total_results));
+            body.push_str(&format!(
+                "{} ({} results)\n",
+                grep.query, grep.total_results
+            ));
         }
         body.push_str(&grep.raw_output);
         return Some(StepOutcome {
@@ -3499,7 +3519,9 @@ pub fn step_outcome(step: &Step) -> Option<StepOutcome> {
             serde_json::json!({ "answers": answers, "declined": false })
         };
         return Some(StepOutcome {
-            output: serde_json::to_string(&payload).ok().and_then(non_empty_capped),
+            output: serde_json::to_string(&payload)
+                .ok()
+                .and_then(non_empty_capped),
             is_error: status_error,
         });
     }
@@ -4759,10 +4781,7 @@ mod tests {
             conversation_history: "ignored too".into(),
         };
         let decoded = Step::decode(wide.encode_to_vec().as_slice()).expect("decode subset");
-        assert_eq!(
-            decoded.user_input.as_ref().unwrap().query,
-            "still readable"
-        );
+        assert_eq!(decoded.user_input.as_ref().unwrap().query, "still readable");
         assert!(decoded.metadata.unwrap().created_at.is_some());
     }
 
@@ -4857,7 +4876,10 @@ mod tests {
         let parsed: serde_json::Value =
             serde_json::from_str(&truncate_str(&input, TOOL_INPUT_CAP)).expect("still valid JSON");
         assert_eq!(parsed["arguments"]["prompt"].as_str(), Some(&*long_prompt));
-        assert!(parsed.get("prompt").is_none(), "the derived copy is dropped");
+        assert!(
+            parsed.get("prompt").is_none(),
+            "the derived copy is dropped"
+        );
     }
 
     #[test]
@@ -4975,7 +4997,10 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            step_outcome(&genuine).expect("an outcome").output.as_deref(),
+            step_outcome(&genuine)
+                .expect("an outcome")
+                .output
+                .as_deref(),
             Some("from the impostor")
         );
     }
@@ -5150,7 +5175,10 @@ mod tests {
         let listed = parser.list_conversations().unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, "cli-session-1");
-        assert_eq!(listed[0].folder_path.as_deref(), Some(expected_path.as_str()));
+        assert_eq!(
+            listed[0].folder_path.as_deref(),
+            Some(expected_path.as_str())
+        );
 
         let detail = parser.get_conversation("cli-session-1").unwrap();
         assert_eq!(
@@ -5297,7 +5325,9 @@ mod tests {
         std::fs::create_dir_all(&conv_dir).unwrap();
         let workspace = root.path().join("my repo");
         std::fs::create_dir_all(&workspace).unwrap();
-        let uri = url::Url::from_directory_path(&workspace).unwrap().to_string();
+        let uri = url::Url::from_directory_path(&workspace)
+            .unwrap()
+            .to_string();
         let expected = file_uri_to_path(&uri).unwrap();
         let skills_uri = url::Url::from_directory_path(workspace.join(".agents").join("skills"))
             .unwrap()
@@ -5377,7 +5407,11 @@ mod tests {
         }
         for (id, _) in &cases {
             let detail = parser.get_conversation(id).unwrap();
-            assert_eq!(detail.summary.folder_path.as_deref(), Some(expected.as_str()), "{id}");
+            assert_eq!(
+                detail.summary.folder_path.as_deref(),
+                Some(expected.as_str()),
+                "{id}"
+            );
         }
     }
 
@@ -5600,19 +5634,14 @@ mod tests {
         assert!(legacy_conv.join("legacy-1.meta").is_file());
 
         // 迁移后解析器列表不应去重失败或丢失原始工作区 cwd。
-        let env = AgentEnv::with_overrides(&[(
-            "GEMINI_HOME",
-            root.path().to_string_lossy().as_ref(),
-        )]);
+        let env =
+            AgentEnv::with_overrides(&[("GEMINI_HOME", root.path().to_string_lossy().as_ref())]);
         let parser = AntigravityParser::for_env(&env);
         let list = parser.list_conversations().unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, "legacy-1");
         assert_eq!(list[0].folder_path.as_deref(), Some("/Users/demo/project"));
-        assert_eq!(
-            list[0].title.as_deref(),
-            Some("来自旧版 acp server 的会话")
-        );
+        assert_eq!(list[0].title.as_deref(), Some("来自旧版 acp server 的会话"));
 
         // 再次调用应保持幂等，不覆盖新目录中后续追加的新步骤。
         let cli_conn = Connection::open(&cli_db).unwrap();
@@ -5785,7 +5814,12 @@ mod tests {
         }
     }
 
-    fn generic_step(at: i64, call: &ChatToolCall, text: &str, render: Option<GenericRender>) -> Step {
+    fn generic_step(
+        at: i64,
+        call: &ChatToolCall,
+        text: &str,
+        render: Option<GenericRender>,
+    ) -> Step {
         Step {
             status: STEP_STATUS_DONE,
             metadata: Some(StepMetadata {
@@ -6008,7 +6042,10 @@ mod tests {
         assert_eq!(
             output,
             (
-                Some(subagent_lifecycle_marker(CHILD, Some("Two files: README.md, main.py"))),
+                Some(subagent_lifecycle_marker(
+                    CHILD,
+                    Some("Two files: README.md, main.py")
+                )),
                 false
             )
         );
@@ -6038,7 +6075,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(texts, ["survey the repo", "Waiting for the report.", "Done."]);
+        assert_eq!(
+            texts,
+            ["survey the repo", "Waiting for the report.", "Done."]
+        );
     }
 
     /// The child's own trajectory: hidden from the listing (it names its
@@ -6064,7 +6104,12 @@ mod tests {
                     ..Default::default()
                 },
                 planner(1_700_000_001, "", vec![call.clone()]),
-                generic_step(1_700_000_002, &call, "Created the following subagent", Some(launched(CHILD))),
+                generic_step(
+                    1_700_000_002,
+                    &call,
+                    "Created the following subagent",
+                    Some(launched(CHILD)),
+                ),
             ],
         );
         let ls = ChatToolCall {
@@ -6094,7 +6139,10 @@ mod tests {
         let child = listed.iter().find(|c| c.id == CHILD).unwrap();
         assert_eq!(child.parent_id.as_deref(), Some(PARENT));
         assert_eq!(child.title.as_deref(), Some("List the files"));
-        assert_eq!(listed.iter().find(|c| c.id == PARENT).unwrap().parent_id, None);
+        assert_eq!(
+            listed.iter().find(|c| c.id == PARENT).unwrap().parent_id,
+            None
+        );
 
         let child_detail = parser.get_conversation(CHILD).unwrap();
         assert!(matches!(child_detail.turns[0].role, TurnRole::User));
@@ -6116,8 +6164,15 @@ mod tests {
         assert_eq!(stats.agent_type.as_deref(), Some("research"));
         assert_eq!(stats.tool_calls.len(), 1);
         assert_eq!(stats.tool_calls[0].tool_name, "run_command");
-        assert_eq!(stats.tool_calls[0].output_preview.as_deref(), Some("README.md"));
-        let shape: Vec<&str> = stats.timeline.iter().map(|e| e.entry_type.as_str()).collect();
+        assert_eq!(
+            stats.tool_calls[0].output_preview.as_deref(),
+            Some("README.md")
+        );
+        let shape: Vec<&str> = stats
+            .timeline
+            .iter()
+            .map(|e| e.entry_type.as_str())
+            .collect();
         assert_eq!(shape, ["text", "tool_call", "text"]);
         // The card opens the child through its meta, which the frontend reads
         // as Antigravity's; grok's stats key stays empty.
@@ -6275,7 +6330,10 @@ mod tests {
             strip_tool_timing_header(&format!("body\nCreated At: {A}\n")),
             format!("body\nCreated At: {A}\n")
         );
-        assert_eq!(strip_tool_timing_header(&format!("Completed At: {A}\nx")), "x");
+        assert_eq!(
+            strip_tool_timing_header(&format!("Completed At: {A}\nx")),
+            "x"
+        );
         // A command's own output that happens to start the same way stays.
         assert_eq!(
             strip_tool_timing_header("Created At: the dawn of time\nx"),

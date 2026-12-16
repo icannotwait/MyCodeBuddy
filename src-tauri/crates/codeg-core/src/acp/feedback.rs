@@ -158,7 +158,11 @@ impl FeedbackItem {
             id,
             text,
             created_at: at,
-            status: if acknowledged { FeedbackStatus::Delivered } else { FeedbackStatus::Sent },
+            status: if acknowledged {
+                FeedbackStatus::Delivered
+            } else {
+                FeedbackStatus::Sent
+            },
             delivered_at: acknowledged.then_some(at),
             delivery_error: None,
             blocks,
@@ -405,7 +409,8 @@ mod tests {
 
     #[test]
     fn a_submitted_outcome_carries_the_whole_item_unchanged() {
-        let item = FeedbackItem::new_native("id-1".into(), "ship it".into(), Utc::now(), None, true);
+        let item =
+            FeedbackItem::new_native("id-1".into(), "ship it".into(), Utc::now(), None, true);
         let outcome = FeedbackSubmitOutcome::Submitted { item: item.clone() };
         let wire = serde_json::to_value(&outcome).unwrap();
         assert_eq!(wire["kind"], "submitted");

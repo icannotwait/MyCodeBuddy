@@ -13,15 +13,15 @@
 // allow there as an unused attribute (an error under clippy's -D warnings).
 #![cfg_attr(all(test, debug_assertions), allow(linker_messages))]
 
-pub use codeg_acp::acp;
-pub use codeg_history::acp_transcript;
-pub use codeg_acp::agent_turn_files;
 pub use acp::scratch_dir::scratch_sweep_task;
 pub use acp::{
     idle_sweep_task, idle_timeout_from_env, lifecycle_subscriber_task, SWEEP_INTERVAL_SECS,
 };
-pub use network::proxy::init_proxy_from_db;
+pub use codeg_acp::acp;
+pub use codeg_acp::agent_turn_files;
 pub use codeg_core::app_error;
+pub use codeg_history::acp_transcript;
+pub use network::proxy::init_proxy_from_db;
 #[cfg(all(feature = "tauri-runtime", target_os = "macos"))]
 mod app_menu;
 pub mod app_state;
@@ -36,8 +36,8 @@ pub mod browser;
 pub mod chat_channel;
 pub mod cli_run;
 pub mod commands;
-pub use codeg_work::commit_message;
 pub use codeg_acp::computer;
+pub use codeg_work::commit_message;
 pub mod db;
 pub mod deep_link;
 pub mod document_translate;
@@ -48,22 +48,22 @@ pub mod document_translate;
 /// "Experimental: Extensions" is off.
 pub mod extensions;
 pub use codeg_core::folder_links;
-pub use codeg_work::forge;
 pub use codeg_core::git_credential;
 pub use codeg_core::git_repo;
 /// The SpaceRing Harness catalog: the one client, cache and set of rules
 /// every request to it goes through (both runtimes).
 pub use codeg_harness::harness;
 pub use codeg_protocol::intern;
+pub use codeg_work::forge;
 #[cfg(feature = "tauri-runtime")]
 mod invoke_handler;
+pub use codeg_acp::parsers;
+pub use codeg_base::paths;
 pub use codeg_core::keyring_store;
 pub use codeg_core::logging;
 pub use codeg_core::models;
 pub use codeg_core::network;
 pub use codeg_core::office_watch;
-pub use codeg_acp::parsers;
-pub use codeg_base::paths;
 pub use codeg_personal_agent::personal_agent;
 pub mod pet_sessions;
 pub mod pet_state_mapper;
@@ -84,14 +84,13 @@ pub use codeg_harness::skills;
 /// and the desktop's account (desktop only).
 pub mod srn;
 pub mod supervise;
-pub use codeg_acp::text_generation;
 pub use codeg_acp::terminal;
+pub use codeg_acp::text_generation;
 pub use codeg_history::turn_timings;
 pub mod update;
 pub use codeg_acp::usage_limits;
 pub mod web;
 #[cfg(feature = "tauri-runtime")]
-
 mod webview_visibility;
 pub use codeg_work::work_task;
 pub mod workspace_state;
@@ -126,7 +125,6 @@ mod tauri_app {
     use crate::acp::manager::ConnectionManager;
     use crate::chat_channel::manager::ChatChannelManager;
     use crate::commands::{
-
         browser as browser_commands, delegation as delegation_commands, notification, windows,
         workspace_windows,
     };
@@ -1038,7 +1036,8 @@ mod tauri_app {
             }
         }
         // Unpublished first: from here on no CLI may pick this process.
-        if let Some(access) = app.try_state::<std::sync::Arc<crate::cli_run::listener::CliAccess>>() {
+        if let Some(access) = app.try_state::<std::sync::Arc<crate::cli_run::listener::CliAccess>>()
+        {
             access.unpublish_now();
         }
         // Extensions next, while the agents, terminals and web service they

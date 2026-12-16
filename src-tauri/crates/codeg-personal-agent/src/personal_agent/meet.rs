@@ -255,7 +255,7 @@ impl PersonalAgentEngine {
             )
             .await
         {
-            tracing::warn!(target: "codeg_lib::personal_agent::meet", 
+            tracing::warn!(target: "codeg_lib::personal_agent::meet",
                 "[personal-agent] the card asking what to call each other was not written: {e}"
             );
         }
@@ -481,7 +481,7 @@ impl PersonalAgentEngine {
             tracing::warn!(target: "codeg_lib::personal_agent::meet", "[personal-agent] the first-thing card was not written: {e}");
         }
         if let Err(e) = self.raise_promises().await {
-            tracing::warn!(target: "codeg_lib::personal_agent::meet", 
+            tracing::warn!(target: "codeg_lib::personal_agent::meet",
                 "[personal-agent] the card of what the assistants do was not written: {e}"
             );
         }
@@ -560,7 +560,7 @@ impl PersonalAgentEngine {
                     .set_card_data(notice, |d| d["state"] = "skipped".into())
                     .await?;
                 if let Err(e) = self.raise_promises().await {
-                    tracing::warn!(target: "codeg_lib::personal_agent::meet", 
+                    tracing::warn!(target: "codeg_lib::personal_agent::meet",
                         "[personal-agent] the card of what the assistants do was not written: {e}"
                     );
                 }
@@ -788,8 +788,15 @@ impl PersonalAgentEngine {
                 let mut handed = data.clone();
                 handed["state"] = "handed".into();
                 // The message and the card's "handed" are written together.
-                self.queue_owner_message(text, Vec::new(), Some(row_id), super::engine::Origin::Written, None, Some(handed))
-                    .await?;
+                self.queue_owner_message(
+                    text,
+                    Vec::new(),
+                    Some(row_id),
+                    super::engine::Origin::Written,
+                    None,
+                    Some(handed),
+                )
+                .await?;
                 let _ = svc::move_notice(
                     &self.db.conn,
                     notice.id,
@@ -854,7 +861,6 @@ impl PersonalAgentEngine {
         )
         .await
     }
-
 }
 
 /// The projects a first-thing card looks in, and what it showed already.

@@ -435,11 +435,7 @@ impl LaterTurns {
     /// as it was handled. `true` when it ends the wait: a turn that was
     /// stopped or failed is how the run ends now, as it would have been for
     /// the held turn itself.
-    pub fn record(
-        &mut self,
-        stop_reason: &str,
-        reply: Option<(DateTime<Utc>, String)>,
-    ) -> bool {
+    pub fn record(&mut self, stop_reason: &str, reply: Option<(DateTime<Utc>, String)>) -> bool {
         if let Some(reply) = reply {
             if self.reply.as_ref().is_none_or(|(at, _)| *at < reply.0) {
                 self.reply = Some(reply);

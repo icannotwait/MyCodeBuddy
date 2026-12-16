@@ -40,7 +40,7 @@ mod tests {
 
     async fn sqlite_parent_status(db: &crate::db::AppDatabase, conversation_id: i32) -> String {
         db.conn
-            .query_one(Statement::from_sql_and_values(
+            .query_one_raw(Statement::from_sql_and_values(
                 DbBackend::Sqlite,
                 "SELECT status FROM conversation WHERE id = ?",
                 [conversation_id.into()],
@@ -144,7 +144,7 @@ mod tests {
             .await
             .unwrap();
         db.conn
-            .execute(Statement::from_string(
+            .execute_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "CREATE TRIGGER fail_startup_parent_update BEFORE UPDATE OF status ON conversation BEGIN SELECT RAISE(ABORT, 'parent update failed'); END".to_string(),
             ))
@@ -237,7 +237,7 @@ mod tests {
             .unwrap()
             .is_some());
         db.conn
-            .execute(Statement::from_sql_and_values(
+            .execute_raw(Statement::from_sql_and_values(
                 DbBackend::Sqlite,
                 "UPDATE conversation SET status = 'in_progress' WHERE id = ?",
                 [1.into()],
@@ -550,7 +550,7 @@ mod tests {
             .is_none());
         let stale_status: String = db
             .conn
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT status FROM conversation WHERE id = 1".to_string(),
             ))
@@ -574,7 +574,7 @@ mod tests {
             .is_some());
         let status: String = db
             .conn
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT status FROM conversation WHERE id = 1".to_string(),
             ))

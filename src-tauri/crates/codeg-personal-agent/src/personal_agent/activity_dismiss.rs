@@ -233,7 +233,9 @@ mod tests {
     #[tokio::test]
     async fn an_ignored_card_takes_its_mirrors_and_names_its_prompt() {
         use crate::db::entities::personal_agent_timeline::TimelineKind;
-        use crate::db::service::personal_agent_service::{self as pa, AgentColumns, NewRow, NewWorker};
+        use crate::db::service::personal_agent_service::{
+            self as pa, AgentColumns, NewRow, NewWorker,
+        };
         let db = crate::db::test_helpers::fresh_in_memory_db().await;
         let cols = AgentColumns {
             agent_type: "codex".into(),
@@ -257,20 +259,39 @@ mod tests {
             let conn = db.conn.clone();
             async move { pa::insert_row(&conn, bot, r).await.unwrap().id }
         };
-        let plain = insert(row(TimelineKind::Notice, serde_json::json!({ "notice": "confirm" }), Some("7"))).await;
+        let plain = insert(row(
+            TimelineKind::Notice,
+            serde_json::json!({ "notice": "confirm" }),
+            Some("7"),
+        ))
+        .await;
         let ask = insert(row(
             TimelineKind::Notice,
             serde_json::json!({ "notice": "ask", "mirrors": [{ "bot_id": 1, "row_id": 900 }] }),
             Some("8"),
         ))
         .await;
-        let permission = insert(row(TimelineKind::Permission, serde_json::json!({ "state": "pending" }), Some("req-1"))).await;
+        let permission = insert(row(
+            TimelineKind::Permission,
+            serde_json::json!({ "state": "pending" }),
+            Some("req-1"),
+        ))
+        .await;
         let read = read_ignored(&db.conn, vec![plain]).await;
-        assert_eq!(read, IgnoredCards { rows: vec![plain], prompts: vec![] });
+        assert_eq!(
+            read,
+            IgnoredCards {
+                rows: vec![plain],
+                prompts: vec![]
+            }
+        );
         let read = read_ignored(&db.conn, vec![permission, ask, plain, ask]).await;
         assert_eq!(read.rows, vec![plain, ask, permission, 900]);
         assert_eq!(read.prompts, vec!["req-1".to_string()]);
-        assert_eq!(read_ignored(&db.conn, Vec::new()).await, IgnoredCards::default());
+        assert_eq!(
+            read_ignored(&db.conn, Vec::new()).await,
+            IgnoredCards::default()
+        );
     }
 
     #[test]

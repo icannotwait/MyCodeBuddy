@@ -26,9 +26,10 @@ use crate::db::entities::personal_agent_timeline::TimelineKind;
 use crate::db::service::personal_agent_service as svc;
 use crate::db::AppDatabase;
 use crate::models::personal_agent::{
-    DispatchInfo, ItemActResult, ItemInfo, PersonalAgentDayStat, PersonalAgentDraft, PersonalAgentWorkStat,
+    DispatchInfo, ItemActResult, ItemInfo, PersonalAgentDayStat, PersonalAgentDraft,
     PersonalAgentFile, PersonalAgentInfo, PersonalAgentSnapshot, PersonalAgentStats,
-    PersonalAgentUsagePoint, TimelineChanges, TimelineCursor, TimelinePage, TimelineRow,
+    PersonalAgentUsagePoint, PersonalAgentWorkStat, TimelineChanges, TimelineCursor, TimelinePage,
+    TimelineRow,
 };
 use crate::personal_agent::engine::{self as pa_engine, PersonalAgentEngine};
 use crate::personal_agent::read_check::OrFailed;
@@ -210,11 +211,20 @@ fn item_info(
         updated_at: i.updated_at,
         dispatch_state,
         due_at: i.due_at,
-        repeat: i.repeat.as_deref().and_then(|r| serde_json::from_str(r).ok()),
+        repeat: i
+            .repeat
+            .as_deref()
+            .and_then(|r| serde_json::from_str(r).ok()),
         at_due: i.at_due,
-        act_spec: i.act_spec.as_deref().and_then(|a| serde_json::from_str(a).ok()),
+        act_spec: i
+            .act_spec
+            .as_deref()
+            .and_then(|a| serde_json::from_str(a).ok()),
         fired_at: i.fired_at,
-        mention: i.mention.as_deref().and_then(|m| serde_json::from_str(m).ok()),
+        mention: i
+            .mention
+            .as_deref()
+            .and_then(|m| serde_json::from_str(m).ok()),
         closed_at: i.closed_at,
         closed_by: i.closed_by,
         closed_how: i.closed_how,
@@ -240,8 +250,14 @@ pub async fn personal_agent_dispatches_core(
     let rows = match ids {
         Some(ids) => svc::dispatches_by_ids(&db.conn, bot, &ids).await?,
         None => {
-            svc::list_dispatches(&db.conn, bot, &[], mode, limit.unwrap_or(100).clamp(1, 500) as u64)
-                .await?
+            svc::list_dispatches(
+                &db.conn,
+                bot,
+                &[],
+                mode,
+                limit.unwrap_or(100).clamp(1, 500) as u64,
+            )
+            .await?
         }
     };
     dispatch_infos(db, rows).await
@@ -347,7 +363,10 @@ pub async fn dispatch_infos(
         let handoff = crate::personal_agent::handoff::handoff_info(&db.conn, &d).await;
         out.push(DispatchInfo {
             stopped_by: stopped.as_ref().map(|b| b.key()),
-            stop_reason: stopped.as_ref().and_then(|b| b.reason()).map(str::to_string),
+            stop_reason: stopped
+                .as_ref()
+                .and_then(|b| b.reason())
+                .map(str::to_string),
             id: d.id,
             mode: d.mode,
             work: crate::personal_agent::dispatch::work_of(&d),
@@ -441,9 +460,11 @@ pub async fn personal_agent_outputs_core(
         return Ok(Vec::new());
     };
     let dir = workdir::workdir_of_bot(data_dir, &row);
-    Ok(tokio::task::spawn_blocking(move || workdir::list_outputs(&dir))
-        .await
-        .unwrap_or_default())
+    Ok(
+        tokio::task::spawn_blocking(move || workdir::list_outputs(&dir))
+            .await
+            .unwrap_or_default(),
+    )
 }
 
 /// One of those documents, as text.
@@ -464,7 +485,11 @@ pub async fn personal_agent_output_read_core(
         .await
         .ok()
         .flatten()
-        .ok_or_else(|| refused(format!("{shown} is not a document of this assistant that can be shown")))
+        .ok_or_else(|| {
+            refused(format!(
+                "{shown} is not a document of this assistant that can be shown"
+            ))
+        })
 }
 
 /// The data tab: daily counts, the agents the work ran on, the context-usage
@@ -486,7 +511,12 @@ pub async fn personal_agent_stats_core(
         .and_then(|t| t.and_local_timezone(Local).single())
         .map(|t| t.with_timezone(&Utc))
         .unwrap_or_else(|| Utc::now() - Duration::days(days));
-    let key = |t: chrono::DateTime<Utc>| t.with_timezone(&Local).date_naive().format("%Y-%m-%d").to_string();
+    let key = |t: chrono::DateTime<Utc>| {
+        t.with_timezone(&Local)
+            .date_naive()
+            .format("%Y-%m-%d")
+            .to_string()
+    };
     let mut by_day: BTreeMap<String, PersonalAgentDayStat> = BTreeMap::new();
     for i in 0..days {
         let d = (first + Duration::days(i)).format("%Y-%m-%d").to_string();
@@ -528,7 +558,9 @@ pub async fn personal_agent_stats_core(
             if let Some(day) = by_day.get_mut(&key(finished)) {
                 match d.state {
                     DispatchState::Completed => day.dispatches_completed += 1,
-                    DispatchState::Failed | DispatchState::Interrupted => day.dispatches_failed += 1,
+                    DispatchState::Failed | DispatchState::Interrupted => {
+                        day.dispatches_failed += 1
+                    }
                     _ => {}
                 }
             }
@@ -550,7 +582,8 @@ pub async fn personal_agent_stats_core(
             dispatch_conversations.insert(cid);
         }
         if let Some(tid) = d.work_task_id {
-            if let Ok(task) = crate::db::service::work_task_service::get_model(&db.conn, tid).await {
+            if let Ok(task) = crate::db::service::work_task_service::get_model(&db.conn, tid).await
+            {
                 if let Some(cid) = task.conversation_id {
                     dispatch_conversations.insert(cid);
                 }
@@ -558,7 +591,8 @@ pub async fn personal_agent_stats_core(
         }
     }
     let segments = svc::list_segments(&db.conn, bot).await?;
-    let own_conversations: HashSet<i32> = segments.iter().filter_map(|s| s.conversation_id).collect();
+    let own_conversations: HashSet<i32> =
+        segments.iter().filter_map(|s| s.conversation_id).collect();
     let watched: Vec<i32> = own_conversations
         .iter()
         .chain(dispatch_conversations.iter())
@@ -626,7 +660,10 @@ pub async fn personal_agent_stats_core(
                 }
             }
             BatchKind::Compaction => {
-                if let Some(p) = detail.get("before").and_then(|v| v.as_f64().or_else(|| v.get("percent")?.as_f64())) {
+                if let Some(p) = detail
+                    .get("before")
+                    .and_then(|v| v.as_f64().or_else(|| v.get("percent")?.as_f64()))
+                {
                     usage.push(PersonalAgentUsagePoint {
                         at: b.started_at,
                         percent: p,
@@ -634,7 +671,9 @@ pub async fn personal_agent_stats_core(
                         segment_seq: seq,
                     });
                 }
-                if let (Some(p), Some(at)) = (detail.get("after").and_then(|v| v.as_f64()), b.ended_at) {
+                if let (Some(p), Some(at)) =
+                    (detail.get("after").and_then(|v| v.as_f64()), b.ended_at)
+                {
                     usage.push(PersonalAgentUsagePoint {
                         at,
                         percent: p,
@@ -837,7 +876,8 @@ async fn activity_in(
         .await?
         .is_some_and(|b| b.kind == crate::db::entities::personal_agent::BotKind::Primary);
     let now = crate::personal_agent::clock::now();
-    let (mut today, mut rows) = crate::personal_agent::today::today_from(db, manager, now, None).await;
+    let (mut today, mut rows) =
+        crate::personal_agent::today::today_from(db, manager, now, None).await;
     // A pull request ready to merge whose card is gone: the panel's own row
     // (6.1), the work it delivers read with it.
     let ready = std::mem::take(&mut today.ready_prs);
@@ -859,7 +899,11 @@ async fn activity_in(
     // took over (B1); on the primary's page, every assistant's, as "today"
     // has.
     let page_bots: Vec<i32> = if primary {
-        svc::list_bots(&db.conn).await?.into_iter().map(|b| b.id).collect()
+        svc::list_bots(&db.conn)
+            .await?
+            .into_iter()
+            .map(|b| b.id)
+            .collect()
     } else {
         vec![bot]
     };
@@ -871,8 +915,13 @@ async fn activity_in(
     let mut open = Vec::new();
     for &b in &page_bots {
         open.extend(
-            svc::list_items(&db.conn, b, &[ItemStatus::Open, ItemStatus::Waiting], i64::MAX as u64)
-                .await?,
+            svc::list_items(
+                &db.conn,
+                b,
+                &[ItemStatus::Open, ItemStatus::Waiting],
+                i64::MAX as u64,
+            )
+            .await?,
         );
     }
     let mut items = Vec::new();
@@ -897,10 +946,13 @@ async fn activity_in(
             }
         }
         // Fired and still on this firing: its card.
-        let fired = i.due_at.is_some_and(|due| i.fired_at.is_some_and(|f| f >= due))
+        let fired = i
+            .due_at
+            .is_some_and(|due| i.fired_at.is_some_and(|f| f >= due))
             && matches!(i.waits_for, Some(WaitsFor::Owner | WaitsFor::Agent));
         if fired {
-            if let Some((notice, card)) = crate::personal_agent::today::reminder_card(db, &i).await {
+            if let Some((notice, card)) = crate::personal_agent::today::reminder_card(db, &i).await
+            {
                 let data = card
                     .data
                     .as_deref()
@@ -1012,8 +1064,9 @@ async fn activity_in(
         as_of: now,
     });
     view.dispatches = dispatch_infos(db, rows).await?;
-    view.ignored_cards
-        .extend(crate::personal_agent::activity_dismiss::ignored_card_rows(&db.conn, &dismissed).await);
+    view.ignored_cards.extend(
+        crate::personal_agent::activity_dismiss::ignored_card_rows(&db.conn, &dismissed).await,
+    );
     let ignored = crate::personal_agent::activity_dismiss::read_ignored(
         &db.conn,
         std::mem::take(&mut view.ignored_cards),
@@ -1315,7 +1368,7 @@ pub async fn personal_agent_ask_answer_core(
     decision: Option<String>,
     feedback: Option<String>,
 ) -> Result<AskAnswerOutcome, AppCommandError> {
-    use crate::personal_agent::asks::{plan_decision, AskAnswer, Answerer};
+    use crate::personal_agent::asks::{plan_decision, Answerer, AskAnswer};
     let notice = svc::get_notice(&db.conn, ask_id)
         .await
         .map_err(|e| AppCommandError::database_error(e.to_string()))?
@@ -1430,13 +1483,17 @@ pub async fn personal_agent_send_core(
     // card, and the card keeps the press.
     if let Some(card) = card {
         if answers_item.is_some() {
-            return Err(refused("a button's message answers no question".to_string()));
+            return Err(refused(
+                "a button's message answers no question".to_string(),
+            ));
         }
         let Some(row_id) = reply_to else {
             return Err(refused("a button's message quotes its card".to_string()));
         };
         if blocks.is_some_and(|b| !b.is_empty()) {
-            return Err(refused("a button's message carries no attachments".to_string()));
+            return Err(refused(
+                "a button's message carries no attachments".to_string(),
+            ));
         }
         return on_own_task(async move {
             engine
@@ -1496,7 +1553,11 @@ pub async fn personal_agent_cancel_turn_core(
     bot_id: Option<i32>,
     batch_id: i32,
 ) -> Result<bool, AppCommandError> {
-    engine(bot_id).await?.stop_batch(batch_id).await.map_err(refused)
+    engine(bot_id)
+        .await?
+        .stop_batch(batch_id)
+        .await
+        .map_err(refused)
 }
 
 /// [Retry] on a failed row of the activity (6.5): work `dispatch_id` of
@@ -1755,7 +1816,9 @@ pub async fn personal_agent_notice_ignore_core(
         ));
     }
     let mark = crate::personal_agent::activity_dismiss::card_mark(card.id, card.updated_at);
-    let row_mark = row_mark.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+    let row_mark = row_mark
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty());
     // The work the card's row is of, ignored with it: its roster line too —
     // the work the card itself is of, as its timeline row records it (a pull
     // request's card: the work its watch was of when it was raised), not
@@ -1774,7 +1837,11 @@ pub async fn personal_agent_notice_ignore_core(
         (Some(h), Some(id)) => Some(HandIgnore {
             dispatch_id: Some(id),
             watch_id: None,
-            at: if h.dispatch_id == Some(id) { h.at } else { None },
+            at: if h.dispatch_id == Some(id) {
+                h.at
+            } else {
+                None
+            },
         }),
         (Some(_), None) if card.kind == NoticeKind::Pr => None,
         (Some(h), None) => h.dispatch_id.map(|id| HandIgnore {
@@ -1803,7 +1870,12 @@ pub async fn personal_agent_notice_ignore_core(
             .flatten()
             .filter_map(|m| m["bot_id"].as_i64())
             .filter_map(|b| i32::try_from(b).ok());
-        let mut touched: Vec<i32> = card.bot_id.into_iter().chain(work_bot).chain(mirrored).collect();
+        let mut touched: Vec<i32> = card
+            .bot_id
+            .into_iter()
+            .chain(work_bot)
+            .chain(mirrored)
+            .collect();
         touched.sort_unstable();
         touched.dedup();
         for bot in touched {
@@ -1851,7 +1923,10 @@ pub async fn personal_agent_thread_core(
         .await?
         .ok_or_else(|| refused(format!("no thread t{thread_id}")))?;
     let messages = msvc::messages_of_thread(&db.conn, thread_id).await?;
-    if !messages.iter().any(|m| m.from_bot_id == bot || m.to_bot_id == bot) {
+    if !messages
+        .iter()
+        .any(|m| m.from_bot_id == bot || m.to_bot_id == bot)
+    {
         return Err(refused(format!("t{thread_id} is not this assistant's")));
     }
     let mut ids: Vec<i32> = messages
@@ -1920,8 +1995,14 @@ pub async fn personal_agent_new_session_core(bot_id: Option<i32>) -> Result<(), 
 }
 
 #[codeg_macros::boxed_async]
-pub async fn personal_agent_resume_auto_compact_core(bot_id: Option<i32>) -> Result<(), AppCommandError> {
-    engine(bot_id).await?.resume_auto_compact().await.map_err(refused)
+pub async fn personal_agent_resume_auto_compact_core(
+    bot_id: Option<i32>,
+) -> Result<(), AppCommandError> {
+    engine(bot_id)
+        .await?
+        .resume_auto_compact()
+        .await
+        .map_err(refused)
 }
 
 pub async fn personal_agent_keepalive_core(bot_id: Option<i32>) -> Result<(), AppCommandError> {
@@ -2106,7 +2187,11 @@ pub async fn personal_agent_file_save_core(
     name: String,
     content: String,
 ) -> Result<(), AppCommandError> {
-    engine(bot_id).await?.save_file(&name, &content).await.map_err(refused)
+    engine(bot_id)
+        .await?
+        .save_file(&name, &content)
+        .await
+        .map_err(refused)
 }
 
 #[codeg_macros::boxed_async]
@@ -2114,7 +2199,11 @@ pub async fn personal_agent_file_delete_core(
     bot_id: Option<i32>,
     name: String,
 ) -> Result<(), AppCommandError> {
-    engine(bot_id).await?.delete_file(&name).await.map_err(refused)
+    engine(bot_id)
+        .await?
+        .delete_file(&name)
+        .await
+        .map_err(refused)
 }
 
 /// Turn one of an assistant's process skills on or off (7.8).
@@ -2240,10 +2329,8 @@ pub async fn personal_agent_bot_copy_core(
     locale: Option<String>,
 ) -> Result<BotMade, AppCommandError> {
     let engine = engine(None).await?;
-    on_own_task(async move {
-        made_answer(engine.copy_bot(bot_id, &name, locale.as_deref()).await)
-    })
-    .await
+    on_own_task(async move { made_answer(engine.copy_bot(bot_id, &name, locale.as_deref()).await) })
+        .await
 }
 
 /// What deleting a work assistant touches, for the confirmation.
@@ -2251,7 +2338,11 @@ pub async fn personal_agent_bot_copy_core(
 pub async fn personal_agent_bot_impact_core(
     bot_id: i32,
 ) -> Result<crate::models::personal_agent_bots::BotImpact, AppCommandError> {
-    engine(None).await?.bot_impact(bot_id).await.map_err(refused)
+    engine(None)
+        .await?
+        .bot_impact(bot_id)
+        .await
+        .map_err(refused)
 }
 
 /// Delete a work assistant (4.14).
@@ -2722,9 +2813,7 @@ pub async fn personal_agent_card_act(
 
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
-pub async fn personal_agent_cancel(
-    bot_id: Option<i32>,
-) -> Result<(), AppCommandError> {
+pub async fn personal_agent_cancel(bot_id: Option<i32>) -> Result<(), AppCommandError> {
     personal_agent_cancel_core(bot_id).await
 }
 
@@ -2789,9 +2878,7 @@ pub async fn personal_agent_message_nudge(
 
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
-pub async fn personal_agent_stop_all(
-    bot_id: Option<i32>,
-) -> Result<(), AppCommandError> {
+pub async fn personal_agent_stop_all(bot_id: Option<i32>) -> Result<(), AppCommandError> {
     personal_agent_stop_all_core(bot_id).await
 }
 
@@ -2807,17 +2894,13 @@ pub async fn personal_agent_thread(
 
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
-pub async fn personal_agent_compact(
-    bot_id: Option<i32>,
-) -> Result<(), AppCommandError> {
+pub async fn personal_agent_compact(bot_id: Option<i32>) -> Result<(), AppCommandError> {
     personal_agent_compact_core(bot_id).await
 }
 
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
-pub async fn personal_agent_new_session(
-    bot_id: Option<i32>,
-) -> Result<(), AppCommandError> {
+pub async fn personal_agent_new_session(bot_id: Option<i32>) -> Result<(), AppCommandError> {
     personal_agent_new_session_core(bot_id).await
 }
 
@@ -2831,9 +2914,7 @@ pub async fn personal_agent_resume_auto_compact(
 
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
-pub async fn personal_agent_keepalive(
-    bot_id: Option<i32>,
-) -> Result<(), AppCommandError> {
+pub async fn personal_agent_keepalive(bot_id: Option<i32>) -> Result<(), AppCommandError> {
     personal_agent_keepalive_core(bot_id).await
 }
 

@@ -344,7 +344,8 @@ impl PersonalAgentEngine {
                 .finished_at
                 .is_some_and(|f| chrono::Utc::now() - f > chrono::Duration::seconds(30));
             if !super::dispatch::LIVE_STATES.contains(&check.state) && ended_a_while {
-                self.check_settled(&check, r.clone(), check.error.clone(), "boot").await;
+                self.check_settled(&check, r.clone(), check.error.clone(), "boot")
+                    .await;
             }
             return;
         }
@@ -453,7 +454,7 @@ impl PersonalAgentEngine {
                     self.emit(PersonalAgentChange::Status);
                 }
                 Ok(false) => {}
-                Err(e) => tracing::warn!(target: "codeg_lib::personal_agent::acceptance", 
+                Err(e) => tracing::warn!(target: "codeg_lib::personal_agent::acceptance",
                     "[personal_agent] round {}: check #{check} not named: {e}",
                     r.id
                 ),
@@ -466,13 +467,15 @@ impl PersonalAgentEngine {
         match vsvc::abandon_unlinked_check(&self.db.conn, r.id).await {
             Ok(Some(moved)) => {
                 drop(_one);
-                self.emit(PersonalAgentChange::Dispatch { id: moved.dispatch_id });
+                self.emit(PersonalAgentChange::Dispatch {
+                    id: moved.dispatch_id,
+                });
                 self.put_to_assistant(&moved, None).await;
             }
             // Moved on meanwhile: nothing to heal.
             Ok(None) => {}
             // Tried again at the next healing.
-            Err(e) => tracing::warn!(target: "codeg_lib::personal_agent::acceptance", 
+            Err(e) => tracing::warn!(target: "codeg_lib::personal_agent::acceptance",
                 "[personal_agent] round {}: unlinked check not settled: {e}",
                 r.id
             ),
@@ -491,12 +494,12 @@ impl PersonalAgentEngine {
         else {
             return Ok(None);
         };
-        let folder = match crate::db::service::work_task_service::get_model(&self.db.conn, task).await
-        {
-            Ok(t) => t.worktree_folder_id,
-            Err(crate::db::error::DbError::NotFound(_)) => None,
-            Err(e) => return Err(e.to_string()),
-        };
+        let folder =
+            match crate::db::service::work_task_service::get_model(&self.db.conn, task).await {
+                Ok(t) => t.worktree_folder_id,
+                Err(crate::db::error::DbError::NotFound(_)) => None,
+                Err(e) => return Err(e.to_string()),
+            };
         let Some(folder) = folder else {
             return Ok(None);
         };
@@ -509,10 +512,13 @@ impl PersonalAgentEngine {
                 .await
                 .map_err(|e| e.to_string())?
                 .is_some()
-                || crate::db::service::personal_agent_check_service::of_dispatch(&self.db.conn, c.id)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .is_some();
+                || crate::db::service::personal_agent_check_service::of_dispatch(
+                    &self.db.conn,
+                    c.id,
+                )
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some();
             if !claimed {
                 found.push(c.id);
             }
@@ -598,7 +604,7 @@ impl PersonalAgentEngine {
         let fp = match crate::work_task::git::worktree_fingerprint(&wt.path).await {
             Ok(fp) => fp,
             Err(e) => {
-                tracing::warn!(target: "codeg_lib::personal_agent::acceptance", 
+                tracing::warn!(target: "codeg_lib::personal_agent::acceptance",
                     "[personal_agent] task #{}: fingerprint not read: {e}",
                     task.id
                 );
@@ -733,7 +739,10 @@ impl PersonalAgentEngine {
         d: &dispatch_entity::Model,
         _task: &work_task::Model,
     ) -> Option<DispatchWorkSnapshot> {
-        let owner = svc::get_bot(&self.db.conn, d.bot_id?).await.ok().flatten()?;
+        let owner = svc::get_bot(&self.db.conn, d.bot_id?)
+            .await
+            .ok()
+            .flatten()?;
         let work = super::dispatch::usable_work(&self.db, &owner).await?;
         Some(DispatchWorkSnapshot {
             name: super::messages::display_name(&owner),
@@ -775,14 +784,15 @@ impl PersonalAgentEngine {
         // round checking with no check (M0-5).
         let txn = self.db.conn.begin().await.map_err(|e| e.to_string())?;
         // Nothing in it reads through another connection.
-        let round = vsvc::create_on(&txn, new).await.map_err(|e| e.to_string())?;
+        let round = vsvc::create_on(&txn, new)
+            .await
+            .map_err(|e| e.to_string())?;
         let row = svc::create_dispatch_on(
             &txn,
             NewDispatch {
                 bot_id: bot,
                 mode: DispatchMode::Session,
-                work_snapshot_json: serde_json::to_string(&snapshot)
-                    .map_err(|e| e.to_string())?,
+                work_snapshot_json: serde_json::to_string(&snapshot).map_err(|e| e.to_string())?,
                 folder_id: Some(wt.id),
                 deliverable: None,
                 title: cut(&d.title, super::dispatch::MAX_TITLE_CHARS),
@@ -1100,7 +1110,8 @@ impl PersonalAgentEngine {
             .await
             .ok()
             .flatten();
-            self.post_check_card(check, &round, Some(&report), cause).await;
+            self.post_check_card(check, &round, Some(&report), cause)
+                .await;
             if let Some(r) = moved {
                 self.raise_acceptance_card(&r, &d, NoticeState::Open).await;
             }
@@ -1255,7 +1266,9 @@ impl PersonalAgentEngine {
         self.place_in_turn(&mut card).await;
         match svc::insert_row(&self.db.conn, self.bot().await, card).await {
             Ok(c) => self.emit_rows(vec![svc::to_row(c)]),
-            Err(e) => tracing::warn!(target: "codeg_lib::personal_agent::acceptance", "[personal_agent] check card not recorded: {e}"),
+            Err(e) => {
+                tracing::warn!(target: "codeg_lib::personal_agent::acceptance", "[personal_agent] check card not recorded: {e}")
+            }
         }
         self.emit(PersonalAgentChange::Dispatch { id: check.id });
     }
@@ -1297,7 +1310,9 @@ impl PersonalAgentEngine {
                 match svc::insert_event_with_row(&self.db.conn, bot, event, card).await {
                     Ok(Some((_, c))) => self.emit_rows(vec![svc::to_row(c)]),
                     Ok(None) => {}
-                    Err(e) => tracing::warn!(target: "codeg_lib::personal_agent::acceptance", "[personal_agent] acceptance not queued: {e}"),
+                    Err(e) => {
+                        tracing::warn!(target: "codeg_lib::personal_agent::acceptance", "[personal_agent] acceptance not queued: {e}")
+                    }
                 }
             }
             None => {
@@ -1578,7 +1593,7 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
                 },
             };
         if let Err(e) = self.conclude(r.id, conclusion).await {
-            tracing::info!(target: "codeg_lib::personal_agent::acceptance", 
+            tracing::info!(target: "codeg_lib::personal_agent::acceptance",
                 "[personal_agent] round {} not concluded by its verdict: {e}",
                 r.id
             );
@@ -1886,7 +1901,9 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
     /// `acceptance_decide`: conclude a round of acceptance (7.5). Through the
     /// ledger, keyed by the round: a repeated turn gets the first answer.
     pub(super) async fn acceptance_decide_call(self: &Arc<Self>, args: &Value) -> ToolOutcome {
-        let Some(dispatch_id) = args.get("dispatch_id").and_then(|v| super::marked_id(v, 'd'))
+        let Some(dispatch_id) = args
+            .get("dispatch_id")
+            .and_then(|v| super::marked_id(v, 'd'))
         else {
             return ToolOutcome::refused("`dispatch_id` is required");
         };
@@ -2132,9 +2149,11 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
             return Err("the task is not in review any more".into());
         }
         if super::handoff::additions_on_the_way(&d) {
-            return Err("the owner's update is on its way to the work: it is checked by itself \
+            return Err(
+                "the owner's update is on its way to the work: it is checked by itself \
                         once the work has it"
-                .into());
+                    .into(),
+            );
         }
         let _one = self.accept_lock.lock().await;
         let rounds = vsvc::rounds_of(&self.db.conn, d.id)
@@ -2296,7 +2315,9 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
                 .ok(),
             None => None,
         };
-        let rounds = vsvc::rounds_of(&self.db.conn, d.id).await.unwrap_or_default();
+        let rounds = vsvc::rounds_of(&self.db.conn, d.id)
+            .await
+            .unwrap_or_default();
         // A round a later one replaced (checked again) asks nothing more.
         let superseded = rounds.last().is_some_and(|last| last.id != r.id);
         let state = match r.state {

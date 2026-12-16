@@ -990,10 +990,7 @@ fn just_failed(at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
 /// Whether a task's recorded worktree can no longer serve a merge: its
 /// folder row is removed, or its directory is gone from disk — as the board
 /// reads it, offering "complete" instead.
-pub async fn worktree_gone(
-    db: &AppDatabase,
-    t: &crate::db::entities::work_task::Model,
-) -> bool {
+pub async fn worktree_gone(db: &AppDatabase, t: &crate::db::entities::work_task::Model) -> bool {
     if t.status != WorkTaskStatus::Review {
         return false;
     }

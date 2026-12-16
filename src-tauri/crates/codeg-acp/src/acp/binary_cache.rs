@@ -281,7 +281,7 @@ fn migrate_root(legacy: &Path, current: &Path) {
             let _ = std::fs::create_dir_all(parent);
         }
         if std::fs::rename(legacy, current).is_ok() {
-            tracing::info!(target: "codeg_lib::acp::binary_cache", 
+            tracing::info!(target: "codeg_lib::acp::binary_cache",
                 "[ACP] moved agent binaries {} -> {}",
                 legacy.display(),
                 current.display()
@@ -347,7 +347,7 @@ fn migrate_root(legacy: &Path, current: &Path) {
                 all_moved &= std::fs::remove_dir_all(&from).is_ok();
             }
             Err(e) => {
-                tracing::warn!(target: "codeg_lib::acp::binary_cache", 
+                tracing::warn!(target: "codeg_lib::acp::binary_cache",
                     "[ACP] could not migrate {} -> {}: {e}; retrying next startup",
                     from.display(),
                     to.display()
@@ -359,7 +359,7 @@ fn migrate_root(legacy: &Path, current: &Path) {
     }
     if all_moved {
         let _ = std::fs::remove_dir_all(legacy);
-        tracing::info!(target: "codeg_lib::acp::binary_cache", 
+        tracing::info!(target: "codeg_lib::acp::binary_cache",
             "[ACP] migrated agent binaries to {} (legacy root removed)",
             current.display()
         );
@@ -658,7 +658,13 @@ fn installed_version_labels(agent_id: &str, cmd_name: &str) -> Result<Vec<String
     // already de-duplicates a version present in both.
     let roots = [Some(cache_dir()?), legacy_cache_dir()];
     for base in roots.into_iter().flatten() {
-        collect_version_labels(&base.join(agent_id), agent_id, cmd_name, &mut versions, &mut seen)?;
+        collect_version_labels(
+            &base.join(agent_id),
+            agent_id,
+            cmd_name,
+            &mut versions,
+            &mut seen,
+        )?;
     }
     Ok(versions)
 }
@@ -875,10 +881,7 @@ pub fn clear_tool_cache(tool_id: &str) -> Result<(), AcpError> {
 
 /// The versions of a tool in the cache (either root), newest first — the tool
 /// counterpart of the scan behind [`detect_installed_version`].
-pub fn tool_installed_versions(
-    tool_id: &str,
-    cmd_name: &str,
-) -> Result<Vec<String>, AcpError> {
+pub fn tool_installed_versions(tool_id: &str, cmd_name: &str) -> Result<Vec<String>, AcpError> {
     require_tool_cache_id(tool_id)?;
     let mut versions = installed_version_labels(tool_id, cmd_name)?;
     versions.sort_by(|a, b| version_cmp(b, a));
@@ -894,8 +897,9 @@ pub fn tool_binary_path(tool_id: &str, version: &str, cmd_name: &str) -> Option<
 /// Hex SHA-256 of a file, streamed so a large archive never lands in memory.
 fn file_sha256(path: &std::path::Path) -> Result<String, AcpError> {
     use sha2::{Digest, Sha256};
-    let mut file = std::fs::File::open(path)
-        .map_err(|e| AcpError::DownloadFailed(format!("failed to open archive for hashing: {e}")))?;
+    let mut file = std::fs::File::open(path).map_err(|e| {
+        AcpError::DownloadFailed(format!("failed to open archive for hashing: {e}"))
+    })?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -1424,7 +1428,10 @@ mod tests {
 
         let meta = std::fs::symlink_metadata(to.join("link")).expect("link must exist");
         assert!(meta.file_type().is_symlink(), "and must still be a symlink");
-        assert_eq!(std::fs::read_link(to.join("link")).expect("read_link"), Path::new("real"));
+        assert_eq!(
+            std::fs::read_link(to.join("link")).expect("read_link"),
+            Path::new("real")
+        );
         assert_eq!(std::fs::read(to.join("real")).expect("read"), b"payload");
     }
 
@@ -1513,7 +1520,9 @@ mod tests {
         for agent_like in ["cua-driver", "opencode", "@", "@.hidden", "@a/b", "@..", ""] {
             assert!(!is_tool_cache_id(agent_like), "{agent_like:?}");
         }
-        assert!(!crate::models::agent::is_valid_custom_agent_id("@cua-driver"));
+        assert!(!crate::models::agent::is_valid_custom_agent_id(
+            "@cua-driver"
+        ));
         assert!(clear_tool_cache("cua-driver").is_err());
     }
 
@@ -1870,7 +1879,11 @@ mod tests {
             assert_eq!(placed, final_path);
         }
         done.store(true, Ordering::SeqCst);
-        assert_eq!(probe.join().unwrap(), 0, "a probe saw a partly written binary");
+        assert_eq!(
+            probe.join().unwrap(),
+            0,
+            "a probe saw a partly written binary"
+        );
 
         assert!(is_binary_file_compatible(&final_path));
         let leftovers: Vec<_> = std::fs::read_dir(&dir)

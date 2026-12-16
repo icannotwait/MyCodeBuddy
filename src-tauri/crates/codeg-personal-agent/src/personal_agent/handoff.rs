@@ -23,8 +23,8 @@ use crate::work_task::handoff_replay::sections;
 use sea_orm::DatabaseConnection;
 
 pub use crate::work_task::handoff_replay::{
-    attachments, author_names, blocks_of, contract_block, is_addition, label, owner_answers, render,
-    render_dispatch, replay_blocks, work_prompt, Header, CONTEXT_BUDGET, PREAMBLE,
+    attachments, author_names, blocks_of, contract_block, is_addition, label, owner_answers,
+    render, render_dispatch, replay_blocks, work_prompt, Header, CONTEXT_BUDGET, PREAMBLE,
 };
 
 /// What the bundle gained after `from`, as far as `to`.
@@ -76,7 +76,12 @@ pub fn delta_card(sources: &[Source], from: i32, to: i32, own: &str) -> Option<V
         .rev()
         .filter(|s| s.kind == SourceKind::RelayNote)
         .find(|s| s.author == own)
-        .or_else(|| picked.iter().rev().find(|s| s.kind == SourceKind::RelayNote))
+        .or_else(|| {
+            picked
+                .iter()
+                .rev()
+                .find(|s| s.kind == SourceKind::RelayNote)
+        })
         .map(|s| s.body.trim().to_string())
         .filter(|n| !n.is_empty());
     if owner.is_none() && task.is_none() && notes.is_none() {
@@ -201,7 +206,8 @@ pub async fn budget_after(blocks: &[PromptInputBlock]) -> u64 {
     for b in blocks {
         used = used.saturating_add(block_size(b).await.unwrap_or(0));
     }
-    READ_ALONG_BYTES.min(crate::acp::prompt_hydration::HYDRATION_TOTAL_MAX_BYTES.saturating_sub(used))
+    READ_ALONG_BYTES
+        .min(crate::acp::prompt_hydration::HYDRATION_TOTAL_MAX_BYTES.saturating_sub(used))
 }
 
 /// Add `more` to `blocks` for a turn of an assistant's own session: text as
@@ -249,9 +255,15 @@ async fn block_size(b: &PromptInputBlock) -> Option<u64> {
             mime_type: Some(mime),
             ..
         } if blob.is_empty() && mime.starts_with("image/") => attachment_file_size(Some(uri)).await,
-        PromptInputBlock::Resource { blob: Some(blob), .. } if blob.is_empty() => Some(0),
-        PromptInputBlock::Resource { blob: Some(blob), .. } => Some(blob.len() as u64 / 4 * 3),
-        PromptInputBlock::Resource { text, .. } => Some(text.as_ref().map_or(0, |t| t.len() as u64)),
+        PromptInputBlock::Resource {
+            blob: Some(blob), ..
+        } if blob.is_empty() => Some(0),
+        PromptInputBlock::Resource {
+            blob: Some(blob), ..
+        } => Some(blob.len() as u64 / 4 * 3),
+        PromptInputBlock::Resource { text, .. } => {
+            Some(text.as_ref().map_or(0, |t| t.len() as u64))
+        }
     }
 }
 
@@ -313,7 +325,9 @@ pub async fn check_folder(
         GIT_PROBE,
         tokio::task::spawn_blocking(move || {
             let dir = std::path::Path::new(&dir);
-            let empty = std::fs::read_dir(dir).map(|mut d| d.next().is_none()).unwrap_or(true);
+            let empty = std::fs::read_dir(dir)
+                .map(|mut d| d.next().is_none())
+                .unwrap_or(true);
             (dir.is_dir(), empty)
         }),
     )
@@ -324,7 +338,9 @@ pub async fn check_folder(
         ));
     };
     if !there {
-        return Err(format!("project #{id}'s folder {path} is not there; ask the owner"));
+        return Err(format!(
+            "project #{id}'s folder {path} is not there; ask the owner"
+        ));
     }
     let probe = tokio::time::timeout(GIT_PROBE, async {
         let head = crate::commands::folders::resolve_git_head(path).await.ok();
@@ -341,7 +357,9 @@ pub async fn check_folder(
     match mode {
         DispatchMode::Task => {
             if empty {
-                return Err(format!("project #{id} ({path}) is empty: there is nothing to work on"));
+                return Err(format!(
+                    "project #{id} ({path}) is empty: there is nothing to work on"
+                ));
             }
             let Ok((head, committed)) = probe else {
                 return Err(format!(
@@ -380,7 +398,9 @@ pub async fn check_folder(
                     "Note: could not tell in time whether project #{id} is a git repository."
                 ))),
                 Ok((Some(h), _)) if h.is_repo => Ok(None),
-                Ok(_) => Ok(Some(format!("Note: project #{id} is not a git repository."))),
+                Ok(_) => Ok(Some(format!(
+                    "Note: project #{id} is not a git repository."
+                ))),
             }
         }
     }
@@ -404,10 +424,12 @@ impl PersonalAgentEngine {
         let notes = notes.map(str::trim).filter(|n| !n.is_empty());
         if named.is_empty() && input.is_none() {
             let Some(n) = notes else {
-                return Err("`sources` is empty and there is no input to take it from: name the \
+                return Err(
+                    "`sources` is empty and there is no input to take it from: name the \
                             inputs it comes from, or say in `notes` what you are taking up on \
                             your own"
-                    .into());
+                        .into(),
+                );
             };
             return Ok(vec![NewSource {
                 kind: SourceKind::Initiative,
@@ -494,7 +516,10 @@ impl PersonalAgentEngine {
     ) -> dispatch_entity::Model {
         let (text, _) = self.work_prompt(&row).await;
         match svc::set_dispatch_prompt(&self.db.conn, row.id, &text).await {
-            Ok(()) => dispatch_entity::Model { prompt: text, ..row },
+            Ok(()) => dispatch_entity::Model {
+                prompt: text,
+                ..row
+            },
             Err(_) => row,
         }
     }
@@ -571,17 +596,51 @@ mod tests {
     #[test]
     fn a_delta_card_shows_what_was_added() {
         let sources = vec![
-            src(1, 0, SourceKind::Owner, "#473", "owner", "再开发一个测试页面"),
-            src(1, 1, SourceKind::RelayNote, "notes", "bot:6", "优先核对路由"),
+            src(
+                1,
+                0,
+                SourceKind::Owner,
+                "#473",
+                "owner",
+                "再开发一个测试页面",
+            ),
+            src(
+                1,
+                1,
+                SourceKind::RelayNote,
+                "notes",
+                "bot:6",
+                "优先核对路由",
+            ),
             src(2, 2, SourceKind::Owner, "#480", "owner", "要自然优美风格的"),
-            src(2, 3, SourceKind::RelayNote, "m42", "bot:2", "补充韬对本次页面的要求"),
-            src(2, 4, SourceKind::RelayNote, "note:1", "bot:6", "采用自然配色"),
+            src(
+                2,
+                3,
+                SourceKind::RelayNote,
+                "m42",
+                "bot:2",
+                "补充韬对本次页面的要求",
+            ),
+            src(
+                2,
+                4,
+                SourceKind::RelayNote,
+                "note:1",
+                "bot:6",
+                "采用自然配色",
+            ),
         ];
         let card = delta_card(&sources, 1, 2, "bot:6").unwrap();
         assert_eq!(card["version"], 2);
         assert_eq!(card["owner_excerpt"], "要自然优美风格的");
-        assert_eq!(card["notes"], "采用自然配色", "the work's own assistant's note");
-        assert_eq!(card["sources"], serde_json::json!(["#480", "m42", "note:1"]));
+        assert_eq!(
+            card["notes"], "采用自然配色",
+            "the work's own assistant's note"
+        );
+        assert_eq!(
+            card["sources"],
+            serde_json::json!(["#480", "m42", "note:1"])
+        );
         // No note of its own: the last.
         let card = delta_card(&sources, 1, 2, "bot:9").unwrap();
         assert_eq!(card["notes"], "采用自然配色");
@@ -592,8 +651,22 @@ mod tests {
         // A pull request round's: what codeg has it do, with no words of
         // the owner's.
         let round = vec![
-            src(1, 0, SourceKind::Owner, "#473", "owner", "再开发一个测试页面"),
-            src(2, 1, SourceKind::Contract, "pr:7/round:1", "codeg", "Fix the failing checks"),
+            src(
+                1,
+                0,
+                SourceKind::Owner,
+                "#473",
+                "owner",
+                "再开发一个测试页面",
+            ),
+            src(
+                2,
+                1,
+                SourceKind::Contract,
+                "pr:7/round:1",
+                "codeg",
+                "Fix the failing checks",
+            ),
             src(2, 2, SourceKind::External, "pr:7/checks", "codeg", "log"),
         ];
         let card = delta_card(&round, 1, 2, "bot:6").unwrap();
@@ -625,13 +698,25 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = |p: &std::path::Path| p.to_string_lossy().to_string();
         let gone = tmp.path().join("gone");
-        assert!(check_folder(DispatchMode::Task, 1, &path(&gone)).await.is_err());
-        assert!(check_folder(DispatchMode::Session, 1, &path(&gone)).await.is_err());
-        assert_eq!(check_folder(DispatchMode::Chat, 1, &path(&gone)).await, Ok(None));
+        assert!(check_folder(DispatchMode::Task, 1, &path(&gone))
+            .await
+            .is_err());
+        assert!(check_folder(DispatchMode::Session, 1, &path(&gone))
+            .await
+            .is_err());
+        assert_eq!(
+            check_folder(DispatchMode::Chat, 1, &path(&gone)).await,
+            Ok(None)
+        );
         let empty = tmp.path().join("empty");
         std::fs::create_dir_all(&empty).unwrap();
-        assert!(check_folder(DispatchMode::Task, 1, &path(&empty)).await.is_err());
-        assert!(check_folder(DispatchMode::Session, 1, &path(&empty)).await.unwrap().is_some());
+        assert!(check_folder(DispatchMode::Task, 1, &path(&empty))
+            .await
+            .is_err());
+        assert!(check_folder(DispatchMode::Session, 1, &path(&empty))
+            .await
+            .unwrap()
+            .is_some());
         let plain = tmp.path().join("plain");
         std::fs::create_dir_all(&plain).unwrap();
         std::fs::write(plain.join("a.txt"), "a").unwrap();
@@ -639,7 +724,10 @@ mod tests {
             .await
             .unwrap_err()
             .contains("not a git repository"));
-        assert!(check_folder(DispatchMode::Session, 1, &path(&plain)).await.unwrap().is_some());
+        assert!(check_folder(DispatchMode::Session, 1, &path(&plain))
+            .await
+            .unwrap()
+            .is_some());
         git(&plain, &["init", "-q"]);
         assert!(check_folder(DispatchMode::Task, 1, &path(&plain))
             .await
@@ -647,8 +735,14 @@ mod tests {
             .contains("no commit"));
         git(&plain, &["add", "-A"]);
         git(&plain, &["commit", "-q", "-m", "base"]);
-        assert_eq!(check_folder(DispatchMode::Task, 1, &path(&plain)).await, Ok(None));
-        assert_eq!(check_folder(DispatchMode::Session, 1, &path(&plain)).await, Ok(None));
+        assert_eq!(
+            check_folder(DispatchMode::Task, 1, &path(&plain)).await,
+            Ok(None)
+        );
+        assert_eq!(
+            check_folder(DispatchMode::Session, 1, &path(&plain)).await,
+            Ok(None)
+        );
         git(&plain, &["checkout", "-q", "--detach"]);
         assert!(check_folder(DispatchMode::Task, 1, &path(&plain))
             .await
@@ -665,7 +759,14 @@ mod tests {
         let data = card_data(std::slice::from_ref(&routine), None, 1);
         assert_eq!(data["owner_excerpt"], Value::Null);
         assert_eq!(data["task_excerpt"], "Triage the new issues");
-        let owner = as_new(&src(1, 1, SourceKind::Owner, "#5", "owner", "Fix the login"));
+        let owner = as_new(&src(
+            1,
+            1,
+            SourceKind::Owner,
+            "#5",
+            "owner",
+            "Fix the login",
+        ));
         let data = card_data(&[owner, routine], None, 1);
         assert_eq!(data["owner_excerpt"], "Fix the login");
         assert_eq!(data["task_excerpt"], Value::Null);
@@ -696,12 +797,19 @@ mod tests {
             mime_type: "image/png".into(),
             uri: None,
         };
-        let mut blocks = vec![PromptInputBlock::Text { text: "owner".into() }, inline.clone()];
+        let mut blocks = vec![
+            PromptInputBlock::Text {
+                text: "owner".into(),
+            },
+            inline.clone(),
+        ];
         let mut budget = 2500;
         let left = read_along(
             &mut blocks,
             vec![
-                PromptInputBlock::Text { text: "what it was asked".into() },
+                PromptInputBlock::Text {
+                    text: "what it was asked".into(),
+                },
                 // The owner's own already: once.
                 inline.clone(),
                 marker(uri(&there)),
@@ -721,7 +829,12 @@ mod tests {
         .await;
         assert_eq!(left, 2);
         assert_eq!(blocks.len(), 4, "{blocks:?}");
-        assert_eq!(blocks[2], PromptInputBlock::Text { text: "what it was asked".into() });
+        assert_eq!(
+            blocks[2],
+            PromptInputBlock::Text {
+                text: "what it was asked".into()
+            }
+        );
         assert_eq!(blocks[3], marker(uri(&there)));
         assert_eq!(budget, 1500);
     }
@@ -729,7 +842,13 @@ mod tests {
     #[test]
     fn an_addition_is_known_by_its_tag() {
         let sources = vec![src(2, 0, SourceKind::Owner, "#2", "owner", "more")];
-        assert!(is_addition(&render_delta(&Header::dispatch(1, None), &sources, 1, 2, &names())));
+        assert!(is_addition(&render_delta(
+            &Header::dispatch(1, None),
+            &sources,
+            1,
+            2,
+            &names()
+        )));
         assert!(!is_addition("Please also fix the footer."));
     }
 

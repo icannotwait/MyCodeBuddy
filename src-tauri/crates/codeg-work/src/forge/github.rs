@@ -1865,10 +1865,7 @@ async fn current_login(auth: &ResolvedAuth) -> Result<String, ForgeError> {
 
 /// Authenticated GET with the standard GitHub headers; non-2xx classified into
 /// `ForgeError` (rate limits distinguished from plain auth failures).
-pub async fn api_get(
-    auth: &ResolvedAuth,
-    url: &str,
-) -> Result<reqwest::Response, ForgeError> {
+pub async fn api_get(auth: &ResolvedAuth, url: &str) -> Result<reqwest::Response, ForgeError> {
     let response = super::http_client()?
         .get(url)
         .header("Authorization", format!("Bearer {}", auth.token))

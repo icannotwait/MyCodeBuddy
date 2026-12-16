@@ -348,7 +348,15 @@ pub fn code_mode_call_site(code: &str) -> Option<CodeModeCallSite> {
 /// (see [`CodeModeCallSite::readable`]); `function` defers its body and its
 /// parameter defaults alike.
 const CODE_MODE_BRANCH_KEYWORDS: [&[u8]; 9] = [
-    b"if", b"else", b"switch", b"for", b"while", b"do", b"catch", b"yield", b"function",
+    b"if",
+    b"else",
+    b"switch",
+    b"for",
+    b"while",
+    b"do",
+    b"catch",
+    b"yield",
+    b"function",
 ];
 
 /// Byte offset of the `(` that opens the argument list of the
@@ -555,9 +563,7 @@ pub fn skip_js_ws_and_comments(code: &str, mut i: usize) -> usize {
 fn is_line_terminator_start(b: &[u8], i: usize) -> bool {
     match b.get(i) {
         Some(b'\n' | b'\r') => true,
-        Some(0xE2) => {
-            b.get(i + 1) == Some(&0x80) && matches!(b.get(i + 2), Some(0xA8 | 0xA9))
-        }
+        Some(0xE2) => b.get(i + 1) == Some(&0x80) && matches!(b.get(i + 2), Some(0xA8 | 0xA9)),
         _ => false,
     }
 }
@@ -703,7 +709,9 @@ mod tests {
         // A comment mentioning the call shape registers nothing.
         assert!(!is_delegation_invocation(
             "execute",
-            Some(r#"{"code":"// tools[\"codeg-mcp\"].delegate_to_agent({agent_type:\"codex\",task:`t`})\nconst x = 1"}"#)
+            Some(
+                r#"{"code":"// tools[\"codeg-mcp\"].delegate_to_agent({agent_type:\"codex\",task:`t`})\nconst x = 1"}"#
+            )
         ));
         // The call shape inside a string literal is data, not code.
         assert!(!is_delegation_invocation(
@@ -718,7 +726,9 @@ mod tests {
         assert!(!is_delegation_invocation("execute", Some("not json")));
         assert!(!is_delegation_invocation(
             "execute",
-            Some(r#"{"code":"await tools[\"codeg-mcp\"].get_delegation_status({ handle: \"h\" })"}"#)
+            Some(
+                r#"{"code":"await tools[\"codeg-mcp\"].get_delegation_status({ handle: \"h\" })"}"#
+            )
         ));
     }
 
@@ -732,7 +742,10 @@ mod tests {
         })
         .to_string();
         for title in ["mcp__playwright__browser_run_code", "browser_run_code", ""] {
-            assert!(!is_delegation_invocation(title, Some(&raw)), "title {title:?}");
+            assert!(
+                !is_delegation_invocation(title, Some(&raw)),
+                "title {title:?}"
+            );
         }
         assert!(is_delegation_invocation("execute", Some(&raw)));
         assert!(is_delegation_invocation(" Execute ", Some(&raw)));

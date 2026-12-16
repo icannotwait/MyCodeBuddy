@@ -655,11 +655,7 @@ impl RawResponse {
 /// is the `Host` header's value, none when `None` — and reads the answer to
 /// its end.
 #[cfg(all(test, feature = "tauri-runtime"))]
-pub async fn raw_get(
-    port: u16,
-    target: &str,
-    host: Option<&str>,
-) -> std::io::Result<RawResponse> {
+pub async fn raw_get(port: u16, target: &str, host: Option<&str>) -> std::io::Result<RawResponse> {
     raw_request(port, "GET", target, host).await
 }
 

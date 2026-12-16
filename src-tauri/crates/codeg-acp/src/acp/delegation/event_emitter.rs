@@ -43,13 +43,13 @@ use crate::acp::delegation::workflow::{
 use sea_orm::PaginatorTrait;
 
 use crate::acp::emit::emit_with_state;
-use crate::web::event_bridge::emit_event;
 use crate::acp::manager::ConnectionManager;
 use crate::acp::types::{AcpEvent, DelegationResultSummary};
 use crate::db::entities::delegation_attention_request::AttentionKind;
 use crate::db::entities::{delegation_attention_request, delegation_workflow_outbox_event};
 use crate::db::AppDatabase;
 use crate::models::AgentType;
+use crate::web::event_bridge::emit_event;
 use crate::web::event_bridge::EventEmitter;
 
 #[async_trait]

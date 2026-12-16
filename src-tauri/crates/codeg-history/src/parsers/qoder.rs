@@ -547,8 +547,7 @@ fn active_branch(records: &[Value]) -> Vec<usize> {
                     .get("logicalParentUuid")
                     .and_then(Value::as_str)
                     .filter(|parent| !parent.is_empty())
-            })
-        {
+            }) {
             // `null`, absent or empty on BOTH: this record starts the session.
             None => {
                 reached_root = true;
@@ -795,7 +794,7 @@ fn parse_transcript(bytes: &[u8]) -> Transcript {
                     duration_ms: None,
                     model: None,
                     completed_at: Some(timestamp),
-                agent_message_id: None,
+                    agent_message_id: None,
                 });
                 pending_assistant_chat_id = None;
             }
@@ -886,7 +885,7 @@ fn parse_transcript(bytes: &[u8]) -> Transcript {
                         duration_ms: None,
                         model: entry_model,
                         completed_at: Some(timestamp),
-                    agent_message_id: None,
+                        agent_message_id: None,
                     });
                 }
                 pending_assistant_chat_id = message_id;
@@ -1415,7 +1414,11 @@ fn parse_detail(path: &Path, conversation_id: &str) -> Result<ConversationDetail
     // (`qfmodel`) that the table cannot match at all.
     let max_tokens = transcript
         .reported_context_window
-        .or_else(|| transcript.reported_context.and_then(ReportedContext::window))
+        .or_else(|| {
+            transcript
+                .reported_context
+                .and_then(ReportedContext::window)
+        })
         .or_else(|| infer_context_window_max_tokens(transcript.model.as_deref()));
     // The stated occupancy goes on LAST, over whatever the used/max division
     // produced: for a session recorded before `QODER_EXPOSE_TOKEN_USAGE` there
@@ -1558,10 +1561,8 @@ fn attach_subagent_tool_calls(turns: &mut [MessageTurn], session_path: &Path) {
             else {
                 continue;
             };
-            let transcript = path.with_file_name(format!(
-                "{}.jsonl",
-                name.trim_end_matches(".meta.json")
-            ));
+            let transcript =
+                path.with_file_name(format!("{}.jsonl", name.trim_end_matches(".meta.json")));
             if transcript.exists() {
                 agents.push((
                     parent.to_string(),
@@ -1749,7 +1750,8 @@ mod tests {
     const TOOL_RESULT_LINE: &str = r#"{"type":"user","uuid":"u2","timestamp":"2026-08-16T15:45:33.200Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"1\tthe secret number is 42\n2\t"}]},"sourceToolAssistantUUID":"a2","promptId":"s1","toolUseResult":{"type":"text","file":{"filePath":"NOTES.md","content":"the secret number is 42\n","numLines":2,"startLine":1,"totalLines":2}},"parentUuid":"a2","isSidechain":false,"cwd":"/private/tmp/probe","sessionId":"s1","userType":"external","entrypoint":"cli","version":"1.1.23","gitBranch":"main"}"#;
     const ANSWER_LINE: &str = r#"{"type":"assistant","uuid":"a3","timestamp":"2026-08-16T15:45:34.000Z","message":{"id":"chatcmpl-1","type":"message","role":"assistant","model":"qmodel_38max","stop_reason":"end_turn","content":[{"type":"text","text":"42","citations":null}],"usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":5,"output_tokens":2,"server_tool_use":{"web_search_requests":0,"web_fetch_requests":0}}},"parentUuid":"u2","isSidechain":false,"cwd":"/private/tmp/probe","sessionId":"s1","userType":"external","entrypoint":"cli","version":"1.1.23","gitBranch":"main"}"#;
     const ACTIVE_LEAF_LINE: &str = r#"{"type":"active-leaf","sessionId":"s1","leafUuid":"a3","explicit":false,"timestamp":1786895133089}"#;
-    const LAST_PROMPT_LINE: &str = r#"{"type":"last-prompt","sessionId":"s1","lastPrompt":"read NOTES.md and reply"}"#;
+    const LAST_PROMPT_LINE: &str =
+        r#"{"type":"last-prompt","sessionId":"s1","lastPrompt":"read NOTES.md and reply"}"#;
     const SIDECHAIN_LINE: &str = r#"{"type":"assistant","uuid":"sc1","timestamp":"2026-08-16T15:45:35.000Z","message":{"role":"assistant","model":"qmodel_38max","content":[{"type":"text","text":"sub-agent internal output"}]},"parentUuid":null,"isSidechain":true,"cwd":"/private/tmp/probe","sessionId":"s1","userType":"external","entrypoint":"cli","version":"1.1.23","gitBranch":"main"}"#;
 
     // The shape a REAL ACP-entrypoint session writes (captured from
@@ -1837,7 +1839,11 @@ mod tests {
     fn summary_model_ignores_a_blank_later_model() {
         let tmp = tempfile::tempdir().unwrap();
         const BLANK_MODEL_LINE: &str = r#"{"type":"assistant","uuid":"b2","timestamp":"2026-08-16T15:47:00.000Z","message":{"id":"chatcmpl-3","type":"message","role":"assistant","model":"","stop_reason":"end_turn","content":[{"type":"text","text":"third","citations":null}],"usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":2}},"parentUuid":"a3","isSidechain":false,"cwd":"/private/tmp/probe","sessionId":"s1","userType":"external","entrypoint":"cli","version":"1.1.45","gitBranch":"main"}"#;
-        write_session(tmp.path(), "s1", &[USER_LINE, ANSWER_LINE, BLANK_MODEL_LINE]);
+        write_session(
+            tmp.path(),
+            "s1",
+            &[USER_LINE, ANSWER_LINE, BLANK_MODEL_LINE],
+        );
 
         let summaries = parser_in(tmp.path()).list_conversations().unwrap();
         assert_eq!(summaries[0].model.as_deref(), Some("qmodel_38max"));
@@ -1963,10 +1969,7 @@ mod tests {
         // The details dialog's total is the sum of the turns, sub-agent spend
         // included — one number for the dialog and the Token board.
         let stats = detail.session_stats.expect("session stats");
-        assert_eq!(
-            stats.total_tokens,
-            Some(5 + 2 + 5 + 1_000 + 34_000 + 300)
-        );
+        assert_eq!(stats.total_tokens, Some(5 + 2 + 5 + 1_000 + 34_000 + 300));
         // The board's side of that number: its per-turn facts are built from
         // turn usage (input, output, cache creation and cache read, summed —
         // `codeg_lib`'s `commands::token_usage::facts_from_turns`), which is
@@ -2111,11 +2114,7 @@ mod tests {
     #[test]
     fn sub_agent_usage_does_not_touch_the_context_window() {
         let tmp = tempfile::tempdir().unwrap();
-        write_session(
-            tmp.path(),
-            "s1",
-            &[RUNTIME_CONFIG, USER_LINE, ANSWER_LINE],
-        );
+        write_session(tmp.path(), "s1", &[RUNTIME_CONFIG, USER_LINE, ANSWER_LINE]);
         // Control parse: no `subagents/` directory at all.
         let baseline = parser_in(tmp.path()).get_conversation("s1").unwrap();
         let baseline_stats = baseline.session_stats.clone().expect("baseline stats");
@@ -2143,7 +2142,11 @@ mod tests {
         let agent_use = r#"{"type":"assistant","uuid":"a9","timestamp":"2026-08-16T15:45:33.100Z","message":{"role":"assistant","model":"qmodel","stop_reason":"tool_use","content":[{"type":"tool_use","id":"call_agent1","name":"Agent","input":{"description":"读文件","subagent_type":"Explore"}}]},"parentUuid":"u1","isSidechain":false,"cwd":"/private/tmp/probe","sessionId":"s1","userType":"external","entrypoint":"acp","version":"1.1.67","gitBranch":"main"}"#;
         let agent_result = r#"{"type":"user","uuid":"u9","timestamp":"2026-08-16T15:45:39.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_agent1","content":"以下是文件前 60 行…"}]},"sourceToolAssistantUUID":"a9","promptId":"s1","toolUseResult":{"isAsync":true,"status":"async_launched","agentId":"aExplore-abc123","description":"读文件"},"parentUuid":"a9","isSidechain":false,"cwd":"/private/tmp/probe","sessionId":"s1","userType":"external","entrypoint":"acp","version":"1.1.67","gitBranch":"main"}"#;
         let active_leaf = r#"{"type":"active-leaf","sessionId":"s1","leafUuid":"u9","explicit":false,"timestamp":1786895139000}"#;
-        let path = write_session(tmp.path(), "s1", &[USER_LINE, agent_use, agent_result, active_leaf]);
+        let path = write_session(
+            tmp.path(),
+            "s1",
+            &[USER_LINE, agent_use, agent_result, active_leaf],
+        );
 
         let sub = path.with_extension("").join("subagents");
         std::fs::create_dir_all(&sub).unwrap();
@@ -2208,7 +2211,11 @@ mod tests {
         let agent_use = r#"{"type":"assistant","uuid":"a9","timestamp":"2026-08-16T15:45:33.100Z","message":{"role":"assistant","model":"qmodel","stop_reason":"tool_use","content":[{"type":"tool_use","id":"call_agent1","name":"Agent","input":{"description":"调研","subagent_type":"Explore"}}]},"parentUuid":"u1","isSidechain":false,"cwd":"/private/tmp/probe","sessionId":"s1","userType":"external","entrypoint":"acp","version":"1.1.67","gitBranch":"main"}"#;
         let agent_result = r#"{"type":"user","uuid":"u9","timestamp":"2026-08-16T15:45:39.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_agent1","is_error":true,"content":"Error: tool execution produced no result"}]},"sourceToolAssistantUUID":"a9","promptId":"s1","toolUseResult":{"isAsync":true,"status":"async_launched","agentId":"aExplore-abc123","description":"调研"},"parentUuid":"a9","isSidechain":false,"cwd":"/private/tmp/probe","sessionId":"s1","userType":"external","entrypoint":"acp","version":"1.1.67","gitBranch":"main"}"#;
         let active_leaf = r#"{"type":"active-leaf","sessionId":"s1","leafUuid":"u9","explicit":false,"timestamp":1786895139000}"#;
-        let path = write_session(tmp.path(), "s1", &[USER_LINE, agent_use, agent_result, active_leaf]);
+        let path = write_session(
+            tmp.path(),
+            "s1",
+            &[USER_LINE, agent_use, agent_result, active_leaf],
+        );
 
         let sub = path.with_extension("").join("subagents");
         std::fs::create_dir_all(&sub).unwrap();
@@ -2272,7 +2279,11 @@ mod tests {
         let agent_use = r#"{"type":"assistant","uuid":"a9","timestamp":"2026-08-16T15:45:33.100Z","message":{"role":"assistant","model":"qmodel","stop_reason":"tool_use","content":[{"type":"tool_use","id":"call_agent1","name":"Agent","input":{"description":"调研","subagent_type":"Explore"}}]},"parentUuid":"u1","isSidechain":false,"cwd":"/private/tmp/probe","sessionId":"s1","userType":"external","entrypoint":"acp","version":"1.1.67","gitBranch":"main"}"#;
         let agent_result = r#"{"type":"user","uuid":"u9","timestamp":"2026-08-16T15:45:39.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_agent1","content":"以下是文件前 60 行…"}]},"sourceToolAssistantUUID":"a9","promptId":"s1","toolUseResult":{"isAsync":true,"status":"async_launched","agentId":"aExplore-abc123","description":"调研"},"parentUuid":"a9","isSidechain":false,"cwd":"/private/tmp/probe","sessionId":"s1","userType":"external","entrypoint":"acp","version":"1.1.67","gitBranch":"main"}"#;
         let active_leaf = r#"{"type":"active-leaf","sessionId":"s1","leafUuid":"u9","explicit":false,"timestamp":1786895139000}"#;
-        let path = write_session(tmp.path(), "s1", &[USER_LINE, agent_use, agent_result, active_leaf]);
+        let path = write_session(
+            tmp.path(),
+            "s1",
+            &[USER_LINE, agent_use, agent_result, active_leaf],
+        );
 
         let sub = path.with_extension("").join("subagents");
         std::fs::create_dir_all(&sub).unwrap();
@@ -2452,7 +2463,10 @@ mod tests {
         // paired tool result is absorbed, and the end-turn answer (which lands
         // after that tool-result boundary) forms the next turn.
         assert_eq!(detail.turns.len(), 3);
-        assert!(matches!(detail.turns[0].role, crate::models::TurnRole::User));
+        assert!(matches!(
+            detail.turns[0].role,
+            crate::models::TurnRole::User
+        ));
         assert!(matches!(
             detail.turns[1].role,
             crate::models::TurnRole::Assistant
@@ -2647,8 +2661,12 @@ mod tests {
             "the absolute override wins over both of the other two"
         );
         // Empty is the same as unset, everywhere — never an empty path segment.
-        let resolved =
-            resolve_qoder_config_dir_from(Some("".into()), Some("".into()), Some("".into()), home());
+        let resolved = resolve_qoder_config_dir_from(
+            Some("".into()),
+            Some("".into()),
+            Some("".into()),
+            home(),
+        );
         assert_eq!(resolved, PathBuf::from("/Users/default/.qoder"));
         let resolved = resolve_qoder_config_dir_from(None, None, None, home());
         assert_eq!(resolved, PathBuf::from("/Users/default/.qoder"));
@@ -2657,7 +2675,8 @@ mod tests {
             resolve_qoder_config_dir_from(None, Some("/sandbox/home".into()), None, home());
         assert_eq!(resolved, PathBuf::from("/sandbox/home/.qoder"));
         // …and `QODER_CONFIG_DIR_NAME` renames the dir itself, independently.
-        let resolved = resolve_qoder_config_dir_from(None, None, Some(".qoder-work".into()), home());
+        let resolved =
+            resolve_qoder_config_dir_from(None, None, Some(".qoder-work".into()), home());
         assert_eq!(resolved, PathBuf::from("/Users/default/.qoder-work"));
         let resolved = resolve_qoder_config_dir_from(
             None,
@@ -2714,7 +2733,10 @@ mod tests {
             r#"{"type":"active-leaf","sessionId":"s1","explicit":true,"timestamp":1786895140000}"#;
         write_session(tmp.path(), "s2", &[USER_LINE, ANSWER_LINE, malformed]);
         let detail = parser_in(tmp.path()).get_conversation("s2").unwrap();
-        assert!(!detail.turns.is_empty(), "missing key is not an empty branch");
+        assert!(
+            !detail.turns.is_empty(),
+            "missing key is not an empty branch"
+        );
     }
 
     // Since 1.1.74, `session/new` writes the transcript straight away, so a
@@ -2807,10 +2829,16 @@ mod tests {
 
         let detail = parser_in(tmp.path()).get_conversation("s2").unwrap();
         assert_eq!(detail.turns.len(), 2);
-        assert!(matches!(detail.turns[0].role, crate::models::TurnRole::User));
+        assert!(matches!(
+            detail.turns[0].role,
+            crate::models::TurnRole::User
+        ));
         assert_eq!(text_of(&detail.turns[0]), "hi");
         assert!(
-            !detail.turns.iter().any(|t| text_of(t).contains("pricingUrl")),
+            !detail
+                .turns
+                .iter()
+                .any(|t| text_of(t).contains("pricingUrl")),
             "a failed API turn must not render as the assistant's answer"
         );
         // It closes the round as the failure line instead.
@@ -2837,11 +2865,9 @@ mod tests {
 
         let detail = parser_in(tmp.path()).get_conversation("s3").unwrap();
         assert_eq!(detail.turns.len(), 1);
-        assert!(detail
-            .turns[0]
-            .blocks
-            .iter()
-            .any(|b| matches!(b, ContentBlock::Image { mime_type, .. } if mime_type == "image/png")));
+        assert!(detail.turns[0].blocks.iter().any(
+            |b| matches!(b, ContentBlock::Image { mime_type, .. } if mime_type == "image/png")
+        ));
         assert_eq!(detail.summary.title.as_deref(), Some("what is this"));
     }
 
@@ -2862,7 +2888,10 @@ mod tests {
                 .any(|t| text_of(t).contains("Continue from where")),
             "meta injections are addressed to the model"
         );
-        assert_eq!(detail.summary.title.as_deref(), Some("read NOTES.md and reply"));
+        assert_eq!(
+            detail.summary.title.as_deref(),
+            Some("read NOTES.md and reply")
+        );
     }
 
     // A rewind leaves the abandoned branch in the file forever. Replaying in
@@ -3045,10 +3074,7 @@ mod tests {
             .iter()
             .find(|t| text_of(t).contains("SUMMARY OF EARLIER WORK"))
             .expect("summary rendered");
-        assert!(matches!(
-            summary_turn.role,
-            crate::models::TurnRole::System
-        ));
+        assert!(matches!(summary_turn.role, crate::models::TurnRole::System));
         assert_eq!(
             detail.summary.title.as_deref(),
             Some("read NOTES.md and reply")
@@ -3138,7 +3164,10 @@ mod tests {
         assert_eq!(s.context_window_used_tokens, Some(2803));
         assert_eq!(s.context_window_max_tokens, Some(180_000));
         let percent = s.context_window_usage_percent.expect("percent");
-        assert!((percent - 1.557_222_222_222_222_2).abs() < 1e-9, "{percent}");
+        assert!(
+            (percent - 1.557_222_222_222_222_2).abs() < 1e-9,
+            "{percent}"
+        );
     }
 
     // Occupancy is a level, not a sum: the newest response describes the
@@ -3159,7 +3188,10 @@ mod tests {
         let detail = parser_in(tmp.path()).get_conversation("s1").unwrap();
         let s = detail.session_stats.expect("session stats");
         let percent = s.context_window_usage_percent.expect("percent");
-        assert!((percent - 1.557_222_222_222_222_2).abs() < 1e-9, "{percent}");
+        assert!(
+            (percent - 1.557_222_222_222_222_2).abs() < 1e-9,
+            "{percent}"
+        );
     }
 
     // A rewound branch describes a context that no longer exists. `a8` stays in
@@ -3182,7 +3214,10 @@ mod tests {
         let detail = parser_in(tmp.path()).get_conversation("s1").unwrap();
         let s = detail.session_stats.expect("session stats");
         let percent = s.context_window_usage_percent.expect("percent");
-        assert!((percent - 1.557_222_222_222_222_2).abs() < 1e-9, "{percent}");
+        assert!(
+            (percent - 1.557_222_222_222_222_2).abs() < 1e-9,
+            "{percent}"
+        );
         assert_eq!(s.context_window_max_tokens, Some(180_000));
     }
 
@@ -3206,7 +3241,10 @@ mod tests {
         assert_eq!(s.context_window_max_tokens, Some(262_144));
         // ...but the percentage is still Qoder's own, not 2803/262144.
         let percent = s.context_window_usage_percent.expect("percent");
-        assert!((percent - 1.557_222_222_222_222_2).abs() < 1e-9, "{percent}");
+        assert!(
+            (percent - 1.557_222_222_222_222_2).abs() < 1e-9,
+            "{percent}"
+        );
     }
 
     // A ratio Qoder clamped to 1.0 means "full or overflowing"; inverting it
@@ -3251,10 +3289,16 @@ mod tests {
         // the very numerator Qoder divided to get its ratio.
         assert_eq!(s.context_window_used_tokens, Some(2803));
         let percent = s.context_window_usage_percent.expect("percent");
-        assert!((percent - 1.557_222_222_222_222_2).abs() < 1e-9, "{percent}");
+        assert!(
+            (percent - 1.557_222_222_222_222_2).abs() < 1e-9,
+            "{percent}"
+        );
         // The stated percentage and the used/max pair now tell the same story.
         let recomputed = 2803.0 / 180_000.0 * 100.0;
-        assert!((percent - recomputed).abs() < 1e-6, "{percent} vs {recomputed}");
+        assert!(
+            (percent - recomputed).abs() < 1e-6,
+            "{percent} vs {recomputed}"
+        );
 
         // The split is a re-labelling, not a deduction: the turn's own counters
         // still add back up to the prompt Qoder charged for.
@@ -3263,9 +3307,7 @@ mod tests {
         assert_eq!(usage.cache_read_input_tokens, 900);
         assert_eq!(usage.cache_creation_input_tokens, 100);
         assert_eq!(
-            usage.input_tokens
-                + usage.cache_read_input_tokens
-                + usage.cache_creation_input_tokens,
+            usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens,
             2803
         );
     }
@@ -3304,7 +3346,10 @@ mod tests {
         assert_eq!(s.context_window_used_tokens, Some(10));
         assert_eq!(s.context_window_max_tokens, Some(262_144));
         let percent = s.context_window_usage_percent.expect("percent");
-        assert!((percent - (10.0 / 262_144.0) * 100.0).abs() < 1e-9, "{percent}");
+        assert!(
+            (percent - (10.0 / 262_144.0) * 100.0).abs() < 1e-9,
+            "{percent}"
+        );
     }
 
     // An `AskUserQuestion` round captured from a real qodercli 1.1.67 ACP

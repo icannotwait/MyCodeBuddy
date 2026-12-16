@@ -1438,9 +1438,6 @@ async fn concurrent_prompts_dispatch_once_in_exact_enqueue_sequence_order() {
                         session_id: "dispatch-session".into(),
                         stop_reason: "end_turn".into(),
                         agent_type: "codex".into(),
-                        mark_awaiting_reply: true,
-                        termination_source: None,
-                        provider_turn_id: None,
                     },
                 )
                 .await
@@ -2313,9 +2310,6 @@ async fn exact_turn_concurrent_stops_call_cancel_once_and_preserve_the_queue_tai
                     session_id: "stop-session".into(),
                     stop_reason: "user_stop".into(),
                     agent_type: "codex".into(),
-                    mark_awaiting_reply: true,
-                    termination_source: Some(codeg_lib::models::TurnTerminationSource::UserStop),
-                    provider_turn_id: None,
                 },
             )
             .await
@@ -2470,9 +2464,6 @@ async fn dispatch_racing_queue_cancel_has_exactly_one_terminal_owner() {
                         session_id: "dispatch-cancel-session".into(),
                         stop_reason: "end_turn".into(),
                         agent_type: "codex".into(),
-                        mark_awaiting_reply: true,
-                        termination_source: None,
-                        provider_turn_id: None,
                     },
                 )
                 .await

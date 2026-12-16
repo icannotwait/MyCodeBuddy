@@ -130,11 +130,7 @@ pub fn begin_turn(connection_id: &str, started_at: SystemTime) -> u64 {
 
 /// End `connection_id`'s turn and delete its record. For a normal end, the
 /// unconfirmed mentions are handed back as a [`TurnFileJob::Final`].
-pub fn end_turn(
-    connection_id: &str,
-    normal: bool,
-    ended_at: SystemTime,
-) -> Option<TurnFileJob> {
+pub fn end_turn(connection_id: &str, normal: bool, ended_at: SystemTime) -> Option<TurnFileJob> {
     let mut reg = registry();
     let turn_id = reg.by_connection.remove(connection_id)?;
     let record = reg.turns.remove(&turn_id)?;
@@ -673,9 +669,6 @@ mod tests {
             session_id: "s".into(),
             stop_reason: stop_reason.into(),
             agent_type: "claude_code".into(),
-            mark_awaiting_reply: false,
-            provider_turn_id: None,
-            termination_source: None,
         }
     }
 

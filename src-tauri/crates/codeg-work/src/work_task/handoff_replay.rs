@@ -287,7 +287,11 @@ pub fn contract_block(mode: DispatchMode, report: bool) -> String {
 pub async fn author_names(conn: &DatabaseConnection, sources: &[Source]) -> HashMap<i32, String> {
     let mut out = HashMap::new();
     for s in sources {
-        let Some(id) = s.author.strip_prefix("bot:").and_then(|i| i.parse::<i32>().ok()) else {
+        let Some(id) = s
+            .author
+            .strip_prefix("bot:")
+            .and_then(|i| i.parse::<i32>().ok())
+        else {
             continue;
         };
         if out.contains_key(&id) {
@@ -331,7 +335,10 @@ pub async fn work_prompt(
         text.push_str(&answers);
     }
     text.push('\n');
-    text.push_str(&contract_block(d.mode, d.deliverable.as_deref() == Some("report")));
+    text.push_str(&contract_block(
+        d.mode,
+        d.deliverable.as_deref() == Some("report"),
+    ));
     (text, blocks)
 }
 
@@ -362,7 +369,11 @@ pub async fn replay_blocks(
     }
     let brief = &original[1 + first.len()..];
     // Anything past the brief (one text block at most) was added on the board.
-    if brief.len() > 1 || brief.iter().any(|b| !matches!(b, PromptInputBlock::Text { .. })) {
+    if brief.len() > 1
+        || brief
+            .iter()
+            .any(|b| !matches!(b, PromptInputBlock::Text { .. }))
+    {
         return None;
     }
     let (text, attachments) = work_prompt(conn, &d).await;
@@ -382,7 +393,11 @@ pub async fn owner_answers(conn: &DatabaseConnection, dispatch_id: i32) -> Optio
     }
     let mut out = String::from("## Owner's answers during the work\n");
     for (question, answer) in answered {
-        out.push_str(&format!("- Q: {}\n  A: {}\n", question.trim(), answer.trim()));
+        out.push_str(&format!(
+            "- Q: {}\n  A: {}\n",
+            question.trim(),
+            answer.trim()
+        ));
     }
     Some(out)
 }
@@ -583,19 +598,53 @@ mod tests {
         let sources = vec![
             with_image,
             src(1, 1, SourceKind::Assistant, "#87", "bot:2", "我来看看"),
-            src(1, 2, SourceKind::Owner, "#88", "owner", "如果可以的话就做一下。"),
-            src(1, 3, SourceKind::RelayNote, "m4", "bot:2", "主人想要首页改版"),
-            src(1, 4, SourceKind::Contract, "plan:3/step:2", "codeg", "do step 2 (plan #3)"),
-            src(1, 5, SourceKind::External, "pr:7/checks", "codeg", "----[forge-data-begin]----\nlog\n----[forge-data-end]----"),
+            src(
+                1,
+                2,
+                SourceKind::Owner,
+                "#88",
+                "owner",
+                "如果可以的话就做一下。",
+            ),
+            src(
+                1,
+                3,
+                SourceKind::RelayNote,
+                "m4",
+                "bot:2",
+                "主人想要首页改版",
+            ),
+            src(
+                1,
+                4,
+                SourceKind::Contract,
+                "plan:3/step:2",
+                "codeg",
+                "do step 2 (plan #3)",
+            ),
+            src(
+                1,
+                5,
+                SourceKind::External,
+                "pr:7/checks",
+                "codeg",
+                "----[forge-data-begin]----\nlog\n----[forge-data-end]----",
+            ),
             src(2, 6, SourceKind::Owner, "#90", "owner", "later"),
         ];
         let header = Header::dispatch(12, Some("#88".into()));
         let text = render(&header, &sources, 1, &names());
         assert!(text.starts_with("<codeg-handoff dispatch=\"d12\" version=\"1\">"));
         assert!(text.ends_with("</codeg-handoff>"));
-        let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("{needle} in {text}"));
+        let at = |needle: &str| {
+            text.find(needle)
+                .unwrap_or_else(|| panic!("{needle} in {text}"))
+        };
         assert!(at("## Owner's words") < at("## Context") && at("## Context") < at("## Notes"));
-        assert!(at("## Notes") < at("## Task contract") && at("## Task contract") < at("## External data"));
+        assert!(
+            at("## Notes") < at("## Task contract")
+                && at("## Task contract") < at("## External data")
+        );
         assert!(text.contains(&long), "the owner's words are not cut");
         assert!(text.contains("· #83 · owner · ") && text.contains("· 1 image]"));
         assert!(text.contains("· #88 · owner · ") && text.contains("] (primary)\n如果可以"));
@@ -633,7 +682,10 @@ mod tests {
         use crate::db::service::personal_agent_handoff_service::NewSource;
         use crate::db::service::personal_agent_service::{Lineage, NewDispatch};
 
-        assert!(crate::work_task::pa_hooks::hooks().is_none(), "no test installs the hooks");
+        assert!(
+            crate::work_task::pa_hooks::hooks().is_none(),
+            "no test installs the hooks"
+        );
         let db = crate::db::test_helpers::fresh_in_memory_db().await;
         let d = svc::create_dispatch(
             &db.conn,
@@ -676,7 +728,10 @@ mod tests {
             .await
             .expect("the bundle stands in for the first order");
         let (text, _) = work_prompt(&db.conn, &d).await;
-        assert_eq!(out, vec![PromptInputBlock::Text { text: text.clone() }, brief.clone()]);
+        assert_eq!(
+            out,
+            vec![PromptInputBlock::Text { text: text.clone() }, brief.clone()]
+        );
         assert!(text.starts_with(&format!(
             "<codeg-handoff dispatch=\"d{}\" version=\"1\">",
             d.id

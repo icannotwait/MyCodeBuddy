@@ -456,11 +456,7 @@ pub fn revision_dir(cx: &HostCx<'_>, plugin: &HostPlugin<'_>) -> Result<PathBuf,
 /// The plugin's manifest for this host in its revision folder: the install
 /// info's path, else `default`. `None` when it is not there as a plain
 /// file of JSON.
-pub fn read_manifest(
-    cx: &HostCx<'_>,
-    plugin: &HostPlugin<'_>,
-    default: &str,
-) -> Option<Value> {
+pub fn read_manifest(cx: &HostCx<'_>, plugin: &HostPlugin<'_>, default: &str) -> Option<Value> {
     let manifest = plugin
         .manifest
         .filter(|path| !path.is_empty())

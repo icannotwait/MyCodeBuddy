@@ -1410,10 +1410,7 @@ pub struct RepairRequest {
 
 /// `skills_repair_link`. Caller holds the skills lock unless this is a
 /// preflight.
-pub fn repair_blocking(
-    ctx: &SkillsCtx,
-    request: &RepairRequest,
-) -> (SkillsRepairResult, Changed) {
+pub fn repair_blocking(ctx: &SkillsCtx, request: &RepairRequest) -> (SkillsRepairResult, Changed) {
     let mut world = World::load(ctx);
     let mut plan = Plan::default();
     let mut new_skill: Option<String> = None;

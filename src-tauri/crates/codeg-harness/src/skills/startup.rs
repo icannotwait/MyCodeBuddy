@@ -191,13 +191,13 @@ pub fn run_blocking(ctx: &SkillsCtx, plugins: &PluginsCtx) -> StartupReport {
 
 fn log_pack(name: &str, report: &InstallReport) {
     if !report.errors.is_empty() {
-        tracing::error!(target: "codeg_lib::skills::startup", 
+        tracing::error!(target: "codeg_lib::skills::startup",
             "[{name}] install finished with {} error(s): {:?}",
             report.errors.len(),
             report.errors
         );
     } else {
-        tracing::info!(target: "codeg_lib::skills::startup", 
+        tracing::info!(target: "codeg_lib::skills::startup",
             "[{name}] install ok: installed={} updated={} pending_review={} name_taken={}",
             report.installed_count,
             report.updated_count,
@@ -222,7 +222,7 @@ pub async fn run(emitter: EventEmitter) {
     log_pack("Experts", &report.experts);
     log_pack("Science", &report.science);
     if report.backups_moved + report.backups_kept > 0 {
-        tracing::info!(target: "codeg_lib::skills::startup", 
+        tracing::info!(target: "codeg_lib::skills::startup",
             "[Skills] older backups: {} moved to .user-backups, {} linked and left in place",
             report.backups_moved,
             report.backups_kept
@@ -237,7 +237,7 @@ pub async fn run(emitter: EventEmitter) {
     }
     if let Some(plugins) = &report.plugins {
         if plugins.finished + plugins.rolled_back > 0 {
-            tracing::info!(target: "codeg_lib::skills::startup", 
+            tracing::info!(target: "codeg_lib::skills::startup",
                 "[Harness plugins] startup: {} operation(s) finished, {} rolled back, needing repair: {:?}",
                 plugins.finished,
                 plugins.rolled_back,

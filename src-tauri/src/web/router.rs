@@ -982,10 +982,7 @@ pub fn build_router_with_srn(
         .route("/git_pull", post(handlers::git::git_pull))
         .route("/git_push", post(handlers::git::git_push))
         .route("/git_fetch", post(handlers::git::git_fetch))
-        .route(
-            "/git_update_branch",
-            post(handlers::git::git_update_branch),
-        )
+        .route("/git_update_branch", post(handlers::git::git_update_branch))
         .route("/git_commit", post(handlers::git::git_commit))
         .route(
             "/git_generate_commit_message",
@@ -1271,10 +1268,7 @@ pub fn build_router_with_srn(
         // stay one release longer, for older clients of this server.
         .route("/mcp_inventory", post(handlers::mcp::mcp_inventory))
         .route("/mcp_apply", post(handlers::mcp::mcp_apply))
-        .route(
-            "/mcp_parse_snippet",
-            post(handlers::mcp::mcp_parse_snippet),
-        )
+        .route("/mcp_parse_snippet", post(handlers::mcp::mcp_parse_snippet))
         // ─── Harness catalog (Discover) and the SpaceRing image proxy ───
         .route("/harness_status", post(handlers::harness::harness_status))
         .route("/harness_config", post(handlers::harness::harness_config))
@@ -1369,7 +1363,10 @@ pub fn build_router_with_srn(
             post(handlers::harness_updates::harness_check_updates),
         )
         // ─── Skills engine (Harness page: skills and skill packs) ───
-        .route("/skills_inventory", post(handlers::skills::skills_inventory))
+        .route(
+            "/skills_inventory",
+            post(handlers::skills::skills_inventory),
+        )
         .route(
             "/skills_apply_links",
             post(handlers::skills::skills_apply_links),
@@ -1510,10 +1507,7 @@ pub fn build_router_with_srn(
             "/acp_set_composer_mode",
             post(handlers::acp::acp_set_composer_mode),
         )
-        .route(
-            "/acp_goal_control",
-            post(handlers::acp::acp_goal_control),
-        )
+        .route("/acp_goal_control", post(handlers::acp::acp_goal_control))
         .route(
             "/acp_describe_agent_options",
             post(handlers::acp::acp_describe_agent_options),
@@ -2165,7 +2159,10 @@ pub fn build_router_with_srn(
             "/automation_list",
             post(handlers::automation::automation_list),
         )
-        .route("/automation_get", post(handlers::automation::automation_get))
+        .route(
+            "/automation_get",
+            post(handlers::automation::automation_get),
+        )
         .route(
             "/automation_runs",
             post(handlers::automation::automation_runs),
@@ -2296,10 +2293,7 @@ pub fn build_router_with_srn(
             post(handlers::forge::forge_issue_detail),
         )
         .route("/forge_read_image", post(handlers::forge::forge_read_image))
-        .route(
-            "/forge_tab_count",
-            post(handlers::forge::forge_tab_count),
-        )
+        .route("/forge_tab_count", post(handlers::forge::forge_tab_count))
         .route(
             "/forge_list_labels",
             post(handlers::forge::forge_list_labels),
@@ -2769,9 +2763,8 @@ pub fn build_router_with_srn(
         // happens. See `handlers::forge::forge_webhook`.
         .route(
             "/forge_webhook",
-            post(handlers::forge::forge_webhook).layer(DefaultBodyLimit::max(
-                handlers::forge::WEBHOOK_BODY_LIMIT,
-            )),
+            post(handlers::forge::forge_webhook)
+                .layer(DefaultBodyLimit::max(handlers::forge::WEBHOOK_BODY_LIMIT)),
         )
         .route(
             "/workspace_download/{ticket}",
@@ -2920,10 +2913,7 @@ pub fn build_router_with_srn(
 /// of the file's age) and could open the previous release for hours after the
 /// server was upgraded. `no-cache` still lets it keep its copy, revalidated on
 /// every use.
-async fn static_cache_control(
-    req: axum::extract::Request,
-    next: Next,
-) -> axum::response::Response {
+async fn static_cache_control(req: axum::extract::Request, next: Next) -> axum::response::Response {
     let fingerprinted = req.uri().path().starts_with("/_next/static/");
     let mut response = next.run(req).await;
     // An asset that is not there is answered with index.html, which must not

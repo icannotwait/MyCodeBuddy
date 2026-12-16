@@ -603,11 +603,7 @@ pub fn plan_owned(
 }
 
 /// What [`remove_owned`] would do for `agent`.
-pub fn plan_remove_owned(
-    ctx: &SkillsCtx,
-    owner: &PluginOwner,
-    agent: AgentType,
-) -> OwnedPlan {
+pub fn plan_remove_owned(ctx: &SkillsCtx, owner: &PluginOwner, agent: AgentType) -> OwnedPlan {
     let own = ctx.owned_by(owner);
     let mut issues = Vec::new();
     let current = match load_set(&own) {
@@ -1261,7 +1257,7 @@ fn put_member(
         Ok(kept) => kept.map(|path| path.to_string_lossy().into_owned()),
         Err(error) => {
             // Put in; what is left is the next start's to clean.
-            tracing::warn!(target: "codeg_lib::harness::skills::owned", 
+            tracing::warn!(target: "codeg_lib::harness::skills::owned",
                 "[Harness plugins] {name}: cleaning up after the swap failed ({error}); the next start finishes it"
             );
             None
@@ -1337,7 +1333,7 @@ fn remove_member(own: &SkillsCtx, name: &str) -> Result<Option<String>, MemberFa
     match tx.finish() {
         Ok(kept) => Ok(kept.map(|path| path.to_string_lossy().into_owned())),
         Err(error) => {
-            tracing::warn!(target: "codeg_lib::harness::skills::owned", 
+            tracing::warn!(target: "codeg_lib::harness::skills::owned",
                 "[Harness plugins] {name}: cleaning up after the removal failed ({error}); the next start finishes it"
             );
             Ok(None)

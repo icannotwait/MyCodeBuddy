@@ -41,7 +41,9 @@ use crate::acp::types::{
     AcpEvent, AnswerOrigin, AnswerOutcome, AnswerResolution, AskDelegate, EventEnvelope,
     PermissionAnswerOrigin, PermissionOptionInfo, PlanPermission,
 };
-use crate::db::entities::personal_agent_dispatch::{self as dispatch_entity, DispatchMode, DispatchState};
+use crate::db::entities::personal_agent_dispatch::{
+    self as dispatch_entity, DispatchMode, DispatchState,
+};
 use crate::db::entities::personal_agent_notice::{NoticeKind, NoticeLevel, NoticeState};
 use crate::db::entities::personal_agent_timeline::TimelineKind;
 use crate::db::service::personal_agent_service as svc;
@@ -81,7 +83,9 @@ pub enum AskRequest {
 impl AskRequest {
     fn id(&self) -> &str {
         match self {
-            Self::Question { id, .. } | Self::Plan { id, .. } | Self::PlanPermission { id, .. } => id,
+            Self::Question { id, .. } | Self::Plan { id, .. } | Self::PlanPermission { id, .. } => {
+                id
+            }
         }
     }
 
@@ -151,7 +155,10 @@ fn answered_by(origin: Option<&AnswerOrigin>, names: &dyn Fn(i32) -> String) -> 
     }
 }
 
-fn answered_by_permission(origin: Option<&PermissionAnswerOrigin>, names: &dyn Fn(i32) -> String) -> Value {
+fn answered_by_permission(
+    origin: Option<&PermissionAnswerOrigin>,
+    names: &dyn Fn(i32) -> String,
+) -> Value {
     match origin {
         Some(PermissionAnswerOrigin::User) => json!({ "kind": "owner" }),
         Some(PermissionAnswerOrigin::AssistantPage) => json!({ "kind": "owner", "where": "page" }),
@@ -225,7 +232,10 @@ fn answer_words(card: &AskCard, answer: &Value) -> String {
             }
         }
         "plan" => {
-            let decision = answer.get("decision").and_then(|d| d.as_str()).unwrap_or("");
+            let decision = answer
+                .get("decision")
+                .and_then(|d| d.as_str())
+                .unwrap_or("");
             let feedback = answer
                 .get("feedback")
                 .and_then(|f| f.as_str())
@@ -328,7 +338,11 @@ impl PersonalAgentEngine {
 
     /// An event on a connection of dispatch `d` (a session's, or its task's):
     /// a wait raised, or settled.
-    pub(super) async fn on_ask_event(self: &Arc<Self>, d: &dispatch_entity::Model, env: &EventEnvelope) {
+    pub(super) async fn on_ask_event(
+        self: &Arc<Self>,
+        d: &dispatch_entity::Model,
+        env: &EventEnvelope,
+    ) {
         let conn = env.connection_id.as_str();
         match &env.payload {
             AcpEvent::QuestionRequest {
@@ -450,7 +464,10 @@ impl PersonalAgentEngine {
     /// still pending is left alone.
     pub(super) async fn sweep_asks(&self) {
         let bot = self.bot().await;
-        for n in svc::open_asks(&self.db.conn, Some(bot)).await.unwrap_or_default() {
+        for n in svc::open_asks(&self.db.conn, Some(bot))
+            .await
+            .unwrap_or_default()
+        {
             let Some(card) = AskCard::read(&n.payload) else {
                 continue;
             };
@@ -525,7 +542,8 @@ impl PersonalAgentEngine {
         self.manager.set_ask_delegate(conn, delegate).await;
         // What the windows held back and no longer would: the owner's now,
         // and told so — whether or not its card was raised yet.
-        let questions_freed = before.is_some_and(|b| b.questions) && !delegate.is_some_and(|d| d.questions);
+        let questions_freed =
+            before.is_some_and(|b| b.questions) && !delegate.is_some_and(|d| d.questions);
         let plans_freed = before.is_some_and(|b| b.plans) && !delegate.is_some_and(|d| d.plans);
         if !questions_freed && !plans_freed {
             return;
@@ -540,7 +558,9 @@ impl PersonalAgentEngine {
                     .as_ref()
                     .filter(|q| !q.questions.iter().any(|x| x.is_secret))
                     .map(|q| q.question_id.clone()),
-                s.pending_plan_approval.as_ref().map(|p| p.approval_id.clone()),
+                s.pending_plan_approval
+                    .as_ref()
+                    .map(|p| p.approval_id.clone()),
                 s.pending_permission
                     .as_ref()
                     .filter(|p| PlanPermission::of(&p.tool_call, &p.options).is_some())
@@ -558,7 +578,11 @@ impl PersonalAgentEngine {
         let mut answering = Vec::new();
         for (request_id, kind) in freed {
             let subject = format!("ask:{conn}:{request_id}");
-            match svc::ask_by_subject(&self.db.conn, &subject).await.ok().flatten() {
+            match svc::ask_by_subject(&self.db.conn, &subject)
+                .await
+                .ok()
+                .flatten()
+            {
                 // The assistant was answering it: the owner's now.
                 Some(n) if AskCard::read(&n.payload).is_some_and(|c| c.state == "asking") => {
                     answering.push(n.id);
@@ -583,7 +607,12 @@ impl PersonalAgentEngine {
         let live = svc::list_dispatches(
             &self.db.conn,
             self.bot().await,
-            &[DispatchState::Queued, DispatchState::Running, DispatchState::WaitingInput, DispatchState::Review],
+            &[
+                DispatchState::Queued,
+                DispatchState::Running,
+                DispatchState::WaitingInput,
+                DispatchState::Review,
+            ],
             None,
             200,
         )
@@ -600,10 +629,12 @@ impl PersonalAgentEngine {
     /// task's.
     async fn connection_of(&self, d: &dispatch_entity::Model) -> Option<String> {
         match d.mode {
-            DispatchMode::Task => crate::db::service::work_task_service::get_model(&self.db.conn, d.work_task_id?)
-                .await
-                .ok()
-                .and_then(|t| t.connection_id),
+            DispatchMode::Task => {
+                crate::db::service::work_task_service::get_model(&self.db.conn, d.work_task_id?)
+                    .await
+                    .ok()
+                    .and_then(|t| t.connection_id)
+            }
             _ => d.connection_id.clone(),
         }
     }
@@ -615,8 +646,13 @@ impl PersonalAgentEngine {
         if let Some(c) = conn {
             self.manager.set_ask_delegate(c, None).await;
         }
-        for n in svc::open_asks(&self.db.conn, Some(self.bot().await)).await.unwrap_or_default() {
-            if AskCard::read(&n.payload).is_some_and(|c| c.dispatch_id == d.id && c.state == "asking") {
+        for n in svc::open_asks(&self.db.conn, Some(self.bot().await))
+            .await
+            .unwrap_or_default()
+        {
+            if AskCard::read(&n.payload)
+                .is_some_and(|c| c.dispatch_id == d.id && c.state == "asking")
+            {
                 self.forward_ask(n.id, "handed_over", None, None).await;
             }
         }
@@ -667,10 +703,12 @@ impl PersonalAgentEngine {
         for d in live {
             let conn = match d.mode {
                 DispatchMode::Task => match d.work_task_id {
-                    Some(tid) => crate::db::service::work_task_service::get_model(&self.db.conn, tid)
-                        .await
-                        .ok()
-                        .and_then(|t| t.connection_id),
+                    Some(tid) => {
+                        crate::db::service::work_task_service::get_model(&self.db.conn, tid)
+                            .await
+                            .ok()
+                            .and_then(|t| t.connection_id)
+                    }
                     None => None,
                 },
                 _ => d.connection_id.clone(),
@@ -697,7 +735,12 @@ impl PersonalAgentEngine {
     /// Raise the card of one wait, once: the assistant is woken to answer
     /// it, or — by the owner's settings, a secret, no brain — it goes to the
     /// owner straight away.
-    pub(super) async fn open_ask(self: &Arc<Self>, d: &dispatch_entity::Model, conn: &str, req: AskRequest) {
+    pub(super) async fn open_ask(
+        self: &Arc<Self>,
+        d: &dispatch_entity::Model,
+        conn: &str,
+        req: AskRequest,
+    ) {
         let bot = self.bot().await;
         if d.bot_id != Some(bot) {
             return;
@@ -722,7 +765,7 @@ impl PersonalAgentEngine {
                     op: c.round_op.clone(),
                 }),
                 _ => {
-                    tracing::info!(target: "codeg_lib::personal_agent::asks", 
+                    tracing::info!(target: "codeg_lib::personal_agent::asks",
                         "[personal_agent] dispatch d{}: a question of no open round, left alone",
                         d.id
                     );
@@ -790,10 +833,11 @@ impl PersonalAgentEngine {
         // A task asks in its own session on the board.
         if card.conversation_id.is_none() {
             if let Some(tid) = d.work_task_id {
-                card.conversation_id = crate::db::service::work_task_service::get_model(&self.db.conn, tid)
-                    .await
-                    .ok()
-                    .and_then(|t| t.conversation_id);
+                card.conversation_id =
+                    crate::db::service::work_task_service::get_model(&self.db.conn, tid)
+                        .await
+                        .ok()
+                        .and_then(|t| t.conversation_id);
             }
         }
         card.conversation_folder_id = match card.conversation_id {
@@ -814,7 +858,12 @@ impl PersonalAgentEngine {
         } else {
             None
         };
-        card.state = if forward.is_some() { "forwarded" } else { "asking" }.into();
+        card.state = if forward.is_some() {
+            "forwarded"
+        } else {
+            "asking"
+        }
+        .into();
         card.forward_reason = forward.map(str::to_string);
         if forward.is_some() {
             card.forwarded_at = Some(Utc::now());
@@ -873,7 +922,7 @@ impl PersonalAgentEngine {
         let (notice, row) = match made {
             Ok(Some((n, r, _))) => (n, r),
             Ok(None) => {
-                tracing::info!(target: "codeg_lib::personal_agent::asks", 
+                tracing::info!(target: "codeg_lib::personal_agent::asks",
                     "[personal_agent] dispatch d{}: its round is over (stopped, or followed up), no card",
                     d.id
                 );
@@ -924,13 +973,22 @@ impl PersonalAgentEngine {
             .map_err(|e| e.to_string())?
             .ok_or("no such question card")?;
         let value = serde_json::to_value(card).map_err(|e| e.to_string())?;
-        crate::db::service::personal_agent_service::set_notice_payload(&self.db.conn, ask_id, &value)
+        crate::db::service::personal_agent_service::set_notice_payload(
+            &self.db.conn,
+            ask_id,
+            &value,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        if let Some(row_id) = notice.timeline_id {
+            svc::update_row_data(
+                &self.db.conn,
+                row_id,
+                Some(card_body(card)),
+                Some(value.clone()),
+            )
             .await
             .map_err(|e| e.to_string())?;
-        if let Some(row_id) = notice.timeline_id {
-            svc::update_row_data(&self.db.conn, row_id, Some(card_body(card)), Some(value.clone()))
-                .await
-                .map_err(|e| e.to_string())?;
             if let Ok(Some(row)) = svc::get_row(&self.db.conn, row_id).await {
                 self.emit_for(
                     notice.bot_id.unwrap_or(0),
@@ -942,8 +1000,12 @@ impl PersonalAgentEngine {
         }
         for m in &card.mirrors {
             let (Some(bot), Some(row_id)) = (
-                m.get("bot_id").and_then(|v| v.as_i64()).and_then(|v| i32::try_from(v).ok()),
-                m.get("row_id").and_then(|v| v.as_i64()).and_then(|v| i32::try_from(v).ok()),
+                m.get("bot_id")
+                    .and_then(|v| v.as_i64())
+                    .and_then(|v| i32::try_from(v).ok()),
+                m.get("row_id")
+                    .and_then(|v| v.as_i64())
+                    .and_then(|v| i32::try_from(v).ok()),
             ) else {
                 continue;
             };
@@ -956,7 +1018,13 @@ impl PersonalAgentEngine {
                 "name": self.bot_name(card.bot_id).await,
             }));
             let mvalue = serde_json::to_value(&mirror).unwrap_or_default();
-            let _ = svc::update_row_data(&self.db.conn, row_id, Some(card_body(&mirror)), Some(mvalue)).await;
+            let _ = svc::update_row_data(
+                &self.db.conn,
+                row_id,
+                Some(card_body(&mirror)),
+                Some(mvalue),
+            )
+            .await;
             if let Ok(Some(row)) = svc::get_row(&self.db.conn, row_id).await {
                 self.emit_for(
                     bot,
@@ -981,7 +1049,10 @@ impl PersonalAgentEngine {
 
     /// The card of `ask_id`, as recorded, when it is one.
     pub(super) async fn ask_card(&self, ask_id: i32) -> Option<AskCard> {
-        let n = svc::get_notice(&self.db.conn, ask_id).await.ok().flatten()?;
+        let n = svc::get_notice(&self.db.conn, ask_id)
+            .await
+            .ok()
+            .flatten()?;
         if n.kind != NoticeKind::Ask {
             return None;
         }
@@ -1021,7 +1092,10 @@ impl PersonalAgentEngine {
                 let names = self.names_now().await;
                 card.state = "answered".into();
                 card.answered_by = Some(answered_by(resolution.origin.as_ref(), &|b| {
-                    names.get(&b).cloned().unwrap_or_else(|| format!("assistant #{b}"))
+                    names
+                        .get(&b)
+                        .cloned()
+                        .unwrap_or_else(|| format!("assistant #{b}"))
                 }));
                 card.answer = Some(answer.clone());
                 card.answer_text = Some(answer_words(&card, answer));
@@ -1042,18 +1116,35 @@ impl PersonalAgentEngine {
                 }
                 // Its work was stopped while this answer was on its way:
                 // the answer stands on the card, its feedback goes nowhere.
-                if let Some(by) = self.stopped_before_card(card.dispatch_id, notice.timeline_id).await {
+                if let Some(by) = self
+                    .stopped_before_card(card.dispatch_id, notice.timeline_id)
+                    .await
+                {
                     super::stop::drop_feedback(&mut card, &by);
                 }
-                let _ = svc::move_notice(&self.db.conn, notice.id, &[NoticeState::Open], NoticeState::Acted).await;
+                let _ = svc::move_notice(
+                    &self.db.conn,
+                    notice.id,
+                    &[NoticeState::Open],
+                    NoticeState::Acted,
+                )
+                .await;
             }
             None => {
                 card.state = "withdrawn".into();
-                let _ = svc::move_notice(&self.db.conn, notice.id, &[NoticeState::Open], NoticeState::Expired).await;
+                let _ = svc::move_notice(
+                    &self.db.conn,
+                    notice.id,
+                    &[NoticeState::Open],
+                    NoticeState::Expired,
+                )
+                .await;
             }
         }
         let _ = self.write_ask(notice.id, &card).await;
-        self.emit(PersonalAgentChange::Dispatch { id: card.dispatch_id });
+        self.emit(PersonalAgentChange::Dispatch {
+            id: card.dispatch_id,
+        });
         self.emit(PersonalAgentChange::Status);
     }
 
@@ -1091,7 +1182,10 @@ impl PersonalAgentEngine {
                 });
                 card.state = "answered".into();
                 card.answered_by = Some(answered_by_permission(origin, &|b| {
-                    names.get(&b).cloned().unwrap_or_else(|| format!("assistant #{b}"))
+                    names
+                        .get(&b)
+                        .cloned()
+                        .unwrap_or_else(|| format!("assistant #{b}"))
                 }));
                 card.answer_text = Some(answer_words(&card, &answer));
                 card.answer = Some(answer);
@@ -1103,32 +1197,56 @@ impl PersonalAgentEngine {
                     .and_then(|s| s.get("option_id"))
                     .and_then(|v| v.as_str())
                     == Some(id);
-                let same_answerer = match (submitted.and_then(|s| s.get("by")).and_then(|v| v.as_str()), origin) {
-                    (Some("assistant"), Some(PermissionAnswerOrigin::Assistant { bot_id })) => *bot_id == card.bot_id,
+                let same_answerer = match (
+                    submitted.and_then(|s| s.get("by")).and_then(|v| v.as_str()),
+                    origin,
+                ) {
+                    (Some("assistant"), Some(PermissionAnswerOrigin::Assistant { bot_id })) => {
+                        *bot_id == card.bot_id
+                    }
                     (Some("owner"), Some(PermissionAnswerOrigin::AssistantPage)) => true,
                     _ => false,
                 };
                 let ours = same_option && same_answerer;
-                let rejected = option.as_ref().is_some_and(|o| o.kind.starts_with("reject"));
+                let rejected = option
+                    .as_ref()
+                    .is_some_and(|o| o.kind.starts_with("reject"));
                 if !(ours && rejected) {
                     card.feedback = None;
                 }
                 // Its work was stopped while this answer was on its way:
                 // its feedback goes nowhere.
-                if let Some(by) = self.stopped_before_card(card.dispatch_id, notice.timeline_id).await {
+                if let Some(by) = self
+                    .stopped_before_card(card.dispatch_id, notice.timeline_id)
+                    .await
+                {
                     super::stop::drop_feedback(&mut card, &by);
                 }
-                let _ = svc::move_notice(&self.db.conn, notice.id, &[NoticeState::Open], NoticeState::Acted).await;
+                let _ = svc::move_notice(
+                    &self.db.conn,
+                    notice.id,
+                    &[NoticeState::Open],
+                    NoticeState::Acted,
+                )
+                .await;
             }
             None => {
                 card.state = "withdrawn".into();
                 card.feedback = None;
-                let _ = svc::move_notice(&self.db.conn, notice.id, &[NoticeState::Open], NoticeState::Expired).await;
+                let _ = svc::move_notice(
+                    &self.db.conn,
+                    notice.id,
+                    &[NoticeState::Open],
+                    NoticeState::Expired,
+                )
+                .await;
             }
         }
         card.submitted = None;
         let _ = self.write_ask(notice.id, &card).await;
-        self.emit(PersonalAgentChange::Dispatch { id: card.dispatch_id });
+        self.emit(PersonalAgentChange::Dispatch {
+            id: card.dispatch_id,
+        });
         self.emit(PersonalAgentChange::Status);
     }
 
@@ -1223,7 +1341,8 @@ impl PersonalAgentEngine {
                 let _ = self.write_ask(ask_id, &now).await;
             }
         }
-        self.settle_ask(&card.conn, &card.request_id, resolution).await;
+        self.settle_ask(&card.conn, &card.request_id, resolution)
+            .await;
         let now = self.ask_card(ask_id).await.unwrap_or(card);
         // Answered for the owner: low news, for a digest (1.13).
         if by == Answerer::Assistant && matches!(outcome, AnswerOutcome::Answered(_)) {
@@ -1280,7 +1399,8 @@ impl PersonalAgentEngine {
         by: Answerer,
         reason: Option<String>,
     ) -> Result<AskReply, String> {
-        let option_id = plan_option(&card, decision).ok_or("this plan approval offers no such answer")?;
+        let option_id =
+            plan_option(&card, decision).ok_or("this plan approval offers no such answer")?;
         let bot = self.bot().await;
         let origin = match by {
             Answerer::Assistant => PermissionAnswerOrigin::Assistant { bot_id: bot },
@@ -1292,10 +1412,15 @@ impl PersonalAgentEngine {
             PlanApprovalDecision::RequestChanges => feedback
                 .map(|f| f.trim().to_string())
                 .filter(|f| !f.is_empty()),
-            PlanApprovalDecision::Abandon => Some(match feedback.map(|f| f.trim().to_string()).filter(|f| !f.is_empty()) {
-                Some(f) => format!("{ABANDON_NOTE} {f}"),
-                None => ABANDON_NOTE.to_string(),
-            }),
+            PlanApprovalDecision::Abandon => Some(
+                match feedback
+                    .map(|f| f.trim().to_string())
+                    .filter(|f| !f.is_empty())
+                {
+                    Some(f) => format!("{ABANDON_NOTE} {f}"),
+                    None => ABANDON_NOTE.to_string(),
+                },
+            ),
         };
         {
             let _one = self.asks_lock.lock().await;
@@ -1335,7 +1460,11 @@ impl PersonalAgentEngine {
         self.emit(PersonalAgentChange::Status);
         let now = self.ask_card(card.ask_id).await.unwrap_or(card);
         Ok(AskReply {
-            state: if now.state == "answered" { "answered" } else { "submitted" },
+            state: if now.state == "answered" {
+                "answered"
+            } else {
+                "submitted"
+            },
             text: "Submitted. It takes effect once the executor confirms it — unless someone \
                    answered first; the card says whose answer it was."
                 .into(),
@@ -1409,7 +1538,9 @@ impl PersonalAgentEngine {
             card
         };
         self.after_forward(&card).await;
-        self.emit(PersonalAgentChange::Dispatch { id: card.dispatch_id });
+        self.emit(PersonalAgentChange::Dispatch {
+            id: card.dispatch_id,
+        });
         self.emit(PersonalAgentChange::Status);
         true
     }
@@ -1435,7 +1566,12 @@ impl PersonalAgentEngine {
         let Some(origin) = d.origin_bot_id.filter(|b| *b != card.bot_id) else {
             return;
         };
-        if svc::get_bot(&self.db.conn, origin).await.ok().flatten().is_none() {
+        if svc::get_bot(&self.db.conn, origin)
+            .await
+            .ok()
+            .flatten()
+            .is_none()
+        {
             return;
         }
         let Ok(Some(notice)) = svc::get_notice(&self.db.conn, card.ask_id).await else {
@@ -1490,7 +1626,10 @@ impl PersonalAgentEngine {
     /// a delivery failed): what the assistant was to answer is the owner's.
     pub(super) async fn forward_all_asking(&self, why: &str) {
         let bot = self.bot().await;
-        for n in svc::open_asks(&self.db.conn, Some(bot)).await.unwrap_or_default() {
+        for n in svc::open_asks(&self.db.conn, Some(bot))
+            .await
+            .unwrap_or_default()
+        {
             if AskCard::read(&n.payload).is_some_and(|c| c.state == "asking") {
                 self.forward_ask(n.id, why, None, None).await;
             }
@@ -1519,7 +1658,10 @@ impl PersonalAgentEngine {
     pub(super) async fn forward_stale_asks(&self) {
         let bot = self.bot().await;
         let now = Utc::now();
-        for n in svc::open_asks(&self.db.conn, Some(bot)).await.unwrap_or_default() {
+        for n in svc::open_asks(&self.db.conn, Some(bot))
+            .await
+            .unwrap_or_default()
+        {
             let Some(card) = AskCard::read(&n.payload) else {
                 continue;
             };
@@ -1579,7 +1721,9 @@ impl PersonalAgentEngine {
             // conversation gets it as its next turn.
             let how: Result<Option<&str>, &str> = match (d.mode, d.state) {
                 (DispatchMode::Task, DispatchState::Review) => Ok(Some("revise")),
-                (DispatchMode::Task, DispatchState::Failed | DispatchState::Interrupted) => Ok(None),
+                (DispatchMode::Task, DispatchState::Failed | DispatchState::Interrupted) => {
+                    Ok(None)
+                }
                 (DispatchMode::Task, DispatchState::Canceled | DispatchState::Completed) => {
                     Err("its task ended, so it cannot take a follow-up")
                 }
@@ -1599,8 +1743,17 @@ impl PersonalAgentEngine {
             // mark is owed.
             let earlier = svc::get_op(&self.db.conn, &op_id).await.ok().flatten();
             let failed = match (&earlier, how) {
-                (Some(op), _) if op.state != crate::db::entities::personal_agent_action::ActionState::NotExecuted => None,
-                (Some(op), _) => Some(op.detail.clone().unwrap_or_else(|| "it could not be sent".into())),
+                (Some(op), _)
+                    if op.state
+                        != crate::db::entities::personal_agent_action::ActionState::NotExecuted =>
+                {
+                    None
+                }
+                (Some(op), _) => Some(
+                    op.detail
+                        .clone()
+                        .unwrap_or_else(|| "it could not be sent".into()),
+                ),
                 (None, Ok(intent)) => self
                     .followup_call(
                         d.id,
@@ -1679,8 +1832,7 @@ impl PersonalAgentEngine {
         let s = state.read().await;
         s.pending_question.is_some()
             || s.pending_plan_approval.is_some()
-            || s
-                .pending_permission
+            || s.pending_permission
                 .as_ref()
                 .is_some_and(|p| PlanPermission::of(&p.tool_call, &p.options).is_some())
     }
@@ -1693,7 +1845,12 @@ impl PersonalAgentEngine {
             .unwrap_or_default()
             .iter()
             .filter_map(|r| r.data.as_deref().and_then(AskCard::read))
-            .any(|c| c.mirror_of.is_none() && c.state == "answered" && c.feedback.is_some() && !c.feedback_sent)
+            .any(|c| {
+                c.mirror_of.is_none()
+                    && c.state == "answered"
+                    && c.feedback.is_some()
+                    && !c.feedback_sent
+            })
     }
 
     // ── what the assistant reads ────────────────────────────────────────────
@@ -1701,7 +1858,10 @@ impl PersonalAgentEngine {
     /// The `<codeg-ask>` block of an ask event: the request in full and what
     /// to answer it from. An ask no longer the assistant's (answered,
     /// forwarded, withdrawn meanwhile) reads as a line of news instead.
-    pub(super) async fn ask_block(&self, e: &crate::db::entities::personal_agent_event::Model) -> String {
+    pub(super) async fn ask_block(
+        &self,
+        e: &crate::db::entities::personal_agent_event::Model,
+    ) -> String {
         let ask_id = e
             .payload
             .as_deref()
@@ -1724,7 +1884,10 @@ impl PersonalAgentEngine {
             let now = match card.state.as_str() {
                 "answered" => format!(
                     "it was answered by {}: {}",
-                    card.answered_by.as_ref().map(by_words).unwrap_or_else(|| "someone".into()),
+                    card.answered_by
+                        .as_ref()
+                        .map(by_words)
+                        .unwrap_or_else(|| "someone".into()),
                     card.answer_text.clone().unwrap_or_default()
                 ),
                 "forwarded" => format!(
@@ -1736,11 +1899,18 @@ impl PersonalAgentEngine {
             };
             return format!(
                 "- {head}: the executor's {} (ask {}) — {now}. Nothing for you to answer.",
-                if card.request == "question" { "question" } else { "plan approval" },
+                if card.request == "question" {
+                    "question"
+                } else {
+                    "plan approval"
+                },
                 card.ask_id
             );
         }
-        let d = svc::get_dispatch(&self.db.conn, card.dispatch_id).await.ok().flatten();
+        let d = svc::get_dispatch(&self.db.conn, card.dispatch_id)
+            .await
+            .ok()
+            .flatten();
         let mut lines = vec![head];
         if let Some(d) = d.as_ref() {
             let bundled = d.bundle_version.is_some() && !self.bundle_of(d).await.is_empty();
@@ -1759,13 +1929,19 @@ impl PersonalAgentEngine {
                             cut(&words, WORDS_CHARS)
                         ));
                     }
-                    lines.push(format!("What you asked of it: {}", cut(&d.prompt, WORDS_CHARS)));
+                    lines.push(format!(
+                        "What you asked of it: {}",
+                        cut(&d.prompt, WORDS_CHARS)
+                    ));
                 }
             }
         }
         if let Some(last) = self.last_words(&card.conn).await {
             if card.request == "question" || card.plan.as_deref() != Some(last.as_str()) {
-                lines.push(format!("The executor's last words: \"{}\"", cut(&last, WORDS_CHARS)));
+                lines.push(format!(
+                    "The executor's last words: \"{}\"",
+                    cut(&last, WORDS_CHARS)
+                ));
             }
         }
         match card.request.as_str() {
@@ -1783,7 +1959,11 @@ impl PersonalAgentEngine {
                     } else {
                         "pick one"
                     };
-                    lines.push(format!("Question {}{header} ({pick}): {}", i + 1, q.question.trim()));
+                    lines.push(format!(
+                        "Question {}{header} ({pick}): {}",
+                        i + 1,
+                        q.question.trim()
+                    ));
                     for o in &q.options {
                         if o.description.trim().is_empty() {
                             lines.push(format!("  - {}", o.label));
@@ -1798,7 +1978,10 @@ impl PersonalAgentEngine {
             }
             _ => {
                 lines.push("The plan to approve:".into());
-                lines.push(cut(card.plan.as_deref().unwrap_or("(no plan text)"), PLAN_CHARS));
+                lines.push(cut(
+                    card.plan.as_deref().unwrap_or("(no plan text)"),
+                    PLAN_CHARS,
+                ));
                 lines.push(format!(
                     "Answer with `decision`: {} (`feedback` says what to change).",
                     card.plan_actions.join(" | ")
@@ -1813,7 +1996,11 @@ know of them, quoting what you base it on in `reason`; when you cannot settle it
 them with `forward: true` (say what you lean to in `suggestion`).\n{}\n</codeg-ask>",
             card.ask_id,
             card.dispatch_id,
-            if card.request == "question" { "question" } else { "plan approval" },
+            if card.request == "question" {
+                "question"
+            } else {
+                "plan approval"
+            },
             card.ask_id,
             lines.join("\n").replace("</codeg-ask>", "<\\/codeg-ask>")
         )
@@ -1822,8 +2009,13 @@ them with `forward: true` (say what you lean to in `suggestion`).\n{}\n</codeg-a
     /// The owner's words that began the work: the message the dispatch
     /// was made for.
     pub(super) async fn owner_words(&self, d: &dispatch_entity::Model) -> Option<String> {
-        let row = svc::get_row(&self.db.conn, d.origin_row_id?).await.ok().flatten()?;
-        (row.kind == TimelineKind::Owner).then(|| row.body.trim().to_string()).filter(|b| !b.is_empty())
+        let row = svc::get_row(&self.db.conn, d.origin_row_id?)
+            .await
+            .ok()
+            .flatten()?;
+        (row.kind == TimelineKind::Owner)
+            .then(|| row.body.trim().to_string())
+            .filter(|b| !b.is_empty())
     }
 }
 
@@ -1836,7 +2028,10 @@ impl PersonalAgentEngine {
         use super::tools::ToolOutcome;
         let Some(ask_id) = args
             .get("ask_id")
-            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().trim_start_matches('#').parse().ok()))
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str()?.trim().trim_start_matches('#').parse().ok())
+            })
             .and_then(|v| i32::try_from(v).ok())
         else {
             return ToolOutcome::refused("`ask_id` is required: the id on the <codeg-ask> block");
@@ -1848,7 +2043,9 @@ impl PersonalAgentEngine {
             .filter(|s| !s.is_empty())
             .map(|s| cut(s, 1_000));
         let Some(reason) = reason else {
-            return ToolOutcome::refused("`reason` is required: one sentence on what the answer rests on");
+            return ToolOutcome::refused(
+                "`reason` is required: one sentence on what the answer rests on",
+            );
         };
         let Some(card) = self.ask_card(ask_id).await else {
             return ToolOutcome::refused(format!("there is no question {ask_id}"));
@@ -1879,7 +2076,10 @@ impl PersonalAgentEngine {
                 );
             }
         }
-        let forward = args.get("forward").and_then(|v| v.as_bool()).unwrap_or(false);
+        let forward = args
+            .get("forward")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let outcome = if forward {
             let suggestion = args
                 .get("suggestion")
@@ -1887,7 +2087,10 @@ impl PersonalAgentEngine {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|s| cut(s, 1_000));
-            if self.forward_ask(ask_id, "assistant", suggestion, Some(reason.clone())).await {
+            if self
+                .forward_ask(ask_id, "assistant", suggestion, Some(reason.clone()))
+                .await
+            {
                 let now = self.ask_card(ask_id).await.unwrap_or(card);
                 AskReply {
                     state: "forwarded",
@@ -1934,7 +2137,10 @@ impl PersonalAgentEngine {
                     AskAnswer::Plan { decision, feedback }
                 }
             };
-            match self.answer_ask(ask_id, answer, Answerer::Assistant, Some(reason)).await {
+            match self
+                .answer_ask(ask_id, answer, Answerer::Assistant, Some(reason))
+                .await
+            {
                 Ok(r) => r,
                 Err(e) => return ToolOutcome::refused(e),
             }
@@ -2120,7 +2326,12 @@ pub fn question_answer(questions: &[QuestionSpec], raw: &Value) -> Result<Questi
                 questions
                     .iter()
                     .find(|q| q.id == s)
-                    .or_else(|| s.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| questions.get(i)))
+                    .or_else(|| {
+                        s.parse::<usize>()
+                            .ok()
+                            .and_then(|n| n.checked_sub(1))
+                            .and_then(|i| questions.get(i))
+                    })
                     .or_else(|| questions.iter().find(|q| q.question.trim() == s))
             }
             None if questions.len() == 1 => questions.first(),
@@ -2131,7 +2342,10 @@ pub fn question_answer(questions: &[QuestionSpec], raw: &Value) -> Result<Questi
         if let Some(choose) = item.get("choose") {
             let picked: Vec<String> = match choose {
                 Value::String(s) => vec![s.clone()],
-                Value::Array(a) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+                Value::Array(a) => a
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect(),
                 _ => Vec::new(),
             };
             for p in picked {
@@ -2145,31 +2359,55 @@ pub fn question_answer(questions: &[QuestionSpec], raw: &Value) -> Result<Questi
                         format!(
                             "\"{p}\" is not an option of question \"{}\"; the options are: {}",
                             cut(&spec.question, 80),
-                            spec.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>().join(", ")
+                            spec.options
+                                .iter()
+                                .map(|o| o.label.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
                         )
                     })?;
                 labels.push(label);
             }
         }
-        if let Some(text) = item.get("text").and_then(|t| t.as_str()).map(str::trim).filter(|t| !t.is_empty()) {
+        if let Some(text) = item
+            .get("text")
+            .and_then(|t| t.as_str())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
             labels.push(text.to_string());
         }
         if labels.is_empty() {
-            return Err(format!("question \"{}\" has no answer: `choose` an option or write `text`", cut(&spec.question, 80)));
+            return Err(format!(
+                "question \"{}\" has no answer: `choose` an option or write `text`",
+                cut(&spec.question, 80)
+            ));
         }
         if !spec.multi_select && labels.len() > 1 {
-            return Err(format!("question \"{}\" takes one answer", cut(&spec.question, 80)));
+            return Err(format!(
+                "question \"{}\" takes one answer",
+                cut(&spec.question, 80)
+            ));
         }
         if out.iter().any(|o| o.question_id == spec.id) {
-            return Err(format!("question \"{}\" is answered twice", cut(&spec.question, 80)));
+            return Err(format!(
+                "question \"{}\" is answered twice",
+                cut(&spec.question, 80)
+            ));
         }
         out.push(QuestionAnswerItem {
             question_id: spec.id.clone(),
             labels,
         });
     }
-    if let Some(missing) = questions.iter().find(|q| !out.iter().any(|o| o.question_id == q.id)) {
-        return Err(format!("question \"{}\" has no answer yet", cut(&missing.question, 80)));
+    if let Some(missing) = questions
+        .iter()
+        .find(|q| !out.iter().any(|o| o.question_id == q.id))
+    {
+        return Err(format!(
+            "question \"{}\" has no answer yet",
+            cut(&missing.question, 80)
+        ));
     }
     Ok(QuestionAnswer {
         answers: out,
@@ -2250,19 +2488,43 @@ mod tests {
             ..Default::default()
         };
         card.exec_mode = Some("acceptEdits".into());
-        assert_eq!(plan_option(&card, PlanApprovalDecision::Approve).as_deref(), Some("exit-plan-accept-edits"));
+        assert_eq!(
+            plan_option(&card, PlanApprovalDecision::Approve).as_deref(),
+            Some("exit-plan-accept-edits")
+        );
         card.exec_mode = Some("plan".into());
-        assert_eq!(plan_option(&card, PlanApprovalDecision::Approve).as_deref(), Some("exit-plan-default"));
+        assert_eq!(
+            plan_option(&card, PlanApprovalDecision::Approve).as_deref(),
+            Some("exit-plan-default")
+        );
         card.exec_mode = Some("bypassPermissions".into());
-        assert_eq!(plan_option(&card, PlanApprovalDecision::Approve).as_deref(), Some("exit-plan-default"));
-        assert_eq!(plan_option(&card, PlanApprovalDecision::RequestChanges).as_deref(), Some("reject"));
-        assert_eq!(plan_option(&card, PlanApprovalDecision::Abandon).as_deref(), Some("reject"));
+        assert_eq!(
+            plan_option(&card, PlanApprovalDecision::Approve).as_deref(),
+            Some("exit-plan-default")
+        );
+        assert_eq!(
+            plan_option(&card, PlanApprovalDecision::RequestChanges).as_deref(),
+            Some("reject")
+        );
+        assert_eq!(
+            plan_option(&card, PlanApprovalDecision::Abandon).as_deref(),
+            Some("reject")
+        );
         let codex = AskCard {
             flavor: Some(PlanPermission::CodexPlanReview),
-            options: vec![opt("implement_plan", "allow_once"), opt("revise_plan", "reject_once")],
+            options: vec![
+                opt("implement_plan", "allow_once"),
+                opt("revise_plan", "reject_once"),
+            ],
             ..Default::default()
         };
-        assert_eq!(plan_option(&codex, PlanApprovalDecision::Approve).as_deref(), Some("implement_plan"));
-        assert_eq!(plan_option(&codex, PlanApprovalDecision::RequestChanges).as_deref(), Some("revise_plan"));
+        assert_eq!(
+            plan_option(&codex, PlanApprovalDecision::Approve).as_deref(),
+            Some("implement_plan")
+        );
+        assert_eq!(
+            plan_option(&codex, PlanApprovalDecision::RequestChanges).as_deref(),
+            Some("revise_plan")
+        );
     }
 }

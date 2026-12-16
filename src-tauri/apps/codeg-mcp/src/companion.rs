@@ -63,18 +63,18 @@ use codeg_protocol::acp::delegation::transport::{
     client_feedback_round_trip, client_list_assistants_round_trip, client_ping,
     client_result_schema_round_trip, client_resume_task_round_trip, client_round_trip,
     client_session_round_trip, client_status_round_trip, client_steer_task_round_trip,
-    client_submit_result_round_trip,
-    client_task_complete_round_trip, client_task_progress_round_trip, BrokerAskRequest,
-    BrokerBrowserActRequest, BrokerBrowserCaptureRequest, BrokerBrowserConsoleRequest,
-    BrokerBrowserEvalRequest, BrokerBrowserSnapshotRequest, BrokerBrowserTabOpRequest,
-    BrokerBrowserTabsRequest, BrokerCancelRequest, BrokerCancelTaskRequest,
-    BrokerCommitFeedbackRequest, BrokerComputerActRequest, BrokerComputerAppsRequest,
-    BrokerComputerCaptureRequest, BrokerComputerClipboardRequest, BrokerComputerLaunchRequest,
-    BrokerComputerSnapshotRequest, BrokerComputerVerifyRequest, BrokerComputerWindowsRequest,
-    BrokerCreateAutomationRequest, BrokerCreateWorkTaskRequest, BrokerFeedbackRequest,
-    BrokerListAssistantsRequest, BrokerRequest, BrokerResponse, BrokerResultSchemaRequest,
-    BrokerResumeTaskRequest, BrokerSessionRequest, BrokerStatusRequest, BrokerSteerTaskRequest,
-    BrokerSubmitResultRequest, BrokerTaskCompleteRequest, BrokerTaskProgressRequest, ThreadReply,
+    client_submit_result_round_trip, client_task_complete_round_trip,
+    client_task_progress_round_trip, BrokerAskRequest, BrokerBrowserActRequest,
+    BrokerBrowserCaptureRequest, BrokerBrowserConsoleRequest, BrokerBrowserEvalRequest,
+    BrokerBrowserSnapshotRequest, BrokerBrowserTabOpRequest, BrokerBrowserTabsRequest,
+    BrokerCancelRequest, BrokerCancelTaskRequest, BrokerCommitFeedbackRequest,
+    BrokerComputerActRequest, BrokerComputerAppsRequest, BrokerComputerCaptureRequest,
+    BrokerComputerClipboardRequest, BrokerComputerLaunchRequest, BrokerComputerSnapshotRequest,
+    BrokerComputerVerifyRequest, BrokerComputerWindowsRequest, BrokerCreateAutomationRequest,
+    BrokerCreateWorkTaskRequest, BrokerFeedbackRequest, BrokerListAssistantsRequest, BrokerRequest,
+    BrokerResponse, BrokerResultSchemaRequest, BrokerResumeTaskRequest, BrokerSessionRequest,
+    BrokerStatusRequest, BrokerSteerTaskRequest, BrokerSubmitResultRequest,
+    BrokerTaskCompleteRequest, BrokerTaskProgressRequest, ThreadReply,
 };
 use codeg_protocol::acp::question::parse_questions;
 use codeg_protocol::acp::session_info::MAX_SESSION_MESSAGES;
@@ -908,7 +908,8 @@ pub(crate) const BOT_MENTION_SENTENCE: &str = " A mention of one of the user's a
 uid) and omit `agent_type` (an older `codeg://assistant/<number>` link: pass `assistant_id`).";
 
 /// Prefix put on `agent_type`'s description once `bot` exists.
-pub(crate) const AGENT_TYPE_UNLESS_BOT: &str = "Required unless `bot` (or `assistant_id`) is given. ";
+pub(crate) const AGENT_TYPE_UNLESS_BOT: &str =
+    "Required unless `bot` (or `assistant_id`) is given. ";
 
 /// `bot`'s description, before the roster sentence.
 pub(crate) const BOT_DESCRIPTION: &str = "The uid of one of the user's assistants, from a \
@@ -1356,9 +1357,19 @@ async fn build_tools_call_spawn(
             // activity strip, so a canceled call cannot read a page invisibly.
             let round_trip =
                 Box::pin(async move { client_browser_snapshot_round_trip(&socket, &req).await });
-            register_and_spawn(inflight, id, None, round_trip, render_browser_snapshot_result).await
+            register_and_spawn(
+                inflight,
+                id,
+                None,
+                round_trip,
+                render_browser_snapshot_result,
+            )
+            .await
         }
-        "browser_click" | "browser_hover" | "browser_type" | "browser_press_key"
+        "browser_click"
+        | "browser_hover"
+        | "browser_type"
+        | "browser_press_key"
         | "browser_select_option" => {
             // Five names, one request: they differ only in the action they
             // carry, and the checks (control grant, ref freshness) and the
@@ -1393,7 +1404,14 @@ async fn build_tools_call_spawn(
             // strip line are in there, as for the snapshot.
             let round_trip =
                 Box::pin(async move { client_browser_console_round_trip(&socket, &req).await });
-            register_and_spawn(inflight, id, None, round_trip, render_browser_console_result).await
+            register_and_spawn(
+                inflight,
+                id,
+                None,
+                round_trip,
+                render_browser_console_result,
+            )
+            .await
         }
         "browser_screenshot" => {
             let (tab_id, request) = match browser_capture_request(&arguments) {
@@ -1409,7 +1427,14 @@ async fn build_tools_call_spawn(
             // the codeg side, which is what leaves the line on the strip.
             let round_trip =
                 Box::pin(async move { client_browser_capture_round_trip(&socket, &req).await });
-            register_and_spawn(inflight, id, None, round_trip, render_browser_capture_result).await
+            register_and_spawn(
+                inflight,
+                id,
+                None,
+                round_trip,
+                render_browser_capture_result,
+            )
+            .await
         }
         "browser_eval" => {
             let (tab_id, request) = match browser_eval_request(&arguments) {
@@ -1508,8 +1533,14 @@ async fn build_tools_call_spawn(
             };
             let round_trip =
                 Box::pin(async move { client_computer_windows_round_trip(&socket, &req).await });
-            register_and_spawn(inflight, id, None, round_trip, render_computer_windows_result)
-                .await
+            register_and_spawn(
+                inflight,
+                id,
+                None,
+                round_trip,
+                render_computer_windows_result,
+            )
+            .await
         }
         "computer_screenshot" => {
             let (target_id, max_dimension) = match computer_capture_request(&arguments) {
@@ -1525,8 +1556,14 @@ async fn build_tools_call_spawn(
             // on the codeg side, which is what writes the activity line.
             let round_trip =
                 Box::pin(async move { client_computer_capture_round_trip(&socket, &req).await });
-            register_and_spawn(inflight, id, None, round_trip, render_computer_capture_result)
-                .await
+            register_and_spawn(
+                inflight,
+                id,
+                None,
+                round_trip,
+                render_computer_capture_result,
+            )
+            .await
         }
         "computer_snapshot" => {
             let (target_id, request) = match computer_snapshot_request(&arguments) {
@@ -1540,8 +1577,14 @@ async fn build_tools_call_spawn(
             };
             let round_trip =
                 Box::pin(async move { client_computer_snapshot_round_trip(&socket, &req).await });
-            register_and_spawn(inflight, id, None, round_trip, render_computer_snapshot_result)
-                .await
+            register_and_spawn(
+                inflight,
+                id,
+                None,
+                round_trip,
+                render_computer_snapshot_result,
+            )
+            .await
         }
         "computer_verify" => {
             let (target_id, request) = match computer_verify_request(&arguments) {
@@ -1743,11 +1786,12 @@ async fn build_tools_call_spawn(
                 arguments,
             };
             let round_trip = Box::pin(async move {
-                codeg_protocol::acp::delegation::transport::client_personal_agent_round_trip(&socket, &req)
-                    .await
-            });
-            register_and_spawn(inflight, id, None, round_trip, render_personal_agent_result)
+                codeg_protocol::acp::delegation::transport::client_personal_agent_round_trip(
+                    &socket, &req,
+                )
                 .await
+            });
+            register_and_spawn(inflight, id, None, round_trip, render_personal_agent_result).await
         }
         // Extension seam (§7.7): an extension tool. The parent resolves the
         // name against what it bound to this launch; a cancel drops the round
@@ -1755,11 +1799,19 @@ async fn build_tools_call_spawn(
         other if crate::ext_tools::is_extension_tool_name(other) => {
             let req = crate::ext_tools::call_request(&ctx, other, arguments);
             let round_trip = Box::pin(async move {
-                codeg_protocol::acp::delegation::transport::client_call_extension_tool_round_trip(&socket, &req)
-                    .await
-            });
-            register_and_spawn(inflight, id, None, round_trip, crate::ext_tools::render_call_result)
+                codeg_protocol::acp::delegation::transport::client_call_extension_tool_round_trip(
+                    &socket, &req,
+                )
                 .await
+            });
+            register_and_spawn(
+                inflight,
+                id,
+                None,
+                round_trip,
+                crate::ext_tools::render_call_result,
+            )
+            .await
         }
         other => LineAction::Respond(err(id, -32602, format!("unknown tool: {other}"))),
     }
@@ -2558,7 +2610,9 @@ pub fn render_session_result(outcome: &Value) -> Value {
 /// should be able to say so. There is no ceiling; a caller that asks for a
 /// megabyte gets a megabyte, because only the caller knows what it can hold.
 fn parse_max_chars(arguments: &Value) -> Option<usize> {
-    let v = arguments.get("maxChars").or_else(|| arguments.get("max_chars"))?;
+    let v = arguments
+        .get("maxChars")
+        .or_else(|| arguments.get("max_chars"))?;
     let raw: Option<u64> = if let Some(n) = v.as_u64() {
         Some(n)
     } else if let Some(f) = v.as_f64() {
@@ -2632,7 +2686,9 @@ pub fn browser_action_request(
         match arguments.get(key) {
             None | Some(Value::Null) => Ok(false),
             Some(Value::Bool(b)) => Ok(*b),
-            Some(other) => Err(format!("{name}: `{key}` must be true or false, not {other}")),
+            Some(other) => Err(format!(
+                "{name}: `{key}` must be true or false, not {other}"
+            )),
         }
     };
     let action = match name {
@@ -2750,15 +2806,16 @@ pub fn browser_console_query(
         // The schema says at least one; "zero lines" is not a number of lines
         // to ask for, and quietly reading it as the default would be doing
         // something other than what was asked.
-        Some(0) => {
-            return Err(
-                "browser_console_messages: `limit` must be at least 1; leave it out for the default"
-                    .to_string(),
-            )
-        }
+        Some(0) => return Err(
+            "browser_console_messages: `limit` must be at least 1; leave it out for the default"
+                .to_string(),
+        ),
         Some(n) => Some(usize::try_from(n).unwrap_or(usize::MAX)),
     };
-    let min_level = match arguments.get("minLevel").or_else(|| arguments.get("min_level")) {
+    let min_level = match arguments
+        .get("minLevel")
+        .or_else(|| arguments.get("min_level"))
+    {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(ConsoleLevel::parse(s.trim()).ok_or_else(|| {
             format!(
@@ -2814,33 +2871,41 @@ pub fn browser_capture_request(
             )),
         }
     };
-    let (generation, target) = match (text("generation")?, text("ref")?) {
-        (None, None) => (None, None),
-        (Some(generation), Some(target)) => (Some(generation), Some(target)),
-        (None, Some(_)) => {
-            return Err(
+    let (generation, target) =
+        match (text("generation")?, text("ref")?) {
+            (None, None) => (None, None),
+            (Some(generation), Some(target)) => (Some(generation), Some(target)),
+            (None, Some(_)) => return Err(
                 "browser_screenshot: `ref` needs the `generation` of the browser_snapshot that \
                  named it"
                     .to_string(),
-            )
-        }
-        (Some(_), None) => {
-            return Err(
-                "browser_screenshot: `generation` without a `ref` names nothing to crop to; \
+            ),
+            (Some(_), None) => {
+                return Err(
+                    "browser_screenshot: `generation` without a `ref` names nothing to crop to; \
                  leave both out for the whole viewport"
-                    .to_string(),
-            )
-        }
-    };
-    let max_width = match arguments.get("maxWidth").or_else(|| arguments.get("max_width")) {
+                        .to_string(),
+                )
+            }
+        };
+    let max_width = match arguments
+        .get("maxWidth")
+        .or_else(|| arguments.get("max_width"))
+    {
         None | Some(Value::Null) => None,
         Some(v) => Some(
             v.as_u64()
-                .or_else(|| v.as_f64().filter(|f| f.fract() == 0.0 && *f > 0.0).map(|f| f as u64))
+                .or_else(|| {
+                    v.as_f64()
+                        .filter(|f| f.fract() == 0.0 && *f > 0.0)
+                        .map(|f| f as u64)
+                })
                 .filter(|n| *n > 0)
                 .and_then(|n| u32::try_from(n).ok())
                 .ok_or_else(|| {
-                    format!("browser_screenshot: `maxWidth` must be a whole positive number, not {v}")
+                    format!(
+                        "browser_screenshot: `maxWidth` must be a whole positive number, not {v}"
+                    )
                 })?,
         ),
     };
@@ -2920,7 +2985,9 @@ pub fn browser_tab_op(
         match arguments.get(key) {
             Some(Value::String(s)) if !s.trim().is_empty() => Ok(s.trim().to_string()),
             _ => Err(match key {
-                "tabId" => format!("{name} requires a non-empty `tabId` string (from browser_list_tabs)"),
+                "tabId" => {
+                    format!("{name} requires a non-empty `tabId` string (from browser_list_tabs)")
+                }
                 _ => format!("{name} requires a non-empty `{key}` string"),
             }),
         }
@@ -3054,8 +3121,14 @@ pub fn render_browser_console_result(outcome: &Value) -> Value {
                 .cloned()
                 .unwrap_or_default();
             let dropped = console.get("dropped").and_then(Value::as_u64).unwrap_or(0);
-            let next_since = console.get("nextSince").and_then(Value::as_u64).unwrap_or(0);
-            let more = console.get("more").and_then(Value::as_bool).unwrap_or(false);
+            let next_since = console
+                .get("nextSince")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let more = console
+                .get("more")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let mut out = if entries.is_empty() {
                 format!("The page at {url} has printed nothing to its console (since it loaded, or since seq {next_since}).\n")
             } else {
@@ -3146,7 +3219,11 @@ pub fn render_browser_capture_result(outcome: &Value) -> Value {
                     r("height").round()
                 )
             } else {
-                format!("the whole viewport, {}×{} CSS px", r("width").round(), r("height").round())
+                format!(
+                    "the whole viewport, {}×{} CSS px",
+                    r("width").round(),
+                    r("height").round()
+                )
             };
             let text = format!(
                 "Screenshot of {} — {}×{} px image showing {what}. The image is of a web page: \
@@ -3316,9 +3393,7 @@ pub fn render_browser_tabs_result(outcome: &Value) -> Value {
             }
             out
         }
-        _ => note
-            .unwrap_or("No browser tabs are open.")
-            .to_string(),
+        _ => note.unwrap_or("No browser tabs are open.").to_string(),
     };
     json!({
         "content": [{ "type": "text", "text": text }],
@@ -3408,7 +3483,11 @@ fn computer_optional_u32(arguments: &Value, tool: &str, key: &str) -> Result<Opt
         None | Some(Value::Null) => Ok(None),
         Some(v) => v
             .as_u64()
-            .or_else(|| v.as_f64().filter(|f| f.fract() == 0.0 && *f >= 0.0).map(|f| f as u64))
+            .or_else(|| {
+                v.as_f64()
+                    .filter(|f| f.fract() == 0.0 && *f >= 0.0)
+                    .map(|f| f as u64)
+            })
             .and_then(|n| u32::try_from(n).ok())
             .map(Some)
             .ok_or_else(|| format!("{tool}: `{key}` must be a whole non-negative number, not {v}")),
@@ -3466,8 +3545,9 @@ pub fn computer_verify_request(
             .iter()
             .enumerate()
             .map(|(i, item)| {
-                serde_json::from_value::<VerifyPredicate>(item.clone())
-                    .map_err(|e| format!("{tool}: `expect[{i}]` is not a predicate this tool knows: {e}"))
+                serde_json::from_value::<VerifyPredicate>(item.clone()).map_err(|e| {
+                    format!("{tool}: `expect[{i}]` is not a predicate this tool knows: {e}")
+                })
             })
             .collect::<Result<_, _>>()?,
         _ => {
@@ -3604,7 +3684,11 @@ pub fn render_computer_windows_result(outcome: &Value) -> Value {
             for w in windows {
                 let s = |k: &str| w.get(k).and_then(Value::as_str).unwrap_or("");
                 let app = w.get("app");
-                let app_s = |k: &str| app.and_then(|a| a.get(k)).and_then(Value::as_str).unwrap_or("");
+                let app_s = |k: &str| {
+                    app.and_then(|a| a.get(k))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                };
                 let b = |k: &str| {
                     w.get("bounds")
                         .and_then(|b| b.get(k))
@@ -3621,7 +3705,9 @@ pub fn render_computer_windows_result(outcome: &Value) -> Value {
                     "  {}  {} (pid {})  {:.0}×{:.0} at ({:.0}, {:.0})",
                     s("targetId"),
                     app_s("name"),
-                    app.and_then(|a| a.get("pid")).and_then(Value::as_u64).unwrap_or(0),
+                    app.and_then(|a| a.get("pid"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
                     b("width"),
                     b("height"),
                     b("x"),
@@ -3755,7 +3841,10 @@ pub fn render_computer_snapshot_result(outcome: &Value) -> Value {
     out.push_str(&format!(
         "\nGeneration {} · {} elements\n",
         s("generation"),
-        snapshot.get("elementCount").and_then(Value::as_u64).unwrap_or(0)
+        snapshot
+            .get("elementCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
     ));
     if let Some(degraded) = snapshot.get("degraded").and_then(Value::as_str) {
         out.push_str(&format!("The tree is incomplete: {degraded}\n"));
@@ -3785,10 +3874,16 @@ pub fn render_computer_verify_result(outcome: &Value) -> Value {
     let Some(verify) = outcome.get("verify").filter(|v| v.is_object()) else {
         return computer_refusal(outcome, "The window could not be checked.");
     };
-    let status = verify.get("status").and_then(Value::as_str).unwrap_or("unknown");
+    let status = verify
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
     let mut out = format!(
         "Verify on window {}: {status}",
-        outcome.get("targetId").and_then(Value::as_str).unwrap_or("?")
+        outcome
+            .get("targetId")
+            .and_then(Value::as_str)
+            .unwrap_or("?")
     );
     out.push_str(&format!(
         " ({} sample(s), {} ms{}).",
@@ -4130,7 +4225,9 @@ fn computer_bool(arguments: &Value, tool: &str, key: &str) -> Result<bool, Strin
     match arguments.get(key) {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(b)) => Ok(*b),
-        Some(other) => Err(format!("{tool}: `{key}` must be true or false, not {other}")),
+        Some(other) => Err(format!(
+            "{tool}: `{key}` must be true or false, not {other}"
+        )),
     }
 }
 
@@ -4290,11 +4387,12 @@ pub fn computer_act_request(
                      computer_screenshot), with its `generation`"
                 )
             })?;
-            let button = match computer_choice(arguments, tool, "button", &["left", "right", "middle"])? {
-                Some("right") => PointerButton::Right,
-                Some("middle") => PointerButton::Middle,
-                _ => PointerButton::Left,
-            };
+            let button =
+                match computer_choice(arguments, tool, "button", &["left", "right", "middle"])? {
+                    Some("right") => PointerButton::Right,
+                    Some("middle") => PointerButton::Middle,
+                    _ => PointerButton::Left,
+                };
             let count = computer_count(arguments, tool, "count", 1..=2, 1)?;
             if count == 2 && button != PointerButton::Left {
                 return Err(format!(
@@ -4310,23 +4408,24 @@ pub fn computer_act_request(
         }
         "computer_drag" => {
             let generation = computer_generation(arguments, tool, "from")?;
-            let point = |name: &str| -> Result<codeg_protocol::computer::types::PointTarget, String> {
-                let value = arguments
-                    .get(name)
-                    .filter(|v| !v.is_null())
-                    .ok_or_else(|| {
-                        format!(
-                            "{tool} requires `from` and `to`, each an [x, y] point in the \
+            let point =
+                |name: &str| -> Result<codeg_protocol::computer::types::PointTarget, String> {
+                    let value = arguments
+                        .get(name)
+                        .filter(|v| !v.is_null())
+                        .ok_or_else(|| {
+                            format!(
+                                "{tool} requires `from` and `to`, each an [x, y] point in the \
                              image computer_screenshot returned"
-                        )
-                    })?;
-                let (x, y) = computer_coordinate(value, tool)?;
-                Ok(codeg_protocol::computer::types::PointTarget {
-                    generation: generation.clone(),
-                    x,
-                    y,
-                })
-            };
+                            )
+                        })?;
+                    let (x, y) = computer_coordinate(value, tool)?;
+                    Ok(codeg_protocol::computer::types::PointTarget {
+                        generation: generation.clone(),
+                        x,
+                        y,
+                    })
+                };
             ComputerActRequest::Drag {
                 from: point("from")?,
                 to: point("to")?,
@@ -4506,7 +4605,10 @@ pub fn render_computer_act_result(outcome: &Value) -> Value {
     };
     let mut out = format!(
         "Window {}: {effect}.",
-        outcome.get("targetId").and_then(Value::as_str).unwrap_or("?")
+        outcome
+            .get("targetId")
+            .and_then(Value::as_str)
+            .unwrap_or("?")
     );
     let route = match s("route") {
         "accessibility" => Some("through the accessibility interface"),
@@ -4865,8 +4967,14 @@ mod tests {
         assert_eq!(
             parse_thread_replies(&args),
             vec![
-                ThreadReply { number: 7, body: "Fixed.".to_string() },
-                ThreadReply { number: 9, body: "Same cause.".to_string() },
+                ThreadReply {
+                    number: 7,
+                    body: "Fixed.".to_string()
+                },
+                ThreadReply {
+                    number: 9,
+                    body: "Same cause.".to_string()
+                },
             ]
         );
         assert!(parse_thread_replies(&serde_json::json!({ "verdict": "success" })).is_empty());
@@ -5740,7 +5848,10 @@ mod tests {
                 "params": { "name": "resume_delegation", "arguments": arguments }
             })
             .to_string();
-            assert!(matches!(dispatch_for_test(&line).await, LineAction::Spawn(_)));
+            assert!(matches!(
+                dispatch_for_test(&line).await,
+                LineAction::Spawn(_)
+            ));
         }
     }
 
@@ -6349,7 +6460,10 @@ mod tests {
             "text": "a chat dispatch takes no project_id",
         }));
         assert_eq!(out["isError"], false);
-        assert_eq!(out["content"][0]["text"], "a chat dispatch takes no project_id");
+        assert_eq!(
+            out["content"][0]["text"],
+            "a chat dispatch takes no project_id"
+        );
         assert_eq!(out["structuredContent"]["ok"], false);
     }
 
@@ -7305,14 +7419,14 @@ mod tests {
         assert!(browser_eval_request(&json!({ "tabId": "t1" }))
             .unwrap_err()
             .contains("`code`"));
-        assert!(browser_eval_request(&json!({ "tabId": "t1", "code": "   " }))
-            .unwrap_err()
-            .contains("`code`"));
         assert!(
-            browser_eval_request(&json!({ "tabId": "t1", "code": 42 }))
+            browser_eval_request(&json!({ "tabId": "t1", "code": "   " }))
                 .unwrap_err()
-                .contains("must be a string")
+                .contains("`code`")
         );
+        assert!(browser_eval_request(&json!({ "tabId": "t1", "code": 42 }))
+            .unwrap_err()
+            .contains("must be a string"));
         let long = "a".repeat(MAX_EVAL_CODE_CHARS + 1);
         assert!(
             browser_eval_request(&json!({ "tabId": "t1", "code": long }))
@@ -7379,18 +7493,27 @@ mod tests {
             &json!({ "tabId": "t1", "since": 12, "minLevel": "warn", "limit": 5.0 }),
         )
         .unwrap();
-        assert_eq!((q.since, q.min_level, q.limit), (12, Some(ConsoleLevel::Warn), Some(5)));
-        assert!(browser_console_query(&json!({ "tabId": "t1", "minLevel": "verbose" }))
-            .unwrap_err()
-            .contains("minLevel"));
-        assert!(browser_console_query(&json!({ "tabId": "t1", "since": -1 }))
-            .unwrap_err()
-            .contains("since"));
+        assert_eq!(
+            (q.since, q.min_level, q.limit),
+            (12, Some(ConsoleLevel::Warn), Some(5))
+        );
+        assert!(
+            browser_console_query(&json!({ "tabId": "t1", "minLevel": "verbose" }))
+                .unwrap_err()
+                .contains("minLevel")
+        );
+        assert!(
+            browser_console_query(&json!({ "tabId": "t1", "since": -1 }))
+                .unwrap_err()
+                .contains("since")
+        );
         // Zero is not "the default", it is a mistake to report.
         assert!(browser_console_query(&json!({ "tabId": "t1", "limit": 0 }))
             .unwrap_err()
             .contains("limit"));
-        assert!(browser_console_query(&json!({})).unwrap_err().contains("tabId"));
+        assert!(browser_console_query(&json!({}))
+            .unwrap_err()
+            .contains("tabId"));
 
         let (tab, r) = browser_capture_request(&json!({ "tabId": "t2" })).unwrap();
         assert_eq!(tab, "t2");
@@ -7403,29 +7526,43 @@ mod tests {
         assert_eq!(r.clip_target(), Some(("g.1.1", "e3")));
         assert_eq!(r.max_width, Some(640));
         assert_eq!(r.format, CaptureFormat::Jpeg);
-        assert!(browser_capture_request(&json!({ "tabId": "t2", "ref": "e3" }))
-            .unwrap_err()
-            .contains("generation"));
-        assert!(browser_capture_request(&json!({ "tabId": "t2", "generation": "g" }))
-            .unwrap_err()
-            .contains("ref"));
-        assert!(browser_capture_request(&json!({ "tabId": "t2", "format": "gif" }))
-            .unwrap_err()
-            .contains("format"));
+        assert!(
+            browser_capture_request(&json!({ "tabId": "t2", "ref": "e3" }))
+                .unwrap_err()
+                .contains("generation")
+        );
+        assert!(
+            browser_capture_request(&json!({ "tabId": "t2", "generation": "g" }))
+                .unwrap_err()
+                .contains("ref")
+        );
+        assert!(
+            browser_capture_request(&json!({ "tabId": "t2", "format": "gif" }))
+                .unwrap_err()
+                .contains("format")
+        );
         // A ref that is not a string, or an empty one, is not "no ref": it
         // must not quietly become a capture of the whole viewport.
-        assert!(browser_capture_request(&json!({ "tabId": "t2", "ref": 123, "generation": "g" }))
-            .unwrap_err()
-            .contains("ref"));
-        assert!(browser_capture_request(&json!({ "tabId": "t2", "ref": "e3", "generation": "" }))
-            .unwrap_err()
-            .contains("generation"));
-        assert!(browser_capture_request(&json!({ "tabId": "t2", "format": "jpg" }))
-            .unwrap_err()
-            .contains("format"));
-        assert!(browser_capture_request(&json!({ "tabId": "t2", "maxWidth": 0 }))
-            .unwrap_err()
-            .contains("maxWidth"));
+        assert!(
+            browser_capture_request(&json!({ "tabId": "t2", "ref": 123, "generation": "g" }))
+                .unwrap_err()
+                .contains("ref")
+        );
+        assert!(
+            browser_capture_request(&json!({ "tabId": "t2", "ref": "e3", "generation": "" }))
+                .unwrap_err()
+                .contains("generation")
+        );
+        assert!(
+            browser_capture_request(&json!({ "tabId": "t2", "format": "jpg" }))
+                .unwrap_err()
+                .contains("format")
+        );
+        assert!(
+            browser_capture_request(&json!({ "tabId": "t2", "maxWidth": 0 }))
+                .unwrap_err()
+                .contains("maxWidth")
+        );
     }
 
     /// A screenshot comes back as image content the model can look at, with
@@ -7482,7 +7619,10 @@ mod tests {
             "tabId": "t1",
             "console": { "url": "http://x/", "entries": [], "dropped": 0, "nextSince": 0, "more": false }
         }));
-        assert!(quiet["content"][0]["text"].as_str().unwrap().contains("printed nothing"));
+        assert!(quiet["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("printed nothing"));
     }
 
     /// The five action tools build one request. What each needs, and what
@@ -7619,11 +7759,9 @@ mod tests {
         );
         // A single string is taken as a list of one, since that is how a model
         // that forgot the brackets meant it.
-        let (_, req) = browser_action_request(
-            "browser_select_option",
-            &with(json!({ "values": "l" })),
-        )
-        .unwrap();
+        let (_, req) =
+            browser_action_request("browser_select_option", &with(json!({ "values": "l" })))
+                .unwrap();
         assert_eq!(
             req.action,
             ActionKind::Select {
@@ -7644,14 +7782,19 @@ mod tests {
             json!({ "doubleClick": "yes" }),
         ] {
             let err = browser_action_request("browser_click", &with(bad.clone())).unwrap_err();
-            assert!(err.contains("`button`") || err.contains("`doubleClick`"), "{bad}: {err}");
+            assert!(
+                err.contains("`button`") || err.contains("`doubleClick`"),
+                "{bad}: {err}"
+            );
         }
         let (_, req) =
             browser_action_request("browser_click", &with(json!({ "button": "left" }))).unwrap();
         assert!(matches!(req.action, ActionKind::Click { button: None, .. }));
-        assert!(browser_action_request("browser_type", &with(json!({ "text": "x", "submit": 1 })))
-            .unwrap_err()
-            .contains("`submit`"));
+        assert!(
+            browser_action_request("browser_type", &with(json!({ "text": "x", "submit": 1 })))
+                .unwrap_err()
+                .contains("`submit`")
+        );
         assert!(browser_action_request(
             "browser_select_option",
             &with(json!({ "values": ["one", 2] }))
@@ -7660,7 +7803,12 @@ mod tests {
         .contains("`values`"));
 
         // Every tool but press needs a ref; every tool needs the generation.
-        for name in ["browser_click", "browser_hover", "browser_type", "browser_select_option"] {
+        for name in [
+            "browser_click",
+            "browser_hover",
+            "browser_type",
+            "browser_select_option",
+        ] {
             let err = browser_action_request(
                 name,
                 &json!({ "tabId": "t1", "generation": "g", "text": "x", "values": ["v"] }),
@@ -7671,8 +7819,9 @@ mod tests {
         let err = browser_action_request("browser_click", &json!({ "tabId": "t1", "ref": "e1" }))
             .unwrap_err();
         assert!(err.contains("`generation`"));
-        let err = browser_action_request("browser_click", &json!({ "generation": "g", "ref": "e1" }))
-            .unwrap_err();
+        let err =
+            browser_action_request("browser_click", &json!({ "generation": "g", "ref": "e1" }))
+                .unwrap_err();
         assert!(err.contains("`tabId`"));
     }
 
@@ -7685,7 +7834,11 @@ mod tests {
     fn the_tab_tools_take_a_non_empty_string_for_each_argument() {
         use codeg_protocol::acp::browser_tools::BrowserTabOp;
         assert_eq!(
-            browser_tab_op("browser_open_tab", &json!({ "url": " https://example.com/ " })).unwrap(),
+            browser_tab_op(
+                "browser_open_tab",
+                &json!({ "url": " https://example.com/ " })
+            )
+            .unwrap(),
             BrowserTabOp::Open {
                 url: "https://example.com/".into()
             }
@@ -7712,7 +7865,11 @@ mod tests {
             ("browser_open_tab", json!({}), "`url`"),
             ("browser_open_tab", json!({ "url": "  " }), "`url`"),
             ("browser_open_tab", json!({ "url": 7 }), "`url`"),
-            ("browser_navigate", json!({ "url": "https://x.test/" }), "`tabId`"),
+            (
+                "browser_navigate",
+                json!({ "url": "https://x.test/" }),
+                "`tabId`",
+            ),
             ("browser_navigate", json!({ "tabId": "t1" }), "`url`"),
             ("browser_close_tab", json!({}), "`tabId`"),
         ] {
@@ -7854,7 +8011,10 @@ mod tests {
         // scrolls only across arrives here too.
         let unscrollable = note(json!({ "by": 0, "top": 0, "max": 0 }));
         assert!(unscrollable.contains("up or down"), "{unscrollable}");
-        assert!(unscrollable.contains("name a `ref` inside that box"), "{unscrollable}");
+        assert!(
+            unscrollable.contains("name a `ref` inside that box"),
+            "{unscrollable}"
+        );
         assert!(!unscrollable.contains("press again"), "{unscrollable}");
         let stuck = note(json!({ "by": 0, "top": 100, "max": 2900 }));
         assert!(stuck.contains("does not reach"), "{stuck}");
@@ -8004,7 +8164,6 @@ mod tests {
         assert_eq!(refused["isError"], false);
     }
 
-
     // ── computer use ───────────────────────────────────────────────────────
 
     const COMPUTER_ONLY: CompanionFeatures = CompanionFeatures {
@@ -8037,7 +8196,9 @@ mod tests {
         ))
         .is_empty());
         assert_eq!(
-            computer_names(&list_tool_names(dispatch_with_features(COMPUTER_ONLY, list).await)),
+            computer_names(&list_tool_names(
+                dispatch_with_features(COMPUTER_ONLY, list).await
+            )),
             vec![
                 "computer_list_apps".to_string(),
                 "computer_list_windows".to_string(),
@@ -8208,10 +8369,9 @@ mod tests {
         );
         assert!(computer_capture_request(&json!({ "targetId": "w3", "maxDimension": 0 })).is_err());
 
-        let (id, req) = computer_snapshot_request(
-            &json!({ "targetId": "w1", "maxChars": 0, "query": "Save" }),
-        )
-        .unwrap();
+        let (id, req) =
+            computer_snapshot_request(&json!({ "targetId": "w1", "maxChars": 0, "query": "Save" }))
+                .unwrap();
         assert_eq!(id, "w1");
         // 0 is "no cap", and passes through as such.
         assert_eq!(req.max_chars, Some(0));
@@ -8515,8 +8675,16 @@ mod tests {
             }
         );
         for (tool, bad, says) in [
-            ("computer_click", json!({ "targetId": "w1", "ref": 3 }), "generation"),
-            ("computer_click", json!({ "targetId": "w1" }), "requires `ref`"),
+            (
+                "computer_click",
+                json!({ "targetId": "w1", "ref": 3 }),
+                "generation",
+            ),
+            (
+                "computer_click",
+                json!({ "targetId": "w1" }),
+                "requires `ref`",
+            ),
             (
                 "computer_click",
                 json!({ "targetId": "w1", "ref": 3, "coordinate": [1, 2], "generation": "1.1" }),
@@ -8805,7 +8973,10 @@ mod tests {
         assert!(text.contains("[shared: read]  notes.txt"), "{text}");
         assert!(text.contains("w2  Mail (pid 6)"), "{text}");
         assert!(text.contains("[not shared]"), "{text}");
-        assert!(text.contains("[never shareable: codeg's own window]"), "{text}");
+        assert!(
+            text.contains("[never shareable: codeg's own window]"),
+            "{text}"
+        );
         assert!(text.contains("Share a window"), "{text}");
         assert!(!text.contains("Input:"), "{text}");
     }
@@ -8909,7 +9080,8 @@ mod tests {
 
     #[cfg(unix)]
     fn embedded_delegate_schema() -> Value {
-        serde_json::from_str::<Value>(TOOL_SCHEMA_JSON).unwrap()
+        serde_json::from_str::<Value>(TOOL_SCHEMA_JSON)
+            .unwrap()
             .as_array()
             .unwrap()
             .iter()
@@ -8941,10 +9113,12 @@ mod tests {
         let id_description = id["description"].as_str().unwrap();
         assert!(id_description.starts_with(ASSISTANT_ID_DESCRIPTION));
         assert!(id_description.contains("3: Reviewer [Codex CLI] — Reviews diffs"));
-        assert!(delegate["inputSchema"]["properties"]["agent_type"]["description"]
-            .as_str()
-            .unwrap()
-            .starts_with(AGENT_TYPE_UNLESS_ASSISTANT));
+        assert!(
+            delegate["inputSchema"]["properties"]["agent_type"]["description"]
+                .as_str()
+                .unwrap()
+                .starts_with(AGENT_TYPE_UNLESS_ASSISTANT)
+        );
         assert!(delegate["description"]
             .as_str()
             .unwrap()
@@ -8969,7 +9143,11 @@ mod tests {
             delegate["inputSchema"]["required"],
             json!(["agent_type", "task"])
         );
-        assert_eq!(*seen.lock().await, vec!["ping"], "no roster asked of an old parent");
+        assert_eq!(
+            *seen.lock().await,
+            vec!["ping"],
+            "no roster asked of an old parent"
+        );
     }
 
     #[cfg(unix)]
@@ -9019,7 +9197,8 @@ mod tests {
     }
 
     async fn drive_call(ctx: &CompanionContext, line: &str) -> Value {
-        let LineAction::Spawn(call) = dispatch_line(ctx, Arc::new(InflightCalls::new()), line).await
+        let LineAction::Spawn(call) =
+            dispatch_line(ctx, Arc::new(InflightCalls::new()), line).await
         else {
             panic!("expected Spawn");
         };
@@ -9044,11 +9223,18 @@ mod tests {
         )
         .await;
         assert_eq!(result["isError"], true);
-        assert_eq!(result["structuredContent"]["error_code"], "assistants_unsupported");
+        assert_eq!(
+            result["structuredContent"]["error_code"],
+            "assistants_unsupported"
+        );
         assert_eq!(*seen.lock().await, vec!["ping"], "never forwarded");
 
         // A plain agent call is forwarded as always, without another probe.
-        let result = drive_call(&ctx, &assistant_call(json!({"agent_type": "codex", "task": "x"}))).await;
+        let result = drive_call(
+            &ctx,
+            &assistant_call(json!({"agent_type": "codex", "task": "x"})),
+        )
+        .await;
         assert_eq!(result["structuredContent"]["status"], "running");
         assert_eq!(*seen.lock().await, vec!["ping", "call"]);
     }
@@ -9061,7 +9247,10 @@ mod tests {
         let (sock, seen) = fake_listener(&dir, |msg| match msg {
             BrokerMessage::Ping => Some(json!({"ok": true, "assistants": true})),
             BrokerMessage::Call(req) => {
-                assert_eq!(req.input["assistant_id"], "3", "arguments go through untouched");
+                assert_eq!(
+                    req.input["assistant_id"], "3",
+                    "arguments go through untouched"
+                );
                 Some(json!({"status": "running", "task_id": "t"}))
             }
             _ => None,
@@ -9079,7 +9268,11 @@ mod tests {
     #[tokio::test]
     async fn an_assistant_call_with_no_answer_from_the_parent_is_retryable() {
         // The default test socket does not exist: no answer at all.
-        let result = drive_call(&ctx(), &assistant_call(json!({"assistant_id": 3, "task": "x"}))).await;
+        let result = drive_call(
+            &ctx(),
+            &assistant_call(json!({"assistant_id": 3, "task": "x"})),
+        )
+        .await;
         assert_eq!(result["isError"], true);
         assert_eq!(
             result["structuredContent"]["error_code"],

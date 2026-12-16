@@ -364,7 +364,7 @@ impl AutoProcessor {
         let processor = self.clone();
         tokio::spawn(async move {
             if let Err(refused) = processor.scan(folder_id, trigger).await {
-                tracing::debug!(target: "codeg_lib::forge::auto", 
+                tracing::debug!(target: "codeg_lib::forge::auto",
                     "[forge-auto] {} scan of folder {folder_id} not started: {refused:?}",
                     trigger.as_str()
                 );
@@ -427,12 +427,12 @@ impl AutoProcessor {
         loop {
             let report = self.scan_once(folder_id, trigger).await;
             if let Some(error) = &report.error {
-                tracing::info!(target: "codeg_lib::forge::auto", 
+                tracing::info!(target: "codeg_lib::forge::auto",
                     "[forge-auto] {} scan of folder {folder_id} stopped: {error}",
                     trigger.as_str()
                 );
             } else if !report.created.is_empty() {
-                tracing::info!(target: "codeg_lib::forge::auto", 
+                tracing::info!(target: "codeg_lib::forge::auto",
                     "[forge-auto] {} scan of folder {folder_id} created {} task(s)",
                     trigger.as_str(),
                     report.created.len()

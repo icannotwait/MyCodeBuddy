@@ -44,13 +44,9 @@ async fn send_prompt_linked_preserves_history_when_the_session_was_re_minted() {
     conversation_service::bind_external_id(&db.conn, existing.id, "S1", &[])
         .await
         .unwrap();
-    conversation_service::update_status(
-        &db.conn,
-        existing.id,
-        ConversationStatus::PendingReview,
-    )
-    .await
-    .unwrap();
+    conversation_service::update_status(&db.conn, existing.id, ConversationStatus::PendingReview)
+        .await
+        .unwrap();
 
     let mgr = ConnectionManager::new();
     let conn_id = "conn-reminted";
@@ -125,10 +121,9 @@ async fn send_prompt_linked_drops_the_row_it_minted_when_the_bind_is_refused() {
     let db = test_helpers::fresh_in_memory_db().await;
     let folder_id = test_helpers::seed_folder(&db, "/tmp/conflict-b").await;
 
-    let holder =
-        conversation_service::create(&db.conn, folder_id, AgentType::Codex, None, None)
-            .await
-            .unwrap();
+    let holder = conversation_service::create(&db.conn, folder_id, AgentType::Codex, None, None)
+        .await
+        .unwrap();
     conversation_service::bind_external_id(&db.conn, holder.id, "S_SHARED", &[])
         .await
         .unwrap();
@@ -268,8 +263,7 @@ async fn fork_session_adopts_a_sibling_the_lifecycle_subscriber_already_made() {
         .unwrap()
         .expect("the lifecycle bind preserves S1");
 
-    let (mgr, join) =
-        manager_with_fake_fork("c-raced", pre.id, "session-S2", "session-S1").await;
+    let (mgr, join) = manager_with_fake_fork("c-raced", pre.id, "session-S2", "session-S1").await;
     let result = mgr
         .fork_session(&db, "c-raced", None, None, None)
         .await

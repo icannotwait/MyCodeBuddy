@@ -3,6 +3,6 @@
 pub mod clock;
 pub mod due;
 pub mod gist;
-pub mod read_check;
 pub mod labels;
 pub mod ownership;
+pub mod read_check;

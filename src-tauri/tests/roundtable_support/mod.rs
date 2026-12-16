@@ -30,7 +30,7 @@ pub async fn open_pool(max_connections: u32) -> (TempDir, DatabaseConnection) {
 
 pub async fn scalar_i64(conn: &DatabaseConnection, sql: &str) -> i64 {
     let row = conn
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             sql.to_owned(),
         ))
@@ -42,7 +42,7 @@ pub async fn scalar_i64(conn: &DatabaseConnection, sql: &str) -> i64 {
 
 pub async fn scalar_text(conn: &DatabaseConnection, sql: &str) -> String {
     let row = conn
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             sql.to_owned(),
         ))

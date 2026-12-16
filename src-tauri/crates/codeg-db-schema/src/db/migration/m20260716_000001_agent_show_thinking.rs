@@ -49,14 +49,14 @@ mod tests {
         let conn = Database::connect("sqlite::memory:")
             .await
             .expect("open sqlite");
-        conn.execute(Statement::from_string(
+        conn.execute_raw(Statement::from_string(
             DbBackend::Sqlite,
             "CREATE TABLE agent_setting (id INTEGER PRIMARY KEY, agent_type TEXT NOT NULL)"
                 .to_string(),
         ))
         .await
         .expect("create old schema");
-        conn.execute(Statement::from_string(
+        conn.execute_raw(Statement::from_string(
             DbBackend::Sqlite,
             "INSERT INTO agent_setting (id, agent_type) VALUES (1, 'codex')".to_string(),
         ))

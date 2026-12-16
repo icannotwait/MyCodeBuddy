@@ -166,8 +166,7 @@ impl OutstandingEnvelopes {
 pub(crate) fn is_flush_sensitive(event: &AcpEvent) -> bool {
     use crate::acp::tool_watchdog::ToolWatchdogPhase;
     match event {
-        AcpEvent::TurnAttemptRollback { .. }
-        | AcpEvent::PermissionRequest { .. }
+        AcpEvent::PermissionRequest { .. }
         | AcpEvent::PermissionQueueDepth { .. }
         | AcpEvent::QuestionRequest { .. }
         | AcpEvent::TurnComplete { .. }
@@ -941,10 +940,7 @@ mod tests {
                 session_id: "session-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "grok".into(),
-                mark_awaiting_reply: false,
 
-                termination_source: None,
-                provider_turn_id: None,
             },
             1,
         )
@@ -1167,10 +1163,7 @@ mod tests {
                         session_id: "s".into(),
                         stop_reason: "end_turn".into(),
                         agent_type: "grok".into(),
-                        mark_awaiting_reply: false,
 
-                        termination_source: None,
-                        provider_turn_id: None,
                     },
                 }),
                 1,
@@ -1343,13 +1336,6 @@ mod tests {
             ToolWatchdogPhase::TimedOut,
         ))
         .await;
-    }
-
-    #[test]
-    fn turn_attempt_rollback_is_flush_sensitive() {
-        assert!(is_flush_sensitive(&AcpEvent::TurnAttemptRollback {
-            attempt: 1,
-        }));
     }
 
     #[test]

@@ -60,9 +60,9 @@ use crate::models::personal_agent::{
     PersonalAgentSettings, PersonalAgentSnapshot, PersonalAgentStatus, SegmentInfo, TimelineRow,
     TurnAt, TurnInfo, UsageReading,
 };
-use crate::models::system::{AppLocale, LanguageMode};
 use crate::models::personal_agent_bots::{BotAvatar, BotAvatarExt};
 use crate::models::personal_agent_prefs::TidyMode;
+use crate::models::system::{AppLocale, LanguageMode};
 use crate::models::{AgentType, AssistantAgentConfig, AssistantLabelSnapshot};
 use crate::web::event_bridge::{emit_event, EventEmitter};
 use crate::work_task::compact;
@@ -408,11 +408,19 @@ struct ReplyContent {
 impl ReplyContent {
     fn from_snapshot(s: &ReplySnapshot) -> Self {
         Self {
-            text: s.last_text.as_ref().map(|t| t.text.clone()).unwrap_or_default(),
+            text: s
+                .last_text
+                .as_ref()
+                .map(|t| t.text.clone())
+                .unwrap_or_default(),
             last_text_n: s.last_text.as_ref().map(|t| t.n),
             step_count: s.step_count,
             quotes: s.quotes.clone(),
-            body_quotes: s.last_text.as_ref().map(|t| t.quotes.clone()).unwrap_or_default(),
+            body_quotes: s
+                .last_text
+                .as_ref()
+                .map(|t| t.quotes.clone())
+                .unwrap_or_default(),
             reads: s.reads.clone(),
             texts: Some(s.texts.clone()),
         }
@@ -677,11 +685,7 @@ impl PersonalAgentEngine {
 
     /// An engine for tests running one given assistant (`None`: the primary).
     #[cfg(test)]
-    pub fn new_for_bot_test(
-        db: AppDatabase,
-        data_dir: PathBuf,
-        bot: Option<i32>,
-    ) -> Arc<Self> {
+    pub fn new_for_bot_test(db: AppDatabase, data_dir: PathBuf, bot: Option<i32>) -> Arc<Self> {
         let engine = Self::new(
             db,
             ConnectionManager::new(),
@@ -1252,7 +1256,9 @@ impl PersonalAgentEngine {
     /// The copy owner row `from` was sent again as.
     async fn copy_of(&self, from: Option<i32>) -> Result<TimelineRow, String> {
         let first = match from {
-            Some(id) => svc::get_row(&self.db.conn, id).await.map_err(|e| e.to_string())?,
+            Some(id) => svc::get_row(&self.db.conn, id)
+                .await
+                .map_err(|e| e.to_string())?,
             None => None,
         };
         let copy = first
@@ -1331,7 +1337,9 @@ impl PersonalAgentEngine {
         // settling, and the questions they answer (§5.3).
         match matter_svc::settle_stranded_owner_rows(&self.db.conn, self.bot().await).await {
             Ok(moved) => self.emit_moved(moved),
-            Err(e) => tracing::warn!(target: "codeg_lib::personal_agent::engine", "[personal_agent] stranded owner messages not settled: {e}"),
+            Err(e) => {
+                tracing::warn!(target: "codeg_lib::personal_agent::engine", "[personal_agent] stranded owner messages not settled: {e}")
+            }
         }
         // The ledger first: a send that never went out puts its round back
         // before the dispatches still running are marked interrupted.
@@ -1559,7 +1567,8 @@ impl PersonalAgentEngine {
                 options,
                 ..
             } => {
-                self.record_permission_request(request_id, tool_call, options).await;
+                self.record_permission_request(request_id, tool_call, options)
+                    .await;
             }
             AcpEvent::PermissionResolved {
                 request_id,
@@ -1752,8 +1761,13 @@ impl PersonalAgentEngine {
         tool_call: &serde_json::Value,
         options: &[crate::acp::types::PermissionOptionInfo],
     ) {
-        if let Ok(Some(_)) =
-            svc::row_by_ref(&self.db.conn, self.bot().await, TimelineKind::Permission, request_id).await
+        if let Ok(Some(_)) = svc::row_by_ref(
+            &self.db.conn,
+            self.bot().await,
+            TimelineKind::Permission,
+            request_id,
+        )
+        .await
         {
             return;
         }
@@ -1791,8 +1805,13 @@ impl PersonalAgentEngine {
         option_id: Option<&str>,
         origin: Option<&crate::acp::types::PermissionAnswerOrigin>,
     ) {
-        let Ok(Some(row)) =
-            svc::row_by_ref(&self.db.conn, self.bot().await, TimelineKind::Permission, request_id).await
+        let Ok(Some(row)) = svc::row_by_ref(
+            &self.db.conn,
+            self.bot().await,
+            TimelineKind::Permission,
+            request_id,
+        )
+        .await
         else {
             return;
         };
@@ -1804,7 +1823,12 @@ impl PersonalAgentEngine {
         if let Some(map) = data.as_object_mut() {
             map.insert(
                 "state".into(),
-                if option_id.is_some() { "answered" } else { "withdrawn" }.into(),
+                if option_id.is_some() {
+                    "answered"
+                } else {
+                    "withdrawn"
+                }
+                .into(),
             );
             map.insert("option_id".into(), option_id.into());
             map.insert(
@@ -1826,8 +1850,13 @@ impl PersonalAgentEngine {
         question_id: &str,
         questions: &[crate::acp::question::QuestionSpec],
     ) {
-        if let Ok(Some(_)) =
-            svc::row_by_ref(&self.db.conn, self.bot().await, TimelineKind::Question, question_id).await
+        if let Ok(Some(_)) = svc::row_by_ref(
+            &self.db.conn,
+            self.bot().await,
+            TimelineKind::Question,
+            question_id,
+        )
+        .await
         {
             return;
         }
@@ -1855,8 +1884,13 @@ impl PersonalAgentEngine {
     }
 
     async fn record_plan_request(&self, approval_id: &str, plan_markdown: &str) {
-        if let Ok(Some(_)) =
-            svc::row_by_ref(&self.db.conn, self.bot().await, TimelineKind::Question, approval_id).await
+        if let Ok(Some(_)) = svc::row_by_ref(
+            &self.db.conn,
+            self.bot().await,
+            TimelineKind::Question,
+            approval_id,
+        )
+        .await
         {
             return;
         }
@@ -1875,7 +1909,13 @@ impl PersonalAgentEngine {
     /// stays, and a duplicate answer, a second window's, or a late event
     /// never writes over it.
     async fn settle_question_row(&self, ref_id: &str, how: Settled) {
-        let Ok(Some(row)) = svc::row_by_ref(&self.db.conn, self.bot().await, TimelineKind::Question, ref_id).await
+        let Ok(Some(row)) = svc::row_by_ref(
+            &self.db.conn,
+            self.bot().await,
+            TimelineKind::Question,
+            ref_id,
+        )
+        .await
         else {
             return;
         };
@@ -1918,7 +1958,10 @@ impl PersonalAgentEngine {
         answer: crate::acp::question::QuestionAnswer,
     ) -> Result<crate::acp::types::AnswerOutcome, String> {
         // Asked by another assistant, shown here too: answered there.
-        if let Some(source) = self.mirror_source(TimelineKind::Question, question_id).await {
+        if let Some(source) = self
+            .mirror_source(TimelineKind::Question, question_id)
+            .await
+        {
             return Box::pin(source.answer_question(question_id, answer)).await;
         }
         let conn_id = self.require_connection().await?;
@@ -1933,7 +1976,8 @@ impl PersonalAgentEngine {
                 crate::acp::types::AnswerOrigin::User,
             )
             .await;
-        self.settle_question_row(question_id, Settled::by(&outcome)).await;
+        self.settle_question_row(question_id, Settled::by(&outcome))
+            .await;
         Ok(outcome)
     }
 
@@ -1943,7 +1987,10 @@ impl PersonalAgentEngine {
         approval_id: &str,
         answer: crate::acp::plan_approval::PlanApprovalAnswer,
     ) -> Result<crate::acp::types::AnswerOutcome, String> {
-        if let Some(source) = self.mirror_source(TimelineKind::Question, approval_id).await {
+        if let Some(source) = self
+            .mirror_source(TimelineKind::Question, approval_id)
+            .await
+        {
             return Box::pin(source.answer_plan_approval(approval_id, answer)).await;
         }
         let conn_id = self.require_connection().await?;
@@ -1956,7 +2003,8 @@ impl PersonalAgentEngine {
                 crate::acp::types::AnswerOrigin::User,
             )
             .await;
-        self.settle_question_row(approval_id, Settled::by(&outcome)).await;
+        self.settle_question_row(approval_id, Settled::by(&outcome))
+            .await;
         Ok(outcome)
     }
 
@@ -1968,7 +2016,10 @@ impl PersonalAgentEngine {
         request_id: &str,
         option_id: &str,
     ) -> Result<crate::acp::ext_permission::PermissionSettlement, String> {
-        if let Some(source) = self.mirror_source(TimelineKind::Permission, request_id).await {
+        if let Some(source) = self
+            .mirror_source(TimelineKind::Permission, request_id)
+            .await
+        {
             return Box::pin(source.respond_permission(request_id, option_id)).await;
         }
         let conn_id = self.require_connection().await?;
@@ -2018,7 +2069,10 @@ impl PersonalAgentEngine {
             };
             (
                 s.turn_in_flight,
-                matches!(s.status, ConnectionStatus::Disconnected | ConnectionStatus::Error),
+                matches!(
+                    s.status,
+                    ConnectionStatus::Disconnected | ConnectionStatus::Error
+                ),
                 s.event_seq,
                 capture,
             )
@@ -2085,8 +2139,9 @@ impl PersonalAgentEngine {
         tokio::spawn(async move {
             let wait = {
                 let p = engine.reply_push.lock().await;
-                p.last_push
-                    .map(|t| (t + REPLY_PUSH_GAP).saturating_duration_since(tokio::time::Instant::now()))
+                p.last_push.map(|t| {
+                    (t + REPLY_PUSH_GAP).saturating_duration_since(tokio::time::Instant::now())
+                })
             };
             if let Some(wait) = wait.filter(|w| !w.is_zero()) {
                 tokio::time::sleep(wait).await;
@@ -2248,7 +2303,10 @@ impl PersonalAgentEngine {
             .and_then(|d| serde_json::from_str::<serde_json::Value>(d).ok())
             .unwrap_or_else(|| serde_json::json!({ "state": "running" }));
         if let Some(map) = data.as_object_mut() {
-            map.insert("current".into(), serde_json::to_value(&snap.current).unwrap_or_default());
+            map.insert(
+                "current".into(),
+                serde_json::to_value(&snap.current).unwrap_or_default(),
+            );
             map.insert(
                 "last_text".into(),
                 serde_json::to_value(&snap.last_text).unwrap_or_default(),
@@ -2377,7 +2435,11 @@ impl PersonalAgentEngine {
 
     // ── segment state ───────────────────────────────────────────────────────
 
-    pub(super) async fn update_segment_state(&self, segment_id: i32, f: impl FnOnce(&mut SegmentState)) {
+    pub(super) async fn update_segment_state(
+        &self,
+        segment_id: i32,
+        f: impl FnOnce(&mut SegmentState),
+    ) {
         // One read-and-write at a time, whichever assistant's engine makes
         // it: a flag another engine sets (a persona changed from outside) is
         // never written over by an older copy.
@@ -2410,7 +2472,11 @@ impl PersonalAgentEngine {
     /// the transcript second — and the transcript only when it describes the
     /// session the connection actually holds (see the kanban's
     /// `context_reading` for why "close enough" is never good enough).
-    async fn context_reading(&self, conn_id: &str, conversation_id: Option<i32>) -> Option<UsageReading> {
+    async fn context_reading(
+        &self,
+        conn_id: &str,
+        conversation_id: Option<i32>,
+    ) -> Option<UsageReading> {
         if let Some(live) = self.live_reading(conn_id).await {
             return Some(live);
         }
@@ -2423,19 +2489,22 @@ impl PersonalAgentEngine {
             .await
             .external_id
             .clone()?;
-        let row = crate::db::service::conversation_service::get_by_id(&self.db.conn, conversation_id)
-            .await
-            .ok()?;
+        let row =
+            crate::db::service::conversation_service::get_by_id(&self.db.conn, conversation_id)
+                .await
+                .ok()?;
         if !compact::transcript_describes_live_session(
             row.external_id.as_deref(),
             Some(live_session.as_str()),
         ) {
             return None;
         }
-        let (detail, _) =
-            crate::commands::conversation_ops::get_folder_conversation_core(&self.db.conn, conversation_id)
-                .await
-                .ok()?;
+        let (detail, _) = crate::commands::conversation_ops::get_folder_conversation_core(
+            &self.db.conn,
+            conversation_id,
+        )
+        .await
+        .ok()?;
         let stats = detail.session_stats?;
         let percent = stats
             .context_window_usage_percent
@@ -2640,12 +2709,18 @@ impl PersonalAgentEngine {
             if let Some(reason) = open.pending_reason {
                 self.end_segment(open, reason).await;
                 let new = self.start_segment(&config, reason, Some(open)).await?;
-                return self.connect_fresh(row, &config, new, &workdir, folder_id).await;
+                return self
+                    .connect_fresh(row, &config, new, &workdir, folder_id)
+                    .await;
             }
         }
         let Some(seg) = seg else {
-            let new = self.start_segment(&config, SegmentReason::First, None).await?;
-            return self.connect_fresh(row, &config, new, &workdir, folder_id).await;
+            let new = self
+                .start_segment(&config, SegmentReason::First, None)
+                .await?;
+            return self
+                .connect_fresh(row, &config, new, &workdir, folder_id)
+                .await;
         };
 
         // The live connection of this segment, if there is one.
@@ -2668,39 +2743,38 @@ impl PersonalAgentEngine {
             self.drop_connection(&conn_id).await;
         }
         match seg.agent_session_id.clone() {
-            Some(session_id) => {
-                match self
-                    .resume(row, &seg, &session_id, &workdir)
-                    .await
-                {
-                    Ok(conn_id) => {
-                        self.marker(
-                            Some(seg.id),
-                            "reconnected",
-                            "Reconnected to the same session.",
-                            serde_json::json!({}),
-                        )
-                        .await;
-                        Ok(Session {
-                            segment: seg,
-                            conn_id,
-                            folder_id,
-                            fresh: false,
-                        })
-                    }
-                    Err(e) => {
-                        tracing::info!(target: "codeg_lib::personal_agent::engine", "[personal_agent] resume failed, new segment: {e}");
-                        self.end_segment(&seg, SegmentReason::Recovery).await;
-                        let new = self
-                            .start_segment(&config, SegmentReason::Recovery, Some(&seg))
-                            .await?;
-                        self.connect_fresh(row, &config, new, &workdir, folder_id).await
-                    }
+            Some(session_id) => match self.resume(row, &seg, &session_id, &workdir).await {
+                Ok(conn_id) => {
+                    self.marker(
+                        Some(seg.id),
+                        "reconnected",
+                        "Reconnected to the same session.",
+                        serde_json::json!({}),
+                    )
+                    .await;
+                    Ok(Session {
+                        segment: seg,
+                        conn_id,
+                        folder_id,
+                        fresh: false,
+                    })
                 }
-            }
+                Err(e) => {
+                    tracing::info!(target: "codeg_lib::personal_agent::engine", "[personal_agent] resume failed, new segment: {e}");
+                    self.end_segment(&seg, SegmentReason::Recovery).await;
+                    let new = self
+                        .start_segment(&config, SegmentReason::Recovery, Some(&seg))
+                        .await?;
+                    self.connect_fresh(row, &config, new, &workdir, folder_id)
+                        .await
+                }
+            },
             // Never got as far as a session (its first delivery failed before
             // the agent answered): start this same segment's session afresh.
-            None => self.connect_fresh(row, &config, seg, &workdir, folder_id).await,
+            None => {
+                self.connect_fresh(row, &config, seg, &workdir, folder_id)
+                    .await
+            }
         }
     }
 
@@ -2711,11 +2785,13 @@ impl PersonalAgentEngine {
         workdir: &std::path::Path,
     ) -> Result<i32, String> {
         let path = workdir.to_string_lossy().to_string();
-        let folder = crate::db::service::folder_service::ensure_personal_folder(&self.db.conn, &path)
-            .await
-            .map_err(|e| e.to_string())?;
+        let folder =
+            crate::db::service::folder_service::ensure_personal_folder(&self.db.conn, &path)
+                .await
+                .map_err(|e| e.to_string())?;
         if row.folder_id != Some(folder.id) {
-            let _ = svc::set_workdir(&self.db.conn, row.id, row.workdir.clone(), Some(folder.id)).await;
+            let _ =
+                svc::set_workdir(&self.db.conn, row.id, row.workdir.clone(), Some(folder.id)).await;
         }
         Ok(folder.id)
     }
@@ -2739,7 +2815,8 @@ impl PersonalAgentEngine {
         if let Some(c) = conn {
             let _ = self.manager.disconnect(&c).await;
         }
-        let usage_json = usage.map(|u| serde_json::json!({ "used": u.used, "size": u.size }).to_string());
+        let usage_json =
+            usage.map(|u| serde_json::json!({ "used": u.used, "size": u.size }).to_string());
         let _ = svc::end_segment(&self.db.conn, seg.id, reason, usage_json).await;
     }
 
@@ -2772,7 +2849,10 @@ impl PersonalAgentEngine {
         self.marker(
             Some(seg.id),
             "segment_start",
-            format!("Session {} started on {}.", seg.seq, config.label_snapshot.agent),
+            format!(
+                "Session {} started on {}.",
+                seg.seq, config.label_snapshot.agent
+            ),
             serde_json::json!({
                 "seq": seg.seq,
                 "reason": reason,
@@ -2847,7 +2927,8 @@ impl PersonalAgentEngine {
         .await
         .map_err(|e| e.to_string())?;
         let _ =
-            crate::db::service::conversation_service::lock_title(&self.db.conn, conversation.id).await;
+            crate::db::service::conversation_service::lock_title(&self.db.conn, conversation.id)
+                .await;
         let _ = svc::set_segment_session(&self.db.conn, seg.id, Some(conversation.id), None).await;
         {
             let mut st = self.state.lock().await;
@@ -2894,7 +2975,8 @@ impl PersonalAgentEngine {
             let snap = serde_json::from_str::<AssistantAgentConfig>(&seg.agent_options).ok();
             (
                 snap.as_ref().and_then(|s| s.agent_options.mode_id.clone()),
-                snap.map(|s| s.agent_options.config_values).unwrap_or_default(),
+                snap.map(|s| s.agent_options.config_values)
+                    .unwrap_or_default(),
             )
         };
         let env = crate::commands::acp::build_session_runtime_env(
@@ -2948,7 +3030,8 @@ impl PersonalAgentEngine {
         session: &Session,
     ) -> Result<Option<String>, String> {
         let config = brain_of(row).ok_or("the personal agent's agent is not readable")?;
-        let agent_type = AgentType::from_wire(&session.segment.agent_type).unwrap_or(config.agent_type);
+        let agent_type =
+            AgentType::from_wire(&session.segment.agent_type).unwrap_or(config.agent_type);
         let settings = settings_of(row);
         let advertised = match self.manager.get_state(&session.conn_id).await {
             Some(state) => state.read().await.available_commands.clone(),
@@ -3346,14 +3429,19 @@ impl PersonalAgentEngine {
                 .and_then(|v| v.as_i64())
                 .and_then(|id| i32::try_from(id).ok())
             {
-                Some(id) => svc::item_of_dispatch(&self.db.conn, id).await.ok().flatten(),
+                Some(id) => svc::item_of_dispatch(&self.db.conn, id)
+                    .await
+                    .ok()
+                    .flatten(),
                 None => None,
             };
             let on_done = match item {
                 Some(item) => item.on_done,
-                None => payload
-                    .as_ref()
-                    .and_then(|p| p.get("on_done").and_then(|v| v.as_str()).map(str::to_string)),
+                None => payload.as_ref().and_then(|p| {
+                    p.get("on_done")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                }),
             };
             lines.push(cards::EventLine {
                 row_id: cards.get(&e.id).copied(),
@@ -3389,8 +3477,14 @@ impl PersonalAgentEngine {
         // handling is to be carried on.
         let mut gave_way = resent_from.is_empty();
         for b in &batches {
-            for d in svc::dispatches_of_batch(&self.db.conn, *b).await.unwrap_or_default() {
-                dispatched.push(format!("d{} \"{}\" ({:?}, {:?})", d.id, d.title, d.mode, d.state));
+            for d in svc::dispatches_of_batch(&self.db.conn, *b)
+                .await
+                .unwrap_or_default()
+            {
+                dispatched.push(format!(
+                    "d{} \"{}\" ({:?}, {:?})",
+                    d.id, d.title, d.mode, d.state
+                ));
             }
             if gave_way && !self.gave_way(*b).await {
                 gave_way = false;
@@ -3551,7 +3645,8 @@ impl PersonalAgentEngine {
             cards_text.push(cards::state_card(&identity, &items, &team_text));
             carried.state_card = true;
             owner_given = true;
-        } else if seg_state.persona_resend || session.segment.persona_digest.as_deref() != Some(&digest)
+        } else if seg_state.persona_resend
+            || session.segment.persona_digest.as_deref() != Some(&digest)
         {
             // Changed between turns, not by the agent itself: its own edits
             // are folded into the digest at the end of each of its turns.
@@ -3564,9 +3659,8 @@ impl PersonalAgentEngine {
         // it is told what changed. A new session starts from it as it is; a
         // compacted one keeps what it knew, so it is told too.
         let guide_given = carried.handoff;
-        let guide_told = !guide_given
-            && guide_digest.is_some()
-            && seg_state.guide_digest != guide_digest;
+        let guide_told =
+            !guide_given && guide_digest.is_some() && seg_state.guide_digest != guide_digest;
         if guide_told {
             // What changed since the one it was given, when that is kept.
             let changes = seg_state
@@ -3603,7 +3697,9 @@ impl PersonalAgentEngine {
         let worker_bot = row.kind == BotKind::Worker;
         let mut prefs_handed = false;
         if carried.handoff || carried.state_card {
-            cards_text.push(crate::models::personal_agent_prefs::prefs_block(&prefs_now, worker_bot));
+            cards_text.push(crate::models::personal_agent_prefs::prefs_block(
+                &prefs_now, worker_bot,
+            ));
             prefs_handed = true;
         } else if seg_state.prefs_given.as_ref() != Some(&prefs_now)
             || seg_state
@@ -3794,7 +3890,10 @@ impl PersonalAgentEngine {
             .collect();
         let linked = linked_answers(
             &self.db.conn,
-            owners.iter().zip(&owner_data).map(|(o, d)| (o.id, d.as_ref())),
+            owners
+                .iter()
+                .zip(&owner_data)
+                .map(|(o, d)| (o.id, d.as_ref())),
         )
         .await;
         for (o, data) in owners.iter().zip(owner_data) {
@@ -3946,9 +4045,10 @@ impl PersonalAgentEngine {
             self.pump_again.store(true, Ordering::SeqCst);
             return Ok(());
         }
-        let read_cards = svc::set_result_rows_read(&self.db.conn, self.bot().await, &taken, Some(Utc::now()))
-            .await
-            .unwrap_or_default();
+        let read_cards =
+            svc::set_result_rows_read(&self.db.conn, self.bot().await, &taken, Some(Utc::now()))
+                .await
+                .unwrap_or_default();
         self.note_routine_batch(&events, batch.id).await;
         self.note_brief_batch(&events, batch.id).await;
         // An internal turn — the nightly tidy-up, a look back at work — has
@@ -4095,9 +4195,10 @@ impl PersonalAgentEngine {
             let returned = svc::revert_batch_events(&self.db.conn, batch.id)
                 .await
                 .unwrap_or_default();
-            let unread = svc::set_result_rows_read(&self.db.conn, self.bot().await, &returned, None)
-                .await
-                .unwrap_or_default();
+            let unread =
+                svc::set_result_rows_read(&self.db.conn, self.bot().await, &returned, None)
+                    .await
+                    .unwrap_or_default();
             if let Some(r) = reply.as_ref() {
                 self.discard_reply(r.id).await;
             }
@@ -4112,7 +4213,11 @@ impl PersonalAgentEngine {
             )
             .await;
             self.emit_rows(back.into_iter().map(svc::to_row).collect());
-            if matches!(e, crate::acp::error::AcpError::ProcessExited | crate::acp::error::AcpError::ConnectionNotFound(_)) {
+            if matches!(
+                e,
+                crate::acp::error::AcpError::ProcessExited
+                    | crate::acp::error::AcpError::ConnectionNotFound(_)
+            ) {
                 self.drop_connection(&session.conn_id).await;
             }
             return Err(format!("delivery not sent: {e}"));
@@ -4128,17 +4233,22 @@ impl PersonalAgentEngine {
             self.update_segment_state(session.segment.id, |s| s.persona_resend = false)
                 .await;
         }
-        let _ = svc::set_segment_persona_digest(&self.db.conn, session.segment.id, Some(digest)).await;
+        let _ =
+            svc::set_segment_persona_digest(&self.db.conn, session.segment.id, Some(digest)).await;
         if owner_given {
-            self.update_segment_state(session.segment.id, |s| s.owner_digest = owner_digest.clone())
-                .await;
+            self.update_segment_state(session.segment.id, |s| {
+                s.owner_digest = owner_digest.clone()
+            })
+            .await;
         }
         if guide_given || guide_told {
             if let Some(text) = guide_text.as_deref() {
                 workdir::keep_given_guide(&self.data_dir, row.id, text);
             }
-            self.update_segment_state(session.segment.id, |s| s.guide_digest = guide_digest.clone())
-                .await;
+            self.update_segment_state(session.segment.id, |s| {
+                s.guide_digest = guide_digest.clone()
+            })
+            .await;
         }
         if prefs_handed {
             self.update_segment_state(session.segment.id, |s| {
@@ -4159,7 +4269,10 @@ impl PersonalAgentEngine {
         }
         let primary = svc::primary_bot(&self.db.conn).await.ok().flatten();
         Some(match primary {
-            Some(p) => workdir::read_text(&workdir::workdir_of_bot(&self.data_dir, &p), workdir::USER_FILE),
+            Some(p) => workdir::read_text(
+                &workdir::workdir_of_bot(&self.data_dir, &p),
+                workdir::USER_FILE,
+            ),
             None => String::new(),
         })
     }
@@ -4397,7 +4510,7 @@ impl PersonalAgentEngine {
             ReplyCapture::Live(snap) => ReplyContent::from_snapshot(snap),
             ReplyCapture::Checkpoint => {
                 if turn.reply_token.is_some() {
-                    tracing::info!(target: "codeg_lib::personal_agent::engine", 
+                    tracing::info!(target: "codeg_lib::personal_agent::engine",
                         "[personal_agent] the reply of batch {} is settled from its last checkpoint",
                         turn.batch_id
                     );
@@ -4419,7 +4532,10 @@ impl PersonalAgentEngine {
         // landed finished as any other.
         let preempted = turn.preempted && canceled;
         let rejected = stop.as_deref() == Some("rejected");
-        let interrupted = preempted || lost.is_some() || turn.overflow || rejected
+        let interrupted = preempted
+            || lost.is_some()
+            || turn.overflow
+            || rejected
             || (turn.error.is_some() && !has_text && !canceled);
         let why = if preempted {
             "preempted"
@@ -4435,9 +4551,11 @@ impl PersonalAgentEngine {
         // The face says how it went for a few seconds (10.6): a stop the
         // owner asked for, or one to give way to them, is neither.
         if interrupted && !preempted {
-            self.flash_face(crate::models::personal_agent_roster::FaceState::Failed).await;
+            self.flash_face(crate::models::personal_agent_roster::FaceState::Failed)
+                .await;
         } else if !canceled {
-            self.flash_face(crate::models::personal_agent_roster::FaceState::Done).await;
+            self.flash_face(crate::models::personal_agent_roster::FaceState::Done)
+                .await;
         }
 
         // The reply settles in place: the page saw it stream there. Pushed
@@ -4454,51 +4572,51 @@ impl PersonalAgentEngine {
                     ver: snap.ver,
                 });
             }
-            reported = self.settle_reply(
-                row.id,
-                turn.started_at,
-                ReplyOutcome {
-                    state: if interrupted {
-                        "interrupted"
-                    } else if canceled {
-                        "canceled"
-                    } else if silent {
-                        "silent"
-                    } else {
-                        "done"
+            reported = self
+                .settle_reply(
+                    row.id,
+                    turn.started_at,
+                    ReplyOutcome {
+                        state: if interrupted {
+                            "interrupted"
+                        } else if canceled {
+                            "canceled"
+                        } else if silent {
+                            "silent"
+                        } else {
+                            "done"
+                        },
+                        why: interrupted.then_some(why),
+                        stop_reason: stop.clone(),
+                        error: turn.error.clone().or(lost.clone()),
                     },
-                    why: interrupted.then_some(why),
-                    stop_reason: stop.clone(),
-                    error: turn.error.clone().or(lost.clone()),
-                },
-                content,
-                turn.auto_quote,
-                // Only a reply the agent ended itself, with no error on the
-                // way, said what it meant to (a turn cut off at its request
-                // or token limit, or refused, may have said only "I'll look").
-                // A message the owner steered in is answered too: the card
-                // is no longer all it was given — nor is it once
-                // `dispatch_wait` handed it another: only its marker says
-                // then.
-                &if said_in_full {
-                    Covers {
-                        sole: turn
-                            .covers_from
-                            .sole
-                            .filter(|_| turn.owner_row_ids.is_empty() && turn.waited.is_empty()),
-                        rows: turn
-                            .covers_from
-                            .rows
-                            .iter()
-                            .chain(&turn.waited)
-                            .copied()
-                            .collect(),
-                    }
-                } else {
-                    Covers::default()
-                },
-            )
-            .await;
+                    content,
+                    turn.auto_quote,
+                    // Only a reply the agent ended itself, with no error on the
+                    // way, said what it meant to (a turn cut off at its request
+                    // or token limit, or refused, may have said only "I'll look").
+                    // A message the owner steered in is answered too: the card
+                    // is no longer all it was given — nor is it once
+                    // `dispatch_wait` handed it another: only its marker says
+                    // then.
+                    &if said_in_full {
+                        Covers {
+                            sole: turn.covers_from.sole.filter(|_| {
+                                turn.owner_row_ids.is_empty() && turn.waited.is_empty()
+                            }),
+                            rows: turn
+                                .covers_from
+                                .rows
+                                .iter()
+                                .chain(&turn.waited)
+                                .copied()
+                                .collect(),
+                        }
+                    } else {
+                        Covers::default()
+                    },
+                )
+                .await;
         }
         if let Some(token) = turn.reply_token.as_deref() {
             if let Some(state) = self.manager.get_state(&turn.conn_id).await {
@@ -4519,7 +4637,7 @@ impl PersonalAgentEngine {
         if let Some(host) = self.host_ref() {
             host.turn_over(&took);
         }
-                if turn.team_digest.is_some() && (interrupted || turn.agent_compacted) {
+        if turn.team_digest.is_some() && (interrupted || turn.agent_compacted) {
             let _ = svc::set_segment_team_digest(&self.db.conn, turn.segment_id, None).await;
         }
         if interrupted {
@@ -4535,7 +4653,8 @@ impl PersonalAgentEngine {
             if preempted {
                 let _ = svc::set_batch_why(&self.db.conn, turn.batch_id, "preempted").await;
             }
-            self.interrupt_delivery(turn.batch_id, Some(turn.segment_id), why).await;
+            self.interrupt_delivery(turn.batch_id, Some(turn.segment_id), why)
+                .await;
             if turn.overflow {
                 self.on_overflow(turn.segment_id).await;
             } else if preempted {
@@ -4553,7 +4672,11 @@ impl PersonalAgentEngine {
             let _ = svc::finish_batch(
                 &self.db.conn,
                 turn.batch_id,
-                if canceled { BatchStatus::Canceled } else { BatchStatus::Completed },
+                if canceled {
+                    BatchStatus::Canceled
+                } else {
+                    BatchStatus::Completed
+                },
                 stop.clone(),
                 turn.error.clone(),
                 None,
@@ -4684,7 +4807,9 @@ impl PersonalAgentEngine {
         };
         let state = SegmentState::parse(&seg.state);
         if state.overflow_compacted {
-            let _ = svc::set_pending_reason(&self.db.conn, segment_id, Some(SegmentReason::Overflow)).await;
+            let _ =
+                svc::set_pending_reason(&self.db.conn, segment_id, Some(SegmentReason::Overflow))
+                    .await;
             self.marker(
                 Some(segment_id),
                 "overflow",
@@ -4693,7 +4818,8 @@ impl PersonalAgentEngine {
             )
             .await;
         } else {
-            self.update_segment_state(segment_id, |s| s.force_compact = true).await;
+            self.update_segment_state(segment_id, |s| s.force_compact = true)
+                .await;
             self.marker(
                 Some(segment_id),
                 "overflow",
@@ -4714,7 +4840,10 @@ impl PersonalAgentEngine {
         let workdir = self.workdir_of(&row);
         let digest = workdir::persona_digest(&workdir, &row.name);
         let _ = svc::set_segment_persona_digest(&self.db.conn, turn.segment_id, Some(digest)).await;
-        let seg = svc::get_segment(&self.db.conn, turn.segment_id).await.ok().flatten();
+        let seg = svc::get_segment(&self.db.conn, turn.segment_id)
+            .await
+            .ok()
+            .flatten();
         if let Some(seg) = seg.as_ref() {
             if seg.agent_session_id.is_none() {
                 let held = match self.manager.get_state(&turn.conn_id).await {
@@ -4726,7 +4855,9 @@ impl PersonalAgentEngine {
                 }
             }
             let settings = settings_of(&row);
-            let reading = self.context_reading(&turn.conn_id, seg.conversation_id).await;
+            let reading = self
+                .context_reading(&turn.conn_id, seg.conversation_id)
+                .await;
             // Read and written in one hold: what changed in the state
             // meanwhile stays.
             let mut paused = false;
@@ -4932,7 +5063,8 @@ impl PersonalAgentEngine {
         blocks: Vec<PromptInputBlock>,
         reply_to: Option<i32>,
     ) -> Result<TimelineRow, String> {
-        self.queue_owner_message(text, blocks, reply_to, Origin::Typed, None, None).await
+        self.queue_owner_message(text, blocks, reply_to, Origin::Typed, None, None)
+            .await
     }
 
     /// The page's send: [`Self::send_owner_message`], answering question
@@ -5241,7 +5373,11 @@ impl PersonalAgentEngine {
             }
             _ => match resent_from {
                 Some(from) => self.push_resent_row(row, from).await?,
-                None => Some(self.push_row(row).await.ok_or("could not record the message")?),
+                None => Some(
+                    self.push_row(row)
+                        .await
+                        .ok_or("could not record the message")?,
+                ),
             },
         };
         let Some(row) = written else {
@@ -5379,8 +5515,7 @@ impl PersonalAgentEngine {
                 None => None,
             }
         };
-        let Some((kind, conn_id, no_owner, preempted, batch_id, segment_id, running)) = turn
-        else {
+        let Some((kind, conn_id, no_owner, preempted, batch_id, segment_id, running)) = turn else {
             return row;
         };
         if kind != BatchKind::Delivery {
@@ -5436,13 +5571,9 @@ impl PersonalAgentEngine {
         // claimed — taken by another delivery meanwhile, or the write
         // failed — it is not this turn's: its count among the turn's own
         // goes, and the delivery that has it, or the next, sends it.
-        let claimed = matter_svc::claim_owner_row_for_steering(
-            &self.db.conn,
-            row.id,
-            batch_id,
-            segment_id,
-        )
-        .await;
+        let claimed =
+            matter_svc::claim_owner_row_for_steering(&self.db.conn, row.id, batch_id, segment_id)
+                .await;
         if !matches!(claimed, Ok(true)) {
             if let Err(e) = claimed {
                 tracing::warn!(target: "codeg_lib::personal_agent::engine", "[personal_agent] message not claimed for the turn: {e}");
@@ -5455,14 +5586,19 @@ impl PersonalAgentEngine {
             }
             return row;
         }
-        match self.hand_to_turn(&row, blocks, &conn_id, turns_completed).await {
+        match self
+            .hand_to_turn(&row, blocks, &conn_id, turns_completed)
+            .await
+        {
             Ok(()) => {
                 // It is the running turn's now, marked as folded in for
                 // the page — and a question it answers settles as the turn
                 // did, if it ended meanwhile.
                 match matter_svc::settle_steer(&self.db.conn, row.id, batch_id, true).await {
                     Ok(moved) => self.emit_moved(moved),
-                    Err(e) => tracing::warn!(target: "codeg_lib::personal_agent::engine", "[personal_agent] folded message not marked: {e}"),
+                    Err(e) => {
+                        tracing::warn!(target: "codeg_lib::personal_agent::engine", "[personal_agent] folded message not marked: {e}")
+                    }
                 }
             }
             Err(e) => {
@@ -5483,7 +5619,9 @@ impl PersonalAgentEngine {
                 // here as well would reach the agent twice.
                 match matter_svc::settle_steer(&self.db.conn, row.id, batch_id, false).await {
                     Ok(moved) => self.emit_moved(moved),
-                    Err(e) => tracing::warn!(target: "codeg_lib::personal_agent::engine", "[personal_agent] message not put back: {e}"),
+                    Err(e) => {
+                        tracing::warn!(target: "codeg_lib::personal_agent::engine", "[personal_agent] message not put back: {e}")
+                    }
                 }
             }
         }
@@ -5510,21 +5648,32 @@ impl PersonalAgentEngine {
     ) -> Result<(), String> {
         // The question up when the message came: a later one is not skipped.
         let pending = match self.manager.get_state(conn_id).await {
-            Some(state) => state.read().await.pending_question.as_ref().map(|q| q.question_id.clone()),
+            Some(state) => state
+                .read()
+                .await
+                .pending_question
+                .as_ref()
+                .map(|q| q.question_id.clone()),
             None => None,
         };
-        let folded = self.fold_into_turn(row, blocks, conn_id, turns_completed).await;
+        let folded = self
+            .fold_into_turn(row, blocks, conn_id, turns_completed)
+            .await;
         if let Some(question_id) = pending {
             let outcome = self
                 .manager
                 .answer_question_from(
                     conn_id,
                     &question_id,
-                    crate::acp::question::QuestionAnswer { answers: Vec::new(), declined: true },
+                    crate::acp::question::QuestionAnswer {
+                        answers: Vec::new(),
+                        declined: true,
+                    },
                     crate::acp::types::AnswerOrigin::User,
                 )
                 .await;
-            self.settle_question_row(&question_id, Settled::by(&outcome)).await;
+            self.settle_question_row(&question_id, Settled::by(&outcome))
+                .await;
         }
         folded
     }
@@ -5583,8 +5732,11 @@ impl PersonalAgentEngine {
         // midnight (6.1).
         let text = format!(
             "{}\n\n{}",
-            self.now_line(Some(row.id), "the owner's message, sent while your turn ran")
-                .await,
+            self.now_line(
+                Some(row.id),
+                "the owner's message, sent while your turn ran"
+            )
+            .await,
             cards::owner_message(&line)
         );
         // With attachments, the blocks ARE the wire payload: the text leads
@@ -5610,7 +5762,13 @@ impl PersonalAgentEngine {
 
     /// Stop the turn in flight, delivery or compaction.
     pub async fn cancel_turn(&self) -> Result<(), String> {
-        let conn = self.state.lock().await.turn.as_ref().map(|t| t.conn_id.clone());
+        let conn = self
+            .state
+            .lock()
+            .await
+            .turn
+            .as_ref()
+            .map(|t| t.conn_id.clone());
         let Some(conn) = conn else {
             return Ok(());
         };
@@ -5659,7 +5817,10 @@ impl PersonalAgentEngine {
         if self.state.lock().await.turn.is_some() {
             return Err("a turn is in flight".into());
         }
-        let row = self.agent_row().await.ok_or("configure the personal agent first")?;
+        let row = self
+            .agent_row()
+            .await
+            .ok_or("configure the personal agent first")?;
         let session = self.ensure_session(&row).await?;
         if session.fresh {
             return Err("the session is new; there is nothing to compact".into());
@@ -5686,7 +5847,10 @@ impl PersonalAgentEngine {
 
     /// The owner's "new session": takes effect at the next delivery.
     pub async fn new_session(&self) -> Result<(), String> {
-        let Some(seg) = svc::open_segment(&self.db.conn, self.bot().await).await.map_err(|e| e.to_string())? else {
+        let Some(seg) = svc::open_segment(&self.db.conn, self.bot().await)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
             return Ok(());
         };
         let _ = svc::set_pending_reason(&self.db.conn, seg.id, Some(SegmentReason::Manual)).await;
@@ -5703,11 +5867,15 @@ impl PersonalAgentEngine {
 
     /// Lift a paused auto-compaction.
     pub async fn resume_auto_compact(&self) -> Result<(), String> {
-        let Some(seg) = svc::open_segment(&self.db.conn, self.bot().await).await.map_err(|e| e.to_string())? else {
+        let Some(seg) = svc::open_segment(&self.db.conn, self.bot().await)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
             return Ok(());
         };
         let _ = svc::set_segment_paused(&self.db.conn, seg.id, false).await;
-        self.update_segment_state(seg.id, |s| s.streaks.reset()).await;
+        self.update_segment_state(seg.id, |s| s.streaks.reset())
+            .await;
         self.emit(PersonalAgentChange::Status);
         Ok(())
     }
@@ -5744,12 +5912,20 @@ impl PersonalAgentEngine {
             return Err("only an interrupted message can be sent again".into());
         }
         // Sent again already (a second click): that copy.
-        if matter_svc::row_data(&row).get("resent_as").is_some_and(|v| !v.is_null()) {
+        if matter_svc::row_data(&row)
+            .get("resent_as")
+            .is_some_and(|v| !v.is_null())
+        {
             return self.copy_of(Some(row.id)).await;
         }
         // Handed again from its reminder (6.5): that message has it.
-        if matter_svc::row_data(&row).get("rehanded_as").is_some_and(|v| !v.is_null()) {
-            return Err("its reminder was handed over again since: that message stands for it".into());
+        if matter_svc::row_data(&row)
+            .get("rehanded_as")
+            .is_some_and(|v| !v.is_null())
+        {
+            return Err(
+                "its reminder was handed over again since: that message stands for it".into(),
+            );
         }
         let blocks = row
             .data
@@ -5776,7 +5952,14 @@ impl PersonalAgentEngine {
         // Marked sent again in the same write as the copy (two sends at
         // once write one copy, handed over once).
         let new = self
-            .queue_owner_message(row.body.clone(), blocks, reply_to, Origin::Resent(row.id), card_click, None)
+            .queue_owner_message(
+                row.body.clone(),
+                blocks,
+                reply_to,
+                Origin::Resent(row.id),
+                card_click,
+                None,
+            )
             .await?;
         if let Ok(Some(updated)) = svc::get_row(&self.db.conn, row.id).await {
             self.emit_rows(vec![svc::to_row(updated)]);
@@ -5787,11 +5970,19 @@ impl PersonalAgentEngine {
     /// Save the configuration. A new agent type is a switch (a new segment at
     /// the next delivery); a change of options within the same agent applies
     /// to the running session where it can, with a marker.
-    pub async fn save(&self, draft: crate::models::personal_agent::PersonalAgentDraft) -> Result<PersonalAgentInfo, String> {
+    pub async fn save(
+        &self,
+        draft: crate::models::personal_agent::PersonalAgentDraft,
+    ) -> Result<PersonalAgentInfo, String> {
         let existing = self.agent_row().await;
         let mut write = svc::AgentWrite::default();
         if let Some(name) = draft.name.as_deref() {
-            let name: String = name.trim().chars().filter(|c| !c.is_control()).take(40).collect();
+            let name: String = name
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(40)
+                .collect();
             write.name = Some(name);
         }
         if let Some(avatar) = draft.avatar.as_ref() {
@@ -5828,7 +6019,9 @@ impl PersonalAgentEngine {
             }
             write.brain = Some(svc::AgentColumns::of(config));
             // A compact command belongs to the agent it was written for.
-            if old_config.as_ref().is_some_and(|o| o.agent_type != config.agent_type)
+            if old_config
+                .as_ref()
+                .is_some_and(|o| o.agent_type != config.agent_type)
                 && draft.settings.is_none()
             {
                 settings.compact_command = None;
@@ -5903,18 +6096,27 @@ impl PersonalAgentEngine {
                 }
                 let mut patch = serde_json::Map::new();
                 for k in keys {
-                    patch.insert(k.to_string(), full.get(k).cloned().unwrap_or(serde_json::Value::Null));
+                    patch.insert(
+                        k.to_string(),
+                        full.get(k).cloned().unwrap_or(serde_json::Value::Null),
+                    );
                 }
                 serde_json::Value::Object(patch)
             });
         } else {
-            let mut json = crate::models::personal_agent::merge_settings_json("{}", &settings, !worker);
+            let mut json =
+                crate::models::personal_agent::merge_settings_json("{}", &settings, !worker);
             // A primary set up now meets the owner from the page that set it
             // up (5.4) — marked with the row itself, so a start running at
             // the same moment never takes it for one from before this version.
             if self.fixed_bot.is_none() {
-                if let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str::<serde_json::Value>(&json) {
-                    map.insert(super::meet::MEET_KEY.into(), serde_json::json!({ "from": "new" }));
+                if let Ok(serde_json::Value::Object(mut map)) =
+                    serde_json::from_str::<serde_json::Value>(&json)
+                {
+                    map.insert(
+                        super::meet::MEET_KEY.into(),
+                        serde_json::json!({ "from": "new" }),
+                    );
                     json = serde_json::Value::Object(map).to_string();
                 }
             }
@@ -5937,7 +6139,8 @@ impl PersonalAgentEngine {
         .map_err(|e| e.to_string())?;
         if renamed {
             if let Ok(Some(seg)) = svc::open_segment(&self.db.conn, self.bot().await).await {
-                self.update_segment_state(seg.id, |s| s.persona_resend = true).await;
+                self.update_segment_state(seg.id, |s| s.persona_resend = true)
+                    .await;
             }
         }
         // The primary set up (or saved again after a setup whose directory
@@ -5975,10 +6178,7 @@ impl PersonalAgentEngine {
         }
         // Deleted meanwhile: nothing more is written for it (its directory
         // is gone with it).
-        let saved = self
-            .agent_row()
-            .await
-            .ok_or("this assistant was deleted")?;
+        let saved = self.agent_row().await.ok_or("this assistant was deleted")?;
         let workdir = self.workdir_of(&saved);
         if let Some(agent_type) = effective_agent {
             workdir::sync_bot_skill(
@@ -5992,7 +6192,8 @@ impl PersonalAgentEngine {
         }
         self.emit(PersonalAgentChange::Agent);
         self.emit(PersonalAgentChange::Status);
-        self.info_of(&saved).ok_or_else(|| "the saved configuration is unreadable".into())
+        self.info_of(&saved)
+            .ok_or_else(|| "the saved configuration is unreadable".into())
     }
 
     /// Install this assistant's skill anew: the owner's preference on cards
@@ -6021,7 +6222,8 @@ impl PersonalAgentEngine {
             return;
         };
         if old.agent_type != new.agent_type {
-            let _ = svc::set_pending_reason(&self.db.conn, seg.id, Some(SegmentReason::Switch)).await;
+            let _ =
+                svc::set_pending_reason(&self.db.conn, seg.id, Some(SegmentReason::Switch)).await;
             self.marker(
                 Some(seg.id),
                 "pending_switch",
@@ -6097,7 +6299,11 @@ impl PersonalAgentEngine {
     /// from it carries one, else the one the settings remember, else the UI
     /// language the owner picked in codeg's settings (in "follow the system"
     /// mode only the UI knows it), else English.
-    pub(super) async fn owner_locale(&self, row: &agent_entity::Model, ui: Option<&str>) -> AppLocale {
+    pub(super) async fn owner_locale(
+        &self,
+        row: &agent_entity::Model,
+        ui: Option<&str>,
+    ) -> AppLocale {
         if let Some(tag) = ui.map(str::trim).filter(|t| !t.is_empty()) {
             return super::templates::template_locale(tag);
         }
@@ -6113,7 +6319,9 @@ impl PersonalAgentEngine {
         if let Some(locale) = remembered {
             return locale;
         }
-        match crate::commands::system_settings_store::load_system_language_settings(&self.db.conn).await {
+        match crate::commands::system_settings_store::load_system_language_settings(&self.db.conn)
+            .await
+        {
             Ok(s) if s.mode == LanguageMode::Manual => s.language,
             _ => AppLocale::En,
         }
@@ -6151,7 +6359,10 @@ impl PersonalAgentEngine {
         if self.state.lock().await.turn.is_some() {
             return Err("wait for the turn in flight to finish".into());
         }
-        let row = self.agent_row().await.ok_or("configure the personal agent first")?;
+        let row = self
+            .agent_row()
+            .await
+            .ok_or("configure the personal agent first")?;
         let target = match path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
             Some(p) => PathBuf::from(p),
             None => workdir::default_workdir_of_bot(&self.data_dir, &row),
@@ -6210,7 +6421,8 @@ impl PersonalAgentEngine {
         // The directory is the assistant's now, and only then guarded.
         workdir::ensure_guard(&target).await;
         if let Ok(Some(seg)) = svc::open_segment(&self.db.conn, self.bot().await).await {
-            let _ = svc::set_pending_reason(&self.db.conn, seg.id, Some(SegmentReason::Workdir)).await;
+            let _ =
+                svc::set_pending_reason(&self.db.conn, seg.id, Some(SegmentReason::Workdir)).await;
         }
         self.marker(
             self.current_segment_id().await,
@@ -6232,7 +6444,9 @@ impl PersonalAgentEngine {
         me: i32,
         target: &std::path::Path,
     ) -> Result<Option<String>, String> {
-        let bots = svc::list_bots(&self.db.conn).await.map_err(|e| e.to_string())?;
+        let bots = svc::list_bots(&self.db.conn)
+            .await
+            .map_err(|e| e.to_string())?;
         Ok(bots
             .iter()
             .filter(|b| b.id != me)
@@ -6243,7 +6457,10 @@ impl PersonalAgentEngine {
     /// The owner saved a persona/memory file from the page. The persona and
     /// rules are handed to the agent at the next delivery.
     pub async fn save_file(&self, name: &str, content: &str) -> Result<(), String> {
-        let row = self.agent_row().await.ok_or("configure the personal agent first")?;
+        let row = self
+            .agent_row()
+            .await
+            .ok_or("configure the personal agent first")?;
         if row.kind == BotKind::Worker && name == workdir::USER_FILE {
             return Err("the owner's profile is the primary assistant's: edit it there".into());
         }
@@ -6262,7 +6479,8 @@ impl PersonalAgentEngine {
         .map_err(|e| e.to_string())?;
         if name == workdir::SOUL_FILE || name == workdir::RULES_FILE {
             if let Ok(Some(seg)) = svc::open_segment(&self.db.conn, self.bot().await).await {
-                self.update_segment_state(seg.id, |s| s.persona_resend = true).await;
+                self.update_segment_state(seg.id, |s| s.persona_resend = true)
+                    .await;
             }
         }
         // The roster shows the persona's head: every window reads it again.
@@ -6284,7 +6502,10 @@ impl PersonalAgentEngine {
         if let Some(skill) = workdir::skill_name_of(name) {
             return self.delete_skill(skill).await;
         }
-        let row = self.agent_row().await.ok_or("configure the personal agent first")?;
+        let row = self
+            .agent_row()
+            .await
+            .ok_or("configure the personal agent first")?;
         let workdir = self.workdir_of(&row);
         workdir::delete_entry_for_owner(&workdir, name, &format!("owner: delete {name}"))
             .await
@@ -6389,20 +6610,23 @@ impl PersonalAgentEngine {
             return;
         }
         let bot = self.bot().await;
-        let settled = match svc::settle_waited_events(&self.db.conn, bot, &rows, turn.batch_id).await {
-            Ok(ids) => ids,
-            Err(e) => {
-                tracing::warn!(target: "codeg_lib::personal_agent::engine", 
-                    "[personal_agent] news batch {} reported mid-turn not settled: {e}",
-                    turn.batch_id
-                );
-                return;
-            }
-        };
+        let settled =
+            match svc::settle_waited_events(&self.db.conn, bot, &rows, turn.batch_id).await {
+                Ok(ids) => ids,
+                Err(e) => {
+                    tracing::warn!(target: "codeg_lib::personal_agent::engine",
+                        "[personal_agent] news batch {} reported mid-turn not settled: {e}",
+                        turn.batch_id
+                    );
+                    return;
+                }
+            };
         if settled.is_empty() {
             return;
         }
-        if let Ok(read) = svc::set_result_rows_read(&self.db.conn, bot, &settled, Some(Utc::now())).await {
+        if let Ok(read) =
+            svc::set_result_rows_read(&self.db.conn, bot, &settled, Some(Utc::now())).await
+        {
             self.emit_rows(read.into_iter().map(svc::to_row).collect());
         }
         // A failure held for the owner is decided now, as for the events a
@@ -6417,7 +6641,8 @@ impl PersonalAgentEngine {
     pub async fn snapshot(&self) -> PersonalAgentSnapshot {
         let row = self.agent_row().await;
         let agent = row.as_ref().and_then(|r| self.info_of(r));
-        let mut status = status_from_db(&self.db, row.as_ref(), EngineHost::Here, &self.data_dir).await;
+        let mut status =
+            status_from_db(&self.db, row.as_ref(), EngineHost::Here, &self.data_dir).await;
         let (conn, turn, last_check, last_error) = {
             let st = self.state.lock().await;
             (
@@ -6476,7 +6701,10 @@ impl PersonalAgentEngine {
                     s.pending_question.is_some() || s.pending_plan_approval.is_some();
             }
             status.usage = self
-                .context_reading(conn, status.segment.as_ref().and_then(|s| s.conversation_id))
+                .context_reading(
+                    conn,
+                    status.segment.as_ref().and_then(|s| s.conversation_id),
+                )
                 .await;
             if let (Some(row), Some(seg)) = (row.as_ref(), status.segment.as_ref()) {
                 let advertised = match self.manager.get_state(conn).await {
@@ -6618,13 +6846,13 @@ fn agent_config_of(agent_type: &str, options: &str, labels: &str) -> Option<Assi
     Some(AssistantAgentConfig {
         agent_type: AgentType::from_wire(agent_type)?,
         agent_options: serde_json::from_str(options).unwrap_or_default(),
-        label_snapshot: serde_json::from_str::<AssistantLabelSnapshot>(labels).unwrap_or_else(|_| {
-            AssistantLabelSnapshot {
+        label_snapshot: serde_json::from_str::<AssistantLabelSnapshot>(labels).unwrap_or_else(
+            |_| AssistantLabelSnapshot {
                 agent: agent_type.to_string(),
                 mode: None,
                 options: Vec::new(),
-            }
-        }),
+            },
+        ),
     })
 }
 
@@ -6648,7 +6876,10 @@ pub fn work_of_row(row: &agent_entity::Model) -> Option<AssistantAgentConfig> {
     )
 }
 
-pub(super) fn to_info(row: &agent_entity::Model, workdir: &std::path::Path) -> Option<PersonalAgentInfo> {
+pub(super) fn to_info(
+    row: &agent_entity::Model,
+    workdir: &std::path::Path,
+) -> Option<PersonalAgentInfo> {
     let brain = brain_of(row);
     Some(PersonalAgentInfo {
         id: row.id,
@@ -6682,13 +6913,13 @@ pub(super) fn segment_info(seg: &segment_entity::Model) -> Option<SegmentInfo> {
         id: seg.id,
         seq: seg.seq,
         agent_type: AgentType::from_wire(&seg.agent_type)?,
-        label_snapshot: snapshot
-            .map(|s| s.label_snapshot)
-            .unwrap_or_else(|| AssistantLabelSnapshot {
+        label_snapshot: snapshot.map(|s| s.label_snapshot).unwrap_or_else(|| {
+            AssistantLabelSnapshot {
                 agent: seg.agent_type.clone(),
                 mode: None,
                 options: Vec::new(),
-            }),
+            }
+        }),
         conversation_id: seg.conversation_id,
         agent_session_id: seg.agent_session_id.clone(),
         start_reason: seg.start_reason,
@@ -6761,7 +6992,11 @@ pub async fn status_from_db(
             }),
         None => None,
     };
-    let workdir = row.map(|r| workdir::workdir_of_bot(data_dir, r).to_string_lossy().to_string());
+    let workdir = row.map(|r| {
+        workdir::workdir_of_bot(data_dir, r)
+            .to_string_lossy()
+            .to_string()
+    });
     // What the next compaction would send, as far as it is known without a
     // live session: the setting, or the agent's own built-in command. A live
     // session's catalog refines it (see `snapshot`).
@@ -6769,9 +7004,8 @@ pub async fn status_from_db(
         .as_ref()
         .map(|s| s.agent_type)
         .or_else(|| row.and_then(brain_of).map(|b| b.agent_type));
-    let compact_command = agent_type.and_then(|t| {
-        compact::resolve_compact_command(settings.compact_command_for(t), t, &[])
-    });
+    let compact_command = agent_type
+        .and_then(|t| compact::resolve_compact_command(settings.compact_command_for(t), t, &[]));
     PersonalAgentStatus {
         engine,
         configured: row.is_some(),
@@ -6784,7 +7018,9 @@ pub async fn status_from_db(
         compact_command,
         last_check: None,
         last_compaction,
-        queued_messages: svc::count_queued_owner_rows(&db.conn, bot).await.unwrap_or(0) as u32,
+        queued_messages: svc::count_queued_owner_rows(&db.conn, bot)
+            .await
+            .unwrap_or(0) as u32,
         pending_events: svc::count_pending_events(&db.conn, bot).await.unwrap_or(0) as u32,
         unseen: svc::count_unseen(&db.conn, bot).await.unwrap_or(0) as u32,
         dispatch_running: running,
@@ -6949,13 +7185,22 @@ mod tests {
 
     #[test]
     fn a_reply_reports_what_it_names_of_what_it_was_given_and_its_sole_card() {
-        let many = Covers { rows: vec![20, 22], sole: None };
+        let many = Covers {
+            rows: vec![20, 22],
+            sole: None,
+        };
         assert_eq!(many.of(&[22, 99, 22]), vec![22], "named and given, once");
         assert!(many.of(&[]).is_empty(), "among many, only what it names");
-        let one = Covers { rows: vec![20], sole: Some(20) };
+        let one = Covers {
+            rows: vec![20],
+            sole: Some(20),
+        };
         assert_eq!(one.of(&[]), vec![20]);
         assert_eq!(one.of(&[20]), vec![20]);
-        assert!(Covers::default().of(&[20]).is_empty(), "never a card it was not given");
+        assert!(
+            Covers::default().of(&[20]).is_empty(),
+            "never a card it was not given"
+        );
     }
 
     #[test]
@@ -6963,9 +7208,14 @@ mod tests {
         let c = ReplyContent::from_checkpoint(Some(
             r#"{"last_text":{"n":3,"text":"The first is done.","quotes":[20]},"quotes":[22,20]}"#,
         ));
-        assert_eq!((c.text.as_str(), c.body_quotes, c.quotes), ("The first is done.", vec![20], vec![22, 20]));
+        assert_eq!(
+            (c.text.as_str(), c.body_quotes, c.quotes),
+            ("The first is done.", vec![20], vec![22, 20])
+        );
         // One written before the body's markers were kept names none.
-        let old = ReplyContent::from_checkpoint(Some(r#"{"last_text":{"n":1,"text":"Hi"},"quotes":[22]}"#));
+        let old = ReplyContent::from_checkpoint(Some(
+            r#"{"last_text":{"n":1,"text":"Hi"},"quotes":[22]}"#,
+        ));
         assert!(old.body_quotes.is_empty());
     }
 }

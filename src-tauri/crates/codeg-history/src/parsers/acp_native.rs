@@ -44,8 +44,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, TimeZone, Utc};
 use agent_client_protocol::schema::v1::{SessionUpdate, ToolCallContent};
+use chrono::{DateTime, TimeZone, Utc};
 use serde::Deserialize as _;
 
 use crate::acp::connection::{
@@ -54,12 +54,12 @@ use crate::acp::connection::{
 };
 use crate::acp::types::PromptInputBlock;
 use crate::acp_transcript::{self, EntryKind, Transcript, TranscriptEntry};
-use codeg_protocol::models::agent::AgentType;
 use crate::models::conversation::{ConversationDetail, ConversationSummary, SessionStats};
 use crate::models::message::{ContentBlock, ImageData, MessageTurn, TurnRole, TurnUsage};
 use crate::parsers::{
     user_turn_block, user_turn_block_from_wire, AgentEnv, AgentParser, ParseError,
 };
+use codeg_protocol::models::agent::AgentType;
 
 pub struct AcpNativeParser {
     agent_type: AgentType,
@@ -144,7 +144,9 @@ impl AgentParser for AcpNativeParser {
         // under the previous session id.
         let transcript = acp_transcript::read_chain_in(&self.root, dir, conversation_id);
         if transcript.header.is_none() && transcript.is_empty() {
-            return Err(ParseError::ConversationNotFound(conversation_id.to_string()));
+            return Err(ParseError::ConversationNotFound(
+                conversation_id.to_string(),
+            ));
         }
         let mut turns = project_turns(&transcript.entries);
         let native_usage = self.trae_sessions.as_deref().and_then(|sessions| {
@@ -168,11 +170,7 @@ impl AgentParser for AcpNativeParser {
         } else {
             stats
         };
-        let session_stats = crate::parsers::merge_context_window_stats(
-            stats,
-            used,
-            size,
-        );
+        let session_stats = crate::parsers::merge_context_window_stats(stats, used, size);
         Ok(ConversationDetail {
             summary: self.summarize(conversation_id, &transcript),
             turns,
@@ -230,7 +228,9 @@ impl AcpNativeParser {
 }
 
 fn epoch_ms_to_utc(ms: u64) -> DateTime<Utc> {
-    Utc.timestamp_millis_opt(ms as i64).single().unwrap_or_else(Utc::now)
+    Utc.timestamp_millis_opt(ms as i64)
+        .single()
+        .unwrap_or_else(Utc::now)
 }
 
 fn first_prompt_title(entries: &[TranscriptEntry]) -> Option<String> {
@@ -278,8 +278,12 @@ fn prompt_blocks(payload: &serde_json::Value) -> Vec<ContentBlock> {
 /// chunk arrives already deserialized, so it is converted straight across
 /// rather than being serialized back to JSON only to be re-read. Consumes the
 /// block, so an embedded image's base64 moves instead of being copied twice.
-fn prompt_block_from_content(content: agent_client_protocol::schema::v1::ContentBlock) -> Option<PromptInputBlock> {
-    use agent_client_protocol::schema::v1::{ContentBlock as Wire, EmbeddedResourceResource as Res};
+fn prompt_block_from_content(
+    content: agent_client_protocol::schema::v1::ContentBlock,
+) -> Option<PromptInputBlock> {
+    use agent_client_protocol::schema::v1::{
+        ContentBlock as Wire, EmbeddedResourceResource as Res,
+    };
     let non_empty = |s: String| (!s.is_empty()).then_some(s);
     match content {
         Wire::Text(t) => Some(PromptInputBlock::Text {
@@ -307,7 +311,9 @@ fn prompt_block_from_content(content: agent_client_protocol::schema::v1::Content
                 // no bytes this can render.
                 _ => return None,
             };
-            let is_image = mime_type.as_deref().is_some_and(|m| m.starts_with("image/"));
+            let is_image = mime_type
+                .as_deref()
+                .is_some_and(|m| m.starts_with("image/"));
             if uri.is_empty() && !(is_image && blob.is_some()) {
                 return None;
             }
@@ -518,7 +524,7 @@ pub fn project_turns(entries: &[TranscriptEntry]) -> Vec<MessageTurn> {
                     duration_ms: None,
                     model: None,
                     completed_at: None,
-                agent_message_id: None,
+                    agent_message_id: None,
                 });
                 seq += 1;
                 prompt_just_recorded = true;
@@ -562,7 +568,9 @@ pub fn project_turns(entries: &[TranscriptEntry]) -> Vec<MessageTurn> {
                 // and never attach an unprompted footer to an earlier turn.
                 if pending.is_none()
                     && prompt_start.is_some()
-                    && !turns.iter().skip(prompt_start.unwrap_or(usize::MAX))
+                    && !turns
+                        .iter()
+                        .skip(prompt_start.unwrap_or(usize::MAX))
                         .any(|turn| matches!(turn.role, TurnRole::Assistant))
                     && turn_end_model_and_usage(&entry.p).1.is_some()
                 {
@@ -629,7 +637,7 @@ fn flush(pending: &mut Option<PendingTurn>, turns: &mut Vec<MessageTurn>, seq: &
             .or_else(|| p.last_at_ms.checked_sub(p.started_at_ms)),
         model: p.model,
         completed_at: Some(epoch_ms_to_utc(p.last_at_ms)),
-    agent_message_id: None,
+        agent_message_id: None,
     });
     *seq += 1;
 }
@@ -902,7 +910,9 @@ fn content_block_text(block: &agent_client_protocol::schema::v1::ContentBlock) -
         agent_client_protocol::schema::v1::ContentBlock::Text(t) => t.text.clone(),
         agent_client_protocol::schema::v1::ContentBlock::ResourceLink(link) => link.uri.clone(),
         agent_client_protocol::schema::v1::ContentBlock::Resource(res) => match &res.resource {
-            agent_client_protocol::schema::v1::EmbeddedResourceResource::TextResourceContents(t) => t.text.clone(),
+            agent_client_protocol::schema::v1::EmbeddedResourceResource::TextResourceContents(
+                t,
+            ) => t.text.clone(),
             _ => String::new(),
         },
         _ => String::new(),
@@ -1195,10 +1205,14 @@ mod tests {
 
     #[test]
     fn reported_usage_survives_a_turn_without_output_but_not_an_orphan_footer() {
-        let footer = entry(200, EntryKind::TurnEnd, serde_json::json!({
-            "stopReason":"end_turn", "durationMs":100,
-            "usage":{"inputTokens":3,"outputTokens":0,"cachedReadTokens":4,"totalTokens":7}
-        }));
+        let footer = entry(
+            200,
+            EntryKind::TurnEnd,
+            serde_json::json!({
+                "stopReason":"end_turn", "durationMs":100,
+                "usage":{"inputTokens":3,"outputTokens":0,"cachedReadTokens":4,"totalTokens":7}
+            }),
+        );
         let turns = project_turns(&[prompt(100, "attempt"), footer.clone()]);
         assert_eq!(turns.len(), 2);
         assert!(turns[1].blocks.is_empty());
@@ -1986,7 +2000,11 @@ mod tests {
             .iter()
             .filter(|b| matches!(b, ContentBlock::ToolUse { tool_name, .. } if tool_name == "TodoWrite"))
             .collect();
-        assert_eq!(plan_blocks.len(), 1, "the plan card is replaced, not repeated");
+        assert_eq!(
+            plan_blocks.len(),
+            1,
+            "the plan card is replaced, not repeated"
+        );
         match plan_blocks[0] {
             ContentBlock::ToolUse { input_preview, .. } => {
                 let v: serde_json::Value =
@@ -2138,11 +2156,17 @@ mod tests {
         ]);
         // The second prompt's reported spend belongs to its own empty result,
         // never to the reply produced for the first prompt.
-        assert_eq!(roles(&silent), ["User", "Assistant", "User", "User", "Assistant"]);
+        assert_eq!(
+            roles(&silent),
+            ["User", "Assistant", "User", "User", "Assistant"]
+        );
         assert_eq!(silent[1].usage, None);
         assert_eq!(silent[1].model, None);
         assert!(silent[4].blocks.is_empty());
-        assert_eq!(silent[4].usage.as_ref().map(|usage| usage.input_tokens), Some(10));
+        assert_eq!(
+            silent[4].usage.as_ref().map(|usage| usage.input_tokens),
+            Some(10)
+        );
     }
 
     /// A call the reply started before a steer can report after it: a command
@@ -2408,8 +2432,8 @@ mod tests {
             let parsed: SessionUpdate = serde_json::from_value(payload.clone())
                 .unwrap_or_else(|e| panic!("sample is not a valid SessionUpdate: {payload} ({e})"));
             let entry = [update(1, payload.clone())];
-            let read = !project_turns(&entry).is_empty()
-                || latest_context_window(&entry) != (None, None);
+            let read =
+                !project_turns(&entry).is_empty() || latest_context_window(&entry) != (None, None);
             assert_eq!(
                 is_recorded_update(&parsed),
                 read,
@@ -2422,9 +2446,15 @@ mod tests {
     fn the_last_usage_update_becomes_the_context_window_footer() {
         let entries = vec![
             prompt(1, "hi"),
-            update(2, serde_json::json!({"sessionUpdate":"usage_update","used":100,"size":1000})),
+            update(
+                2,
+                serde_json::json!({"sessionUpdate":"usage_update","used":100,"size":1000}),
+            ),
             update(3, text_chunk("agent_message_chunk", "ok")),
-            update(4, serde_json::json!({"sessionUpdate":"usage_update","used":250,"size":1000})),
+            update(
+                4,
+                serde_json::json!({"sessionUpdate":"usage_update","used":250,"size":1000}),
+            ),
         ];
         assert_eq!(latest_context_window(&entries), (Some(250), Some(1000)));
         // Occupancy is NOT a turn's token usage: recording it must not put
@@ -2432,7 +2462,10 @@ mod tests {
         assert!(project_turns(&entries).iter().all(|t| t.usage.is_none()));
 
         // A window of zero is an agent reporting nothing, not a reading.
-        let zero = [update(5, serde_json::json!({"sessionUpdate":"usage_update","used":9,"size":0}))];
+        let zero = [update(
+            5,
+            serde_json::json!({"sessionUpdate":"usage_update","used":9,"size":0}),
+        )];
         assert_eq!(latest_context_window(&zero), (None, None));
         assert_eq!(latest_context_window(&[prompt(1, "hi")]), (None, None));
     }
@@ -2582,9 +2615,7 @@ mod tests {
 
         let day = native_dir.path().join("2026/10/14");
         std::fs::create_dir_all(&day).unwrap();
-        let rollout = day.join(format!(
-            "rollout-2026-10-14T02-08-42-{session_id}.jsonl"
-        ));
+        let rollout = day.join(format!("rollout-2026-10-14T02-08-42-{session_id}.jsonl"));
         std::fs::write(
             rollout,
             serde_json::json!({
@@ -2634,8 +2665,12 @@ mod tests {
     async fn a_duration_only_turn_keeps_its_session_stats() {
         async fn record_duration_only_turn(root: &Path, agent: AgentType, session_id: &str) {
             let agent_dir = crate::acp::registry::registry_id_for(agent);
-            let header =
-                TranscriptHeader::new(&agent.as_wire(), session_id, "/workspace", 1_791_914_922_197);
+            let header = TranscriptHeader::new(
+                &agent.as_wire(),
+                session_id,
+                "/workspace",
+                1_791_914_922_197,
+            );
             acp_transcript::record_header_in(root, agent_dir, &header)
                 .await
                 .unwrap();

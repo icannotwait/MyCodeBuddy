@@ -22,24 +22,29 @@
 use chrono::Utc;
 
 use super::engine::{enum_str, settings_of, PersonalAgentEngine};
+use super::ledger::{self, FollowupCall, OpOutcome, SendTarget};
 use super::read_check::OrFailed;
 use super::DISPATCH_OWNER_LABEL;
 use crate::acp::types::TurnCompletionOrigin;
 use crate::acp::types::{AcpEvent, ConnectionStatus, EventEnvelope, PromptInputBlock};
 use crate::db::entities::folder::FolderKind;
-use crate::db::entities::personal_agent_dispatch::{self as dispatch_entity, DispatchMode, DispatchState};
+use crate::db::entities::personal_agent_action::{self as action_entity, ActionState};
+use crate::db::entities::personal_agent_dispatch::{
+    self as dispatch_entity, DispatchMode, DispatchState,
+};
 use crate::db::entities::personal_agent_item::{ItemKind, ItemStatus, WaitsFor};
 use crate::db::entities::personal_agent_timeline::TimelineKind;
 use crate::db::entities::work_task::WorkTaskStatus;
-use super::ledger::{self, FollowupCall, OpOutcome, SendTarget};
-use crate::db::entities::personal_agent_action::{self as action_entity, ActionState};
 use crate::db::service::personal_agent_handoff_service::NewSource;
 use crate::db::service::personal_agent_service as svc;
 use crate::db::service::personal_agent_service::{
-    CardSettle, DispatchWrite, ItemWrite, LedgerSlot, Ledgered, NewDispatch, NewEvent, NewOp, NewRow,
+    CardSettle, DispatchWrite, ItemWrite, LedgerSlot, Ledgered, NewDispatch, NewEvent, NewOp,
+    NewRow,
 };
 use crate::models::personal_agent::{DispatchWorkSnapshot, PersonalAgentChange};
-use crate::models::{AgentType, AssistantRunSnapshot, FollowUpIntent, WorkTaskConfig, WorkTaskDraft};
+use crate::models::{
+    AgentType, AssistantRunSnapshot, FollowUpIntent, WorkTaskConfig, WorkTaskDraft,
+};
 
 /// Longest result excerpt kept on a dispatch, in characters.
 const EXCERPT_CHARS: usize = 2_000;
@@ -52,7 +57,8 @@ pub const MAX_DONE_WHEN_CHARS: usize = 4_000;
 /// Longest notes a dispatching assistant adds to what it hands over.
 pub const MAX_NOTES_CHARS: usize = 2_000;
 /// What an assistant hears when the agent its work runs on cannot run.
-pub const NO_WORK_AGENT: &str = "you cannot start work yourself right now: the agent your work runs \
+pub const NO_WORK_AGENT: &str =
+    "you cannot start work yourself right now: the agent your work runs \
      on is not installed, or turned off in the agents' settings. Ask the owner to pick another \
      in your settings; until then, hand the work to another assistant with `bot_message`, or \
      tell the owner.";
@@ -68,7 +74,11 @@ pub fn agent_words(w: &DispatchWorkSnapshot) -> String {
         .as_ref()
         .map(|l| l.agent.clone())
         .filter(|a| !a.trim().is_empty())
-        .unwrap_or_else(|| crate::acp::registry::get_agent_meta(w.agent_type).name.to_string())
+        .unwrap_or_else(|| {
+            crate::acp::registry::get_agent_meta(w.agent_type)
+                .name
+                .to_string()
+        })
 }
 
 /// An agent and its picked mode and options, in words.
@@ -185,7 +195,10 @@ pub enum DispatchAuth {
     Direct,
     /// A routine's run hands it out (6.9): once per run, whatever repeats
     /// it. `label` names the routine on its card.
-    Routine { run_id: i32, label: serde_json::Value },
+    Routine {
+        run_id: i32,
+        label: serde_json::Value,
+    },
     /// codeg's own step under a stable operation id (a round fixing a
     /// watched pull request, 7.4): one on record already is not made again.
     Op { op_id: String },
@@ -412,8 +425,9 @@ pub(super) enum RoundOf {
 /// reads it, none takes it, so two racing to settle the round read the
 /// same; the next round's opening clears it. One short entry per
 /// connection whose round told a failure.
-static ROUND_FAILURES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
-    std::sync::LazyLock::new(Default::default);
+static ROUND_FAILURES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, String>>,
+> = std::sync::LazyLock::new(Default::default);
 
 fn round_failure(conn_id: &str) -> Option<String> {
     ROUND_FAILURES
@@ -454,7 +468,9 @@ impl RoundEnd {
     /// stays what it was.
     fn told(self, failure: Option<String>) -> RoundEnd {
         match (failure, self) {
-            (Some(failure), RoundEnd::Stop(reason)) if reason == "end_turn" => RoundEnd::Told(failure),
+            (Some(failure), RoundEnd::Stop(reason)) if reason == "end_turn" => {
+                RoundEnd::Told(failure)
+            }
             (Some(failure), RoundEnd::Missed { .. } | RoundEnd::Gone { canceled: false }) => {
                 RoundEnd::Told(failure)
             }
@@ -611,7 +627,10 @@ impl PersonalAgentEngine {
                 .handoff_sources(&req.sources, None, valid.notes.as_deref())
                 .await?;
         }
-        Ok(self.record_dispatch(valid, DispatchAuth::Direct).await?.dispatch)
+        Ok(self
+            .record_dispatch(valid, DispatchAuth::Direct)
+            .await?
+            .dispatch)
     }
 
     /// Check a dispatch's request: the mode and project fit, the texts are in
@@ -632,7 +651,9 @@ impl PersonalAgentEngine {
             .as_deref()
             .is_some_and(|n| n.chars().count() > MAX_NOTES_CHARS)
         {
-            return Err(format!("`notes` is longer than {MAX_NOTES_CHARS} characters"));
+            return Err(format!(
+                "`notes` is longer than {MAX_NOTES_CHARS} characters"
+            ));
         }
         let mut folder_note = None;
         let folder_id = match (req.mode, req.project_id) {
@@ -647,10 +668,11 @@ impl PersonalAgentEngine {
                 ));
             }
             (_, Some(id)) => {
-                let folder = crate::db::service::folder_service::get_folder_by_id(&self.db.conn, id)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("project #{id} does not exist; use project_list"))?;
+                let folder =
+                    crate::db::service::folder_service::get_folder_by_id(&self.db.conn, id)
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| format!("project #{id} does not exist; use project_list"))?;
                 if folder.kind != FolderKind::Regular || folder.parent_id.is_some() {
                     return Err(format!(
                         "#{id} is not a project folder that can be targeted; use project_list"
@@ -749,9 +771,11 @@ impl PersonalAgentEngine {
         } = v;
         // Everything but codeg's own check hands over what it was made from.
         if !is_check && sources.is_empty() {
-            return Err("nothing to hand over: name the inputs it comes from in `sources`, or \
+            return Err(
+                "nothing to hand over: name the inputs it comes from in `sources`, or \
                         say in `notes` what you are taking up on your own"
-                .into());
+                    .into(),
+            );
         }
         let thread = lineage.thread_id;
         // A repeat costs nothing to find before anything is written — and is
@@ -784,7 +808,10 @@ impl PersonalAgentEngine {
         // The failed work it takes over, as it stands now; claimed with the
         // write, which refuses it if that no longer holds.
         let handover = match replaces {
-            Some(p) => Some(self.handover_for(p, folder_id, &title, on_done.clone()).await?),
+            Some(p) => Some(
+                self.handover_for(p, folder_id, &title, on_done.clone())
+                    .await?,
+            ),
             None => None,
         };
         let handover = handover.as_ref();
@@ -885,9 +912,16 @@ impl PersonalAgentEngine {
                 }
             }
             DispatchAuth::Direct if handover.is_some() => {
-                match svc::create_dispatch_ledgered(&self.db.conn, new, None, payload, None, handover)
-                    .await
-                    .map_err(|e| e.to_string())?
+                match svc::create_dispatch_ledgered(
+                    &self.db.conn,
+                    new,
+                    None,
+                    payload,
+                    None,
+                    handover,
+                )
+                .await
+                .map_err(|e| e.to_string())?
                 {
                     Ledgered::New(row) => row,
                     Ledgered::Earlier(earlier) => return self.earlier_dispatch(&earlier).await,
@@ -970,7 +1004,10 @@ impl PersonalAgentEngine {
         // Work that took failed work over has its matter already, made with
         // it (B1): it only learns its row.
         let handed = match handover {
-            Some(_) => svc::item_of_dispatch(&self.db.conn, row.id).await.ok().flatten(),
+            Some(_) => svc::item_of_dispatch(&self.db.conn, row.id)
+                .await
+                .ok()
+                .flatten(),
             None => None,
         };
         if let (Some(item), Some(c)) = (handed.as_ref(), card.as_ref()) {
@@ -1051,7 +1088,10 @@ impl PersonalAgentEngine {
                 .as_deref()
                 .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
                 .unwrap_or_default();
-            let ended = matches!(data["state"].as_str(), Some("failed" | "interrupted" | "canceled"));
+            let ended = matches!(
+                data["state"].as_str(),
+                Some("failed" | "interrupted" | "canceled")
+            );
             // A task's: of that run, as the card says (a card from before
             // cards said so is not known to be it).
             let of_run = match run {
@@ -1120,7 +1160,9 @@ impl PersonalAgentEngine {
             .filter(|d| d.bot_id == Some(me))
             .ok_or_else(|| format!("`replaces`: dispatch d{p} is not one of yours"))?;
         if let Some(by) = d.replaced_by {
-            return Err(format!("`replaces`: dispatch d{p} was taken over by d{by} already"));
+            return Err(format!(
+                "`replaces`: dispatch d{p} was taken over by d{by} already"
+            ));
         }
         if d.is_check || d.pr_fix.is_some() {
             return Err(format!(
@@ -1137,7 +1179,12 @@ impl PersonalAgentEngine {
         let task = match (d.mode, d.work_task_id) {
             (DispatchMode::Task, Some(t)) => {
                 match crate::db::service::work_task_service::get_model(&self.db.conn, t).await {
-                    Ok(task) if matches!(task.status, WorkTaskStatus::Failed | WorkTaskStatus::Canceled) => {
+                    Ok(task)
+                        if matches!(
+                            task.status,
+                            WorkTaskStatus::Failed | WorkTaskStatus::Canceled
+                        ) =>
+                    {
                         Some((t, task.run_seq))
                     }
                     Ok(task) => {
@@ -1225,7 +1272,8 @@ impl PersonalAgentEngine {
                 .as_deref()
                 .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
                 .unwrap_or_else(|| serde_json::json!({}));
-            let by = serde_json::json!({ "dispatch_id": new.id, "title": new.title, "row_id": row });
+            let by =
+                serde_json::json!({ "dispatch_id": new.id, "title": new.title, "row_id": row });
             if data.get("replaced_by") != Some(&by) {
                 if let Some(map) = data.as_object_mut() {
                     map.insert("replaced_by".into(), by);
@@ -1352,9 +1400,8 @@ impl PersonalAgentEngine {
                     }
                     // Stopped before it had a task: none made, nothing failed.
                     // Made by an earlier start: that one starts it.
-                    ForgeCreateOutcome::DispatchStopped | ForgeCreateOutcome::DispatchAlready(_) => {
-                        return Ok(())
-                    }
+                    ForgeCreateOutcome::DispatchStopped
+                    | ForgeCreateOutcome::DispatchAlready(_) => return Ok(()),
                 }
             }
             None => {
@@ -1389,9 +1436,10 @@ impl PersonalAgentEngine {
         if let Err(e) = engine.start(task.id).await {
             // Started by someone else first (the owner's "start all", the
             // board's own processing): under way, not failed.
-            let elsewhere = crate::db::service::work_task_service::get_model(&self.db.conn, task.id)
-                .await
-                .is_ok_and(|t| t.status != WorkTaskStatus::Todo);
+            let elsewhere =
+                crate::db::service::work_task_service::get_model(&self.db.conn, task.id)
+                    .await
+                    .is_ok_and(|t| t.status != WorkTaskStatus::Todo);
             if !elsewhere {
                 return Err(e);
             }
@@ -1416,12 +1464,13 @@ impl PersonalAgentEngine {
         // Each one queued tried once a pass, in order: one whose session is
         // still busy is left queued (a later pass, or the round's end, sends
         // it) and the ones behind it still get the free slots.
-        let candidates: Vec<i32> = svc::queued_conversation_dispatches(&self.db.conn, self.bot().await)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|d| d.id)
-            .collect();
+        let candidates: Vec<i32> =
+            svc::queued_conversation_dispatches(&self.db.conn, self.bot().await)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|d| d.id)
+                .collect();
         for id in candidates {
             let active = svc::count_active_conversation_dispatches(&self.db.conn, self.bot().await)
                 .await
@@ -1659,7 +1708,6 @@ impl PersonalAgentEngine {
         self.delegate_asks(conn_id).await;
     }
 
-
     /// Close the round open on `conn_id` when `seq` (a completion's; `None`
     /// for the backstop, which checked the session itself) belongs to it.
     /// True when this call closed it — or nothing tracks the connection, so
@@ -1803,9 +1851,11 @@ impl PersonalAgentEngine {
         // the one following it after a handover (`bot_id`).
         let bot_uid = match (work.bot_uid.clone(), d.bot_id) {
             (Some(uid), _) => Some(uid),
-            (None, Some(b)) => {
-                svc::get_bot_any(&self.db.conn, b).await.ok().flatten().and_then(|r| r.uid)
-            }
+            (None, Some(b)) => svc::get_bot_any(&self.db.conn, b)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|r| r.uid),
             (None, None) => None,
         };
         let _ = crate::db::service::conversation_service::set_dispatch_provenance(
@@ -1815,7 +1865,9 @@ impl PersonalAgentEngine {
             &snapshot,
         )
         .await;
-        let _ = crate::db::service::conversation_service::lock_title(&self.db.conn, conversation_id).await;
+        let _ =
+            crate::db::service::conversation_service::lock_title(&self.db.conn, conversation_id)
+                .await;
         crate::commands::conversation_ops::emit_conversation_upsert(
             &self.emitter,
             &self.db.conn,
@@ -1843,9 +1895,14 @@ impl PersonalAgentEngine {
         )
         .await;
 
-        let env = crate::commands::acp::build_session_runtime_env(&self.db, agent_type, None, &self.data_dir)
-            .await
-            .map_err(|e| e.to_string())?;
+        let env = crate::commands::acp::build_session_runtime_env(
+            &self.db,
+            agent_type,
+            None,
+            &self.data_dir,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         no_real_agent_in_tests()?;
         crate::commands::acp::verify_agent_installed(agent_type)
             .await
@@ -1884,14 +1941,13 @@ impl PersonalAgentEngine {
             let _ = self.manager.disconnect(&conn_id).await;
             return Ok(());
         }
-        let suffix = crate::acp::agent_mentions::render_assistant_brief(
-            &work.name,
-            &work.brief_text(),
-        )
-        .map(|text| vec![PromptInputBlock::Text { text }])
-        .unwrap_or_default();
+        let suffix =
+            crate::acp::agent_mentions::render_assistant_brief(&work.name, &work.brief_text())
+                .map(|text| vec![PromptInputBlock::Text { text }])
+                .unwrap_or_default();
         let message_id = format!("pa-d{}-{}", d.id, uuid::Uuid::new_v4().simple());
-        self.open_round_with(&conn_id, d.id, Some(message_id.clone())).await;
+        self.open_round_with(&conn_id, d.id, Some(message_id.clone()))
+            .await;
         let blocks = self.first_blocks(&d).await;
         let sent = self
             .manager
@@ -1976,7 +2032,11 @@ impl PersonalAgentEngine {
     // ── progress ────────────────────────────────────────────────────────────
 
     /// Events on a dispatched conversation's connection.
-    pub(super) async fn on_dispatch_event(self: &std::sync::Arc<Self>, id: i32, env: &EventEnvelope) {
+    pub(super) async fn on_dispatch_event(
+        self: &std::sync::Arc<Self>,
+        id: i32,
+        env: &EventEnvelope,
+    ) {
         match &env.payload {
             AcpEvent::TurnComplete {
                 origin: TurnCompletionOrigin::Prompt,
@@ -2000,12 +2060,22 @@ impl PersonalAgentEngine {
                     super::guide::TurnEnd::Continued => {}
                     super::guide::TurnEnd::EndTurn => {
                         self.guide_dropped_turn_row(id).await;
-                        self.settle_conversation_turn(id, conn_id, RoundEnd::Stop("end_turn".into()), round)
-                            .await;
+                        self.settle_conversation_turn(
+                            id,
+                            conn_id,
+                            RoundEnd::Stop("end_turn".into()),
+                            round,
+                        )
+                        .await;
                     }
                     super::guide::TurnEnd::Settle(owed) => {
-                        self.settle_conversation_turn(id, conn_id, RoundEnd::Stop(stop_reason.clone()), round)
-                            .await;
+                        self.settle_conversation_turn(
+                            id,
+                            conn_id,
+                            RoundEnd::Stop(stop_reason.clone()),
+                            round,
+                        )
+                        .await;
                         // After the round's result: the caller's next look
                         // sees it.
                         if let Some(g) = owed {
@@ -2049,7 +2119,7 @@ impl PersonalAgentEngine {
                 // asks nothing of the new round, and its card would wake the
                 // assistant for work that was stopped.
                 let Some(op) = self.open_round_of(&env.connection_id, env.seq).await else {
-                    tracing::info!(target: "codeg_lib::personal_agent::dispatch", 
+                    tracing::info!(target: "codeg_lib::personal_agent::dispatch",
                         "[personal_agent] dispatch d{id}: a request of a round that is over, left alone"
                     );
                     return;
@@ -2170,7 +2240,12 @@ impl PersonalAgentEngine {
     /// as registered when it opened; untracked (a restart), the dispatch's
     /// own — only while the dispatch is still on that connection. `None`:
     /// no round of this connection to settle.
-    pub(super) async fn round_op_of(&self, id: i32, conn_id: &str, round: RoundOf) -> Option<Option<String>> {
+    pub(super) async fn round_op_of(
+        &self,
+        id: i32,
+        conn_id: &str,
+        round: RoundOf,
+    ) -> Option<Option<String>> {
         match round {
             RoundOf::NotIt => None,
             RoundOf::Open { op } => Some(op),
@@ -2208,8 +2283,13 @@ impl PersonalAgentEngine {
         )
         .await
         {
-            self.record_progress(&updated, None, Some("the connection was lost".into()), "lost")
-                .await;
+            self.record_progress(
+                &updated,
+                None,
+                Some("the connection was lost".into()),
+                "lost",
+            )
+            .await;
         }
         let _ = svc::update_dispatch(
             &self.db.conn,
@@ -2369,7 +2449,13 @@ impl PersonalAgentEngine {
                 host.watch_task(t, false).await;
             }
         }
-        let source_key = format!("dispatch:{}:{}:{}:{}", d.id, round, enum_str(&d.state), cause);
+        let source_key = format!(
+            "dispatch:{}:{}:{}:{}",
+            d.id,
+            round,
+            enum_str(&d.state),
+            cause
+        );
         // Work its assistant accepts is checked before anyone reviews it.
         let state = if accepting {
             "is done and is being checked (read-only) before it is accepted"
@@ -2377,10 +2463,7 @@ impl PersonalAgentEngine {
             state_sentence(d.state)
         };
         // A task is what the owner knows by its board number.
-        let board = d
-            .work_task_id
-            .map(|t| format!(" #{t}"))
-            .unwrap_or_default();
+        let board = d.work_task_id.map(|t| format!(" #{t}")).unwrap_or_default();
         let mut summary = format!(
             "Dispatch d{} \"{}\" ({}{board}) {state}.",
             d.id,
@@ -2397,9 +2480,8 @@ impl PersonalAgentEngine {
             summary.push_str(&format!(" ({n})"));
         }
         if accepting {
-            summary.push_str(
-                " You get the check's verdict to accept it — nothing to do until then.",
-            );
+            summary
+                .push_str(" You get the check's verdict to accept it — nothing to do until then.");
         }
         // What it was made on (what of its bundle the work had), told with a
         // result; and what was added since that it did not see.
@@ -2437,7 +2519,10 @@ impl PersonalAgentEngine {
         }
         // A pull request is not the end of code work: merged is (8.5).
         if ladder == crate::models::personal_agent_overview::Ladder::PrOpen {
-            let pr = task.as_ref().map(super::ladder::pr_of).and_then(|(url, _)| url);
+            let pr = task
+                .as_ref()
+                .map(super::ladder::pr_of)
+                .and_then(|(url, _)| url);
             summary.push_str(&format!(
                 " It was delivered as a pull request{}, not merged: codeg watches it and tells \
                  you when its checks fail, it conflicts, it can be merged, or it is merged or \
@@ -2637,8 +2722,12 @@ impl PersonalAgentEngine {
                     event_id,
                 };
                 let failed_at = d.finished_at.unwrap_or(d.updated_at);
-                host.tell_failure(news, fail, failed_at + chrono::Duration::seconds(FAILED_HOLD_SECS))
-                    .await;
+                host.tell_failure(
+                    news,
+                    fail,
+                    failed_at + chrono::Duration::seconds(FAILED_HOLD_SECS),
+                )
+                .await;
             } else {
                 host.tell(news).await;
             }
@@ -2673,8 +2762,8 @@ impl PersonalAgentEngine {
             };
             // Given up by the owner stays so; given up because the work was
             // stopped moves with the work's next round, as done does.
-            let stopped = item.status == ItemStatus::Dropped
-                && item.closed_how.as_deref() == Some("stopped");
+            let stopped =
+                item.status == ItemStatus::Dropped && item.closed_how.as_deref() == Some("stopped");
             // A failure: when it was, a board task's as the board has it.
             let failed_at = matches!(d.state, DispatchState::Failed | DispatchState::Interrupted)
                 .then(|| super::today::failed_at(d, task.as_ref()));
@@ -2683,8 +2772,8 @@ impl PersonalAgentEngine {
             // The owner closed it after this failure ("got it", gave it
             // up): as they left it — this failure's word arriving late
             // does not open it again (6.4).
-            let closed_since = by_owner
-                && failed_at.is_some_and(|at| item.closed_at.is_some_and(|c| c >= at));
+            let closed_since =
+                by_owner && failed_at.is_some_and(|at| item.closed_at.is_some_and(|c| c >= at));
             // Given up before this failure: a new failure is theirs to see
             // again, with its matter.
             let failed_again = by_owner
@@ -2731,7 +2820,10 @@ impl PersonalAgentEngine {
     /// back here — and never lost.
     pub(super) async fn sync_task_dispatch(&self, id: i32) {
         {
-            let mut p = self.task_sync_pending.lock().unwrap_or_else(|e| e.into_inner());
+            let mut p = self
+                .task_sync_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             *p.entry(id).or_insert(0) += 1;
         }
         self.drain_task_syncs().await;
@@ -2743,7 +2835,11 @@ impl PersonalAgentEngine {
     /// leaves it for the next — every tick's poll drains what is left — and
     /// one asked again while it ran is done again.
     pub(super) async fn drain_task_syncs(&self) {
-        let pending = || self.task_sync_pending.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = || {
+            self.task_sync_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        };
         loop {
             let Ok(guard) = self.task_sync_lock.try_lock() else {
                 // The look under way takes it.
@@ -2791,28 +2887,34 @@ impl PersonalAgentEngine {
         if self.book_board_cancel(&d).await {
             return;
         }
-        let task = match crate::db::service::work_task_service::get_model(&self.db.conn, task_id).await {
-            Ok(t) => t,
-            Err(_) => {
-                // The task was deleted from the board.
-                if let Ok(Some(updated)) = svc::update_dispatch(
-                    &self.db.conn,
-                    id,
-                    Some(LIVE_STATES),
-                    DispatchWrite {
-                        state: Some(DispatchState::Canceled),
-                        error: Some(Some("the task was deleted".into())),
-                        ..Default::default()
-                    },
-                )
-                .await
-                {
-                    self.record_progress(&updated, None, Some("the task was deleted".into()), "gone")
+        let task =
+            match crate::db::service::work_task_service::get_model(&self.db.conn, task_id).await {
+                Ok(t) => t,
+                Err(_) => {
+                    // The task was deleted from the board.
+                    if let Ok(Some(updated)) = svc::update_dispatch(
+                        &self.db.conn,
+                        id,
+                        Some(LIVE_STATES),
+                        DispatchWrite {
+                            state: Some(DispatchState::Canceled),
+                            error: Some(Some("the task was deleted".into())),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    {
+                        self.record_progress(
+                            &updated,
+                            None,
+                            Some("the task was deleted".into()),
+                            "gone",
+                        )
                         .await;
+                    }
+                    return;
                 }
-                return;
-            }
-        };
+            };
         let state = match task.status {
             WorkTaskStatus::Todo | WorkTaskStatus::Queued => DispatchState::Queued,
             WorkTaskStatus::Preparing | WorkTaskStatus::Running | WorkTaskStatus::Merging => {
@@ -2852,7 +2954,8 @@ impl PersonalAgentEngine {
                 if state == d.state {
                     let excerpt = task.result_summary.as_deref().map(excerpt_of);
                     let note = task.last_error.clone();
-                    Box::pin(self.record_progress_with(&d, excerpt, note, "task", Some(task))).await;
+                    Box::pin(self.record_progress_with(&d, excerpt, note, "task", Some(task)))
+                        .await;
                     return;
                 }
             }
@@ -2889,7 +2992,14 @@ impl PersonalAgentEngine {
                 )
                 .await
                 {
-                    Box::pin(self.record_progress_with(&updated, excerpt, note, "task", Some(task))).await;
+                    Box::pin(self.record_progress_with(
+                        &updated,
+                        excerpt,
+                        note,
+                        "task",
+                        Some(task),
+                    ))
+                    .await;
                 }
                 return;
             }
@@ -2941,12 +3051,21 @@ impl PersonalAgentEngine {
     ) -> Option<dispatch_entity::Model> {
         let by = d.replaced_by?;
         let reopen = match state {
-            DispatchState::Queued | DispatchState::Running => Some((ItemStatus::Open, WaitsFor::External)),
-            DispatchState::WaitingInput | DispatchState::Review => Some((ItemStatus::Waiting, WaitsFor::Owner)),
-            DispatchState::Failed | DispatchState::Interrupted => Some((ItemStatus::Open, WaitsFor::Agent)),
+            DispatchState::Queued | DispatchState::Running => {
+                Some((ItemStatus::Open, WaitsFor::External))
+            }
+            DispatchState::WaitingInput | DispatchState::Review => {
+                Some((ItemStatus::Waiting, WaitsFor::Owner))
+            }
+            DispatchState::Failed | DispatchState::Interrupted => {
+                Some((ItemStatus::Open, WaitsFor::Agent))
+            }
             DispatchState::Completed | DispatchState::Canceled | DispatchState::HandedOver => None,
         };
-        if !svc::release_claim(&self.db.conn, d.id, by, reopen).await.ok()? {
+        if !svc::release_claim(&self.db.conn, d.id, by, reopen)
+            .await
+            .ok()?
+        {
             return None;
         }
         if let Ok(Some(item)) = svc::item_of_dispatch(&self.db.conn, d.id).await {
@@ -2989,7 +3108,10 @@ impl PersonalAgentEngine {
                     .filter(dispatch_entity::Column::State.eq(DispatchState::Canceled))
                     .filter(dispatch_entity::Column::ReplacedBy.is_not_null())
                     // Only those still watched for a manual retry (below).
-                    .filter(dispatch_entity::Column::UpdatedAt.gt(Utc::now() - chrono::Duration::days(3)))
+                    .filter(
+                        dispatch_entity::Column::UpdatedAt
+                            .gt(Utc::now() - chrono::Duration::days(3)),
+                    )
                     .order_by_desc(dispatch_entity::Column::Id)
                     .limit(200)
                     .all(&self.db.conn)
@@ -3035,13 +3157,12 @@ impl PersonalAgentEngine {
                 None => {
                     // Gone: settle from the conversation's own terminal status.
                     let status = match d.conversation_id {
-                        Some(cid) => crate::db::service::conversation_service::get_by_id(
-                            &self.db.conn,
-                            cid,
-                        )
-                        .await
-                        .ok()
-                        .map(|c| c.status),
+                        Some(cid) => {
+                            crate::db::service::conversation_service::get_by_id(&self.db.conn, cid)
+                                .await
+                                .ok()
+                                .map(|c| c.status)
+                        }
                         None => None,
                     };
                     match status.as_deref() {
@@ -3055,7 +3176,8 @@ impl PersonalAgentEngine {
                             let end = RoundEnd::Gone {
                                 canceled: done == "cancelled",
                             };
-                            self.settle_conversation_turn(d.id, &conn_id, end, round).await;
+                            self.settle_conversation_turn(d.id, &conn_id, end, round)
+                                .await;
                         }
                         _ => self.settle_lost_connection(d.id, &conn_id).await,
                     }
@@ -3153,7 +3275,11 @@ impl PersonalAgentEngine {
             .filter(|d| d.replaces_id.is_some() && d.created_at < ripe)
         {
             let task = match d.work_task_id {
-                Some(t) => work_task_entity::Entity::find_by_id(t).one(&self.db.conn).await,
+                Some(t) => {
+                    work_task_entity::Entity::find_by_id(t)
+                        .one(&self.db.conn)
+                        .await
+                }
                 None => {
                     work_task_entity::Entity::find()
                         .filter(work_task_entity::Column::PersonalAgentDispatchId.eq(d.id))
@@ -3191,8 +3317,13 @@ impl PersonalAgentEngine {
                     )
                     .await
                     {
-                        self.record_progress(&updated, None, Some("the task was deleted".into()), "gone")
-                            .await;
+                        self.record_progress(
+                            &updated,
+                            None,
+                            Some("the task was deleted".into()),
+                            "gone",
+                        )
+                        .await;
                     }
                 }
                 Some(t) => {
@@ -3216,9 +3347,12 @@ impl PersonalAgentEngine {
                         if let Err(e) = engine.start(t.id).await {
                             // Someone else started it first (the owner, the
                             // board's own processing): it is under way.
-                            let elsewhere = crate::db::service::work_task_service::get_model(&self.db.conn, t.id)
-                                .await
-                                .is_ok_and(|t| t.status != WorkTaskStatus::Todo);
+                            let elsewhere = crate::db::service::work_task_service::get_model(
+                                &self.db.conn,
+                                t.id,
+                            )
+                            .await
+                            .is_ok_and(|t| t.status != WorkTaskStatus::Todo);
                             if !elsewhere {
                                 self.fail_dispatch(&d, &e).await;
                             }
@@ -3365,7 +3499,8 @@ impl PersonalAgentEngine {
         };
         self.record_progress(&updated, None, None, "handover").await;
         // Its questions are the owner's now (7.3.1).
-        self.after_handover(&updated, d.connection_id.as_deref()).await;
+        self.after_handover(&updated, d.connection_id.as_deref())
+            .await;
         // The owner wrote in it, and that wins: the agent's send that has not
         // started going out does not go out at all (the connection is refused
         // it). One already going out cannot be called back — whether it
@@ -3378,12 +3513,16 @@ impl PersonalAgentEngine {
                 .unwrap_or(false)
             {
                 self.set_live(op_id, false).await;
-                self.after_op(op_id, &OpOutcome::NotExecuted(why.into())).await;
+                self.after_op(op_id, &OpOutcome::NotExecuted(why.into()))
+                    .await;
             } else if let Ok(Some(op)) = svc::get_op(&self.db.conn, op_id).await {
                 if op.state == ActionState::Prepared {
                     self.set_live(op_id, false).await;
                     let outcome = self
-                        .settle_unknown_op(op_id, "the owner took the conversation over while it was going out")
+                        .settle_unknown_op(
+                            op_id,
+                            "the owner took the conversation over while it was going out",
+                        )
                         .await;
                     self.after_op(op_id, &outcome).await;
                 }
@@ -3421,7 +3560,9 @@ impl PersonalAgentEngine {
             return Err("`message` is required".into());
         }
         if message.chars().count() > MAX_PROMPT_CHARS {
-            return Err(format!("`message` is longer than {MAX_PROMPT_CHARS} characters"));
+            return Err(format!(
+                "`message` is longer than {MAX_PROMPT_CHARS} characters"
+            ));
         }
         // Only its own: another assistant's work is not this one's to steer.
         let d = svc::get_dispatch_of(&self.db.conn, self.bot().await, id)
@@ -3494,7 +3635,9 @@ impl PersonalAgentEngine {
                 self.set_live(&op_id, true).await;
                 (LedgerSlot::in_batch(batch_id, key, op_id), None)
             }
-            FollowupAuth::Card { notice_id, op_id } => (LedgerSlot::outside(op_id), Some(notice_id)),
+            FollowupAuth::Card { notice_id, op_id } => {
+                (LedgerSlot::outside(op_id), Some(notice_id))
+            }
             FollowupAuth::Direct => (LedgerSlot::outside(ledger::fresh_op_id()), None),
             FollowupAuth::Op { op_id } => (LedgerSlot::outside(op_id), None),
         };
@@ -3647,12 +3790,27 @@ impl PersonalAgentEngine {
         self.set_live(&op_id, true).await;
         let out = match d.mode {
             DispatchMode::Task => {
-                self.followup_task(d, call.message, call.intent, call.blocks, &op_id, call.asking_batch, reach)
-                    .await
+                self.followup_task(
+                    d,
+                    call.message,
+                    call.intent,
+                    call.blocks,
+                    &op_id,
+                    call.asking_batch,
+                    reach,
+                )
+                .await
             }
             _ => {
-                self.followup_conversation(d, call.message, call.blocks, &op_id, call.asking_batch, reach)
-                    .await
+                self.followup_conversation(
+                    d,
+                    call.message,
+                    call.blocks,
+                    &op_id,
+                    call.asking_batch,
+                    reach,
+                )
+                .await
             }
         };
         match &out {
@@ -3685,7 +3843,8 @@ impl PersonalAgentEngine {
         op_id: &str,
         batch: Option<i32>,
     ) -> Option<i32> {
-        self.record_followup_card(d, message, op_id, batch, true).await
+        self.record_followup_card(d, message, op_id, batch, true)
+            .await
     }
 
     /// [`Self::record_followup`]; `move_batch` false: the card only — a
@@ -3826,10 +3985,17 @@ impl PersonalAgentEngine {
             .await
             .map_err(|e| e.to_string())?;
         if reach == FollowupReach::GuideOnly
-            && !matches!(task.status, WorkTaskStatus::Running | WorkTaskStatus::AwaitingInput)
+            && !matches!(
+                task.status,
+                WorkTaskStatus::Running | WorkTaskStatus::AwaitingInput
+            )
         {
             return Err(self
-                .refuse_op(d.id, op_id, super::guide::Refused::moved("the task moved on"))
+                .refuse_op(
+                    d.id,
+                    op_id,
+                    super::guide::Refused::moved("the task moved on"),
+                )
                 .await);
         }
         match task.status {
@@ -3837,7 +4003,13 @@ impl PersonalAgentEngine {
                 let intent = FollowUpIntent::from_wire(intent.as_deref())?;
                 let card = self.record_followup(d, &message, op_id, batch).await;
                 if let Err(e) = engine
-                    .return_task_with_op(task_id, intent, message, attachments, Some(op_id.to_string()))
+                    .return_task_with_op(
+                        task_id,
+                        intent,
+                        message,
+                        attachments,
+                        Some(op_id.to_string()),
+                    )
                     .await
                 {
                     let e = moved_meanwhile(task_id, e);
@@ -3852,11 +4024,19 @@ impl PersonalAgentEngine {
             }
             WorkTaskStatus::Failed => {
                 if intent.is_some() {
-                    return Err("a failed task is retried; `intent` applies to a task in review".into());
+                    return Err(
+                        "a failed task is retried; `intent` applies to a task in review".into(),
+                    );
                 }
                 let card = self.record_followup(d, &message, op_id, batch).await;
                 if let Err(e) = engine
-                    .retry_with_op(task_id, Some(message), attachments, false, Some(op_id.to_string()))
+                    .retry_with_op(
+                        task_id,
+                        Some(message),
+                        attachments,
+                        false,
+                        Some(op_id.to_string()),
+                    )
                     .await
                 {
                     let e = moved_meanwhile(task_id, e);
@@ -3864,7 +4044,9 @@ impl PersonalAgentEngine {
                     return Err(e);
                 }
                 self.sync_task_dispatch(d.id).await;
-                Ok(format!("Retrying task #{task_id}; it reports back when it is done."))
+                Ok(format!(
+                    "Retrying task #{task_id}; it reports back when it is done."
+                ))
             }
             WorkTaskStatus::Running | WorkTaskStatus::AwaitingInput if may_guide => {
                 if intent.is_some() {
@@ -3872,7 +4054,9 @@ impl PersonalAgentEngine {
                         "task #{task_id} is running: guidance reaches it as it is — send it without `intent`"
                     ));
                 }
-                let card = self.record_followup_card(d, &message, op_id, batch, false).await;
+                let card = self
+                    .record_followup_card(d, &message, op_id, batch, false)
+                    .await;
                 match self
                     .guide_task(d, task_id, task.run_seq, message, attachments, op_id)
                     .await
@@ -3903,15 +4087,20 @@ impl PersonalAgentEngine {
                          note its run starts with"
                     ));
                 }
-                let card = self.record_followup_card(d, &message, op_id, batch, false).await;
-                self.set_send_target(op_id, |t| t.delivery = Some(ledger::FollowupDelivery::RunNote))
+                let card = self
+                    .record_followup_card(d, &message, op_id, batch, false)
                     .await;
+                self.set_send_target(op_id, |t| {
+                    t.delivery = Some(ledger::FollowupDelivery::RunNote)
+                })
+                .await;
                 match engine
                     .add_run_note_with_op(task_id, message, attachments, Some(op_id.to_string()))
                     .await
                 {
                     Ok(()) => {
-                        self.mark_followup_card(card, super::guide::Guided::RunNote).await;
+                        self.mark_followup_card(card, super::guide::Guided::RunNote)
+                            .await;
                         Ok(format!(
                             "Task #{task_id} has not started its run yet: your words are kept as a note \
                              its run starts with."
@@ -3920,17 +4109,22 @@ impl PersonalAgentEngine {
                     Err(e) => {
                         // Not taken: a follow-up round queued from review, or
                         // the run starting meanwhile.
-                        let now = crate::db::service::work_task_service::get_model(&self.db.conn, task_id)
-                            .await
-                            .map(|t| t.status);
+                        let now = crate::db::service::work_task_service::get_model(
+                            &self.db.conn,
+                            task_id,
+                        )
+                        .await
+                        .map(|t| t.status);
                         let text = if now.as_ref().is_ok_and(|s| *s == WorkTaskStatus::Queued) {
-                            let _ = svc::op_unattempted_to_not_executed(&self.db.conn, op_id, &e).await;
+                            let _ =
+                                svc::op_unattempted_to_not_executed(&self.db.conn, op_id, &e).await;
                             format!(
                                 "Not delivered: task #{task_id} has a follow-up round queued — guide it \
                                  once that round starts."
                             )
                         } else {
-                            self.refuse_op(d.id, op_id, super::guide::Refused::moved(e)).await
+                            self.refuse_op(d.id, op_id, super::guide::Refused::moved(e))
+                                .await
                         };
                         self.fail_followup_card(d.id, card, &text).await;
                         Err(text)
@@ -3960,10 +4154,19 @@ impl PersonalAgentEngine {
                 .await
                 .ok()
                 .flatten()
-                .is_some_and(|now| matches!(now.state, DispatchState::Running | DispatchState::WaitingInput));
+                .is_some_and(|now| {
+                    matches!(
+                        now.state,
+                        DispatchState::Running | DispatchState::WaitingInput
+                    )
+                });
             if !running {
                 return Err(self
-                    .refuse_op(d.id, op_id, super::guide::Refused::moved("the work moved on"))
+                    .refuse_op(
+                        d.id,
+                        op_id,
+                        super::guide::Refused::moved("the work moved on"),
+                    )
                     .await);
             }
         }
@@ -3979,8 +4182,13 @@ impl PersonalAgentEngine {
                 );
             }
             DispatchState::Running | DispatchState::WaitingInput if may_guide && !d.is_check => {
-                let card = self.record_followup_card(d, &message, op_id, batch, false).await;
-                return match self.guide_conversation(d, message, blocks, op_id, batch).await {
+                let card = self
+                    .record_followup_card(d, &message, op_id, batch, false)
+                    .await;
+                return match self
+                    .guide_conversation(d, message, blocks, op_id, batch)
+                    .await
+                {
                     Ok(guided) => {
                         self.mark_followup_card(card, guided).await;
                         Ok(match guided {
@@ -4026,7 +4234,8 @@ impl PersonalAgentEngine {
             // Waiting for a slot: the round is this operation's, and its
             // message is the entry's — kept there until it is sent, whatever
             // happens to the dispatch row in between.
-            self.write_send_target(op_id, d, DispatchState::Queued, true).await?;
+            self.write_send_target(op_id, d, DispatchState::Queued, true)
+                .await?;
             // The turn asking for it runs it from here, in the same write
             // that queues it: a stop of the turn before never takes it.
             let Some(_) = svc::update_dispatch(
@@ -4062,7 +4271,14 @@ impl PersonalAgentEngine {
         }
         let card = self.record_followup(d, &message, op_id, batch).await;
         let sent = self
-            .send_followup(d, message.clone(), blocks, FOLLOWUP_FROM, op_id, Some(batch))
+            .send_followup(
+                d,
+                message.clone(),
+                blocks,
+                FOLLOWUP_FROM,
+                op_id,
+                Some(batch),
+            )
             .await;
         // Its session still winding the round before down — stopped a moment
         // ago, the executor not done yet: it waits its turn in the queue, as
@@ -4070,7 +4286,8 @@ impl PersonalAgentEngine {
         if sent.as_ref().err().map(String::as_str) == Some(FOLLOWUP_BUSY)
             && super::stop::stopped_by_of(d).is_some()
         {
-            self.write_send_target(op_id, d, DispatchState::Queued, true).await?;
+            self.write_send_target(op_id, d, DispatchState::Queued, true)
+                .await?;
             let queued = svc::update_dispatch(
                 &self.db.conn,
                 d.id,
@@ -4154,11 +4371,14 @@ impl PersonalAgentEngine {
         op_id: &str,
         runs_for: Option<Option<i32>>,
     ) -> Result<String, String> {
-        let conversation_id = d.conversation_id.ok_or("this dispatch never started a conversation")?;
+        let conversation_id = d
+            .conversation_id
+            .ok_or("this dispatch never started a conversation")?;
         let work = work_of(d);
-        let summary = crate::db::service::conversation_service::get_by_id(&self.db.conn, conversation_id)
-            .await
-            .map_err(|e| e.to_string())?;
+        let summary =
+            crate::db::service::conversation_service::get_by_id(&self.db.conn, conversation_id)
+                .await
+                .map_err(|e| e.to_string())?;
         let folder = crate::commands::folders::get_folder_core(&self.db, summary.folder_id)
             .await
             .map_err(|e| e.to_string())?;
@@ -4167,7 +4387,11 @@ impl PersonalAgentEngine {
         // A live, idle connection on it, or a resumed one.
         let mut conn_id = match d.connection_id.clone() {
             Some(c) => Some(c),
-            None => self.manager.find_connection_by_conversation_id(conversation_id).await,
+            None => {
+                self.manager
+                    .find_connection_by_conversation_id(conversation_id)
+                    .await
+            }
         };
         if let Some(c) = conn_id.clone() {
             match self.manager.get_state(&c).await {
@@ -4217,8 +4441,13 @@ impl PersonalAgentEngine {
             }
         };
         let queued = from == [DispatchState::Queued];
-        let claimed_from = if queued { DispatchState::Queued } else { d.state };
-        self.write_send_target(op_id, d, claimed_from, queued).await?;
+        let claimed_from = if queued {
+            DispatchState::Queued
+        } else {
+            d.state
+        };
+        self.write_send_target(op_id, d, claimed_from, queued)
+            .await?;
         // Claim the round before sending, with the connection it runs on and
         // the operation it is: a handover racing it wins. A queued round is
         // this operation's already — and only then is it claimed.
@@ -4244,7 +4473,8 @@ impl PersonalAgentEngine {
             return Err("the dispatch changed state meanwhile; check item_list".into());
         };
         // Sent under its operation id: the round's message id too.
-        self.open_round_with(&conn_id, d.id, Some(op_id.to_string())).await;
+        self.open_round_with(&conn_id, d.id, Some(op_id.to_string()))
+            .await;
         let receipt = crate::acp::prompt_receipt::PromptReceipt {
             op_id: op_id.to_string(),
             sink: self.clone(),
@@ -4303,7 +4533,9 @@ impl PersonalAgentEngine {
             .await
             .ok()
             .flatten()
-            .is_some_and(|d| LIVE_STATES.contains(&d.state) && d.round_op_id.as_deref() == Some(op_id));
+            .is_some_and(|d| {
+                LIVE_STATES.contains(&d.state) && d.round_op_id.as_deref() == Some(op_id)
+            });
         if !still {
             return;
         }
@@ -4345,7 +4577,10 @@ mod tests {
     #[test]
     fn the_round_is_read_off_a_dispatch_event_s_key() {
         assert_eq!(round_of_source_key("dispatch:7:2:failed:task"), Some(2));
-        assert_eq!(round_of_source_key("bot3:dispatch:7:5:failed:task"), Some(5));
+        assert_eq!(
+            round_of_source_key("bot3:dispatch:7:5:failed:task"),
+            Some(5)
+        );
         assert_eq!(round_of_source_key("rule:7"), None);
     }
 
@@ -4380,16 +4615,36 @@ mod tests {
         let stop = |r: &str| RoundEnd::Stop(r.into()).outcome();
         assert_eq!(stop("end_turn"), (DispatchState::Completed, None));
         assert_eq!(stop("cancelled").0, DispatchState::Canceled);
-        for reason in ["auth_required", "empty", "max_tokens", "max_turn_requests", "refusal", "rejected", "unknown"] {
+        for reason in [
+            "auth_required",
+            "empty",
+            "max_tokens",
+            "max_turn_requests",
+            "refusal",
+            "rejected",
+            "unknown",
+        ] {
             let (state, error) = stop(reason);
             assert_eq!(state, DispatchState::Failed, "{reason}");
             assert!(error.unwrap().contains(reason), "{reason}");
         }
         assert!(stop("").1.unwrap().contains("unknown"));
-        assert_eq!(RoundEnd::Missed { abnormal: false }.outcome().0, DispatchState::Completed);
-        assert_eq!(RoundEnd::Missed { abnormal: true }.outcome().0, DispatchState::Failed);
-        assert_eq!(RoundEnd::Gone { canceled: true }.outcome().0, DispatchState::Canceled);
-        assert_eq!(RoundEnd::Gone { canceled: false }.outcome().0, DispatchState::Completed);
+        assert_eq!(
+            RoundEnd::Missed { abnormal: false }.outcome().0,
+            DispatchState::Completed
+        );
+        assert_eq!(
+            RoundEnd::Missed { abnormal: true }.outcome().0,
+            DispatchState::Failed
+        );
+        assert_eq!(
+            RoundEnd::Gone { canceled: true }.outcome().0,
+            DispatchState::Canceled
+        );
+        assert_eq!(
+            RoundEnd::Gone { canceled: false }.outcome().0,
+            DispatchState::Completed
+        );
         assert_eq!(
             RoundEnd::Told("Quota exhausted.".into()).outcome(),
             (DispatchState::Failed, Some("Quota exhausted.".into()))
@@ -4407,9 +4662,18 @@ mod tests {
         assert_eq!(told(RoundEnd::Missed { abnormal: false }), failed);
         assert_eq!(told(RoundEnd::Missed { abnormal: true }), failed);
         assert_eq!(told(RoundEnd::Gone { canceled: false }), failed);
-        assert_eq!(told(RoundEnd::Gone { canceled: true }).0, DispatchState::Canceled);
-        assert_eq!(told(RoundEnd::Stop("cancelled".into())).0, DispatchState::Canceled);
-        assert!(told(RoundEnd::Stop("refusal".into())).1.unwrap().contains("refusal"));
+        assert_eq!(
+            told(RoundEnd::Gone { canceled: true }).0,
+            DispatchState::Canceled
+        );
+        assert_eq!(
+            told(RoundEnd::Stop("cancelled".into())).0,
+            DispatchState::Canceled
+        );
+        assert!(told(RoundEnd::Stop("refusal".into()))
+            .1
+            .unwrap()
+            .contains("refusal"));
         assert_eq!(
             RoundEnd::Stop("end_turn".into()).told(None).outcome(),
             (DispatchState::Completed, None)

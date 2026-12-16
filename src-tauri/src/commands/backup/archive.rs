@@ -308,15 +308,21 @@ fn is_windows_file_name(seg: &str) -> bool {
     // extension, compared case-insensitively on the part before the first dot
     // (trailing spaces there are ignored too). `COM0`/`LPT0` are not devices:
     // Windows opens them as ordinary files.
-    let stem = seg.split('.').next().unwrap_or_default().trim_end_matches(' ');
+    let stem = seg
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ');
     let upper = stem.to_ascii_uppercase();
-    let device = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
-        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
-            && upper.chars().count() == 4
-            && upper
-                .chars()
-                .nth(3)
-                .is_some_and(|d| matches!(d, '1'..='9' | '¹' | '²' | '³')));
+    let device = matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+        && upper.chars().count() == 4
+        && upper
+            .chars()
+            .nth(3)
+            .is_some_and(|d| matches!(d, '1'..='9' | '¹' | '²' | '³')));
     !device
 }
 
@@ -452,7 +458,9 @@ pub fn extract_all(
 fn note_unsupported(unsupported: &mut Vec<String>, name: String) -> Result<(), AppCommandError> {
     unsupported.push(name);
     if unsupported.len() > MAX_UNSUPPORTED_NAMES {
-        return Err(super::too_many_unsupported_names_error(MAX_UNSUPPORTED_NAMES));
+        return Err(super::too_many_unsupported_names_error(
+            MAX_UNSUPPORTED_NAMES,
+        ));
     }
     Ok(())
 }
@@ -778,13 +786,36 @@ mod tests {
     #[test]
     fn windows_file_name_rules() {
         for bad in [
-            "a\\b", "c:x", "a|b", "a?b", "a*b", "a\"b", "a<b", "a>b", "a\tb", "x.", "x ", "CON",
-            "nul.txt", "Aux.json", "com1.log", "LPT9", "lpt\u{b9}", "con .txt",
+            "a\\b",
+            "c:x",
+            "a|b",
+            "a?b",
+            "a*b",
+            "a\"b",
+            "a<b",
+            "a>b",
+            "a\tb",
+            "x.",
+            "x ",
+            "CON",
+            "nul.txt",
+            "Aux.json",
+            "com1.log",
+            "LPT9",
+            "lpt\u{b9}",
+            "con .txt",
         ] {
             assert!(!is_windows_file_name(bad), "{bad:?}");
         }
         for ok in [
-            "notes.md", "console.md", "com10", "com0", "lpt0.dat", "lpt", "nul-ish", ".hidden",
+            "notes.md",
+            "console.md",
+            "com10",
+            "com0",
+            "lpt0.dat",
+            "lpt",
+            "nul-ish",
+            ".hidden",
             "日本語.md",
         ] {
             assert!(is_windows_file_name(ok), "{ok:?}");
@@ -809,8 +840,14 @@ mod tests {
         let mut b = ArchiveBuilder::create(&zip_path).unwrap();
         b.add_file("db/codeg.db", &src.join("db.bin"), &cancel, &mut prog)
             .unwrap();
-        b.add_dir("skills", &src.join("skills"), &|_| false, &cancel, &mut prog)
-            .unwrap();
+        b.add_dir(
+            "skills",
+            &src.join("skills"),
+            &|_| false,
+            &cancel,
+            &mut prog,
+        )
+        .unwrap();
         b.finish(sample_manifest()).unwrap();
 
         let manifest = read_manifest(&zip_path).unwrap();
@@ -820,7 +857,10 @@ mod tests {
             extract_all(&zip_path, &out, &manifest, &cancel, &mut null_progress()).unwrap();
         assert!(skipped.is_empty(), "{skipped:?}");
         verify_checksums(&out, &manifest, &skipped, &cancel).unwrap();
-        assert_eq!(std::fs::read(out.join("skills/notes\\setup.md")).unwrap(), b"one");
+        assert_eq!(
+            std::fs::read(out.join("skills/notes\\setup.md")).unwrap(),
+            b"one"
+        );
         assert_eq!(std::fs::read(out.join("skills/ends-in\\")).unwrap(), b"two");
         assert_eq!(std::fs::read(out.join("skills/c:x")).unwrap(), b"three");
         assert!(!out.join("skills/notes").exists());
@@ -841,7 +881,8 @@ mod tests {
         let mut b = ArchiveBuilder::create(&zip_path).unwrap();
         b.add_file("db/codeg.db", &src, &cancel, &mut prog).unwrap();
         b.add_file(&long, &src, &cancel, &mut prog).unwrap();
-        b.add_file("skills/ok.md", &src, &cancel, &mut prog).unwrap();
+        b.add_file("skills/ok.md", &src, &cancel, &mut prog)
+            .unwrap();
         b.finish(sample_manifest()).unwrap();
 
         let manifest = read_manifest(&zip_path).unwrap();
@@ -942,10 +983,15 @@ mod tests {
     #[test]
     fn names_this_host_cannot_use_are_skipped_and_listed() {
         let dir = tempfile::tempdir().unwrap();
-        let names: Vec<String> = ["skills/a\\b.md", "skills/c:x", "skills/aux.json", "skills/ok.md"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let names: Vec<String> = [
+            "skills/a\\b.md",
+            "skills/c:x",
+            "skills/aux.json",
+            "skills/ok.md",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
         let (zip_path, manifest) = archive_with_names(dir.path(), &names);
         let out = dir.path().join("out");
         let cancel = CancellationToken::new();
@@ -953,7 +999,10 @@ mod tests {
             extract_all(&zip_path, &out, &manifest, &cancel, &mut null_progress()).unwrap();
         assert_eq!(skipped, ["skills/a\\b.md", "skills/c:x", "skills/aux.json"]);
         verify_checksums(&out, &manifest, &skipped, &cancel).unwrap();
-        assert_eq!(std::fs::read(out.join("skills").join("ok.md")).unwrap(), b"payload");
+        assert_eq!(
+            std::fs::read(out.join("skills").join("ok.md")).unwrap(),
+            b"payload"
+        );
         assert!(out.join("db").join("codeg.db").is_file());
         assert!(!out.join("skills").join("a").exists());
     }
@@ -965,8 +1014,9 @@ mod tests {
         let cancel = CancellationToken::new();
 
         let dir = tempfile::tempdir().unwrap();
-        let names: Vec<String> =
-            (0..MAX_UNSUPPORTED_NAMES).map(|i| format!("skills/n{i}:x")).collect();
+        let names: Vec<String> = (0..MAX_UNSUPPORTED_NAMES)
+            .map(|i| format!("skills/n{i}:x"))
+            .collect();
         let (zip_path, manifest) = archive_with_names(dir.path(), &names);
         let out = dir.path().join("out");
         let skipped =
@@ -974,12 +1024,13 @@ mod tests {
         assert_eq!(skipped.len(), MAX_UNSUPPORTED_NAMES);
 
         let dir = tempfile::tempdir().unwrap();
-        let names: Vec<String> =
-            (0..=MAX_UNSUPPORTED_NAMES).map(|i| format!("skills/n{i}:x")).collect();
+        let names: Vec<String> = (0..=MAX_UNSUPPORTED_NAMES)
+            .map(|i| format!("skills/n{i}:x"))
+            .collect();
         let (zip_path, manifest) = archive_with_names(dir.path(), &names);
         let out = dir.path().join("out");
-        let err = extract_all(&zip_path, &out, &manifest, &cancel, &mut null_progress())
-            .unwrap_err();
+        let err =
+            extract_all(&zip_path, &out, &manifest, &cancel, &mut null_progress()).unwrap_err();
         assert_eq!(
             err.i18n_key.as_deref(),
             Some(crate::app_error::BACKUP_I18N_KEY_UNSUPPORTED_NAMES)

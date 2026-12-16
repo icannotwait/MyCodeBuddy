@@ -169,7 +169,7 @@ pub async fn load_agent_env(conn: &DatabaseConnection, agent_type: AgentType) ->
     match get_by_agent_type(conn, agent_type).await {
         Ok(row) => AgentEnv::from_env_json(row.as_ref().and_then(|m| m.env_json.as_deref())),
         Err(error) => {
-            tracing::warn!(target: "codeg_lib::db::service::agent_setting_service", 
+            tracing::warn!(target: "codeg_lib::db::service::agent_setting_service",
                 %agent_type,
                 %error,
                 "agent env: settings read failed; reading history with codeg's own environment"
@@ -189,7 +189,7 @@ pub async fn load_agent_envs(conn: &DatabaseConnection) -> AgentEnvs {
                 envs.insert(agent_type, AgentEnv::from_env_json(row.env_json.as_deref()));
             }
         }
-        Err(error) => tracing::warn!(target: "codeg_lib::db::service::agent_setting_service", 
+        Err(error) => tracing::warn!(target: "codeg_lib::db::service::agent_setting_service",
             %error,
             "agent env: settings read failed; reading history with codeg's own environment"
         ),

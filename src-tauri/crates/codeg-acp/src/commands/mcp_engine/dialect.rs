@@ -886,11 +886,7 @@ pub fn patch_for(
 }
 
 /// The change that turns an entry on or off with the flag it carries.
-pub fn enable_ops(
-    flag: EntryFlag,
-    existing: &Map<String, Value>,
-    enabled: bool,
-) -> Vec<FieldOp> {
+pub fn enable_ops(flag: EntryFlag, existing: &Map<String, Value>, enabled: bool) -> Vec<FieldOp> {
     let wanted = Value::Bool(if enabled { !flag.off } else { flag.off });
     match existing.get(flag.key) {
         Some(current) if *current == wanted => Vec::new(),

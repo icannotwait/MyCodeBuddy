@@ -634,11 +634,7 @@ mod tests {
         before_initialized: Option<BeforeInitialized>,
     ) -> tokio::task::JoinHandle<Result<AttachedRuntime, ExtError>> {
         let transport = Arc::clone(transport);
-        tokio::spawn(async move {
-            transport
-                .attach(attachment, spec, before_initialized)
-                .await
-        })
+        tokio::spawn(async move { transport.attach(attachment, spec, before_initialized).await })
     }
 
     /// Lets the other tasks run until `condition` holds (no sleeping).
@@ -747,7 +743,8 @@ mod tests {
         assert_eq!(services.interface_locale().await, "ko");
         f.transport.announce_locale();
 
-        ext.answer(&initialize["id"], json!({ "handlers": {} })).await;
+        ext.answer(&initialize["id"], json!({ "handlers": {} }))
+            .await;
         assert_eq!(ext.next().await["method"], INITIALIZED);
         task.await.expect("join").expect("attached");
         let changed = ext.next().await;
@@ -1071,7 +1068,10 @@ mod tests {
         let gate = Arc::clone(&f.gate);
         let target = a1.clone();
         let hook: BeforeInitialized = Box::new(move |result: &InitializeResult| {
-            assert_eq!(result.handlers.commands, vec!["acme.board.refresh".to_owned()]);
+            assert_eq!(
+                result.handlers.commands,
+                vec!["acme.board.refresh".to_owned()]
+            );
             gate.publish(target, || Ok::<(), ExtError>(()))
                 .map_err(|_| ExtError::unavailable("could not publish"))
         });
@@ -1093,7 +1093,10 @@ mod tests {
         }
         // Published, but `initialized` is not written yet: attach is still
         // running, nothing is registered and the update is held.
-        assert!(!task.is_finished(), "attach waits until initialized is written");
+        assert!(
+            !task.is_finished(),
+            "attach waits until initialized is written"
+        );
         assert!(f.transport.connection(&a1).is_none());
         assert!(f.dispatcher.notifications().is_empty());
 
@@ -1120,7 +1123,8 @@ mod tests {
         let task = spawn_attach_with(&f.transport, attachment, spec(RunMode::Normal), Some(hook));
 
         let initialize = ext.next().await;
-        ext.answer(&initialize["id"], json!({ "handlers": {} })).await;
+        ext.answer(&initialize["id"], json!({ "handlers": {} }))
+            .await;
         let error = task.await.expect("join").expect_err("refused");
         assert!(error.is(ExtErrorCode::Unavailable), "{error}");
         assert!(error.message.contains("switch token"), "{error}");
