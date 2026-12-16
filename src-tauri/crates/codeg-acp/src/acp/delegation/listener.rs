@@ -97,6 +97,17 @@ pub struct TokenEntry {
     pub agent_hosts_tools: bool,
 }
 
+impl TokenEntry {
+    /// Test fixture for a parent that does not host its own tools.
+    pub fn legacy(parent_connection_id: impl Into<String>, working_dir: PathBuf) -> Self {
+        Self {
+            parent_connection_id: parent_connection_id.into(),
+            working_dir,
+            agent_hosts_tools: false,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct TokenRegistry {
     inner: RwLock<HashMap<String, TokenEntry>>,

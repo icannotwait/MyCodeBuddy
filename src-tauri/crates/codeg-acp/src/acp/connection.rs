@@ -33,6 +33,17 @@ pub enum ConnectionControl {
     Disconnect,
 }
 
+/// Outcome a shared-session spawn driver reports once route bootstrap settles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteBootstrapOutcome {
+    Ready,
+    RouteSpecific(crate::acp::delegation::route::RouteDegradedReason),
+}
+
+/// Handle returned when a shared-session spawn is registered with the manager.
+#[derive(Debug, Clone)]
+pub struct RegisteredSpawnAttempt;
+
 struct LaneLiveness {
     sender_owners: std::sync::atomic::AtomicUsize,
     closed_tx: tokio::sync::watch::Sender<bool>,

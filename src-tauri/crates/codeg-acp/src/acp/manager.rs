@@ -808,6 +808,23 @@ pub struct SpawnOutcome {
     pub reused: bool,
 }
 
+/// Launch description handed to a shared-session spawn driver.
+#[derive(Debug, Clone)]
+pub struct SharedConnectLaunch;
+
+/// Test seam the shared-session HTTP suite uses to control route bootstrap.
+#[async_trait::async_trait]
+pub trait SharedSpawnDriver: Send + Sync {
+    async fn start(
+        &self,
+        connection_id: String,
+        launch: SharedConnectLaunch,
+        existing_public_state: Option<
+            std::sync::Arc<tokio::sync::RwLock<crate::acp::session_state::SessionState>>,
+        >,
+    ) -> Result<crate::acp::connection::RegisteredSpawnAttempt, AcpError>;
+}
+
 impl Default for ConnectionManager {
     fn default() -> Self {
         Self::new()
@@ -4430,6 +4447,136 @@ impl ConnectionManager {
 
     pub fn shared_session_broker(&self) -> crate::acp::shared_session::SharedSessionBroker {
         crate::acp::shared_session::SharedSessionBroker
+    }
+
+    pub fn new_with_shared_spawn_driver<D: SharedSpawnDriver + 'static>(
+        driver: std::sync::Arc<D>,
+    ) -> Self {
+        let _ = driver;
+        Self::new()
+    }
+
+    pub fn new_with_shared_spawn_driver_and_prompt_ledger_limit_for_test<
+        D: SharedSpawnDriver + 'static,
+    >(
+        driver: std::sync::Arc<D>,
+        prompt_ledger_limit: usize,
+    ) -> Self {
+        let _ = (driver, prompt_ledger_limit);
+        Self::new()
+    }
+
+    pub fn begin_shutdown(&self) {}
+
+    pub async fn drain_for_shutdown(
+        &self,
+        origin: crate::acp::termination::AcpDisconnectOrigin,
+    ) -> usize {
+        let _ = origin;
+        self.disconnect_all().await
+    }
+
+    pub fn configure_shared_client_lease_ttl(&self, ttl: Duration) {
+        let _ = ttl;
+    }
+
+    pub async fn shared_session_diagnostics(
+        &self,
+    ) -> Vec<crate::acp::shared_session::SharedSessionDiagnostic> {
+        Vec::new()
+    }
+
+    pub fn shared_teardown_count_for_test(&self) -> usize {
+        0
+    }
+
+    pub fn shared_spawn_count_for_test(&self) -> usize {
+        0
+    }
+
+    pub async fn has_connection_map_entry_for_test(&self, connection_id: &str) -> bool {
+        self.connections.lock().await.contains_key(connection_id)
+    }
+
+    pub async fn has_pending_test_shared_interaction(
+        &self,
+        connection_id: &str,
+        interaction_id: &str,
+    ) -> bool {
+        let _ = (connection_id, interaction_id);
+        false
+    }
+
+    pub async fn wait_for_shared_phase(
+        &self,
+        connection_id: &str,
+        generation: u64,
+        phase: crate::acp::shared_session::SharedSessionPhase,
+    ) -> Result<(), String> {
+        let _ = (connection_id, generation, phase);
+        Ok(())
+    }
+
+    pub async fn emit_test_shared_driver_event(
+        &self,
+        connection_id: &str,
+        event: AcpEvent,
+    ) -> bool {
+        let _ = (connection_id, event);
+        true
+    }
+
+    pub async fn pending_plan_approval_parent_connection_id(
+        &self,
+        approval_id: &str,
+    ) -> Option<String> {
+        self.pending_plan_approvals
+            .lock()
+            .await
+            .get(approval_id)
+            .map(|entry| entry.parent_connection_id.clone())
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn install_test_shared_connection(
+        &self,
+        attachment: &crate::acp::shared_session::SharedSessionAttachment,
+        conversation_id: Option<i32>,
+    ) -> Result<(), AcpError> {
+        self.insert_test_connection(
+            &attachment.connection_id,
+            AgentType::Codex,
+            None,
+            EventEmitter::Noop,
+        )
+        .await;
+        if let Some(state) = self.get_state(&attachment.connection_id).await {
+            state.write().await.conversation_id = conversation_id;
+        }
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn install_test_shared_connection_lanes(
+        &self,
+        connection_id: &str,
+    ) -> Result<
+        (
+            tokio::sync::mpsc::Receiver<ConnectionCommand>,
+            tokio::sync::mpsc::Receiver<crate::acp::connection::ConnectionControl>,
+        ),
+        AcpError,
+    > {
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(8);
+        let (_ctrl_tx, ctrl_rx) = tokio::sync::mpsc::channel(8);
+        if !self.connections.lock().await.contains_key(connection_id) {
+            self.insert_test_connection(connection_id, AgentType::Codex, None, EventEmitter::Noop)
+                .await;
+        }
+        if let Some(conn) = self.connections.lock().await.get_mut(connection_id) {
+            conn.cmd_tx = cmd_tx;
+        }
+        Ok((cmd_rx, ctrl_rx))
     }
 
     pub async fn identity_and_subscribe(

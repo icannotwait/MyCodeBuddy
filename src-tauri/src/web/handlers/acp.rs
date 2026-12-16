@@ -1872,3 +1872,28 @@ mod tests {
         assert!(!text.contains("codex"));
     }
 }
+
+/// Builds the spawn handle the shared-session HTTP integration test returns
+/// from its controlled driver. The admission broker is still a fail-closed
+/// stub, so the handle carries no live route.
+#[cfg(any(test, feature = "test-utils"))]
+pub async fn registered_shared_spawn_attempt_for_http_test(
+    connection_id: String,
+    incarnation: String,
+    launch: crate::acp::manager::SharedConnectLaunch,
+    existing_public_state: Option<
+        std::sync::Arc<tokio::sync::RwLock<crate::acp::session_state::SessionState>>,
+    >,
+    outcome: tokio::sync::oneshot::Receiver<crate::acp::connection::RouteBootstrapOutcome>,
+    agent_stderr: Option<String>,
+) -> crate::acp::connection::RegisteredSpawnAttempt {
+    let _ = (
+        connection_id,
+        incarnation,
+        launch,
+        existing_public_state,
+        outcome,
+        agent_stderr,
+    );
+    crate::acp::connection::RegisteredSpawnAttempt
+}
