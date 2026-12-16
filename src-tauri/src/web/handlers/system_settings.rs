@@ -66,7 +66,7 @@ pub async fn get_available_terminal_shells(
 ) -> Result<Json<AvailableTerminalShells>, AppCommandError> {
     let settings = settings_commands::load_system_terminal_settings(&state.db.conn).await?;
     Ok(Json(settings_commands::build_available_terminal_shells(
-        &settings,
+        settings.default_shell.as_deref(),
     )))
 }
 

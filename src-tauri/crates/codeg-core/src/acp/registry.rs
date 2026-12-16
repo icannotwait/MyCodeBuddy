@@ -12024,6 +12024,14 @@ pub fn get_agent_meta(agent_type: AgentType) -> AcpAgentMeta {
     }
 }
 
+/// Whether an id is owned by a built-in integration in any accepted namespace:
+/// wire/storage name, canonical ACP registry id, or public-catalog alias.
+pub fn is_reserved_builtin_id(id: &str) -> bool {
+    crate::models::agent::BUILTIN_AGENT_WIRE_NAMES.contains(&id)
+        || crate::models::agent::BUILTIN_AGENT_REGISTRY_IDS.contains(&id)
+        || crate::models::agent::BUILTIN_AGENT_REGISTRY_ALIASES.contains(&id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

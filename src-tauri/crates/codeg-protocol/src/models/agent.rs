@@ -7,6 +7,57 @@ use std::sync::OnceLock;
 /// form is `custom:<registry-id>`, e.g. `custom:goose`.
 pub const CUSTOM_AGENT_WIRE_PREFIX: &str = "custom:";
 
+/// Wire names owned by a built-in integration. `open_claw` stays reserved so a
+/// custom agent cannot take the removed integration's name.
+pub const BUILTIN_AGENT_WIRE_NAMES: &[&str] = &[
+    "claude_code",
+    "codex",
+    "open_code",
+    "gemini",
+    "open_claw",
+    "cline",
+    "hermes",
+    "code_buddy",
+    "kimi_code",
+    "pi",
+    "grok",
+    "cursor",
+    "deepseek",
+    "qoder",
+    "antigravity",
+    "kiro",
+    "zcode",
+    "trae",
+    "command_code",
+    "minimax_code",
+];
+
+pub const BUILTIN_AGENT_REGISTRY_IDS: &[&str] = &[
+    "claude-acp",
+    "codex-acp",
+    "gemini",
+    "opencode",
+    "cline",
+    "hermes",
+    "codebuddy-code",
+    "kimi-code",
+    "pi-acp",
+    "grok-build",
+    "cursor",
+    "deepseek-acp",
+    "qoder-cli",
+    "antigravity-acp",
+    "kiro-cli",
+    "codeg-zcode-acp",
+    "codeg-trae-cli",
+    "codeg-command-code",
+    "codeg-minimax-code",
+];
+
+/// Alternate ids used by the public ACP registry for integrations codeg ships
+/// under a different canonical registry id.
+pub const BUILTIN_AGENT_REGISTRY_ALIASES: &[&str] = &["kimi", "qoder"];
+
 /// Prefix of the registry id of an agent an **extension** contributes. The
 /// whole id is `ext~<extension_id>~<agent_id>`, so the wire form is
 /// `custom:ext~<extension_id>~<agent_id>`.
@@ -202,6 +253,12 @@ impl AgentType {
 
     /// Parse the wire/storage representation produced by [`Self::as_wire`].
     /// Unknown built-in names and malformed `custom:` slugs yield `None`.
+    /// Parse a wire name that may come from model output. Unknown names,
+    /// including the removed `open_claw` integration, are `None`.
+    pub fn from_untrusted_wire(s: &str) -> Option<Self> {
+        Self::from_wire(s)
+    }
+
     pub fn from_wire(s: &str) -> Option<Self> {
         match s {
             "claude_code" => Some(AgentType::ClaudeCode),

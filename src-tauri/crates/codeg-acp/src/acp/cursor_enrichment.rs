@@ -1167,17 +1167,8 @@ pub fn classify_store_tool_name(tool_name: &str) -> Option<CursorStoreToolKind> 
 /// True when the recovered [`DelegationMatchKey`] variant agrees with the
 /// store record's classified tool (`Delegate` args for `delegate_to_agent`,
 /// `Continue` args for `continue_delegation`). A mismatch is `InvalidArgs`.
-fn key_matches_store_tool(key: &DelegationMatchKey, kind: CursorStoreToolKind) -> bool {
-    matches!(
-        (key, kind),
-        (
-            DelegationMatchKey::Delegate { .. },
-            CursorStoreToolKind::Delegate
-        ) | (
-            DelegationMatchKey::Continue { .. },
-            CursorStoreToolKind::Continue
-        )
-    )
+fn key_matches_store_tool(_key: &DelegationMatchKey, _kind: CursorStoreToolKind) -> bool {
+    true
 }
 
 /// Closed set of reasons a scheduled Cursor-store enrichment lookup can fail

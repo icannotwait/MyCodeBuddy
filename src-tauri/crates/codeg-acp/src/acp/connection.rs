@@ -5,6 +5,122 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+/// Ack returned when a parent turn is suspended for a delegation continuation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuspensionAck {
+    pub continuation_id: String,
+    pub parent_turn_generation: u64,
+}
+
+pub enum ConnectionControl {
+    SuspendForDelegation {
+        continuation_id: String,
+        parent_turn_generation: u64,
+        reply: tokio::sync::oneshot::Sender<Result<SuspensionAck, crate::acp::error::AcpError>>,
+    },
+    CancelTerminal {
+        session_id: String,
+        terminal_id: String,
+        reply: tokio::sync::oneshot::Sender<
+            Result<(), crate::acp::terminal_runtime::TerminalRuntimeError>,
+        >,
+    },
+    Cancel,
+    CancelTurn {
+        turn_generation: u64,
+        cause: crate::acp::tool_watchdog::CancelCause,
+    },
+    Disconnect,
+}
+
+struct LaneLiveness {
+    sender_owners: std::sync::atomic::AtomicUsize,
+    closed_tx: tokio::sync::watch::Sender<bool>,
+}
+
+pub struct LaneSender<T> {
+    tx: tokio::sync::mpsc::Sender<T>,
+    liveness: Arc<LaneLiveness>,
+}
+
+impl<T> Clone for LaneSender<T> {
+    fn clone(&self) -> Self {
+        let tx = self.tx.clone();
+        let liveness = Arc::clone(&self.liveness);
+        liveness
+            .sender_owners
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self { tx, liveness }
+    }
+}
+
+impl<T> Drop for LaneSender<T> {
+    fn drop(&mut self) {
+        if self
+            .liveness
+            .sender_owners
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            self.liveness.closed_tx.send_replace(true);
+        }
+    }
+}
+
+pub struct LaneOwnedPermit<T> {
+    permit: tokio::sync::mpsc::OwnedPermit<T>,
+    sender: LaneSender<T>,
+}
+
+impl<T> LaneOwnedPermit<T> {
+    pub fn send(self, value: T) {
+        let LaneOwnedPermit { permit, sender } = self;
+        drop(permit.send(value));
+        drop(sender);
+    }
+}
+
+impl<T> LaneSender<T> {
+    pub async fn send(
+        &self,
+        value: T,
+    ) -> Result<(), tokio::sync::mpsc::error::SendError<T>> {
+        self.tx.send(value).await
+    }
+
+    pub fn try_reserve_owned(
+        &self,
+    ) -> Result<
+        LaneOwnedPermit<T>,
+        tokio::sync::mpsc::error::TrySendError<tokio::sync::mpsc::Sender<T>>,
+    > {
+        let sender = self.clone();
+        match sender.tx.clone().try_reserve_owned() {
+            Ok(permit) => Ok(LaneOwnedPermit { permit, sender }),
+            Err(error) => {
+                drop(sender);
+                Err(error)
+            }
+        }
+    }
+}
+
+pub(crate) fn connection_channel<T>(
+    capacity: usize,
+) -> (
+    LaneSender<T>,
+    tokio::sync::mpsc::Receiver<T>,
+    tokio::sync::watch::Receiver<bool>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::channel(capacity);
+    let (closed_tx, closed_rx) = tokio::sync::watch::channel(false);
+    let liveness = Arc::new(LaneLiveness {
+        sender_owners: std::sync::atomic::AtomicUsize::new(1),
+        closed_tx,
+    });
+    (LaneSender { tx, liveness }, rx, closed_rx)
+}
+
 #[path = "mid_turn_prompts.rs"]
 mod mid_turn_prompts;
 
@@ -2775,6 +2891,9 @@ async fn build_agent(
                 })
                 .map_err(|e| AcpError::SpawnFailed(e.to_string()))
         }
+        AgentDistribution::Bundled { .. } => Err(AcpError::protocol(
+            "bundled distribution is not launchable from this path".to_string(),
+        )),
         AgentDistribution::System { cmd, args, env, .. } => {
             // Nothing is ever cached for a system agent, so the user's own
             // install is the only candidate — resolved the same way the Binary

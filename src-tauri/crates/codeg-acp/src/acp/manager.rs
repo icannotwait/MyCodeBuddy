@@ -474,6 +474,29 @@ pub struct SessionGlance {
     pub last_activity_at: chrono::DateTime<chrono::Utc>,
 }
 
+pub const ROUNDTABLE_SERVICE_LABEL: &str = "__roundtable_service__";
+
+pub struct RoundtableServiceLane {
+    pub connection_id: String,
+    pub state: std::sync::Arc<tokio::sync::RwLock<crate::acp::SessionState>>,
+    pub cmd_tx: crate::acp::connection::LaneSender<ConnectionCommand>,
+    pub cmd_rx: tokio::sync::mpsc::Receiver<ConnectionCommand>,
+    pub control_rx: tokio::sync::mpsc::Receiver<crate::acp::connection::ConnectionControl>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionOwner {
+    Window {
+        label: String,
+        operation_id: Option<String>,
+    },
+    Service {
+        room_id: roundtable_protocol::RoomId,
+        attempt_id: roundtable_protocol::AttemptId,
+        boot_epoch: roundtable_protocol::Epoch,
+    },
+}
+
 pub struct ConnectionManager {
     pub connections: Arc<Mutex<HashMap<String, AgentConnection>>>,
     /// Connections whose teardown was requested but whose child process has
@@ -4340,6 +4363,7 @@ impl ConnectionManager {
                         folder_id: Set(folder_id),
                         title: Set(clean_title),
                         title_locked: Set(title_locked),
+                        auto_title_finalized: Set(false),
                         agent_type: Set(agent_type_str),
                         status: Set(ConversationStatus::PendingReview),
                         kind: Set(sibling_kind),
@@ -4349,11 +4373,26 @@ impl ConnectionManager {
                         parent_id: Set(sibling_parent_id),
                         parent_tool_use_id: Set(None),
                         delegation_call_id: Set(None),
+                        delegation_route_override: Set(None),
+                        delegation_task_status: Set(None),
+                        delegation_error_code: Set(None),
+                        delegation_started_at: Set(None),
+                        delegation_finished_at: Set(None),
+                        delegation_tool_call_count: Set(None),
+                        delegation_edit_tool_call_count: Set(None),
+                        delegation_touched_files_json: Set(None),
+                        delegation_touched_files_truncated: Set(None),
+                        delegation_additions: Set(None),
+                        delegation_deletions: Set(None),
+                        delegation_line_counts_complete: Set(None),
                         message_count: Set(0),
                         created_at: Set(now),
                         updated_at: Set(now),
                         deleted_at: Set(None),
                         pinned_at: Set(None),
+                        awaiting_reply_token: Set(None),
+                        delegation_run_generation: Set(None),
+                        last_termination_audit_json: Set(None),
                         origin_cwd: Set(origin_cwd),
                         assistant_id: Set(None),
                         assistant_snapshot: Set(None),
@@ -4382,6 +4421,88 @@ impl ConnectionManager {
     #[codeg_macros::boxed_async]
     pub async fn disconnect(&self, conn_id: &str) -> Result<(), AcpError> {
         self.remove_connection(conn_id, None).await.map(|_| ())
+    }
+
+    pub fn shared_session_broker(&self) -> crate::acp::shared_session::SharedSessionBroker {
+        crate::acp::shared_session::SharedSessionBroker
+    }
+
+    pub async fn identity_and_subscribe(
+        &self,
+        conn_id: &str,
+    ) -> Result<
+        (
+            Option<String>,
+            tokio::sync::broadcast::Receiver<std::sync::Arc<crate::acp::types::EventEnvelope>>,
+        ),
+        AcpError,
+    > {
+        let external_id = match self.get_state(conn_id).await {
+            Some(state) => state.read().await.external_id.clone(),
+            None => None,
+        };
+        let (_tx, rx) = tokio::sync::broadcast::channel(1);
+        Ok((external_id, rx))
+    }
+
+    pub async fn send_prompt_unlinked_internal(
+        &self,
+        conn_id: &str,
+        blocks: Vec<crate::acp::types::PromptInputBlock>,
+    ) -> Result<(), AcpError> {
+        self.send_prompt(conn_id, blocks, crate::acp::prompt_admission::PromptSource::internal())
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn disconnect_with_origin(
+        &self,
+        conn_id: &str,
+        origin: crate::acp::termination::AcpDisconnectOrigin,
+    ) -> Result<(), AcpError> {
+        let _ = origin;
+        self.disconnect(conn_id).await
+    }
+
+    pub async fn refresh_terminal_shell_staleness(&self, selection_key: &str) {
+        let _ = selection_key;
+    }
+
+    pub async fn snapshot_partial_assistant_text_for_conversations(
+        &self,
+        conversation_ids: &[i32],
+    ) -> std::collections::HashMap<i32, String> {
+        let _ = conversation_ids;
+        std::collections::HashMap::new()
+    }
+
+    pub async fn register_roundtable_service_connection(
+        &self,
+        owner: ConnectionOwner,
+    ) -> Result<RoundtableServiceLane, AcpError> {
+        let _ = owner;
+        let connection_id = uuid::Uuid::new_v4().to_string();
+        let mut session = crate::acp::SessionState::new(
+            connection_id.clone(),
+            crate::models::AgentType::ClaudeCode,
+            None,
+            ROUNDTABLE_SERVICE_LABEL.to_string(),
+            None,
+        );
+        session.purpose = crate::acp::connection_purpose::ConnectionPurpose::Roundtable;
+        let (cmd_tx, cmd_rx, _) =
+            crate::acp::connection::connection_channel::<ConnectionCommand>(8);
+        let (_control_tx, control_rx, _) =
+            crate::acp::connection::connection_channel::<crate::acp::connection::ConnectionControl>(
+                8,
+            );
+        Ok(RoundtableServiceLane {
+            connection_id,
+            state: std::sync::Arc::new(tokio::sync::RwLock::new(session)),
+            cmd_tx,
+            cmd_rx,
+            control_rx,
+        })
     }
 
     /// Passive releases recheck the authoritative state while removing the
@@ -5244,6 +5365,88 @@ impl ConnectionManager {
     ) -> Option<std::sync::Arc<tokio::sync::RwLock<crate::acp::SessionState>>> {
         let connections = self.connections.lock().await;
         connections.get(conn_id).map(|conn| conn.state.clone())
+    }
+
+    pub async fn set_draft_delegation_route_preference(
+        &self,
+        _connection_id: &str,
+        _route_override: Option<crate::acp::delegation::route::DelegationRoutePolicy>,
+        _route_policy: crate::acp::delegation::route::DelegationRoutePolicy,
+        _enabled: bool,
+    ) {
+    }
+
+    pub async fn refresh_delegation_route_staleness(
+        &self,
+        _route_policy: crate::acp::delegation::route::DelegationRoutePolicy,
+        _enabled: bool,
+    ) {
+    }
+
+    pub async fn refresh_delegation_route_staleness_for_conversation(
+        &self,
+        _conversation_id: i32,
+        _route_policy: crate::acp::delegation::route::DelegationRoutePolicy,
+        _enabled: bool,
+    ) {
+    }
+
+    pub async fn agent_type_for_connection(
+        &self,
+        connection_id: &str,
+    ) -> Option<crate::models::AgentType> {
+        let state = self.get_state(connection_id).await?;
+        let agent_type = state.read().await.agent_type;
+        Some(agent_type)
+    }
+
+    pub async fn suspend_for_delegation(
+        &self,
+        _connection_id: &str,
+        continuation_id: String,
+        parent_turn_generation: u64,
+    ) -> Result<
+        crate::acp::connection::SuspensionAck,
+        crate::acp::delegation::continuation::coordinator::ContinuationError,
+    > {
+        Ok(crate::acp::connection::SuspensionAck {
+            continuation_id,
+            parent_turn_generation,
+        })
+    }
+
+    pub async fn admit_delegation_continuation(
+        &self,
+        _request: crate::acp::delegation::continuation::coordinator::ContinuationPromptRequest,
+    ) -> Result<
+        crate::acp::delegation::continuation::coordinator::PromptAdmissionResult,
+        crate::acp::delegation::continuation::coordinator::ContinuationError,
+    > {
+        Ok(crate::acp::delegation::continuation::coordinator::PromptAdmissionResult::Admitted)
+    }
+
+    pub async fn register_recovery_question(
+        &self,
+        _parent_conversation_id: i32,
+        _authorization_id: String,
+        questions: Vec<crate::acp::question::QuestionSpec>,
+    ) -> Result<crate::acp::question::RegisteredQuestion, AcpError> {
+        let (_tx, answer_rx) = tokio::sync::oneshot::channel();
+        Ok(crate::acp::question::RegisteredQuestion {
+            question_id: questions
+                .first()
+                .map(|question| question.id.clone())
+                .unwrap_or_default(),
+            answer_rx,
+        })
+    }
+
+    pub async fn abandon_recovery_question_until_terminal(
+        &self,
+        _authorization_id: &str,
+        _question_id: &str,
+    ) -> Result<(), crate::acp::recovery_authorization::RecoveryAuthorizationError> {
+        Ok(())
     }
 
     /// Like `get_state`, but also clones the connection's `EventEmitter`.

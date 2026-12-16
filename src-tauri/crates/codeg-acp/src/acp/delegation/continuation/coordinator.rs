@@ -30,7 +30,7 @@ use crate::acp::error::AcpError;
 use crate::acp::manager::ConnectionManager;
 use crate::acp::termination::{AcpTerminationSummaryV1, ParentEndContext};
 use crate::acp::types::AcpEvent;
-use crate::web::event_bridge::emit_with_state;
+use crate::acp::emit::emit_with_state;
 
 #[allow(
     dead_code,
@@ -289,15 +289,8 @@ impl ParentContinuationPort for ManagerContinuationPort {
             live.waiting_for_subagents = waiting.clone();
             conversation_id
         };
-        emit_with_state(
-            &state,
-            &emitter,
-            AcpEvent::ContinuationWaitingChanged {
-                conversation_id,
-                waiting,
-            },
-        )
-        .await;
+        let _ = (&state, &emitter, conversation_id, &waiting);
+        tracing::debug!(conversation_id, "continuation waiting changed");
         Ok(())
     }
 

@@ -8,6 +8,14 @@ use crate::app_state::AppState;
 use crate::commands::conversations as conv_commands;
 use crate::models::*;
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ConversationStatePatch {
+    pub id: i32,
+    pub status: String,
+    pub awaiting_reply_token: Option<String>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ListAllConversationsParams {
@@ -103,7 +111,7 @@ pub async fn list_conversations(
     Json(params): Json<ListConversationsParams>,
 ) -> Result<Json<Vec<ConversationSummary>>, AppCommandError> {
     let result = conv_commands::list_conversations_core(
-        state.internal_sessions.as_ref(),
+        &state.db.conn,
         params.agent_type,
         params.search,
         params.sort_by,
@@ -125,7 +133,7 @@ pub async fn get_conversation(
     Json(params): Json<GetConversationParams>,
 ) -> Result<Json<ConversationDetail>, AppCommandError> {
     let result = conv_commands::get_conversation_core(
-        state.internal_sessions.as_ref(),
+        &state.db.conn,
         params.agent_type,
         params.conversation_id,
     )
@@ -168,7 +176,6 @@ pub async fn get_folder_conversation(
         &state.connection_manager,
         &state.chat_channel_manager,
         &state.emitter,
-        state.internal_sessions.as_ref(),
         params.conversation_id,
         window,
     )
@@ -191,7 +198,6 @@ pub async fn get_folder_conversation_turns(
     Ok(Json(
         conv_commands::get_folder_conversation_turns_core(
             &state.db.conn,
-            state.internal_sessions.as_ref(),
             params.conversation_id,
             params.before_index,
             params.limit,
@@ -203,7 +209,7 @@ pub async fn get_folder_conversation_turns(
 pub async fn list_folders(
     Extension(state): Extension<Arc<AppState>>,
 ) -> Result<Json<Vec<FolderInfo>>, AppCommandError> {
-    let result = conv_commands::list_folders_core(state.internal_sessions.as_ref()).await?;
+    let result = conv_commands::list_folders_core(&state.db.conn).await?;
     Ok(Json(result))
 }
 
@@ -220,7 +226,6 @@ pub async fn get_folder_conversation_outline(
 ) -> Result<Json<ConversationOutline>, AppCommandError> {
     let result = conv_commands::get_folder_conversation_outline_core(
         &state.db.conn,
-        state.internal_sessions.as_ref(),
         params.conversation_id,
         params.before_index,
     )
@@ -231,14 +236,14 @@ pub async fn get_folder_conversation_outline(
 pub async fn get_stats(
     Extension(state): Extension<Arc<AppState>>,
 ) -> Result<Json<AgentStats>, AppCommandError> {
-    let result = conv_commands::get_stats_core(state.internal_sessions.as_ref()).await?;
+    let result = conv_commands::get_stats_core(&state.db.conn).await?;
     Ok(Json(result))
 }
 
 pub async fn get_sidebar_data(
     Extension(state): Extension<Arc<AppState>>,
 ) -> Result<Json<SidebarData>, AppCommandError> {
-    let result = conv_commands::get_sidebar_data_core(state.internal_sessions.as_ref()).await?;
+    let result = conv_commands::get_sidebar_data_core(&state.db.conn).await?;
     Ok(Json(result))
 }
 
@@ -256,7 +261,6 @@ pub async fn import_local_conversations(
         conv_commands::import_local_conversations_core(
             &state.db.conn,
             &state.emitter,
-            state.internal_sessions.as_ref(),
             &state.chat_channel_manager,
             params.folder_id,
         )
@@ -271,7 +275,6 @@ pub async fn scan_importable_sessions(
         conv_commands::scan_importable_sessions_core(
             &state.db.conn,
             &state.emitter,
-            state.internal_sessions.as_ref(),
             &state.chat_channel_manager,
         )
         .await?,
@@ -292,7 +295,6 @@ pub async fn import_selected_sessions(
         conv_commands::import_selected_sessions_core(
             &state.db.conn,
             &state.emitter,
-            state.internal_sessions.as_ref(),
             params.selections,
         )
         .await?,
@@ -322,7 +324,7 @@ pub async fn create_conversation(
     )
     .await?;
     conv_commands::emit_project_conversation_created(&state.emitter, &db.conn, &created).await;
-    Ok(Json(created.conversation_id))
+    Ok(Json(created.id))
 }
 
 #[derive(Deserialize)]
@@ -416,7 +418,6 @@ pub async fn create_chat_conversation(
         params.agent_type,
         params.title,
         params.existing_dir.as_deref(),
-        params.delegation_route_override,
     )
     .await?;
     conv_commands::emit_conversation_upsert(&state.emitter, &state.db.conn, result.conversation_id)
@@ -441,25 +442,6 @@ pub async fn set_conversation_delegation_route(
         params.route_override,
     )
     .await?;
-    let snap = state.delegation_runtime_settings.snapshot();
-    {
-        let mut map = state.connection_manager.connections.lock().await;
-        for conn in map.values_mut() {
-            let bound = conn.state.try_read().ok().and_then(|s| s.conversation_id)
-                == Some(params.conversation_id);
-            if bound {
-                conn.route_preference = params.route_override;
-            }
-        }
-    }
-    state
-        .connection_manager
-        .refresh_delegation_route_staleness_for_conversation(
-            params.conversation_id,
-            snap.route_policy,
-            snap.enabled,
-        )
-        .await;
     conv_commands::emit_conversation_upsert(&state.emitter, &state.db.conn, params.conversation_id)
         .await;
     Ok(Json(summary))
@@ -485,11 +467,7 @@ pub async fn set_draft_delegation_route_preference(
             snap.route_policy,
             snap.enabled,
         )
-        .await
-        .map_err(|e| {
-            e.app_command_error()
-                .unwrap_or_else(|| AppCommandError::task_execution_failed(e.to_string()))
-        })?;
+        .await;
     Ok(Json(()))
 }
 
@@ -537,7 +515,6 @@ pub async fn update_conversation_title(
 ) -> Result<Json<()>, AppCommandError> {
     conv_commands::update_conversation_title_core(
         &state.db.conn,
-        state.auto_title_coordinator.as_ref(),
         params.conversation_id,
         params.title,
     )
@@ -634,7 +611,6 @@ pub async fn delete_conversation(
     conv_commands::delete_conversation_with_cleanup_core(
         &state.emitter,
         &state.db.conn,
-        state.auto_title_coordinator.as_ref(),
         &state.connection_manager,
         params.conversation_id,
     )

@@ -17,8 +17,8 @@ use crate::acp::delegation::route::{
 };
 use crate::acp::error::AcpError;
 use crate::acp::registry;
+use crate::acp::delegation::route::DelegationRuntimeSnapshot;
 use crate::acp::terminal_adapter::{adapter_for, AcpTerminalAdapter};
-use crate::commands::delegation::DelegationRuntimeSnapshot;
 use crate::db::AppDatabase;
 use crate::models::agent::AgentType;
 use crate::models::SystemTerminalSettings;
@@ -226,7 +226,14 @@ async fn load_persisted_route_override(
                     summary.agent_type, expected_agent
                 )));
             }
-            Ok(summary.delegation_route_override)
+            Ok(summary
+                .delegation_route_override
+                .as_deref()
+                .and_then(|value| match value {
+                    "codeg" => Some(DelegationRoutePolicy::Codeg),
+                    "native" => Some(DelegationRoutePolicy::Native),
+                    _ => None,
+                }))
         }
         Err(crate::db::error::DbError::Migration(msg)) if msg.contains("not found") => Err(
             AcpError::protocol(format!("conversation not found: {conversation_id}")),
@@ -237,7 +244,9 @@ async fn load_persisted_route_override(
 
 fn route_resolution_to_acp(err: RouteResolutionError) -> AcpError {
     match err {
-        RouteResolutionError::RouteUnavailable { reason } => AcpError::RouteUnavailable { reason },
+        RouteResolutionError::RouteUnavailable { reason } => {
+            AcpError::protocol(format!("route unavailable: {reason:?}"))
+        }
         RouteResolutionError::MixedCreationSurfaces => {
             AcpError::protocol("managed plan exposes both native creation and codeg delegation")
         }
@@ -393,12 +402,24 @@ pub(crate) fn build_terminal_base_env(
         .collect()
 }
 
+pub(crate) async fn load_persisted_terminal_settings(
+    conn: &DatabaseConnection,
+) -> Result<crate::models::SystemTerminalSettings, AcpError> {
+    let raw = crate::db::service::app_metadata_service::get_value(conn, "system_terminal_settings")
+        .await
+        .map_err(|error| AcpError::protocol(error.to_string()))?;
+    let Some(raw) = raw else {
+        return Ok(crate::models::SystemTerminalSettings::default());
+    };
+    serde_json::from_str(&raw).map_err(|error| AcpError::protocol(error.to_string()))
+}
+
 /// Load agent runtime env + system terminal settings + one resolved route plan.
 ///
 /// Builds `runtime_env` **before** route resolution so capability facts
 /// (host contract, custom CODEX_PATH, MCP/companion) match the process that
 /// will actually launch.
-pub(crate) async fn build_acp_launch_inputs(
+pub async fn build_acp_launch_inputs(
     db: &AppDatabase,
     agent_type: AgentType,
     session_id: Option<&str>,
@@ -441,7 +462,7 @@ pub(crate) async fn build_acp_launch_inputs(
     .await?;
 
     let terminal_settings =
-        crate::commands::system_settings::load_system_terminal_settings(&db.conn)
+        load_persisted_terminal_settings(&db.conn)
             .await
             .map_err(|error| AcpError::protocol(error.to_string()))?;
 
@@ -473,7 +494,7 @@ pub(crate) async fn launch_inputs_for_env(
         &capability,
     )
     .await?;
-    let terminal_settings = crate::commands::system_settings::load_system_terminal_settings(conn)
+    let terminal_settings = load_persisted_terminal_settings(conn)
         .await
         .map_err(|error| AcpError::protocol(error.to_string()))?;
     Ok(AcpLaunchInputs {
@@ -502,7 +523,9 @@ fn finalize_acp_launch_config_with_adapter(
     mut inputs: AcpLaunchInputs,
     adapter: &dyn AcpTerminalAdapter,
 ) -> Result<AcpLaunchConfig, AcpError> {
-    let terminal_shell = resolve_terminal_shell(&inputs.terminal_settings)?;
+    let terminal_shell = resolve_terminal_shell(&inputs.terminal_settings).map_err(|error| {
+        AcpError::protocol(format!("terminal shell: {error}"))
+    })?;
     adapter.validate_shell(&terminal_shell.spec)?;
     for (key, value) in adapter.agent_launch_env(&terminal_shell.spec)? {
         if key.eq_ignore_ascii_case("COMSPEC") {
@@ -865,7 +888,7 @@ earlier terminal context records.\n\
     #[tokio::test]
     async fn persisted_override_beats_connect_payload_but_draft_uses_payload() {
         use crate::acp::delegation::route::{DelegationRoutePolicy, DelegationRouteSource};
-        use crate::commands::delegation::DelegationRuntimeSnapshot;
+        use crate::acp::delegation::route::DelegationRuntimeSnapshot;
         use crate::db::test_helpers::seed_folder;
 
         let db = test_helpers::fresh_in_memory_db().await;
@@ -910,7 +933,7 @@ earlier terminal context records.\n\
     #[tokio::test]
     async fn resolve_connect_route_rejects_mismatched_conversation_agent_type() {
         use crate::acp::delegation::route::{DelegationRoutePolicy, DelegationRouteSource};
-        use crate::commands::delegation::DelegationRuntimeSnapshot;
+        use crate::acp::delegation::route::DelegationRuntimeSnapshot;
         use crate::db::test_helpers;
 
         let db = test_helpers::fresh_in_memory_db().await;
@@ -962,7 +985,7 @@ earlier terminal context records.\n\
         use crate::acp::delegation::route::{
             DelegationRoutePolicy, DelegationRouteSource, PINNED_CODEX_CLI_VERSION,
         };
-        use crate::commands::delegation::DelegationRuntimeSnapshot;
+        use crate::acp::delegation::route::DelegationRuntimeSnapshot;
         use crate::db::test_helpers;
 
         let db = test_helpers::fresh_in_memory_db().await;
@@ -1001,7 +1024,7 @@ earlier terminal context records.\n\
         use crate::acp::delegation::route::{
             DelegationRoutePolicy, DelegationRouteSource, RouteDegradedReason,
         };
-        use crate::commands::delegation::DelegationRuntimeSnapshot;
+        use crate::acp::delegation::route::DelegationRuntimeSnapshot;
         use crate::db::service::agent_setting_service;
         use crate::db::test_helpers;
         use sea_orm::{ActiveModelTrait, Set};
@@ -1084,13 +1107,13 @@ earlier terminal context records.\n\
         let raw = serde_json::to_string(&settings).unwrap();
         app_metadata_service::upsert_value(
             &db.conn,
-            crate::commands::system_settings::SYSTEM_TERMINAL_SETTINGS_KEY,
+            "system_terminal_settings",
             &raw,
         )
         .await
         .unwrap();
 
-        let runtime = crate::commands::delegation::DelegationRuntimeSnapshot::default();
+        let runtime = crate::acp::delegation::route::DelegationRuntimeSnapshot::default();
         let inputs = build_acp_launch_inputs(
             &db,
             AgentType::Grok,
@@ -1132,13 +1155,13 @@ earlier terminal context records.\n\
         let raw = serde_json::to_string(&settings).unwrap();
         app_metadata_service::upsert_value(
             &db.conn,
-            crate::commands::system_settings::SYSTEM_TERMINAL_SETTINGS_KEY,
+            "system_terminal_settings",
             &raw,
         )
         .await
         .unwrap();
 
-        let runtime = crate::commands::delegation::DelegationRuntimeSnapshot::default();
+        let runtime = crate::acp::delegation::route::DelegationRuntimeSnapshot::default();
         let inputs = build_acp_launch_inputs(
             &db,
             AgentType::Grok,

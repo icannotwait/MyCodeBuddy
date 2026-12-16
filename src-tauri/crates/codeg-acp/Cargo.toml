@@ -35,8 +35,10 @@ futures-util = { workspace = true }
 jsonc-parser = { workspace = true }
 kill_tree = { workspace = true }
 portable-pty = { workspace = true }
+pulldown-cmark = "0.13"
 prost = { workspace = true }
 regex = { workspace = true }
+roundtable-protocol = { path = "../../roundtable-protocol" }
 reqwest = { workspace = true }
 rusqlite = { workspace = true }
 sea-orm = { workspace = true }
@@ -45,6 +47,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 sha2 = { workspace = true }
+similar = "2.7"
 tar = { workspace = true }
 tauri = { workspace = true, optional = true }
 tauri-plugin-opener = { workspace = true, optional = true }

@@ -187,7 +187,6 @@ pub fn parse_cursor_ask_questions(params: &Value) -> Result<Vec<CursorAskQuestio
                 multi_select,
                 options,
                 is_secret: false,
-                recovery: None,
                 allow_other: true,
             },
             cursor_id,

@@ -56,7 +56,6 @@ pub async fn token_usage_sync(
     let result = token_usage_sync_core(
         &state.db.conn,
         &state.emitter,
-        state.internal_sessions.as_ref(),
         params.mode.unwrap_or_default(),
     )
     .await?;

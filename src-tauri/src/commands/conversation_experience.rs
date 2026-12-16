@@ -269,7 +269,7 @@ async fn advance_revision_in_txn(
 
     let updated_at = now.to_rfc3339();
     let result = txn
-        .execute(Statement::from_sql_and_values(
+        .execute_raw(Statement::from_sql_and_values(
             DbBackend::Sqlite,
             r#"
 UPDATE app_metadata

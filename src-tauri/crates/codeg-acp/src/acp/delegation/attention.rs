@@ -679,7 +679,7 @@ impl DelegationAttentionStore for DbDelegationAttentionStore {
             ],
         );
 
-        match self.db.conn.execute(insert).await {
+        match self.db.conn.execute_raw(insert).await {
             Ok(result) if result.rows_affected() == 1 => Ok(AttentionOpenResult::Opened(
                 self.load_required(&request_id).await?,
             )),

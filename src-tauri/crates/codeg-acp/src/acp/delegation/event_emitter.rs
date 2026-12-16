@@ -40,7 +40,10 @@ use crate::acp::delegation::types::AssistantRef;
 use crate::acp::delegation::workflow::{
     CompletionDecisionResolvedPayloadV1, COMPLETION_DECISION_RESOLVED_EVENT,
 };
-use crate::acp::emit::{emit_event, emit_with_state};
+use sea_orm::PaginatorTrait;
+
+use crate::acp::emit::emit_with_state;
+use crate::web::event_bridge::emit_event;
 use crate::acp::manager::ConnectionManager;
 use crate::acp::types::{AcpEvent, DelegationResultSummary};
 use crate::db::entities::delegation_attention_request::AttentionKind;

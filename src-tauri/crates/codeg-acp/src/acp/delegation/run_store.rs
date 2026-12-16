@@ -15,8 +15,8 @@ use chrono::{DateTime, Utc};
 use regex::Regex;
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter,
-    QuerySelect, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, ExprTrait,
+    QueryFilter, QuerySelect, Set, TransactionTrait,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};

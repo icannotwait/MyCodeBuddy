@@ -541,7 +541,7 @@ pub fn extract_sqlite_codes(err: &sea_orm::DbErr) -> Option<SqliteErrorCodes> {
         _ => return None,
     };
 
-    match sqlx_err {
+    match sqlx_err.as_ref() {
         SqlxError::Database(db) => {
             let code = DatabaseError::code(db.as_ref())?;
             let extended: i32 = code.parse().ok()?;
@@ -587,7 +587,10 @@ pub fn is_transient_db_error(err: &sea_orm::DbErr) -> bool {
     (match err {
         DbErr::ConnectionAcquire(_) => true,
         DbErr::Conn(RuntimeErr::SqlxError(error)) => {
-            matches!(error, SqlxError::PoolTimedOut | SqlxError::PoolClosed)
+            matches!(
+                error.as_ref(),
+                SqlxError::PoolTimedOut | SqlxError::PoolClosed
+            )
         }
         DbErr::Conn(RuntimeErr::Internal(message)) => {
             let lower = message.to_ascii_lowercase();

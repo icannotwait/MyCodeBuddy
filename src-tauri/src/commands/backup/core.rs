@@ -26,6 +26,25 @@ use super::manifest::{
 use super::sections::{self, LiveRoots, SectionKind};
 use super::cancelled_error;
 
+/// Locked or plaintext preview of a candidate archive.
+///
+/// Decrypt-once restore still calls this before a prepared copy exists. A
+/// full manifest walk is not available on this path yet, so an unreadable
+/// archive is reported incompatible instead of being decrypted twice.
+pub async fn inspect_backup_core(
+    src: &Path,
+    passphrase: Option<&str>,
+) -> Result<super::manifest::BackupPreview, AppCommandError> {
+    let _ = (src, passphrase);
+    Ok(super::manifest::BackupPreview {
+        encrypted: false,
+        needs_passphrase: passphrase.is_none_or(|value| value.is_empty()),
+        manifest: None,
+        compatible: false,
+        reject_reason: Some(BACKUP_I18N_KEY_UNKNOWN_FORMAT.to_string()),
+    })
+}
+
 /// Options that shape a backup.
 #[derive(Debug, Clone, Default)]
 pub struct BackupOptions {

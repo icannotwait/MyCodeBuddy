@@ -779,7 +779,7 @@ impl DurableToolStore {
         let rows = self
             .db
             .connection()
-            .query_all(Statement::from_sql_and_values(
+            .query_all_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Sqlite,
                 "SELECT evidence_id, owner_speaker_id, content_hash, attribution, publish_seq, body_json
                  FROM rt_evidence WHERE room_id = ? ORDER BY rowid",
@@ -971,7 +971,7 @@ impl DurableToolStore {
         let sealed = i64::from(receipt_json.is_some());
         let raw = std::str::from_utf8(raw)
             .map_err(|_| rt_error(ErrorCode::InvalidArgument, "submission_encoding"))?;
-        txn.execute(Statement::from_sql_and_values(
+        txn.execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
             "INSERT INTO rt_submissions (
                 room_id, attempt_id, submission_id, payload_hash, candidate_ref,
@@ -1394,7 +1394,7 @@ async fn load_submissions(
     attempt_id: &str,
 ) -> RtResult<Vec<SubmissionRow>> {
     let rows = conn
-        .query_all(Statement::from_sql_and_values(
+        .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
             "SELECT submission_id, payload_hash, receipt_json, sealed, candidate_ref
              FROM rt_submissions
@@ -1433,7 +1433,7 @@ async fn finish(txn: DatabaseTransaction, result: RtResult<()>) -> RtResult<()> 
 }
 
 async fn exec(conn: &impl ConnectionTrait, sql: &str, values: Vec<DbValue>) -> RtResult<u64> {
-    conn.execute(Statement::from_sql_and_values(
+    conn.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
         sql,
         values,
@@ -1462,7 +1462,7 @@ async fn one_row(
     sql: &str,
     values: Vec<DbValue>,
 ) -> RtResult<QueryResult> {
-    conn.query_one(Statement::from_sql_and_values(
+    conn.query_one_raw(Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
         sql,
         values,

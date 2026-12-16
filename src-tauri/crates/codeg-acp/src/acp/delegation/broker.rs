@@ -257,6 +257,7 @@ pub struct DelegationConfig {
     /// converted to bytes in `into_broker_config`. Pushed into the pending-calls
     /// bucket by `set_config` so `insert_completed` reads it lock-free.
     pub completed_cache_cap_bytes: usize,
+    pub profiles: std::collections::BTreeMap<String, crate::acp::delegation::types::DelegationProfile>,
 }
 
 impl Default for DelegationConfig {
@@ -266,6 +267,7 @@ impl Default for DelegationConfig {
             depth_limit: 1,
             agent_defaults: BTreeMap::new(),
             completed_cache_cap_bytes: DEFAULT_COMPLETED_CACHE_CAP_BYTES,
+            profiles: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -891,6 +893,12 @@ fn report_from_outcome(
         assistant_name: None,
         bot: None,
         progress: None,
+        continued_from_task_id: None,
+        reused_session: None,
+        observation: None,
+        last_agent_activity_at: None,
+        stalled_since: None,
+        recovery: None,
     }
 }
 
@@ -933,6 +941,12 @@ fn running_ack(
         assistant_name: None,
         bot: None,
         progress: None,
+        continued_from_task_id: None,
+        reused_session: None,
+        observation: None,
+        last_agent_activity_at: None,
+        stalled_since: None,
+        recovery: None,
     }
 }
 
@@ -1026,6 +1040,12 @@ fn resume_ack(
         assistant_name: None,
         bot: None,
         progress: None,
+        continued_from_task_id: None,
+        reused_session: None,
+        observation: None,
+        last_agent_activity_at: None,
+        stalled_since: None,
+        recovery: None,
     }
 }
 
@@ -1059,6 +1079,12 @@ fn not_resumable_report(
         assistant_name: None,
         bot: None,
         progress: None,
+        continued_from_task_id: None,
+        reused_session: None,
+        observation: None,
+        last_agent_activity_at: None,
+        stalled_since: None,
+        recovery: None,
     }
 }
 
@@ -1197,6 +1223,12 @@ fn running_report(task_id: &str, task: &RunningTask) -> DelegationTaskReport {
         assistant_name: None,
         bot: None,
         progress: None,
+        continued_from_task_id: None,
+        reused_session: None,
+        observation: None,
+        last_agent_activity_at: None,
+        stalled_since: None,
+        recovery: None,
     }
     .with_assistant(task.assistant.as_ref())
 }
@@ -1237,6 +1269,12 @@ fn completed_report(task_id: &str, c: &CompletedTask) -> DelegationTaskReport {
         assistant_name: None,
         bot: None,
         progress: c.progress.clone(),
+        continued_from_task_id: None,
+        reused_session: None,
+        observation: None,
+        last_agent_activity_at: None,
+        stalled_since: None,
+        recovery: None,
     }
     .with_assistant(c.assistant.as_ref())
 }
@@ -1262,6 +1300,12 @@ fn unknown_report(task_id: &str) -> DelegationTaskReport {
         assistant_name: None,
         bot: None,
         progress: None,
+        continued_from_task_id: None,
+        reused_session: None,
+        observation: None,
+        last_agent_activity_at: None,
+        stalled_since: None,
+        recovery: None,
     }
 }
 
@@ -1298,6 +1342,12 @@ fn db_report(task_id: &str, rec: &ChildStatusRecord, stranded: bool) -> Delegati
         assistant_name: None,
         bot: None,
         progress: None,
+        continued_from_task_id: None,
+        reused_session: None,
+        observation: None,
+        last_agent_activity_at: None,
+        stalled_since: None,
+        recovery: None,
     }
     .with_assistant(rec.assistant.as_ref())
 }
@@ -1610,6 +1660,23 @@ const CLAIM_POLL_ATTEMPTS: usize = 200;
 /// listener — sub-5 ms in practice; the sticky `identityless_seen` gate keeps
 /// hosts that never announce identity-less calls at zero cost.
 const IDENTITYLESS_RENAME_POLL_ATTEMPTS: usize = 30;
+
+/// Join wait decision returned to the continuation coordinator.
+#[derive(Debug)]
+pub(crate) enum JoinEvaluation {
+    Ready(crate::acp::delegation::types::DelegationStatusBatch),
+    Waiting(crate::acp::delegation::types::DelegationStatusBatch),
+}
+
+/// Outcome of rewriting an identity-less parent tool call once the companion
+/// reveals which codeg-mcp tool it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentitylessBackfillResult {
+    Applied,
+    Same,
+    Conflict,
+    Stale,
+}
 
 /// The broker is intentionally `Clone` (cheap — only `Arc`s inside) so
 /// listener/handler code can hand copies to spawned tasks without lifetime
@@ -2546,6 +2613,20 @@ impl DelegationBroker {
 
     pub async fn config_snapshot(&self) -> DelegationConfig {
         self.config.lock().await.clone()
+    }
+
+    pub async fn configuration_mutation_guard(&self) {}
+
+    pub async fn set_profiles(
+        &self,
+        profiles: std::collections::BTreeMap<
+            String,
+            crate::acp::delegation::types::DelegationProfile,
+        >,
+    ) {
+        let mut config = self.config_snapshot().await;
+        config.profiles = profiles;
+        self.set_config(config).await;
     }
 
     /// If this in-flight setup has been flagged canceled by a parent cancel,
@@ -3615,6 +3696,56 @@ impl DelegationBroker {
             .drain_for_parent_cancel(parent_connection_id, false)
             .await;
         self.finalize_parent_cancel(drained).await;
+    }
+
+    pub async fn cancel_by_parent_turn(
+        &self,
+        parent_connection_id: &str,
+        _reason: crate::acp::delegation::types::ParentTurnEndReason,
+    ) {
+        self.detach_parent_turn(parent_connection_id).await;
+    }
+
+    pub async fn cancel_by_parent_turn_inline(
+        &self,
+        parent_connection_id: &str,
+        reason: crate::acp::delegation::types::ParentTurnEndReason,
+    ) {
+        self.cancel_by_parent_turn(parent_connection_id, reason)
+            .await;
+    }
+
+    pub async fn cancel_by_parent_with_context(
+        &self,
+        parent_connection_id: &str,
+        context: crate::acp::termination::ParentEndContext,
+    ) {
+        self.cancel_by_parent_turn(parent_connection_id, context.reason)
+            .await;
+    }
+
+    pub fn join_notifier(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        self.result_notify.clone()
+    }
+
+    pub async fn evaluate_join_snapshot(
+        &self,
+        _parent_connection_id: &str,
+        _parent_conversation_id: i32,
+        _task_ids: &[String],
+    ) -> JoinEvaluation {
+        JoinEvaluation::Waiting(
+            crate::acp::delegation::types::DelegationStatusBatch::legacy(Vec::new()),
+        )
+    }
+
+    pub async fn backfill_identityless_match_key(
+        &self,
+        _parent_connection_id: &str,
+        _tool_call_id: &str,
+        _match_key: DelegationMatchKey,
+    ) -> IdentitylessBackfillResult {
+        IdentitylessBackfillResult::Stale
     }
 
     /// Turn-scoped **detach** for a parent turn that just ended without

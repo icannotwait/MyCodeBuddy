@@ -60,7 +60,6 @@ use crate::acp::delegation::metrics::{
     CompletionFinalMetricState, CompletionMetricPhase, CompletionScopeInvalidationDimension,
     DelegationMetrics,
 };
-use crate::acp::delegation::types::CompletionMutationResult;
 use crate::db::entities::conversation;
 use crate::db::entities::delegation_attention_request::{self, AttentionKind};
 use crate::db::entities::delegation_task_run::{self, CompletionState, DelegationRunStatus};
@@ -72,6 +71,19 @@ use crate::db::entities::{
     delegation_workflow_outbox_event, delegation_workflow_run_binding,
 };
 use crate::db::AppDatabase;
+
+#[derive(Debug, Clone)]
+pub struct CompletionMutationResult {
+    pub workflow_id: String,
+    pub task_id: String,
+    pub node_id: String,
+    pub kind: AttentionKind,
+    pub outcome: CompletionOutcome,
+    pub evidence_scope_digest: String,
+    pub graph_revision: u64,
+    pub idempotent_replay: bool,
+    pub completion: Option<super::completion_projection::CompletionProjectionV2>,
+}
 
 const MAX_DOCUMENT_ARTIFACT_BYTES: usize = 2 * 1024 * 1024;
 const COMPLETION_DECISION_MESSAGE: &str = "Completion outcome requires a direct decision.";

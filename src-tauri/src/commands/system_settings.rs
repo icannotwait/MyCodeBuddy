@@ -190,9 +190,11 @@ pub(crate) fn build_available_terminal_shells(
         accepts_custom_path: true,
     });
 
+    let effective_shell = resolve_effective_shell(default_shell);
     AvailableTerminalShells {
         options,
-        resolved_shell: resolve_effective_shell(default_shell),
+        effective_shell: effective_shell.clone(),
+        resolved_shell: effective_shell,
     }
 }
 

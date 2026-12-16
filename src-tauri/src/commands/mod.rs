@@ -41,6 +41,7 @@ pub mod config_sync;
 pub use codeg_core::commands::conversation_ops;
 pub mod conversation_tags;
 pub mod conversations;
+pub mod conversation_experience;
 #[cfg(test)]
 mod conversations_manager_tests;
 /// "New folder" in the directory browser (both runtimes).
@@ -105,6 +106,7 @@ pub use codeg_core::commands::notification;
 pub mod pet;
 pub mod project_boot;
 pub mod question;
+pub mod roundtable;
 pub mod quick_messages;
 #[cfg(feature = "tauri-runtime")]
 pub mod remote_proxy;

@@ -333,6 +333,7 @@ async fn create_inner(
         folder_id: Set(folder_id),
         title: Set(title),
         title_locked: Set(false),
+        auto_title_finalized: Set(false),
         agent_type: Set(at_str),
         status: Set(conversation::ConversationStatus::InProgress),
         kind: Set(kind),
@@ -342,11 +343,26 @@ async fn create_inner(
         parent_id: Set(parent_id),
         parent_tool_use_id: Set(parent_tool_use_id),
         delegation_call_id: Set(delegation_call_id),
+        delegation_route_override: Set(None),
+        delegation_task_status: Set(None),
+        delegation_error_code: Set(None),
+        delegation_started_at: Set(None),
+        delegation_finished_at: Set(None),
+        delegation_tool_call_count: Set(None),
+        delegation_edit_tool_call_count: Set(None),
+        delegation_touched_files_json: Set(None),
+        delegation_touched_files_truncated: Set(None),
+        delegation_additions: Set(None),
+        delegation_deletions: Set(None),
+        delegation_line_counts_complete: Set(None),
         message_count: Set(0),
         created_at: Set(now),
         updated_at: Set(now),
         deleted_at: Set(None),
         pinned_at: Set(None),
+        awaiting_reply_token: Set(None),
+        delegation_run_generation: Set(None),
+        last_termination_audit_json: Set(None),
         origin_cwd: Set(None),
         assistant_id: Set(assistant_id),
         assistant_snapshot: Set(assistant_snapshot),
@@ -1223,6 +1239,7 @@ impl CarriedOverRow {
             folder_id: Set(self.folder_id),
             title: Set(self.title),
             title_locked: Set(self.title_locked),
+            auto_title_finalized: Set(false),
             agent_type: Set(self.agent_type),
             status: Set(self.status),
             kind: Set(self.kind),
@@ -1235,6 +1252,18 @@ impl CarriedOverRow {
             // at two children for one call.
             parent_tool_use_id: Set(None),
             delegation_call_id: Set(None),
+            delegation_route_override: Set(None),
+            delegation_task_status: Set(None),
+            delegation_error_code: Set(None),
+            delegation_started_at: Set(None),
+            delegation_finished_at: Set(None),
+            delegation_tool_call_count: Set(None),
+            delegation_edit_tool_call_count: Set(None),
+            delegation_touched_files_json: Set(None),
+            delegation_touched_files_truncated: Set(None),
+            delegation_additions: Set(None),
+            delegation_deletions: Set(None),
+            delegation_line_counts_complete: Set(None),
             message_count: Set(self.message_count),
             created_at: Set(self.created_at),
             updated_at: Set(self.updated_at),
@@ -1242,6 +1271,9 @@ impl CarriedOverRow {
             // Pinning is a view preference attached to the row the user pinned,
             // not to the history.
             pinned_at: Set(None),
+            awaiting_reply_token: Set(None),
+            delegation_run_generation: Set(None),
+            last_termination_audit_json: Set(None),
             origin_cwd: Set(self.origin_cwd),
             assistant_id: Set(self.assistant_id),
             assistant_snapshot: Set(self.assistant_snapshot),
@@ -1727,6 +1759,7 @@ fn conv_to_summary(r: conversation::Model) -> DbConversationSummary {
         parent_id: r.parent_id,
         parent_tool_use_id: r.parent_tool_use_id,
         delegation_call_id: r.delegation_call_id,
+        delegation_route_override: r.delegation_route_override,
         origin_cwd: r.origin_cwd,
         assistant_name: r
             .assistant_snapshot
@@ -2298,6 +2331,41 @@ pub struct DetachedAsk {
     /// The conversation the ask was linked to — its `child_count` just
     /// dropped.
     pub former_parent_id: Option<i32>,
+}
+
+/// Mark a provisional child that never received a run as failed.
+pub async fn terminalize_provisional_child(
+    conn: &DatabaseConnection,
+    child_id: i32,
+) -> Result<(), DbError> {
+    let Some(row) = conversation::Entity::find_by_id(child_id)
+        .one(conn)
+        .await?
+    else {
+        return Ok(());
+    };
+    let mut active: conversation::ActiveModel = row.into();
+    active.delegation_task_status = Set(Some(conversation::DelegationTaskStatus::Failed));
+    active.delegation_finished_at = Set(Some(Utc::now()));
+    active.update(conn).await?;
+    Ok(())
+}
+
+/// Hide a provisional child that never received a run.
+pub async fn soft_delete_provisional_child(
+    conn: &DatabaseConnection,
+    child_id: i32,
+) -> Result<(), DbError> {
+    let Some(row) = conversation::Entity::find_by_id(child_id)
+        .one(conn)
+        .await?
+    else {
+        return Ok(());
+    };
+    let mut active: conversation::ActiveModel = row.into();
+    active.deleted_at = Set(Some(Utc::now()));
+    active.update(conn).await?;
+    Ok(())
 }
 
 #[cfg(test)]

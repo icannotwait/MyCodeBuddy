@@ -815,6 +815,12 @@ pub const CURSOR_IDENTITYLESS_MCP_TITLE: &str = "MCP: tool";
 /// ordering. A missing key is strictly better than a wrong one: keyed entries
 /// are retained indefinitely and claimable ONLY by exact match, so a
 /// mismatched key would deadlock the correlation until teardown.
+pub(crate) fn extract_delegation_match_key_from_value(
+    value: &serde_json::Value,
+) -> Option<DelegationMatchKey> {
+    extract_delegation_match_key(Some(&value.to_string()))
+}
+
 fn extract_delegation_match_key(raw_input: Option<&str>) -> Option<DelegationMatchKey> {
     if let Some(key) = extract_args_match_key(raw_input) {
         return Some(key);

@@ -1499,7 +1499,6 @@ async fn flush_watch_batch(
         match folders::get_file_tree(
             root_display.to_string(),
             Some(WORKSPACE_TREE_MAX_DEPTH),
-            None,
         )
         .await
         {
@@ -1736,7 +1735,6 @@ async fn refresh_tree_git_snapshots(
     let refreshed_tree = match folders::get_file_tree(
         root_display.to_string(),
         Some(WORKSPACE_TREE_MAX_DEPTH),
-        None,
     )
     .await
     {
@@ -1858,7 +1856,7 @@ pub async fn start_workspace_state_stream_core(
         Vec::new()
     };
     let initial_tree = if wants_tree_git {
-        folders::get_file_tree(root_path.clone(), Some(WORKSPACE_TREE_MAX_DEPTH), None)
+        folders::get_file_tree(root_path.clone(), Some(WORKSPACE_TREE_MAX_DEPTH))
             .await
             .unwrap_or_default()
     } else {
@@ -2237,7 +2235,7 @@ pub async fn get_workspace_snapshot_core(
     let is_git = wants_tree_git && is_git_repo(&root_canonical);
     let (refreshed_tree, refreshed_git) = if wants_tree_git {
         let tree_fut =
-            folders::get_file_tree(root_display.clone(), Some(WORKSPACE_TREE_MAX_DEPTH), None);
+            folders::get_file_tree(root_display.clone(), Some(WORKSPACE_TREE_MAX_DEPTH));
         let git_fut = async {
             if is_git {
                 collect_git_snapshot(&root_display).await.ok()
@@ -2463,7 +2461,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("generated")).expect("create generated dir");
         std::fs::write(dir.path().join("generated/out.txt"), b"out").expect("write generated file");
         let root_display = dir.path().to_string_lossy().to_string();
-        let initial_tree = folders::get_file_tree(root_display.clone(), Some(2), None)
+        let initial_tree = folders::get_file_tree(root_display.clone(), Some(2))
             .await
             .expect("initial tree");
         assert!(initial_tree

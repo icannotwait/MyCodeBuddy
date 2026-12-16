@@ -1847,6 +1847,12 @@ fn report_canceled(message: &str) -> DelegationTaskReport {
         assistant_name: None,
         bot: None,
         progress: None,
+        continued_from_task_id: None,
+        reused_session: None,
+        observation: None,
+        last_agent_activity_at: None,
+        stalled_since: None,
+        recovery: None,
     }
 }
 
@@ -1866,6 +1872,12 @@ fn report_failed(error_code: &str, message: &str) -> DelegationTaskReport {
         assistant_name: None,
         bot: None,
         progress: None,
+        continued_from_task_id: None,
+        reused_session: None,
+        observation: None,
+        last_agent_activity_at: None,
+        stalled_since: None,
+        recovery: None,
     }
 }
 
@@ -1886,6 +1898,12 @@ fn unknown_report(task_id: &str) -> DelegationTaskReport {
         assistant_name: None,
         bot: None,
         progress: None,
+        continued_from_task_id: None,
+        reused_session: None,
+        observation: None,
+        last_agent_activity_at: None,
+        stalled_since: None,
+        recovery: None,
     }
 }
 

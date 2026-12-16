@@ -67,6 +67,9 @@ impl CommandConfigCache {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ChatCommandRuntimeContext;
+
 pub fn spawn_command_dispatcher(
     mut command_rx: mpsc::Receiver<IncomingCommand>,
     manager: ChatChannelManager,
@@ -75,7 +78,9 @@ pub fn spawn_command_dispatcher(
     conn_mgr: ConnectionManager,
     emitter: EventEmitter,
     bridge: Arc<Mutex<SessionBridge>>,
+    runtime_ctx: ChatCommandRuntimeContext,
 ) -> JoinHandle<()> {
+    let _ = runtime_ctx;
     tokio::spawn(async move {
         let mut config = CommandConfigCache::new();
         // `/approve` and `/deny` replies waiting for their connection to

@@ -123,7 +123,7 @@ pub const CONFIG_SYNC_I18N_KEY_CREDENTIALS_UNREADABLE: &str =
 /// would let anyone who can write to the share undo the setting.
 pub const CONFIG_SYNC_I18N_KEY_NOT_ENCRYPTED: &str = "configSync.error.notEncrypted";
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AppErrorCode {
     InvalidInput,
@@ -145,6 +145,52 @@ pub enum AppErrorCode {
     /// connection (a second, concurrent send). Maps to HTTP 409 — an expected,
     /// recoverable condition in multi-client co-control, not a server fault.
     TurnInProgress,
+    ForkPointUnavailable,
+    ConversationWaitingForSubagents,
+    TerminalShellUnavailable,
+    TerminalShellUnsupported,
+    RouteUnavailable,
+    SessionRouteConflict,
+    DelegateViewerOnly,
+    LegacyCompletionProtocolReadOnly,
+    WorkflowV2Retired,
+    WorkflowIdentityCorrupt,
+    SimpleSuccessorCreationRetired,
+    UnsupportedCompletionProtocol,
+    CompletionInstructionBindingFailed,
+    CompletionProtocolConfigurationRemoved,
+    SharedSessionConfigConflict,
+    SharedSessionProtocolRequired,
+    SharedSessionGenerationStale,
+    SharedSessionClosing,
+    SharedSessionCleanupInProgress,
+    ClientLeaseMissing,
+    ClientLeaseExpired,
+    ClientLeaseCapacityExceeded,
+    ConnectIdempotencyCapacityExceeded,
+    PromptIdempotencyCapacityExceeded,
+    PromptQueueFull,
+    IdempotencyKeyConflict,
+    QueueItemNotFound,
+    QueueItemAlreadyDispatching,
+    InteractionAlreadyResolved,
+    StaleTurn,
+    SessionUnavailable,
+    CompanionInitializationFailed,
+    SharedSessionConversationKeyConflict,
+    InvalidSharedSessionField,
+    Cancelled,
+    StaleStart,
+    JobExpired,
+    StalePage,
+    LimitEpochChanged,
+    InvalidPattern,
+    SourceEpochChanged,
+    SourceTimeout,
+    RegistryOverloaded,
+    SourceFailed,
+    InvalidRequest,
+    ServerShuttingDown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, thiserror::Error)]
@@ -289,21 +335,67 @@ impl From<DbError> for AppCommandError {
 
 fn status_for_app_error_code(code: AppErrorCode) -> StatusCode {
     match code {
-        AppErrorCode::InvalidInput => StatusCode::BAD_REQUEST,
+        AppErrorCode::InvalidInput
+        | AppErrorCode::ForkPointUnavailable
+        | AppErrorCode::CompletionProtocolConfigurationRemoved
+        | AppErrorCode::TerminalShellUnavailable
+        | AppErrorCode::TerminalShellUnsupported
+        | AppErrorCode::RouteUnavailable
+        | AppErrorCode::InvalidSharedSessionField
+        | AppErrorCode::InvalidPattern
+        | AppErrorCode::InvalidRequest => StatusCode::BAD_REQUEST,
+        AppErrorCode::ServerShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
         AppErrorCode::NotFound => StatusCode::NOT_FOUND,
-        AppErrorCode::AlreadyExists | AppErrorCode::TurnInProgress => StatusCode::CONFLICT,
+        AppErrorCode::AlreadyExists
+        | AppErrorCode::TurnInProgress
+        | AppErrorCode::ConversationWaitingForSubagents
+        | AppErrorCode::DelegateViewerOnly
+        | AppErrorCode::LegacyCompletionProtocolReadOnly
+        | AppErrorCode::WorkflowV2Retired
+        | AppErrorCode::WorkflowIdentityCorrupt
+        | AppErrorCode::SimpleSuccessorCreationRetired
+        | AppErrorCode::UnsupportedCompletionProtocol
+        | AppErrorCode::CompletionInstructionBindingFailed
+        | AppErrorCode::SessionRouteConflict
+        | AppErrorCode::SharedSessionConfigConflict
+        | AppErrorCode::SharedSessionProtocolRequired
+        | AppErrorCode::SharedSessionGenerationStale
+        | AppErrorCode::SharedSessionClosing
+        | AppErrorCode::SharedSessionCleanupInProgress
+        | AppErrorCode::ClientLeaseMissing
+        | AppErrorCode::IdempotencyKeyConflict
+        | AppErrorCode::QueueItemNotFound
+        | AppErrorCode::QueueItemAlreadyDispatching
+        | AppErrorCode::InteractionAlreadyResolved
+        | AppErrorCode::StaleTurn
+        | AppErrorCode::SessionUnavailable
+        | AppErrorCode::CompanionInitializationFailed
+        | AppErrorCode::SharedSessionConversationKeyConflict
+        | AppErrorCode::Cancelled
+        | AppErrorCode::StaleStart
+        | AppErrorCode::StalePage
+        | AppErrorCode::LimitEpochChanged
+        | AppErrorCode::SourceEpochChanged => StatusCode::CONFLICT,
         AppErrorCode::PermissionDenied => StatusCode::FORBIDDEN,
         AppErrorCode::ConfigurationMissing
         | AppErrorCode::ConfigurationInvalid
         | AppErrorCode::DependencyMissing
         | AppErrorCode::NotAGitRepository
         | AppErrorCode::AuthenticationFailed => StatusCode::UNPROCESSABLE_ENTITY,
+        AppErrorCode::JobExpired | AppErrorCode::ClientLeaseExpired => StatusCode::GONE,
+        AppErrorCode::SourceTimeout => StatusCode::REQUEST_TIMEOUT,
+        AppErrorCode::RegistryOverloaded
+        | AppErrorCode::ClientLeaseCapacityExceeded
+        | AppErrorCode::ConnectIdempotencyCapacityExceeded
+        | AppErrorCode::PromptIdempotencyCapacityExceeded
+        | AppErrorCode::PromptQueueFull => StatusCode::TOO_MANY_REQUESTS,
         AppErrorCode::NetworkError
         | AppErrorCode::DatabaseError
         | AppErrorCode::IoError
         | AppErrorCode::ExternalCommandFailed
         | AppErrorCode::WindowOperationFailed
-        | AppErrorCode::TaskExecutionFailed => StatusCode::INTERNAL_SERVER_ERROR,
+        | AppErrorCode::TaskExecutionFailed
+        | AppErrorCode::SourceFailed => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 

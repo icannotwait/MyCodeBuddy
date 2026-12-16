@@ -54,6 +54,26 @@ pub enum DelegationRoutePolicy {
     Native,
 }
 
+/// Live subset of delegation settings consumed by route resolution.
+pub const DEFAULT_STALLED_AFTER_SECONDS: u32 = 300;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelegationRuntimeSnapshot {
+    pub enabled: bool,
+    pub route_policy: DelegationRoutePolicy,
+    pub stalled_after_seconds: u32,
+}
+
+impl Default for DelegationRuntimeSnapshot {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            route_policy: DelegationRoutePolicy::Codeg,
+            stalled_after_seconds: DEFAULT_STALLED_AFTER_SECONDS,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DelegationRouteSource {

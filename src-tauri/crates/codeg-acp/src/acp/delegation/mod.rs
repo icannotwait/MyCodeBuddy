@@ -61,16 +61,14 @@ pub mod service;
 pub mod spawner;
 pub mod store;
 pub mod supervisor;
+pub mod types;
 pub mod wait_cancel;
 pub mod workflow;
 pub use codeg_protocol::acp::delegation::transport;
-pub use codeg_protocol::acp::delegation::types;
+pub mod companion;
 
-// The MCP companion is the `codeg-mcp` package now; the library's own unit
-// tests still check what it serves (its tool list, how it renders a tool's
-// outcome) at the path they always used.
-#[cfg(test)]
-pub use codeg_mcp::companion;
+// The MCP companion process is the `codeg-mcp` package. Tests that inspect
+// its tool list import `codeg_mcp::companion` directly.
 
 /// Canonical titles written onto a parent tool call that was announced
 /// identity-less (Cursor's `"MCP: tool"` — see

@@ -71,6 +71,7 @@ fn family(app: McpAppType) -> Family {
         McpAppType::Codex | McpAppType::Trae => Family::Codex,
         McpAppType::Grok => Family::Grok,
         McpAppType::Hermes => Family::Hermes,
+        McpAppType::OpenClaw => Family::Generic,
     }
 }
 

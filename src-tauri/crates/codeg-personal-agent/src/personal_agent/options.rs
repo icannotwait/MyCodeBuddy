@@ -347,7 +347,6 @@ pub async fn probe(
             data_dir,
             agent_type,
             None,
-            &crate::commands::delegation::DelegationRuntimeSettings::default().snapshot(),
             preferred,
         )
         .await

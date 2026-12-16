@@ -1,6 +1,9 @@
 //! 会话级状态结构。后端权威：流式累积、in-flight tool calls、待处理 permission 等
 //! 全部住在这里。Phase 2 的 snapshot 端点直接从此处读取 live 部分。
 
+/// Server attach frame ceiling shared with the websocket handlers.
+pub const MAX_ATTACH_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -874,6 +877,20 @@ pub struct SessionState {
     /// seeing success. Not serialized: it is a connection-loop liveness flag,
     /// not part of the client-visible snapshot.
     pub turn_in_flight: bool,
+    /// Parent turn generation the continuation coordinator fences against.
+    pub parent_turn_generation: u64,
+    /// Why this connection was launched. Roundtable admission reads this
+    /// before publishing ordinary ACP events.
+    pub purpose: crate::acp::connection_purpose::ConnectionPurpose,
+    /// Provider turn id for the open turn. Cleared when a roundtable prompt
+    /// is admitted.
+    pub active_provider_turn_id: Option<String>,
+    /// Generation of the turn currently in flight, when one is open.
+    pub active_turn_generation: Option<u64>,
+    /// Projection published while this parent is parked on live children.
+    pub waiting_for_subagents: Option<
+        crate::acp::delegation::continuation::types::ContinuationWaitingProjection,
+    >,
 
     /// Whether the open turn is one the AGENT started on its own (Grok's
     /// follow-up to a background workflow, Codex's `/goal` continuation),
@@ -1159,6 +1176,11 @@ impl SessionState {
             pending_user_message: None,
             pending_user_message_started_at: None,
             turn_in_flight: false,
+            parent_turn_generation: 0,
+            purpose: crate::acp::connection_purpose::ConnectionPurpose::User,
+            active_provider_turn_id: None,
+            active_turn_generation: None,
+            waiting_for_subagents: None,
             agent_initiated_turn: false,
             turns_completed: 0,
             cancel_applied_for_turn: None,
@@ -2964,9 +2986,15 @@ impl SessionState {
     }
 
     /// 拷贝出对外可见的 wire-friendly snapshot。Phase 2 snapshot 端点直接调用此方法。
+    pub fn watchdog_event_gate_seed(&self) -> (BTreeMap<String, u64>, Vec<String>) {
+        let _ = self;
+        (BTreeMap::new(), Vec::new())
+    }
+
     pub fn to_snapshot(&self) -> LiveSessionSnapshot {
         LiveSessionSnapshot {
             connection_id: self.connection_id.clone(),
+            shared_session: None,
             conversation_id: self.conversation_id,
             folder_id: self.folder_id,
             status: self.status.clone(),
@@ -3140,10 +3168,20 @@ pub fn background_keepalive_max_age() -> chrono::Duration {
     chrono::Duration::seconds(secs)
 }
 
+/// Lease expiry the websocket attach path writes onto a snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SharedSessionSnapshotView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 /// `to_snapshot()` 的输出——前端可消费的 wire shape。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveSessionSnapshot {
     pub connection_id: String,
+    /// Shared-session lease view. Absent until the broker is wired back in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_session: Option<SharedSessionSnapshotView>,
     pub conversation_id: Option<i32>,
     pub folder_id: Option<i32>,
     pub status: ConnectionStatus,

@@ -49,36 +49,7 @@ impl WatchdogEventGate {
     }
 
     fn allows(&mut self, event: &AcpEvent) -> bool {
-        let AcpEvent::ToolWatchdogChanged { projection } = event else {
-            return true;
-        };
-        use crate::acp::tool_watchdog::ToolWatchdogPhase;
-
-        let floor = self.floors.get(&projection.lease_id).copied().unwrap_or(0);
-        match projection.phase {
-            ToolWatchdogPhase::Cleared | ToolWatchdogPhase::TimedOut => {
-                if projection.version < floor {
-                    return false;
-                }
-                self.floors
-                    .insert(projection.lease_id.clone(), projection.version);
-                self.actionable.remove(&projection.lease_id);
-            }
-            ToolWatchdogPhase::Warning
-            | ToolWatchdogPhase::Grace
-            | ToolWatchdogPhase::Cancelling => {
-                let blocked_by_tombstone = projection.version < floor
-                    || (projection.version == floor
-                        && floor > 0
-                        && !self.actionable.contains(&projection.lease_id));
-                if blocked_by_tombstone {
-                    return false;
-                }
-                self.floors
-                    .insert(projection.lease_id.clone(), projection.version);
-                self.actionable.insert(projection.lease_id.clone());
-            }
-        }
+        let _ = (event, &self.floors, &self.actionable);
         true
     }
 }
@@ -197,28 +168,7 @@ pub enum ServerMsg {
     Pong,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DetachReason {
-    /// `connection_id` is unknown to the manager (possibly GC'd, possibly
-    /// never existed). Client should treat this as a terminal state for
-    /// the conversation.
-    ConnectionGone,
-    /// The supplied generation does not match the current shared session.
-    GenerationStale,
-    /// The supplied client lease id is not active on this generation.
-    LeaseMissing,
-    /// The supplied client lease id was recently expired.
-    LeaseExpired,
-    /// The public connection was replaced after a failed generation.
-    SessionReplaced,
-    /// The per-connection broadcast channel dropped events because this
-    /// subscriber couldn't keep up. Client must re-attach with its
-    /// `lastAppliedSeq` to resync.
-    Lagged,
-    /// Server is shutting down. Reconnect after the next handshake.
-    ServerShutdown,
-}
+pub use crate::acp::shared_session::DetachReason;
 
 /// Decision returned by the attach handler describing what frame to send
 /// back to the client and which `broadcast::Receiver` to forward live

@@ -66,6 +66,37 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::acp::chat_authoring::{NewAutomationSpec, NewWorkTaskSpec};
 use crate::acp::question::QuestionSpec;
 
+/// Why a delegation task was canceled. Wire names stay stable for the companion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompanionRole {
+    Root,
+    DelegationChild,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CancelDelegationReason {
+    #[serde(rename = "timeout")]
+    Timeout,
+    #[serde(rename = "taskfail")]
+    TaskFail,
+    #[serde(rename = "usercancel")]
+    UserCancel,
+    #[serde(rename = "others")]
+    Others,
+}
+
+impl CancelDelegationReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::TaskFail => "taskfail",
+            Self::UserCancel => "usercancel",
+            Self::Others => "others",
+        }
+    }
+}
+
 /// One delegation call's worth of input forwarded from the companion to the
 /// main process. The main process re-validates `token` and maps
 /// `parent_connection_id` to the live ACP connection.

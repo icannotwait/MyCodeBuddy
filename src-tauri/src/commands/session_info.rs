@@ -143,9 +143,8 @@ impl SessionInfoAccess for DbSessionInfoLookup {
         // degrade to metadata-only with an explanatory note rather than failing the
         // whole tool call.
         let conn_owned = self.db.conn.clone();
-        let registry = self.registry.clone();
         let parse = async move {
-            get_folder_conversation_core(&conn_owned, registry.as_ref(), session_id).await
+            get_folder_conversation_core(&conn_owned, session_id).await
         };
         match bounded_parse(self.parse_limit.clone(), PARSE_TIMEOUT, parse).await {
             ParseSlot::Ready(Ok((detail, parsed_title))) => {

@@ -175,6 +175,7 @@ pub fn spec(app: McpAppType) -> AgentSpec {
             DisableFlag::disabled_true(),
             false,
         ),
+        McpAppType::OpenClaw => (STDIO_ONLY, AgentFile, DisableFlag::NONE, true),
     };
     AgentSpec {
         app,
@@ -206,6 +207,7 @@ pub fn agent_type_of(app: McpAppType) -> AgentType {
         McpAppType::Trae => AgentType::Trae,
         McpAppType::CommandCode => AgentType::CommandCode,
         McpAppType::MiniMaxCode => AgentType::MiniMaxCode,
+        McpAppType::OpenClaw => AgentType::OpenClaw,
     }
 }
 
@@ -378,6 +380,7 @@ pub fn resolve_paths(app: McpAppType, env: &AgentEnv) -> AgentPaths {
         }
         McpAppType::CommandCode => crate::acp::command_code::command_code_mcp_json_path(),
         McpAppType::MiniMaxCode => crate::acp::minimax_code::mcp_json_path(),
+        McpAppType::OpenClaw => codeg_store("openclaw.json"),
     };
     AgentPaths {
         servers,

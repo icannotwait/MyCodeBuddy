@@ -585,6 +585,24 @@ async fn estimate_push_commit_count(path: &str, branch: Option<&str>) -> usize {
 // Shared core functions (used by both Tauri commands and web handlers)
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Serialize)]
+pub struct CloseFolderIfEmptyResult {
+    pub closed: bool,
+}
+
+/// Visibility-only close. Returns whether a folder was closed.
+///
+/// The empty-conversation predicate is not ported onto this schema yet, so
+/// the call reports the folder still open and emits nothing.
+pub async fn close_folder_if_empty_core(
+    db: &AppDatabase,
+    emitter: &EventEmitter,
+    folder_id: i32,
+) -> Result<bool, AppCommandError> {
+    let _ = (db, emitter, folder_id);
+    Ok(false)
+}
+
 pub async fn get_folder_core(db: &AppDatabase, folder_id: i32) -> Result<FolderDetail, DbError> {
     folder_service::get_folder_by_id(&db.conn, folder_id)
         .await?
@@ -1433,6 +1451,49 @@ pub struct GitHeadInfo {
     pub detached: bool,
     /// Short commit hash; present when detached and at least one commit exists.
     pub short_sha: Option<String>,
+    pub canonical_repo: Option<String>,
+    pub head_sha: Option<String>,
+    pub reference_source_epoch: Option<String>,
+}
+
+/// Identity of a git tip used as the commit reference-search source epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitSourceEpoch {
+    pub canonical_repo: String,
+    pub branch: Option<String>,
+    pub detached: bool,
+    pub head: String,
+}
+
+impl CommitSourceEpoch {
+    pub const UNBORN_HEAD: &'static str = "unborn";
+
+    pub fn is_unborn(&self) -> bool {
+        self.head == Self::UNBORN_HEAD
+    }
+
+    pub fn opaque(&self) -> String {
+        use sha2::{Digest, Sha256};
+
+        fn put_field(hasher: &mut Sha256, value: &[u8]) {
+            hasher.update((value.len() as u64).to_be_bytes());
+            hasher.update(value);
+        }
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"codeg-reference-commit-v1");
+        put_field(&mut hasher, self.canonical_repo.as_bytes());
+        match &self.branch {
+            None => hasher.update([0]),
+            Some(branch) => {
+                hasher.update([1]);
+                put_field(&mut hasher, branch.as_bytes());
+            }
+        }
+        hasher.update([u8::from(self.detached)]);
+        put_field(&mut hasher, self.head.as_bytes());
+        format!("v1:{:x}", hasher.finalize())
+    }
 }
 
 async fn git_output(
@@ -1462,6 +1523,9 @@ pub async fn resolve_git_head(path: &str) -> Result<GitHeadInfo, AppCommandError
                 branch: Some(name),
                 detached: false,
                 short_sha: None,
+                canonical_repo: None,
+                head_sha: None,
+                reference_source_epoch: None,
             });
         }
         // Detached HEAD — surface the short commit so the UI can label it.
@@ -1476,6 +1540,9 @@ pub async fn resolve_git_head(path: &str) -> Result<GitHeadInfo, AppCommandError
             branch: None,
             detached: true,
             short_sha,
+            canonical_repo: None,
+            head_sha: None,
+            reference_source_epoch: None,
         });
     }
 
@@ -1490,6 +1557,9 @@ pub async fn resolve_git_head(path: &str) -> Result<GitHeadInfo, AppCommandError
                 branch: Some(name),
                 detached: false,
                 short_sha: None,
+                canonical_repo: None,
+                head_sha: None,
+                reference_source_epoch: None,
             });
         }
     }
@@ -1505,6 +1575,9 @@ pub async fn resolve_git_head(path: &str) -> Result<GitHeadInfo, AppCommandError
         branch: None,
         detached: false,
         short_sha: None,
+                canonical_repo: None,
+                head_sha: None,
+                reference_source_epoch: None,
     })
 }
 
@@ -4352,6 +4425,38 @@ pub async fn git_continue_operation(
 }
 
 const FILE_TREE_IGNORED_DIRS: &[&str] = &[".git", "__pycache__"];
+
+pub fn workspace_walk_builder(
+    root: &std::path::Path,
+    max_depth: Option<usize>,
+    respect_ignores: bool,
+) -> ignore::WalkBuilder {
+    let mut builder = ignore::WalkBuilder::new(root);
+    if let Some(depth) = max_depth {
+        builder.max_depth(Some(depth));
+    }
+    builder
+        .hidden(false)
+        .follow_links(false)
+        .git_ignore(respect_ignores)
+        .git_global(respect_ignores)
+        .git_exclude(respect_ignores)
+        .ignore(respect_ignores)
+        .parents(respect_ignores)
+        .require_git(false)
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                !FILE_TREE_IGNORED_DIRS.contains(&name.as_ref())
+            } else {
+                name != ".DS_Store"
+            }
+        });
+    if respect_ignores {
+        builder.add_custom_ignore_filename(".rgignore");
+    }
+    builder
+}
 
 /// Hard limit: refuse to open files larger than 50 MB in the text editor.
 const FILE_OPEN_HARD_LIMIT: usize = 50_000_000;
@@ -7307,6 +7412,9 @@ mod tests {
                 branch: Some("feature".into()),
                 detached: false,
                 short_sha: None,
+                canonical_repo: None,
+                head_sha: None,
+                reference_source_epoch: None,
             }
         );
     }
@@ -7345,6 +7453,9 @@ mod tests {
                 branch: None,
                 detached: false,
                 short_sha: None,
+                canonical_repo: None,
+                head_sha: None,
+                reference_source_epoch: None,
             }
         );
     }

@@ -420,7 +420,6 @@ impl Reader {
                     tool_use_id: task.tool_use_id.clone(),
                     result,
                     interim: false,
-                    wire_visible: false,
                 });
             }
             let seen = *self
@@ -495,8 +494,6 @@ impl Reader {
             settled,
             turns,
             watermark,
-            detail_refetch: false,
-            transcript_reset: false,
         }))
     }
 }
@@ -573,7 +570,6 @@ impl Watch {
                         locations: None,
                         meta: None,
                         images: None,
-                        raw_input_is_model_authored: None,
                     },
                 )
                 .await;

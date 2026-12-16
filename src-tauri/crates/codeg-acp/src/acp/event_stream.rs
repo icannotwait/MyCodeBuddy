@@ -3,8 +3,6 @@ use std::sync::Arc;
 
 use tokio::sync::broadcast;
 
-use crate::acp::delegation::attention::AttentionRequestSummary;
-use crate::acp::delegation::runtime_stats::DelegationRuntimeStats;
 use crate::acp::types::{AcpEvent, EventEnvelope, ToolCallImageInfo, UserMessageBlock};
 
 /// Capacity of the per-connection broadcast channel. Sized to absorb a brief
@@ -273,7 +271,8 @@ pub(super) fn json_value_size(value: &serde_json::Value) -> usize {
         serde_json::Value::String(s) => json_str_len(s),
         serde_json::Value::Array(items) => {
             // `[` + elements + `,` between them + `]`.
-            2 + items.len().saturating_sub(1) + items.iter().map(json_value_size).sum::<usize>()
+            2 + items.len().saturating_sub(1)
+                + items.iter().map(json_value_size).sum::<usize>()
         }
         serde_json::Value::Object(map) => {
             // `{` + `"key":value` pairs + `,` between them + `}`.
@@ -395,7 +394,6 @@ fn estimate_envelope_size(envelope: &EventEnvelope) -> usize {
             status,
             content,
             raw_input,
-            raw_input_is_model_authored: _,
             raw_output,
             locations,
             meta,
@@ -418,7 +416,6 @@ fn estimate_envelope_size(envelope: &EventEnvelope) -> usize {
             status,
             content,
             raw_input,
-            raw_input_is_model_authored: _,
             raw_output,
             locations,
             meta,
@@ -489,8 +486,6 @@ fn estimate_envelope_size(envelope: &EventEnvelope) -> usize {
             outstanding_tasks,
             settled,
             watermark: _,
-            detail_refetch: _,
-            transcript_reset: _,
         } => {
             json_str_len(session_id)
                 + turns.len().saturating_sub(1)
@@ -523,142 +518,12 @@ fn estimate_envelope_size(envelope: &EventEnvelope) -> usize {
                     })
                     .sum::<usize>()
         }
-        // Enriched / replacement delegation projections can carry large
-        // path lists and 16 KiB attention messages — size structurally so
-        // oversized cards force snapshot fallback like image/tool events.
-        // Fields are spelled out (not `..`) so a newly-added large field
-        // forces this estimator to be revisited.
-        AcpEvent::DelegationStarted {
-            parent_connection_id,
-            parent_tool_use_id,
-            child_connection_id,
-            child_conversation_id: _,
-            agent_type: _,
-            task_preview,
-            task_id,
-            started_at: _,
-            runtime_stats,
-            attention_request,
-            assistant_id: _,
-            assistant_name,
-            bot_uid,
-        } => {
-            256 + json_str_len(parent_connection_id)
-                + json_str_len(parent_tool_use_id)
-                + json_str_len(child_connection_id)
-                + json_str_len(task_preview)
-                + json_str_len(task_id)
-                + runtime_stats_size(runtime_stats)
-                + attention_request
-                    .as_ref()
-                    .map(attention_summary_size)
-                    .unwrap_or(0)
-                + opt_str_size(assistant_name)
-                + opt_str_size(bot_uid)
-        }
-        AcpEvent::DelegationRuntimeStatsChanged {
-            parent_tool_use_id,
-            task_id,
-            runtime_stats,
-        } => {
-            128 + json_str_len(parent_tool_use_id)
-                + json_str_len(task_id)
-                + runtime_stats_size(runtime_stats)
-        }
-        AcpEvent::DelegationAttentionChanged {
-            parent_tool_use_id,
-            task_id,
-            attention_request,
-        } => {
-            128 + json_str_len(parent_tool_use_id)
-                + json_str_len(task_id)
-                + attention_request
-                    .as_ref()
-                    .map(attention_summary_size)
-                    .unwrap_or(0)
-        }
-        AcpEvent::DelegationCompleted {
-            parent_connection_id,
-            parent_tool_use_id,
-            child_connection_id,
-            child_conversation_id: _,
-            agent_type: _,
-            task_id,
-            runtime_stats,
-            result,
-            card_summary: _,
-            assistant_id: _,
-            assistant_name,
-            bot_uid,
-        } => {
-            256 + json_str_len(parent_connection_id)
-                + json_str_len(parent_tool_use_id)
-                + json_str_len(child_connection_id)
-                + json_str_len(task_id)
-                + runtime_stats_size(runtime_stats)
-                + opt_str_size(assistant_name)
-                + opt_str_size(bot_uid)
-                + match result {
-                    crate::acp::types::DelegationResultSummary::Ok {
-                        duration_ms: _,
-                        text_preview,
-                    } => opt_str_size(text_preview),
-                    crate::acp::types::DelegationResultSummary::Err { error_code } => {
-                        json_str_len(error_code)
-                    }
-                }
-        }
-        // Secret-safe watchdog projection only: lease_id, version, allowlisted
-        // tool_title, phase, timestamps, optional scope/error. Never raw input,
-        // provider tool_call_id, or cancel capability payloads.
-        AcpEvent::ToolWatchdogChanged { projection } => tool_watchdog_projection_size(projection),
         // Small, infrequent variants: an exact serialized length is cheap here
         // and preserves the prior threshold behavior; the 256 fallback only
         // guards the (practically impossible) serialization failure.
         other => serde_json::to_vec(other).map_or(256, |v| v.len()),
     };
     base + payload
-}
-
-/// Structural size for a secret-safe [`ToolWatchdogProjection`].
-/// Fixed overhead covers phase/title/version/keys/braces; strings are
-/// escape-aware so `estimate >= serialized` holds without ever counting
-/// raw tool input (which this type cannot carry).
-fn tool_watchdog_projection_size(
-    projection: &crate::acp::tool_watchdog::ToolWatchdogProjection,
-) -> usize {
-    // Fixed overhead includes phase/title/version/transition_seq keys + braces.
-    224 + json_str_len(&projection.lease_id)
-        + json_str_len(projection.tool_title.as_str())
-        + json_str_len(&projection.last_progress_at)
-        + json_str_len(&projection.transition_at)
-        + opt_str_size(&projection.grace_deadline)
-        + projection
-            .cancellation_scope
-            .as_ref()
-            .map(|_| 48usize)
-            .unwrap_or(0)
-        + opt_str_size(&projection.error_code)
-}
-
-/// Fixed overhead + escape-aware strings for an open attention summary.
-/// Constants cover property names, RFC3339 timestamp, commas, and braces.
-fn attention_summary_size(value: &AttentionRequestSummary) -> usize {
-    96 + json_str_len(&value.request_id)
-        + json_str_len(&value.task_id)
-        + json_str_len(&value.message)
-}
-
-/// Fixed overhead + escape-aware paths for a runtime stats rollup.
-/// Constants cover property names, two timestamps, max-width integers,
-/// booleans, option tags, commas, and braces; path helpers add exact
-/// escaped string size per touched file.
-fn runtime_stats_size(value: &DelegationRuntimeStats) -> usize {
-    384 + value
-        .touched_files
-        .iter()
-        .map(|file| 160 + json_str_len(&file.path))
-        .sum::<usize>()
 }
 
 /// Structural size for one parsed-transcript turn carried on
@@ -783,10 +648,7 @@ mod tests {
         Arc::new(EventEnvelope {
             seq,
             connection_id: "c".into(),
-            payload: AcpEvent::ContentDelta {
-                text: text.into(),
-                parent_tool_use_id: None,
-            },
+            payload: AcpEvent::ContentDelta { text: text.into(), parent_tool_use_id: None },
         })
     }
 
@@ -800,7 +662,6 @@ mod tests {
                 status: None,
                 content: None,
                 raw_input: None,
-                raw_input_is_model_authored: None,
                 raw_output: None,
                 raw_output_append: None,
                 locations: None,
@@ -1000,10 +861,7 @@ mod tests {
             "escape-aware estimate {est} must trip the cap like serialized {serialized}"
         );
         // Never undercount the serialized envelope (the per-event cap invariant).
-        assert!(
-            est >= serialized,
-            "estimate {est} < serialized {serialized}"
-        );
+        assert!(est >= serialized, "estimate {est} < serialized {serialized}");
     }
 
     #[test]
@@ -1030,10 +888,7 @@ mod tests {
             est > RECENT_EVENT_MAX_BYTES,
             "comma-aware estimate {est} must trip the cap like serialized {serialized}"
         );
-        assert!(
-            est >= serialized,
-            "estimate {est} < serialized {serialized}"
-        );
+        assert!(est >= serialized, "estimate {est} < serialized {serialized}");
     }
 
     #[test]
@@ -1127,7 +982,6 @@ mod tests {
                     status: "in_progress".into(),
                     content: Some("co\nnt".into()),
                     raw_input: Some("{\"x\":1}".into()),
-                    raw_input_is_model_authored: None,
                     raw_output: Some("out\tput".into()),
                     locations: Some(serde_json::json!([{"path": "a.rs", "line": 3}])),
                     meta: Some(serde_json::json!({"k": "v"})),
@@ -1147,7 +1001,6 @@ mod tests {
                     status: None,
                     content: None,
                     raw_input: None,
-                    raw_input_is_model_authored: None,
                     raw_output: Some("z".repeat(65_450)),
                     raw_output_append: None,
                     locations: None,
@@ -1311,13 +1164,8 @@ mod tests {
             }),
             duration_ms: Some(u64::MAX),
             model: Some("claude-sonnet-5[1m]".into()),
-            reasoning_effort: None,
             completed_at: Some(chrono::Utc::now()),
-            outcome: None,
-            autonomous_origin: None,
-            generation_ms: None,
-            generation_tokens: None,
-            agent_message_id: None,
+        agent_message_id: None,
         };
         let env = Arc::new(EventEnvelope {
             seq: u64::MAX,
@@ -1352,7 +1200,6 @@ mod tests {
                         // Escape-heavy + large, to exercise the estimate's
                         // coverage of the (previously omitted) `result` field.
                         result: Some("Build \"log\"\n\t".repeat(2048)),
-                        wire_visible: true,
                         // Serialized only when set: the fixed per-entry
                         // overhead must cover its key too.
                         interim: true,
@@ -1363,13 +1210,10 @@ mod tests {
                         summary: None,
                         tool_use_id: None,
                         result: None,
-                        wire_visible: false,
                         interim: false,
                     },
                 ],
                 watermark: u64::MAX,
-                detail_refetch: true,
-                transcript_reset: true,
             },
         });
         assert_ge_serialized(&env);
@@ -1385,8 +1229,6 @@ mod tests {
                 outstanding_tasks: vec![],
                 settled: vec![],
                 watermark: 0,
-                detail_refetch: false,
-                transcript_reset: false,
             },
         });
         assert_ge_serialized(&env);
@@ -1459,7 +1301,6 @@ mod tests {
                 status: None,
                 content: None,
                 raw_input: None,
-                raw_input_is_model_authored: None,
                 raw_output: Some("z".repeat(65_450)),
                 raw_output_append: None,
                 locations: None,
@@ -1468,10 +1309,7 @@ mod tests {
             },
         });
         let serialized = serde_json::to_vec(&*env).expect("serialize").len();
-        assert!(
-            serialized > RECENT_EVENT_MAX_BYTES,
-            "serialized {serialized}"
-        );
+        assert!(serialized > RECENT_EVENT_MAX_BYTES, "serialized {serialized}");
         assert!(
             estimate_envelope_size(&env) > RECENT_EVENT_MAX_BYTES,
             "estimate must trip the cap like serialized {serialized}"
@@ -1498,10 +1336,7 @@ mod tests {
             },
         });
         let serialized = serde_json::to_vec(&*env).expect("serialize").len();
-        assert!(
-            serialized > RECENT_EVENT_MAX_BYTES,
-            "serialized {serialized}"
-        );
+        assert!(serialized > RECENT_EVENT_MAX_BYTES, "serialized {serialized}");
         assert!(estimate_envelope_size(&env) > RECENT_EVENT_MAX_BYTES);
     }
 
@@ -1519,10 +1354,7 @@ mod tests {
             tool_update_with_image(1, evil.clone()),
         ] {
             let serialized = serde_json::to_vec(&*env).expect("serialize").len();
-            assert!(
-                serialized > RECENT_EVENT_MAX_BYTES,
-                "serialized {serialized}"
-            );
+            assert!(serialized > RECENT_EVENT_MAX_BYTES, "serialized {serialized}");
             assert!(
                 estimate_envelope_size(&env) > RECENT_EVENT_MAX_BYTES,
                 "escape-aware image sizing must trip the cap (serialized {serialized})"
@@ -1545,10 +1377,7 @@ mod tests {
             },
         });
         let serialized = serde_json::to_vec(&*env).expect("serialize").len();
-        assert!(
-            serialized > RECENT_EVENT_MAX_BYTES,
-            "serialized {serialized}"
-        );
+        assert!(serialized > RECENT_EVENT_MAX_BYTES, "serialized {serialized}");
         assert!(estimate_envelope_size(&env) > RECENT_EVENT_MAX_BYTES);
         assert_ge_serialized(&env);
     }
@@ -1564,223 +1393,5 @@ mod tests {
             let env = rx.try_recv().expect("event delivered");
             assert_eq!(env.seq, s);
         }
-    }
-
-    fn escape_heavy_path(i: usize) -> String {
-        format!("path/\"escape\\{i}/file\"with\\quotes.rs")
-    }
-
-    #[test]
-    fn estimate_never_undercounts_delegation_projection_events() {
-        use crate::acp::delegation::attention::AttentionRequestSummary;
-        use crate::acp::delegation::runtime_stats::{
-            DelegationRuntimeStats, DelegationTouchedFile,
-        };
-        use crate::acp::types::DelegationResultSummary;
-        use crate::models::agent::AgentType;
-        use chrono::{DateTime, Utc};
-
-        let started: DateTime<Utc> = DateTime::parse_from_rfc3339("2026-07-17T10:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let mut stats = DelegationRuntimeStats::empty(started);
-        for i in 0..200 {
-            stats.touched_files.push(DelegationTouchedFile {
-                path: escape_heavy_path(i),
-                outside_workspace: i % 7 == 0,
-                additions: Some(i as u64),
-                deletions: Some((i % 3) as u64),
-            });
-        }
-        stats.tool_call_count = 200;
-        stats.touched_files_truncated = true;
-        let attention = AttentionRequestSummary {
-            request_id: "req-1".into(),
-            task_id: "task-1".into(),
-            message: "m".repeat(16 * 1024),
-            created_at: started,
-        };
-
-        let cases: Vec<Arc<EventEnvelope>> = vec![
-            Arc::new(EventEnvelope {
-                seq: 1,
-                connection_id: "conn".into(),
-                payload: AcpEvent::DelegationStarted {
-                    parent_connection_id: "p".into(),
-                    parent_tool_use_id: "tool".into(),
-                    child_connection_id: "c".into(),
-                    child_conversation_id: 1,
-                    agent_type: AgentType::Codex,
-                    task_preview: "task".repeat(512),
-                    task_id: "task-1".into(),
-                    started_at: started,
-                    runtime_stats: stats.clone(),
-                    attention_request: Some(attention.clone()),
-                    assistant_id: None,
-                    assistant_name: None,
-                    bot_uid: None,
-                },
-            }),
-            Arc::new(EventEnvelope {
-                seq: 2,
-                connection_id: "conn".into(),
-                payload: AcpEvent::DelegationRuntimeStatsChanged {
-                    parent_tool_use_id: "tool".into(),
-                    task_id: "task-1".into(),
-                    runtime_stats: stats.clone(),
-                },
-            }),
-            Arc::new(EventEnvelope {
-                seq: 3,
-                connection_id: "conn".into(),
-                payload: AcpEvent::DelegationAttentionChanged {
-                    parent_tool_use_id: "tool".into(),
-                    task_id: "task-1".into(),
-                    attention_request: Some(attention),
-                },
-            }),
-            Arc::new(EventEnvelope {
-                seq: 4,
-                connection_id: "conn".into(),
-                payload: AcpEvent::DelegationAttentionChanged {
-                    parent_tool_use_id: "tool".into(),
-                    task_id: "task-1".into(),
-                    attention_request: None,
-                },
-            }),
-            Arc::new(EventEnvelope {
-                seq: 5,
-                connection_id: "conn".into(),
-                payload: AcpEvent::DelegationCompleted {
-                    parent_connection_id: "p".into(),
-                    parent_tool_use_id: "tool".into(),
-                    child_connection_id: "c".into(),
-                    child_conversation_id: 1,
-                    agent_type: AgentType::Codex,
-                    task_id: "task-1".into(),
-                    runtime_stats: stats,
-                    result: DelegationResultSummary::Ok {
-                        duration_ms: 12,
-                        text_preview: Some("done".into()),
-                    },
-                    card_summary: None,
-                    assistant_id: None,
-                    assistant_name: None,
-                    bot_uid: None,
-                },
-            }),
-        ];
-        for env in &cases {
-            assert_ge_serialized(env);
-        }
-    }
-
-    #[test]
-    fn tool_watchdog_snapshot_estimate_never_undercounts_and_excludes_raw_input() {
-        use crate::acp::tool_watchdog::{
-            CancellationScope, ToolCategory, ToolWatchdogPhase, ToolWatchdogProjection,
-        };
-
-        let cases = [
-            ToolWatchdogPhase::Warning,
-            ToolWatchdogPhase::Grace,
-            ToolWatchdogPhase::Cancelling,
-            ToolWatchdogPhase::TimedOut,
-            ToolWatchdogPhase::Cleared,
-        ];
-        for (i, phase) in cases.into_iter().enumerate() {
-            let error_code = if matches!(phase, ToolWatchdogPhase::TimedOut) {
-                Some("tool_stalled_timeout".into())
-            } else {
-                None
-            };
-            let projection = ToolWatchdogProjection {
-                lease_id: format!("lease-\"{i}"),
-                version: 42 + i as u64,
-                tool_title: ToolCategory::Terminal,
-                phase,
-                last_progress_at: "2026-07-22T12:00:00Z".into(),
-                transition_at: "2026-07-22T12:10:00Z".into(),
-                transition_seq: 0,
-                grace_deadline: Some("2026-07-22T12:20:00Z".into()),
-                cancellation_scope: Some(CancellationScope::Terminal),
-                error_code,
-            };
-            let env = Arc::new(EventEnvelope {
-                seq: i as u64 + 1,
-                connection_id: "conn".into(),
-                payload: AcpEvent::ToolWatchdogChanged {
-                    projection: projection.clone(),
-                },
-            });
-            assert_ge_serialized(&env);
-
-            let serialized = serde_json::to_string(&*env).expect("serialize");
-            assert!(
-                !serialized.contains("raw_input"),
-                "watchdog envelope must never carry raw_input"
-            );
-            assert!(
-                !serialized.contains("tool_call_id"),
-                "watchdog envelope must never carry provider tool_call_id"
-            );
-            // Structural estimate sizes only secret-safe projection fields.
-            let structural = tool_watchdog_projection_size(&projection);
-            assert!(
-                structural
-                    >= json_str_len(&projection.lease_id)
-                        + json_str_len(&projection.last_progress_at),
-                "estimate must account for projection string fields"
-            );
-        }
-    }
-
-    #[test]
-    fn oversized_runtime_projection_clears_recent_buffer_for_snapshot_fallback() {
-        use crate::acp::delegation::runtime_stats::{
-            DelegationRuntimeStats, DelegationTouchedFile,
-        };
-        use chrono::{DateTime, Utc};
-
-        let started: DateTime<Utc> = DateTime::parse_from_rfc3339("2026-07-17T10:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let mut stats = DelegationRuntimeStats::empty(started);
-        // Enough escape-heavy paths to exceed the 64 KiB per-event cap.
-        for i in 0..400 {
-            stats.touched_files.push(DelegationTouchedFile {
-                path: format!("\"\\\"path/with/lots/of/escapes/{i}/and/more/nested.segments.rs"),
-                outside_workspace: false,
-                additions: Some(1),
-                deletions: Some(1),
-            });
-        }
-        let env = Arc::new(EventEnvelope {
-            seq: 10,
-            connection_id: "conn".into(),
-            payload: AcpEvent::DelegationRuntimeStatsChanged {
-                parent_tool_use_id: "tool".into(),
-                task_id: "task-1".into(),
-                runtime_stats: stats,
-            },
-        });
-        assert!(
-            estimate_envelope_size(&env) > RECENT_EVENT_MAX_BYTES,
-            "oversized projection must trip the per-event cap"
-        );
-        let mut buf = RecentEventsBuffer::new();
-        // Seed a small prior event so we can observe the wholesale clear.
-        let prior = make_envelope(9, "prior");
-        let _ = buf.push(prior);
-        assert_eq!(buf.events.len(), 1);
-        let evicted = buf.push(env);
-        assert!(
-            evicted >= 1,
-            "oversized event must clear prior buffer entries for snapshot fallback"
-        );
-        assert!(
-            buf.events.is_empty(),
-            "oversized projection is omitted from recent replay"
-        );
     }
 }

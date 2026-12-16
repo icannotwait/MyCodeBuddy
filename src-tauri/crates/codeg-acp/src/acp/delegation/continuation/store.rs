@@ -1150,7 +1150,7 @@ impl ContinuationStore for DbContinuationStore {
         let parent_turn_generation = to_i64(new.parent_turn_generation, "parent_turn_generation")?;
         let row = self
             .db
-            .query_one(Self::statement(
+            .query_one_raw(Self::statement(
                 INSERT_ARMING_SQL,
                 vec![
                     new.continuation_id.into(),
@@ -1192,7 +1192,7 @@ impl ContinuationStore for DbContinuationStore {
     }
 
     async fn list_non_terminal(&self) -> Result<Vec<ContinuationRecord>, ContStoreError> {
-        let rows = self.db.query_all(Self::statement(
+        let rows = self.db.query_all_raw(Self::statement(
             "SELECT * FROM delegation_continuations WHERE state NOT IN ('completed','cancelled','failed') ORDER BY parent_conversation_id, generation",
             vec![],
         )).await?;
@@ -1205,7 +1205,7 @@ impl ContinuationStore for DbContinuationStore {
     ) -> Result<Vec<StartupReconciliationWinner>, ContStoreError> {
         let txn = self.db.begin().await?;
         let candidates = txn
-            .query_all(Self::statement(
+            .query_all_raw(Self::statement(
                 "SELECT * FROM delegation_continuations WHERE state IN ('arming','waiting','wake_pending','resuming') ORDER BY parent_conversation_id, generation",
                 vec![],
             ))
@@ -1218,7 +1218,7 @@ impl ContinuationStore for DbContinuationStore {
         for candidate in candidates {
             let prior_state = candidate.state;
             let row = txn
-                .query_one(Self::statement(
+                .query_one_raw(Self::statement(
                     CAS_FAIL_SQL,
                     vec![
                         candidate.continuation_id.clone().into(),
@@ -1236,7 +1236,7 @@ impl ContinuationStore for DbContinuationStore {
             let Some(record) = row.map(|row| record_from_row(&row)).transpose()? else {
                 continue;
             };
-            txn.execute(Self::statement(
+            txn.execute_raw(Self::statement(
                 "UPDATE conversation SET status = 'cancelled' WHERE id = ? AND status = 'in_progress'",
                 vec![record.parent_conversation_id.into()],
             ))
@@ -1262,7 +1262,7 @@ impl ContinuationStore for DbContinuationStore {
         let now = Utc::now();
         let row = self
             .db
-            .query_one(Self::statement(
+            .query_one_raw(Self::statement(
                 CAS_TRANSITION_SQL,
                 cas_values(
                     continuation_id,
@@ -1287,7 +1287,7 @@ impl ContinuationStore for DbContinuationStore {
         validate_cleanup_claim(expected_state)?;
         let row = self
             .db
-            .query_one(Self::statement(
+            .query_one_raw(Self::statement(
                 CAS_CLAIM_CLEANUP_SQL,
                 vec![
                     continuation_id.into(),
@@ -1323,7 +1323,7 @@ impl ContinuationStore for DbContinuationStore {
         validate_transition(expected_state, &patch)?;
         let txn = self.db.begin().await?;
         let row = txn
-            .query_one(Self::statement(
+            .query_one_raw(Self::statement(
                 CAS_FAIL_SQL,
                 vec![
                     continuation_id.into(),
@@ -1338,7 +1338,7 @@ impl ContinuationStore for DbContinuationStore {
             .await?;
         let result = row.map(|row| record_from_row(&row)).transpose()?;
         if let Some(record) = &result {
-            txn.execute(Self::statement(
+            txn.execute_raw(Self::statement(
                 "UPDATE conversation SET status = 'cancelled' WHERE id = ? AND status = 'in_progress'",
                 vec![record.parent_conversation_id.into()],
             )).await?;
@@ -1352,7 +1352,7 @@ impl ContinuationStore for DbContinuationStore {
         conversation_id: i32,
         marker: &str,
     ) -> Result<bool, ContStoreError> {
-        Ok(self.db.query_one(Self::statement(
+        Ok(self.db.query_one_raw(Self::statement(
             "SELECT 1 FROM delegation_continuations WHERE parent_conversation_id = ? AND internal_prompt_marker = ? AND prompt_admitted_at IS NOT NULL",
             vec![conversation_id.into(), marker.into()],
         )).await?.is_some())
@@ -1389,7 +1389,7 @@ async fn load_one<C: ConnectionTrait>(
     sql: &str,
     values: Vec<sea_orm::Value>,
 ) -> Result<Option<ContinuationRecord>, ContStoreError> {
-    conn.query_one(DbContinuationStore::statement(sql, values))
+    conn.query_one_raw(DbContinuationStore::statement(sql, values))
         .await?
         .map(|row| record_from_row(&row))
         .transpose()

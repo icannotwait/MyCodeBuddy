@@ -16,6 +16,23 @@ fn secret_key(name: &str) -> String {
     format!("secret:{}", name)
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub enum CredentialState {
+    Present(String),
+    Absent,
+    Unavailable,
+}
+
+impl std::fmt::Debug for CredentialState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CredentialState::Present(_) => f.write_str("Present(***)"),
+            CredentialState::Absent => f.write_str("Absent"),
+            CredentialState::Unavailable => f.write_str("Unavailable"),
+        }
+    }
+}
+
 // ── Tauri mode: OS keyring ──
 
 #[cfg(feature = "tauri-runtime")]
@@ -29,8 +46,23 @@ pub fn set_token(account_id: &str, token: &str) -> Result<(), String> {
 
 #[cfg(feature = "tauri-runtime")]
 pub fn get_token(account_id: &str) -> Option<String> {
-    let entry = keyring::Entry::new(SERVICE_NAME, &token_key(account_id)).ok()?;
-    entry.get_password().ok()
+    match get_token_state(account_id) {
+        CredentialState::Present(token) => Some(token),
+        CredentialState::Absent | CredentialState::Unavailable => None,
+    }
+}
+
+#[cfg(feature = "tauri-runtime")]
+pub fn get_token_state(account_id: &str) -> CredentialState {
+    let entry = match keyring::Entry::new(SERVICE_NAME, &token_key(account_id)) {
+        Ok(entry) => entry,
+        Err(_) => return CredentialState::Unavailable,
+    };
+    match entry.get_password() {
+        Ok(token) => CredentialState::Present(token),
+        Err(keyring::Error::NoEntry) => CredentialState::Absent,
+        Err(_) => CredentialState::Unavailable,
+    }
 }
 
 #[cfg(feature = "tauri-runtime")]
@@ -193,7 +225,18 @@ pub fn set_token(account_id: &str, token: &str) -> Result<(), String> {
 
 #[cfg(not(feature = "tauri-runtime"))]
 pub fn get_token(account_id: &str) -> Option<String> {
-    read_tokens().get(&token_key(account_id)).cloned()
+    match get_token_state(account_id) {
+        CredentialState::Present(token) => Some(token),
+        CredentialState::Absent | CredentialState::Unavailable => None,
+    }
+}
+
+#[cfg(not(feature = "tauri-runtime"))]
+pub fn get_token_state(account_id: &str) -> CredentialState {
+    match read_tokens().get(&token_key(account_id)).cloned() {
+        Some(token) => CredentialState::Present(token),
+        None => CredentialState::Absent,
+    }
 }
 
 #[cfg(not(feature = "tauri-runtime"))]

@@ -3494,3 +3494,13 @@ mod tests {
         );
     }
 }
+
+/// Best-effort model and effort peek for a Grok session id.
+///
+/// The pre-split parser read the session archive directly. Until that reader
+/// is ported, callers treat a miss as "no archive data".
+pub fn peek_session_model_and_effort(
+    _session_id: &str,
+) -> (Option<String>, Option<String>) {
+    (None, None)
+}

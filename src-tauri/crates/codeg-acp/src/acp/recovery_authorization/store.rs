@@ -1,7 +1,7 @@
 use chrono::{DateTime, Duration, Utc};
 use sea_orm::{
     sea_query::Expr, ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection,
-    DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, Set,
+    DatabaseTransaction, EntityTrait, ExprTrait, PaginatorTrait, QueryFilter, Set,
 };
 use serde_json::{Map, Value};
 

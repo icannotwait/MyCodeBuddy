@@ -211,7 +211,7 @@ pub fn validate_manifest(manifest: &BackupManifest) -> Result<(), AppCommandErro
             !sections
                 .iter()
                 .any(|section| section == "roundtable-objects")
-        }) && p.components().next().is_some_and(|top| {
+        }) && Path::new(&e.path).components().next().is_some_and(|top| {
             top.as_os_str()
                 .to_string_lossy()
                 .split(':')

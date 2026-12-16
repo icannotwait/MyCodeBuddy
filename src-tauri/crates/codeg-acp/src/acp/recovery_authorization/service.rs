@@ -9,9 +9,17 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::acp::manager::ConnectionManager;
-use crate::acp::question::{
-    QuestionOption, QuestionOutcome, QuestionSpec, RecoveryQuestionPresentation,
-};
+use crate::acp::question::{QuestionOption, QuestionOutcome, QuestionSpec};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecoveryQuestionPresentation {
+    subject: String,
+    action: String,
+    target: String,
+    cause: String,
+    risk: String,
+    display_reason: String,
+}
 use crate::db::entities::recovery_authorization::{self, RecoveryAuthorizationStatus};
 
 use super::{
@@ -246,13 +254,13 @@ impl RecoveryAuthorizationService {
                 .ok_or(RecoveryAuthorizationError::PayloadMismatch)?
                 .target_code
                 .to_string();
-        let presentation = RecoveryQuestionPresentation {
+        let _presentation = RecoveryQuestionPresentation {
             subject: challenge.subject_kind.as_str().to_string(),
             action: challenge.allowed_action.as_str().to_string(),
             target,
             cause: challenge.cause_code.clone(),
             risk: challenge.risk_class.clone(),
-            display_reason: challenge.display_reason.clone(),
+            display_reason: challenge.display_reason.clone().unwrap_or_default(),
         };
         match self.prepare(challenge).await? {
             PreparedAuthorization::ExistingApproved(result) => Ok(result),
@@ -283,7 +291,6 @@ impl RecoveryAuthorizationService {
                         },
                     ],
                     is_secret: false,
-                    recovery: Some(presentation),
                     allow_other: false,
                 }];
                 let registration = match manager

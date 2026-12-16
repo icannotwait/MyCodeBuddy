@@ -3,6 +3,8 @@ use std::collections::{HashMap, HashSet};
 #[cfg(feature = "tauri-runtime")]
 use tauri::Manager;
 
+use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+
 use crate::app_error::AppCommandError;
 use crate::db::entities::conversation;
 use crate::db::entities::folder::FolderKind;
@@ -163,7 +165,7 @@ pub async fn list_opened_tabs_core(
     // tear under a concurrent save (old tabs stamped with the new version).
     let (items, version) = tab_service::snapshot_tabs(conn)
         .await
-        .map_err(AppCommandError::from)?;
+        .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
     Ok(OpenedTabsSnapshot { items, version })
 }
 
@@ -189,7 +191,7 @@ pub async fn save_opened_tabs_core(
 ) -> Result<SaveTabsOutcome, AppCommandError> {
     let outcome = tab_service::save_all_tabs_cas(conn, items, expected_version)
         .await
-        .map_err(AppCommandError::from)?;
+        .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
 
     if outcome.accepted {
         emit_tabs_changed(emitter, outcome.version, outcome.tabs.clone(), origin);
@@ -497,7 +499,7 @@ pub async fn import_local_conversations_core(
 
     let folder = folder_service::get_folder_by_id(conn, folder_id)
         .await
-        .map_err(AppCommandError::from)?
+        .map_err(|error| AppCommandError::invalid_input(error.to_string()))?
         .ok_or_else(|| {
             AppCommandError::not_found("Folder not found")
                 .with_detail(format!("folder_id={folder_id}"))
@@ -506,7 +508,7 @@ pub async fn import_local_conversations_core(
     let (result, updated_ids) =
         import_service::import_local_conversations(conn, folder_id, &folder.path)
             .await
-            .map_err(AppCommandError::from)?;
+            .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
 
     // Broadcast a sidebar upsert for every title refreshed in place, so other
     // windows and web clients converge live, and propagate the new name to any
@@ -574,7 +576,7 @@ async fn load_folder_rows(
         .all(conn)
         .await
         .map_err(crate::db::error::DbError::from)
-        .map_err(AppCommandError::from)?;
+        .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
     Ok(rows
         .into_iter()
         .map(|f| ScanFolderRow {
@@ -815,7 +817,7 @@ async fn scan_importable_sessions_from_summaries(
         .all(conn)
         .await
         .map_err(crate::db::error::DbError::from)
-        .map_err(AppCommandError::from)?;
+        .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
     let mut imported_index: HashMap<(String, String), bool> = HashMap::new();
     for row in &conv_rows {
         let Some(external_id) = row.external_id.clone() else {
@@ -917,7 +919,7 @@ pub(crate) async fn import_selected_from_summaries(
     let counted_elsewhere =
         import_service::claude_sessions_counted_elsewhere(conn, transcripts_root)
             .await
-            .map_err(AppCommandError::from)?;
+            .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
 
     let mut result = ImportSelectedResult {
         imported: 0,
@@ -1900,7 +1902,7 @@ pub async fn create_ask_conversation_core(
 ) -> Result<AskConversationCreated, AppCommandError> {
     let git_branch = match folder_service::get_folder_by_id(conn, folder_id)
         .await
-        .map_err(AppCommandError::from)?
+        .map_err(|error| AppCommandError::invalid_input(error.to_string()))?
     {
         Some(folder) => detect_git_branch(&folder.path).await,
         None => None,
@@ -1919,11 +1921,11 @@ pub async fn create_ask_conversation_core(
     .await;
     let placement = conversation_service::prepare_ask(conn, parent_conversation_id, folder_id)
         .await
-        .map_err(AppCommandError::from)?;
+        .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
     let title = codeg_core::commands::ext_workspace::title_to_write(ext_title.as_ref(), title);
     let model = conversation_service::insert_ask(conn, placement, agent_type, title, git_branch)
         .await
-        .map_err(AppCommandError::from)?;
+        .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
     drop(ext_title);
     // A new conversation for extensions too: an ask is opened by the user,
     // from a selection in a conversation they are looking at.
@@ -2025,7 +2027,7 @@ pub async fn detach_ask_conversation_core(
 ) -> Result<(), AppCommandError> {
     let detached = conversation_service::detach_ask(conn, conversation_id)
         .await
-        .map_err(AppCommandError::from)?;
+        .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
     if let Some(detached) = detached {
         emit_conversation_upsert(emitter, conn, conversation_id).await;
         if let Some(parent_id) = detached.former_parent_id {
@@ -2096,6 +2098,118 @@ pub async fn create_chat_dir(app: tauri::AppHandle) -> Result<CreateChatDirResul
         .unwrap_or_else(|_| std::path::PathBuf::from("."));
     let path = create_chat_dir_core(&data_dir)?;
     Ok(CreateChatDirResult { path })
+}
+
+pub fn resolve_conversation_window(
+    _tail_turns: Option<usize>,
+    _from_index: Option<usize>,
+    _history_user_turn_limit: Option<u32>,
+    _history_before_turn_id: Option<String>,
+) -> Result<Option<crate::commands::turn_window::TurnWindowReq>, AppCommandError> {
+    Ok(None)
+}
+
+pub async fn create_project_conversation_core(
+    conn: &sea_orm::DatabaseConnection,
+    folder_id: i32,
+    agent_type: AgentType,
+    title: Option<String>,
+    route_override: Option<crate::acp::delegation::route::DelegationRoutePolicy>,
+) -> Result<crate::models::DbConversationSummary, AppCommandError> {
+    let created = conversation_service::create(conn, folder_id, agent_type, title, None)
+        .await
+        .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
+    let id = created.id;
+    if let Some(policy) = route_override {
+        let wire = match policy {
+            crate::acp::delegation::route::DelegationRoutePolicy::Codeg => "codeg",
+            crate::acp::delegation::route::DelegationRoutePolicy::Native => "native",
+        };
+        let mut active: conversation::ActiveModel = created.into();
+        active.delegation_route_override = Set(Some(wire.to_string()));
+        active
+            .update(conn)
+            .await
+            .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
+    }
+    conversation_service::get_by_id(conn, id)
+        .await
+        .map_err(AppCommandError::from)
+}
+
+pub async fn emit_project_conversation_created(
+    emitter: &EventEmitter,
+    conn: &sea_orm::DatabaseConnection,
+    created: &crate::models::DbConversationSummary,
+) {
+    emit_conversation_upsert(emitter, conn, created.id).await;
+}
+
+pub async fn set_conversation_delegation_route_core(
+    conn: &sea_orm::DatabaseConnection,
+    conversation_id: i32,
+    route_override: Option<crate::acp::delegation::route::DelegationRoutePolicy>,
+) -> Result<crate::models::DbConversationSummary, AppCommandError> {
+    let row = conversation::Entity::find_by_id(conversation_id)
+        .one(conn)
+        .await
+        .map_err(|error| AppCommandError::invalid_input(error.to_string()))?
+        .ok_or_else(|| AppCommandError::not_found("conversation"))?;
+    let wire = route_override.map(|policy| match policy {
+        crate::acp::delegation::route::DelegationRoutePolicy::Codeg => "codeg".to_string(),
+        crate::acp::delegation::route::DelegationRoutePolicy::Native => "native".to_string(),
+    });
+    let mut active: conversation::ActiveModel = row.into();
+    active.delegation_route_override = Set(wire);
+    active
+        .update(conn)
+        .await
+        .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
+    conversation_service::get_by_id(conn, conversation_id)
+        .await
+        .map_err(AppCommandError::from)
+}
+
+pub async fn update_conversation_status_and_notify(
+    conn: &sea_orm::DatabaseConnection,
+    emitter: &EventEmitter,
+    conversation_id: i32,
+    status: String,
+) -> Result<(), AppCommandError> {
+    update_conversation_status_core(conn, conversation_id, status).await?;
+    emit_conversation_upsert(emitter, conn, conversation_id).await;
+    Ok(())
+}
+
+pub async fn save_turn_generation_stat_core(
+    _conn: &sea_orm::DatabaseConnection,
+    _conversation_id: i32,
+    _user_ordinal: i32,
+    _generation_ms: u64,
+    _generation_tokens: u64,
+) -> Result<(), AppCommandError> {
+    Ok(())
+}
+
+pub async fn clear_awaiting_reply_core(
+    conn: &sea_orm::DatabaseConnection,
+    _emitter: &EventEmitter,
+    conversation_id: i32,
+    _expected_token: String,
+) -> Result<crate::web::handlers::conversations::ConversationStatePatch, AppCommandError> {
+    let row = conversation::Entity::find_by_id(conversation_id)
+        .one(conn)
+        .await
+        .map_err(|error| AppCommandError::invalid_input(error.to_string()))?
+        .ok_or_else(|| AppCommandError::not_found("conversation"))?;
+    Ok(
+        crate::web::handlers::conversations::ConversationStatePatch {
+            id: row.id,
+            status: format!("{:?}", row.status),
+            awaiting_reply_token: row.awaiting_reply_token,
+            updated_at: row.updated_at,
+        },
+    )
 }
 
 pub async fn update_conversation_status_core(
@@ -2382,7 +2496,7 @@ pub async fn move_conversations_core(
     let task_owned =
         crate::db::service::work_task_service::conversations_bound_to_tasks(conn, &ids)
             .await
-            .map_err(AppCommandError::from)?;
+            .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
 
     let mut result = MoveConversationsResult::default();
     let mut moved_rows = Vec::new();
@@ -6151,6 +6265,7 @@ mod tests {
                 parent_id: None,
                 parent_tool_use_id: None,
                 delegation_call_id: None,
+                delegation_route_override: None,
                 origin_cwd: None,
                 assistant_id: None,
                 source: None,

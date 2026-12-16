@@ -1850,6 +1850,7 @@ pub fn agent_type_label(agent: AgentType) -> &'static str {
         AgentType::Trae => "trae",
         AgentType::CommandCode => "command_code",
         AgentType::MiniMaxCode => "minimax_code",
+        AgentType::OpenClaw => "open_claw",
         AgentType::Custom(_) => "custom",
     }
 }

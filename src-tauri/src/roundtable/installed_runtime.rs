@@ -328,7 +328,7 @@ impl InstalledRuntime {
 }
 
 pub(crate) fn shared_core_hashes() -> Value {
-    let source = include_str!("../acp/connection.rs");
+    let source = include_str!("../../crates/codeg-acp/src/acp/connection.rs");
     let classifier = source
         .find("\nfn air_session_failure(")
         .and_then(|start| {
@@ -344,13 +344,22 @@ pub(crate) fn shared_core_hashes() -> Value {
     // source change: an unrelated edit is safer than an omitted privacy path.
     let sources: &[(&str, &[u8])] = &[
         ("acceptance", include_bytes!("acceptance.rs")),
-        ("acp_connection", include_bytes!("../acp/connection.rs")),
+        (
+            "acp_connection",
+            include_bytes!("../../crates/codeg-acp/src/acp/connection.rs"),
+        ),
         (
             "acp_host_tools_policy",
-            include_bytes!("../acp/host_tools_policy.rs"),
+            include_bytes!("../../crates/codeg-acp/src/acp/host_tools_policy.rs"),
         ),
-        ("acp_launch", include_bytes!("../acp/agent_process.rs")),
-        ("acp_manager", include_bytes!("../acp/manager.rs")),
+        (
+            "acp_launch",
+            include_bytes!("../../crates/codeg-acp/src/acp/agent_process.rs"),
+        ),
+        (
+            "acp_manager",
+            include_bytes!("../../crates/codeg-acp/src/acp/manager.rs"),
+        ),
         ("actor", include_bytes!("actor.rs")),
         ("api", include_bytes!("api.rs")),
         ("authorization", include_bytes!("authorization.rs")),
@@ -362,7 +371,10 @@ pub(crate) fn shared_core_hashes() -> Value {
         ("capabilities", include_bytes!("capabilities.rs")),
         ("clock", include_bytes!("clock.rs")),
         ("companion", include_bytes!("companion.rs")),
-        ("companion_entry", include_bytes!("../bin/codeg_mcp.rs")),
+        (
+            "companion_entry",
+            include_bytes!("../../apps/codeg-mcp/src/main.rs"),
+        ),
         (
             "companion_transport",
             include_bytes!("companion/transport.rs"),
@@ -475,7 +487,10 @@ pub(crate) fn shared_core_hashes() -> Value {
             "validator",
             include_bytes!("../../roundtable-protocol/src/validation.rs"),
         ),
-        ("web_event_bridge", include_bytes!("../web/event_bridge.rs")),
+        (
+            "web_event_bridge",
+            include_bytes!("../../crates/codeg-core/src/web/event_bridge.rs"),
+        ),
     ];
     let mut hashes = serde_json::Map::new();
     hashes.insert(

@@ -17,7 +17,6 @@ use crate::acp::manager::ConnectionManager;
 use crate::acp::terminal_context::{build_acp_launch_inputs, AcpLaunchInputs, AcpRouteRequest};
 use crate::acp::types::{AcpEvent, EventEnvelope, PromptInputBlock};
 use crate::auto_title::internal_sessions::{InternalAgentSessionRegistry, InternalSessionPurpose};
-use crate::auto_title::types::{ConnectionLaunchContext, ConnectionPurpose};
 use crate::commands::acp::acp_get_agent_status_core;
 use crate::commands::delegation::DelegationRuntimeSnapshot;
 use crate::db::AppDatabase;
@@ -98,25 +97,18 @@ impl DocumentConnectionDriver for ManagerDocumentConnectionDriver {
         launch_inputs: AcpLaunchInputs,
         locale: AppLocale,
     ) -> Result<String, AcpError> {
+        let _ = (launch_inputs, locale);
         self.manager
             .spawn_agent(
+                crate::acp::ext_launch::LaunchPurpose::OneShot,
                 agent,
                 Some(working_dir.to_string_lossy().into_owned()),
                 None,
-                launch_inputs,
+                std::collections::BTreeMap::new(),
                 INTERNAL_TRANSLATE_OWNER.to_string(),
                 internal_translate_event_emitter(),
                 None,
                 std::collections::BTreeMap::new(),
-                ConnectionLaunchContext {
-                    purpose: ConnectionPurpose::InternalTranslate,
-                    inherited_locale: Some(locale),
-                    delegation_can_spawn_child: false,
-
-                    personal_agent: false,
-                },
-                None,
-                None,
             )
             .await
     }
@@ -516,9 +508,6 @@ async fn collect_translate_output(
                                     return Err(DocumentTranslateError::OutputTooLarge);
                                 }
                                 buf.push_str(text);
-                            }
-                            AcpEvent::TurnAttemptRollback { .. } => {
-                                buf.clear();
                             }
                             AcpEvent::TurnComplete { stop_reason, .. } => {
                                 if stop_reason == "end_turn" {

@@ -842,6 +842,20 @@ pub async fn verify_agent_installed(agent_type: AgentType) -> Result<(), AcpErro
                 )))
             }
         }
+        registry::AgentDistribution::Bundled { cmd, override_env, .. } => {
+            if crate::acp::bundled_agent::locate_bundled_executable(cmd, override_env)
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                Ok(())
+            } else {
+                Err(AcpError::SdkNotInstalled(format!(
+                    "{} is not installed. Please install it in Agent Settings.",
+                    meta.name
+                )))
+            }
+        }
         registry::AgentDistribution::System { cmd, .. } => {
             // The same resolution `build_agent` launches with; there is no
             // cache to consult. INVARIANT: see note above — "is not installed"
@@ -959,6 +973,7 @@ async fn detect_local_version(agent_type: AgentType) -> Option<String> {
         registry::AgentDistribution::Uvx {
             cmd, system_cmd, ..
         } => uvx_displayed_version(agent_type, cmd, system_cmd).await,
+        registry::AgentDistribution::Bundled { .. } => None,
         registry::AgentDistribution::System { cmd, .. } => {
             let bin = resolve_system_agent_binary_for(agent_type, cmd)?;
             system_probed_version(agent_type, &bin, None).await
@@ -1380,6 +1395,16 @@ async fn collect_agent_diag(
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_else(|| format!("{cmd} (system CLI on PATH)"))
             });
+        }
+        registry::AgentDistribution::Bundled {
+            cmd, override_env, ..
+        } => {
+            diag.cmd = cmd.to_string();
+            diag.distribution = "bundled";
+            diag.launchable = crate::acp::bundled_agent::locate_bundled_executable(cmd, override_env)
+                .ok()
+                .flatten()
+                .map(|path| path.to_string_lossy().to_string());
         }
         registry::AgentDistribution::System { cmd, .. } => {
             diag.cmd = cmd.to_string();
@@ -14184,6 +14209,12 @@ pub async fn acp_get_agent_status_core(
         // A system agent runs on every platform its vendor ships for; whether
         // THIS machine has it is `installed_version`, probed from the one
         // install there can be.
+        registry::AgentDistribution::Bundled { cmd, override_env, .. } => {
+            let located = crate::acp::bundled_agent::locate_bundled_executable(cmd, override_env)
+                .ok()
+                .flatten();
+            (located.is_some(), None)
+        }
         registry::AgentDistribution::System { cmd, .. } => {
             let version = match resolve_system_agent_binary_for(agent_type, cmd) {
                 Some(bin) => system_probed_version(agent_type, &bin, None).await,
@@ -14292,6 +14323,13 @@ pub async fn acp_list_agents_core(db: &AppDatabase) -> Result<Vec<AcpAgentInfo>,
                 (uvx_agent_launchable(*system_cmd), "uvx", version)
             }
             // Mirror the status path.
+            registry::AgentDistribution::Bundled { cmd, override_env, .. } => {
+                let located =
+                    crate::acp::bundled_agent::locate_bundled_executable(cmd, override_env)
+                        .ok()
+                        .flatten();
+                (located.is_some(), "bundled", None)
+            }
             registry::AgentDistribution::System { cmd, .. } => {
                 let version = match resolve_system_agent_binary_for(agent_type, cmd) {
                     Some(bin) => system_probed_version(agent_type, &bin, None).await,
@@ -15649,6 +15687,9 @@ pub async fn acp_download_agent_binary_core(
         registry::AgentDistribution::Uvx { .. } => Err(AcpError::protocol(
             "download is only supported for binary agents",
         )),
+        registry::AgentDistribution::Bundled { .. } => Err(AcpError::protocol(
+            "download is only supported for binary agents",
+        )),
         registry::AgentDistribution::System { install_url, .. } => {
             Err(system_agent_is_user_managed(meta.name, install_url))
         }
@@ -15966,7 +16007,9 @@ pub async fn acp_detect_agent_local_version_core(
         // a `None` means the binary is genuinely absent (cleared cache, or a
         // failed custom/upgrade install). A system agent is the same case: its
         // one install either resolves or does not exist.
-        registry::AgentDistribution::Binary { .. } | registry::AgentDistribution::System { .. } => {
+        registry::AgentDistribution::Binary { .. }
+        | registry::AgentDistribution::System { .. }
+        | registry::AgentDistribution::Bundled { .. } => {
             true
         }
         // An npx agent whose command does not resolve cannot be launched: it is
@@ -16223,7 +16266,8 @@ pub async fn acp_prepare_npx_agent_core(
             emit_acp_agents_updated(emitter, "npx_prepared", Some(agent_type));
             Ok(resolved)
         }
-        registry::AgentDistribution::Binary { .. } => Err(AcpError::protocol(
+        registry::AgentDistribution::Binary { .. }
+        | registry::AgentDistribution::Bundled { .. } => Err(AcpError::protocol(
             "prepare is only supported for npx agents",
         )),
         registry::AgentDistribution::System { install_url, .. } => {
@@ -16395,6 +16439,11 @@ pub async fn acp_uninstall_agent_core(
             // owns nothing on disk for this agent. Refusing (rather than
             // "succeeding" at nothing) also keeps the DB version below intact,
             // so the agent does not flip to "not installed" while it still is.
+            registry::AgentDistribution::Bundled { .. } => {
+                return Err(AcpError::protocol(
+                    "bundled agents are managed with the application",
+                ));
+            }
             registry::AgentDistribution::System { install_url, .. } => {
                 return Err(system_agent_is_user_managed(meta.name, install_url));
             }

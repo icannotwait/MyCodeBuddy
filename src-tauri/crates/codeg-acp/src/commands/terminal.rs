@@ -20,10 +20,10 @@ use crate::web::event_bridge::EventEmitter;
 ///
 /// Called by both the Tauri command and the web handler so every new terminal
 /// tab rereads SQLite — running PTYs keep whatever executable they already own.
-pub(crate) async fn resolve_interactive_shell(
+pub async fn resolve_interactive_shell(
     db: &AppDatabase,
 ) -> Result<ResolvedShellSpec, TerminalError> {
-    let settings = crate::commands::system_settings::load_system_terminal_settings(&db.conn)
+    let settings = crate::acp::terminal_context::load_persisted_terminal_settings(&db.conn)
         .await
         .map_err(|error| TerminalError::SpawnFailed(error.to_string()))?;
     resolve_terminal_shell(&settings)

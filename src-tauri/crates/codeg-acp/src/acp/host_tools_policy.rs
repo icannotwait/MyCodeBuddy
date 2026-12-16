@@ -76,8 +76,8 @@ pub enum HostToolsPolicy {
 
 impl HostToolsPolicy {
     /// Apply the service boundary at the handler wiring, not just Initialize.
-    pub fn for_purpose(self, purpose: crate::auto_title::ConnectionPurpose) -> Self {
-        if purpose == crate::auto_title::ConnectionPurpose::Roundtable {
+    pub fn for_purpose(self, purpose: crate::acp::connection_purpose::ConnectionPurpose) -> Self {
+        if purpose == crate::acp::connection_purpose::ConnectionPurpose::Roundtable {
             Self::Agent
         } else {
             self
@@ -144,8 +144,11 @@ pub fn roundtable_interactive_permission() -> InteractivePermission {
     InteractivePermission::Deny
 }
 
-pub fn denies_interactive_permission(purpose: crate::auto_title::ConnectionPurpose) -> bool {
-    purpose.is_hidden_generation() || purpose == crate::auto_title::ConnectionPurpose::Roundtable
+pub fn denies_interactive_permission(
+    purpose: crate::acp::connection_purpose::ConnectionPurpose,
+) -> bool {
+    purpose.is_hidden_generation()
+        || purpose == crate::acp::connection_purpose::ConnectionPurpose::Roundtable
 }
 
 /// The only companion group a roundtable member may see. Delegation and the
