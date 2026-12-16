@@ -48,6 +48,25 @@
 <tr>
 <td width="50%" valign="middle">
 
+### Asistentes personales
+
+Asistentes con su propia personalidad y memoria. Chatea con ellos o menciónalos con `@` en cualquier conversación; reparten trabajo y lo siguen hasta el PR.
+
+[Documentación →](https://docs.codeg.app/guide/assistants) · [Preferencias →](https://docs.codeg.app/guide/assistant-preferences)
+
+</td>
+<td width="50%" valign="middle">
+
+- **Reparten trabajo** y revisan los resultados
+- **Vigilan los pull requests** y transmiten las revisiones
+- **Responden por ti** a las preguntas de los agentes
+- **Te mantienen al día** con un resumen matutino
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="middle">
+
 ### Una interfaz para todos los agentes
 
 Veinte agentes vienen integrados, y cualquier otro agente compatible con ACP puede sumarse desde el registro público o con su JSON de distribución. Codeg se comunica con cada uno de ellos mediante el Agent Client Protocol, así que todos reciben la misma conversación enriquecida —tarjetas de herramientas, diffs en vivo, planes y solicitudes de permiso— en lugar de una terminal en la que dejarse la vista.
@@ -203,6 +222,28 @@ git diff | codeg-cli -a codex \
 
 </td>
 </tr>
+<tr>
+<td width="50%" valign="middle">
+
+### Extensiones
+
+Añade paneles, comandos, temas y hooks a Codeg, o da nuevas herramientas a los agentes. Instálalas desde el centro de extensiones, npm o GitHub.
+
+[Documentación →](https://docs.codeg.app/guide/extensions) · [Escribir una →](https://docs.codeg.app/reference/extensions/) · [Que la escriba un agente →](https://docs.codeg.app/reference/extensions/#let-an-agent-write-it)
+
+</td>
+<td width="50%" valign="middle">
+
+```bash
+codeg-cli extension init my-board \
+  --template panel --id acme.my-board
+cd my-board
+npm install && npm run build
+codeg-cli extension dev dist
+```
+
+</td>
+</tr>
 </table>
 
 **También incluye:**
@@ -269,7 +310,7 @@ Arrastra una pestaña de un grupo a otro y su sesión sigue transmitiendo durant
 # or:
 irm https://raw.githubusercontent.com/icannotwait/MyCodeBuddy/main/uninstall-server.ps1 | iex
 
-.\install.ps1 -Version v0.51.1-mycodebuddy.1
+.\install.ps1 -Version v0.55.0-mycodebuddy.1
 # or:
 irm https://raw.githubusercontent.com/icannotwait/MyCodeBuddy/main/install.ps1 | iex
 $env:CODEG_STATIC_DIR="$env:LOCALAPPDATA\codeg-server\web"; codeg-server

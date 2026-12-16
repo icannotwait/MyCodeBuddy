@@ -7,13 +7,10 @@ import type {
   AvailableCommandInfo,
   ConfigStaleKind,
   ConnectionStatus,
-  ContinuationWaitingProjection,
-  DelegationRouteSnapshot,
   LiveContentBlock as WireLiveContentBlock,
   LiveMessage as WireLiveMessage,
   LiveSessionSnapshot,
   PendingPlanApprovalState,
-  SnapshotTruncation,
   PendingQuestionState,
   PromptCapabilitiesInfo,
   RemoteControlInfo,
@@ -21,15 +18,9 @@ import type {
   SessionFailureRecord,
   SessionModeStateInfo,
   SessionUsageUpdateInfo,
-  SharedActiveTurnProjection,
-  SharedQueuedPromptSummary,
-  SharedSessionPhase,
-  SharedSessionProjection,
   ToolApprovalInfo,
   ToolCallState,
-  ToolWatchdogProjection,
 } from "@/lib/types"
-import { filterSessionConfigOptions } from "@/lib/session-config-filter"
 
 import { routeAcpError, type AcpErrorLevel } from "@/lib/acp-error-presentation"
 import { replaceLiveToolRawOutput } from "@/lib/live-tool-output"
@@ -40,48 +31,6 @@ import type {
   PendingUserMessage,
   ToolCallInfo,
 } from "@/contexts/acp-connections-context"
-
-export type SharedSessionPhaseView =
-  | { phase: "reserved" }
-  | { phase: "bootstrapping" }
-  | { phase: "ready" }
-  | { phase: "failed"; errorCode: string; cleanupComplete: boolean }
-  | { phase: "closing" }
-
-export interface SharedQueuedPrompt {
-  queueItemId: string
-  enqueueSeq: number
-  clientMessageId: string
-  visibleText: string | null
-  visibleTextTruncated: boolean
-  attachmentCount: number
-  submittedAt: string
-  /** `failed` is a client-retained terminal row. The broker removes failed
-   * items from its live queue, but the UI keeps the last known summary so the
-   * user's prompt and failure reason do not disappear. */
-  state: "queued" | "dispatching" | "failed"
-  errorCode?: string | null
-  /** Sequence of the latest failure-lifecycle event this client row proves. */
-  failureEventSeq?: number
-}
-
-export interface SharedActiveTurn {
-  turnId: string
-  queueItemId: string
-  enqueueSeq: number
-  clientMessageId: string
-  stopRequested: boolean
-  /** Client-only copy of the queue summary retained while dispatching. */
-  promptSummary?: SharedQueuedPrompt | null
-}
-
-export interface SharedSessionProjectionView {
-  generation: number
-  phase: SharedSessionPhaseView
-  queue: SharedQueuedPrompt[]
-  activeTurn: SharedActiveTurn | null
-  leaseExpiresAt: string | null
-}
 
 /**
  * Snapshot-derived subset of ConnectionState. Fields not present here
@@ -97,13 +46,6 @@ export interface SnapshotPatch {
   // eventSeq race window allows an old connection's snapshot to overwrite
   // a freshly-started replacement at the same contextKey.
   connectionId: string
-  /**
-   * Bound conversation row id from the live session snapshot. `null` when the
-   * session is not yet linked (fresh draft tab). Recovered on hydrate so a
-   * client that connected with `conversationId: null` regains the binding
-   * after refresh / reattach even if it missed `conversation_linked`.
-   */
-  conversationId: number | null
   status: ConnectionStatus
   /** Whether a turn has run on the connection: it is mid-turn, or it is
    *  linked to its conversation row (`conversation_id`), which the backend
@@ -144,6 +86,9 @@ export interface SnapshotPatch {
   composerModeId: string | null
   supportsFork: boolean
   supportsRewind: boolean
+  /** The usage-limits report this session's own login draws on, or `null`.
+   *  Set once per connection, so merged like the latched fields. */
+  usageReportId?: string | null
   /** Whether the running session is on stale (launch-time) config — recovered
    *  from the snapshot so a reconnect/refresh/new tile sees the banner state
    *  that the one-shot `session_config_stale` event won't replay. */
@@ -154,10 +99,6 @@ export interface SnapshotPatch {
    *  `background_activity` events won't replay. `0` when the server omitted
    *  the field. */
   backgroundOutstanding: number
-  /** Snapshot recovery cue for background detail omitted from event replay. */
-  backgroundDetailRevision: number
-  /** Authoritative transcript byte-space generation for overlay invalidation. */
-  backgroundTranscriptGeneration: number
   /** Those tasks one by one (`background_outstanding_tasks`), for the
    *  composer's running list. Empty when the server omitted the field. */
   backgroundTasks: readonly BackgroundOutstandingTask[]
@@ -193,48 +134,6 @@ export interface SnapshotPatch {
   /** Child connection ids of every running codeg delegation — the parent's
    *  busy signal (`ConnectionState.delegatedChildren`). `[]` when absent. */
   delegatedChildren: string[]
-  /**
-   * Authoritative route snapshot from the backend. `null` when the server
-   * omitted the field (older payloads). Never derived from live settings.
-   */
-  delegationRoute: DelegationRouteSnapshot | null
-  /**
-   * Waiting projection for durable delegation continuation. Independent of
-   * connection status / turn_in_flight. `null` when not waiting or omitted.
-   */
-  waitingForSubagents: ContinuationWaitingProjection | null
-  /**
-   * Currently actionable tool-watchdog projections keyed by `lease_id`.
-   * `{}` when the server omitted the field or no warning is open. Task 9
-   * reduces live `tool_watchdog_changed` events into the same map shape.
-   */
-  toolWatchdogProjections: Record<string, ToolWatchdogProjection>
-  /**
-   * Per-lease max projection version floors (including terminal tombstones).
-   * `{}` when the server omitted the field. Cold hydrate seeds reduce floors
-   * from this so multi-lease terminal history survives attach/replay.
-   * Optional on hand-built test patches; denormalize always sets it.
-   */
-  toolWatchdogMaxVersions?: Record<string, number>
-  /**
-   * Latest secret-safe diagnostic retained after timed_out/cleared remove
-   * the lease from the actionable map. `null` when the server omitted it.
-   */
-  lastToolWatchdogDiagnostic: ToolWatchdogProjection | null
-  sharedSession: SharedSessionProjectionView | null
-  /** Omission counts from the bounded snapshot. `null` when the server omitted the field. */
-  snapshotTruncation: SnapshotTruncation | null
-  /**
-   * `truncation.omitted_tool_calls` from the snapshot. `0` when the server
-   * omitted the truncation object. The thread must not treat a live message
-   * as the full turn while this is positive.
-   */
-  snapshotOmittedToolCalls?: number
-  /**
-   * Live-message refs whose tool state was not in `active_tool_calls`.
-   * Also counts dangling refs on older snapshots that lack the wire field.
-   */
-  snapshotOmittedLiveToolRefs?: number
 }
 
 const DEFAULT_PROMPT_CAPS: PromptCapabilitiesInfo = {
@@ -243,9 +142,6 @@ const DEFAULT_PROMPT_CAPS: PromptCapabilitiesInfo = {
   embedded_context: false,
 }
 
-/** Marker on a hydrate placeholder for a tool call the snapshot did not include. */
-export const SNAPSHOT_OMITTED_TOOL_META = "codeg.snapshot_omitted"
-
 export function denormalizeSnapshot(wire: LiveSessionSnapshot): SnapshotPatch {
   const toolMap = new Map<string, ToolCallState>()
   for (const tc of wire.active_tool_calls) {
@@ -253,21 +149,14 @@ export function denormalizeSnapshot(wire: LiveSessionSnapshot): SnapshotPatch {
   }
   const lastError = normalizeSnapshotLastError(wire.last_error)
   const lastErrorCode = wire.last_error?.code?.trim() || null
-  const danglingLiveRefs = countDanglingLiveToolRefs(wire.live_message, toolMap)
-  const snapshotOmittedToolCalls = wire.truncation?.omitted_tool_calls ?? 0
-  const snapshotOmittedLiveToolRefs = Math.max(
-    wire.truncation?.omitted_live_tool_refs ?? 0,
-    danglingLiveRefs
-  )
 
   return {
     connectionId: wire.connection_id,
-    conversationId: wire.conversation_id ?? null,
     status: wire.status,
     hasPrompted: wire.status === "prompting" || wire.conversation_id != null,
     sessionId: wire.external_id,
     modes: wire.modes,
-    configOptions: filterSessionConfigOptions(wire.config_options),
+    configOptions: wire.config_options,
     availableCommands: wire.available_commands ?? null,
     usage: wire.usage,
     promptSuggestion: wire.prompt_suggestion ?? null,
@@ -277,12 +166,18 @@ export function denormalizeSnapshot(wire: LiveSessionSnapshot): SnapshotPatch {
           ...(wire.remote_control.at_startup ? { at_startup: true } : {}),
         }
       : null,
-    liveMessage: wire.live_message
-      ? denormalizeLiveMessage(wire.live_message, toolMap, {
-          omittedToolCalls: snapshotOmittedToolCalls,
-          omittedLiveToolRefs: snapshotOmittedLiveToolRefs,
-        })
-      : null,
+    // Between turns (`connected`) the backend's live message holds only what
+    // the agent streamed out of turn — e.g. a turn Claude Code opened on its
+    // own to read a background task's result. No watching client keeps that
+    // as a reply (the reducer drops wire content outside `prompting`; the
+    // transcript overlay renders it), so a client attaching now must not
+    // either: hydrated, it read as the reply of the round in progress, and a
+    // read-only viewer then hid the round's persisted turns behind those few
+    // steps.
+    liveMessage:
+      wire.live_message && wire.status !== "connected"
+        ? denormalizeLiveMessage(wire.live_message, toolMap)
+        : null,
     pendingPermission: wire.pending_permission
       ? {
           request_id: wire.pending_permission.request_id,
@@ -314,11 +209,10 @@ export function denormalizeSnapshot(wire: LiveSessionSnapshot): SnapshotPatch {
     composerModeId: wire.composer_mode_id ?? null,
     supportsFork: wire.fork_supported,
     supportsRewind: wire.rewind_supported ?? false,
+    usageReportId: wire.usage_report_id ?? null,
     configStale: wire.config_stale ?? false,
     configStaleKind: wire.config_stale_kind ?? null,
     backgroundOutstanding: wire.background_outstanding ?? 0,
-    backgroundDetailRevision: wire.background_detail_revision ?? 0,
-    backgroundTranscriptGeneration: wire.background_transcript_generation ?? 0,
     backgroundTasks: wire.background_outstanding_tasks ?? [],
     sessionFailures: wire.session_failures ?? [],
     toolApprovals: wire.tool_approvals ?? [],
@@ -329,79 +223,6 @@ export function denormalizeSnapshot(wire: LiveSessionSnapshot): SnapshotPatch {
     eventSeq: wire.event_seq,
     activeDelegations: wire.active_delegations ?? [],
     delegatedChildren: wire.delegated_children ?? [],
-    delegationRoute: wire.delegation_route ?? null,
-    waitingForSubagents: wire.waiting_for_subagents ?? null,
-    toolWatchdogProjections: wire.tool_watchdog_projections ?? {},
-    toolWatchdogMaxVersions: wire.tool_watchdog_max_versions ?? {},
-    lastToolWatchdogDiagnostic: wire.last_tool_watchdog_diagnostic ?? null,
-    sharedSession: wire.shared_session
-      ? denormalizeSharedSession(wire.shared_session)
-      : null,
-    snapshotTruncation: wire.truncation ?? null,
-    snapshotOmittedToolCalls,
-    snapshotOmittedLiveToolRefs,
-  }
-}
-
-function denormalizeSharedSession(
-  wire: SharedSessionProjection
-): SharedSessionProjectionView {
-  return {
-    generation: wire.generation,
-    phase: denormalizeSharedSessionPhase(wire.phase),
-    queue: wire.queue.map(denormalizeSharedQueuedPrompt),
-    activeTurn: wire.active_turn
-      ? denormalizeSharedActiveTurn(wire.active_turn)
-      : null,
-    leaseExpiresAt: wire.lease_expires_at,
-  }
-}
-
-function denormalizeSharedSessionPhase(
-  wire: SharedSessionPhase
-): SharedSessionPhaseView {
-  switch (wire.phase) {
-    case "reserved":
-      return { phase: "reserved" }
-    case "bootstrapping":
-      return { phase: "bootstrapping" }
-    case "ready":
-      return { phase: "ready" }
-    case "failed":
-      return {
-        phase: "failed",
-        errorCode: wire.error_code,
-        cleanupComplete: wire.cleanup_complete,
-      }
-    case "closing":
-      return { phase: "closing" }
-  }
-}
-
-function denormalizeSharedQueuedPrompt(
-  wire: SharedQueuedPromptSummary
-): SharedQueuedPrompt {
-  return {
-    queueItemId: wire.queue_item_id,
-    enqueueSeq: wire.enqueue_seq,
-    clientMessageId: wire.client_message_id,
-    visibleText: wire.visible_text,
-    visibleTextTruncated: wire.visible_text_truncated,
-    attachmentCount: wire.attachment_count,
-    submittedAt: wire.submitted_at,
-    state: wire.state,
-  }
-}
-
-function denormalizeSharedActiveTurn(
-  wire: SharedActiveTurnProjection
-): SharedActiveTurn {
-  return {
-    turnId: wire.turn_id,
-    queueItemId: wire.queue_item_id,
-    enqueueSeq: wire.enqueue_seq,
-    clientMessageId: wire.client_message_id,
-    stopRequested: wire.stop_requested,
   }
 }
 
@@ -415,27 +236,9 @@ function normalizeSnapshotLastError(
   return message || null
 }
 
-function countDanglingLiveToolRefs(
-  wire: WireLiveMessage | null,
-  toolMap: Map<string, ToolCallState>
-): number {
-  if (!wire) return 0
-  const seen = new Set<string>()
-  let dangling = 0
-  for (const block of wire.content) {
-    if (block.kind !== "tool_call_ref" || seen.has(block.tool_call_id)) {
-      continue
-    }
-    seen.add(block.tool_call_id)
-    if (!toolMap.has(block.tool_call_id)) dangling += 1
-  }
-  return dangling
-}
-
 function denormalizeLiveMessage(
   wire: WireLiveMessage,
-  toolMap: Map<string, ToolCallState>,
-  gap: { omittedToolCalls: number; omittedLiveToolRefs: number }
+  toolMap: Map<string, ToolCallState>
 ): LocalLiveMessage {
   const startedAtMs = Date.parse(wire.started_at)
   return {
@@ -458,8 +261,6 @@ function denormalizeLiveMessage(
         : []),
     ],
     startedAt: Number.isNaN(startedAtMs) ? Date.now() : startedAtMs,
-    snapshotOmittedToolCalls: gap.omittedToolCalls,
-    snapshotOmittedLiveToolRefs: gap.omittedLiveToolRefs,
   }
 }
 
@@ -492,14 +293,9 @@ function denormalizeBlock(
     case "tool_call_ref": {
       const tc = toolMap.get(wire.tool_call_id)
       if (!tc) {
-        // Hydrate does not replay tool_call events the snapshot already
-        // folded in. Dropping the ref here deletes the card for the rest of
-        // the turn. Keep a placeholder so the id stays in the thread until a
-        // later event or the saved transcript fills it.
-        return {
-          type: "tool_call",
-          info: omittedSnapshotToolCall(wire.tool_call_id),
-        }
+        // Snapshot referenced a tool_call that wasn't in active_tool_calls.
+        // Skip the block — the next tool_call event will recreate it.
+        return null
       }
       return { type: "tool_call", info: toolStateToInfo(tc) }
     }
@@ -549,22 +345,6 @@ function toolOutputRawText(output: ToolCallState["output"]): string | null {
   // A variant this build doesn't know yet: still better as its own JSON than
   // dropped on the floor.
   return JSON.stringify(output)
-}
-
-function omittedSnapshotToolCall(toolCallId: string): ToolCallInfo {
-  return {
-    tool_call_id: toolCallId,
-    title: toolCallId,
-    kind: "other",
-    status: "pending",
-    content: null,
-    raw_input: null,
-    raw_output_chunks: [],
-    raw_output_total_bytes: 0,
-    locations: null,
-    meta: { [SNAPSHOT_OMITTED_TOOL_META]: true },
-    images: [],
-  }
 }
 
 function toolStateToInfo(tc: ToolCallState): ToolCallInfo {

@@ -26,18 +26,19 @@ import { FolderTitleBar } from "@/components/layout/folder-title-bar"
 import { Sidebar } from "@/components/layout/sidebar"
 import { WorkspaceDocumentTitle } from "@/components/layout/workspace-document-title"
 import { StatusBar } from "@/components/layout/status-bar"
-import { AppWorkspaceProvider } from "@/contexts/app-workspace-context"
-import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import {
+  AppWorkspaceProvider,
+  ConversationStatusEventBridge,
+} from "@/contexts/app-workspace-context"
 import { AssistantsSync } from "@/stores/assistants-store"
+import { ExtensionsSync } from "@/stores/extensions-store"
 import { ConversationTagsSync } from "@/stores/conversation-tags-store"
 import { ConversationTagsManagerHost } from "@/components/conversations/conversation-tags-manager"
-import { WebPopoutWorkspaceGuard } from "@/components/conversations/web-popout-workspace-guard"
 import { TaskProvider } from "@/contexts/task-context"
 import { AlertProvider } from "@/contexts/alert-context"
 import {
   AcpConnectionsProvider,
   useAcpActions,
-  useAcpEvent,
 } from "@/contexts/acp-connections-context"
 import { DelegationProvider } from "@/contexts/delegation-context"
 import { ConversationRuntimeProvider } from "@/contexts/conversation-runtime-context"
@@ -48,6 +49,7 @@ import { AutomationsViewProvider } from "@/contexts/automations-view-context"
 import { HarnessViewHost } from "@/components/harness/harness-view-host"
 import { HarnessUpdatesSync } from "@/lib/harness/use-harness-updates"
 import { TasksViewProvider } from "@/contexts/tasks-view-context"
+import { GuideDraftRescue } from "@/components/tasks/task-guide-draft-rescue"
 import { PersonalAgentProvider } from "@/contexts/personal-agent-context"
 import { PersonalAgentViewScope } from "@/components/personal-agent/view-scope"
 import { TaskFromMessageHost } from "@/components/tasks/task-from-message-host"
@@ -98,7 +100,8 @@ import {
   PetFocusBridge,
 } from "@/components/workspace/deep-link-bootstrap"
 import { HarnessLinkBootstrap } from "@/components/workspace/harness-link-bootstrap"
-import { ConversationAwaitingReplyClearer } from "@/components/conversations/conversation-awaiting-reply-clearer"
+import { ExtensionUiEvents } from "@/components/extensions/ui-events"
+import { CommandPaletteHost } from "@/components/extensions/command-palette"
 import { WorkspaceOpenFolderListener } from "@/components/workspace/workspace-open-folder-listener"
 import { WorkbenchRouteConversationSync } from "@/components/workspace/workbench-route-conversation-sync"
 import { PersonalAgentOpenBridge } from "@/components/personal-agent/open-bridge"
@@ -116,29 +119,16 @@ import {
   leftChromeReserve,
   rightChromeReserve,
 } from "@/lib/window-chrome"
+import {
+  ExtensionAuxOverhangProvider,
+  useExtensionWorkspaceActionsAuxOverhang,
+  useExtensionWorkspaceActionsAuxOverhangFor,
+  useExtensionWorkspaceActionsWidth,
+} from "@/components/extensions/mounts/workspace-actions"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { usePlatform } from "@/hooks/use-platform"
 import { Drawer, DrawerContent, DrawerTitle } from "@/components/ui/drawer"
 import { OverlayHostHiddenProvider } from "@/components/ui/overlay-host-hidden"
-
-/**
- * Patches the in-memory conversation list when the backend emits
- * `conversation_status_changed`. Upstream exports this from
- * `app-workspace-context`; that module is outside this merge slice and does
- * not currently export it, so the same bridge lives next to its mount.
- * Must render inside `AcpConnectionsProvider`.
- */
-function ConversationStatusEventBridge() {
-  useAcpEvent((envelope) => {
-    if (envelope.type !== "conversation_status_changed") return
-    useAppWorkspaceStore
-      .getState()
-      .updateConversationLocal(envelope.conversation_id, {
-        status: envelope.status,
-      })
-  })
-  return null
-}
 
 const TOAST_DURATION_MS = 15000
 const WORKSPACE_PANEL_GROUP_ID = "workspace-panel-group"
@@ -368,6 +358,10 @@ function WorkspaceContent({ children }: { children: React.ReactNode }) {
   const { isOpen: auxOpen } = useAuxPanelContext()
   const { isMac, isWindows, isLinux } = usePlatform()
   const { zoomLevel } = useZoomLevel()
+  // Extension workspace buttons widen the right chrome (extensions plan §8.5).
+  const extensionActionsWidth = useExtensionWorkspaceActionsWidth()
+  // What of them reaches past an open aux panel's left edge.
+  const extensionAuxOverhang = useExtensionWorkspaceActionsAuxOverhang()
   const hasConvTabs = useVisibleConversationTabs().length > 0
   // Tabs following the folder keep the strip (and its "+") for an empty one.
   const tabsFollowFolder = useFolderTabsStore((s) => s.enabled)
@@ -380,11 +374,15 @@ function WorkspaceContent({ children }: { children: React.ReactNode }) {
   // tabs never render underneath. The reserve scales with the app zoom so it
   // tracks the rem-sized overlay buttons (which grow with zoom).
   const leftReserve = leftChromeReserve(isMac && isDesktop(), zoomLevel)
-  const rightReserve = rightChromeReserve(winLinuxControls, zoomLevel)
+  const rightReserve = rightChromeReserve(
+    winLinuxControls,
+    zoomLevel,
+    extensionActionsWidth
+  )
   // A corner needs reserving only while no side panel covers it, and that
   // width slides in and out with the panel's own toggle (ChromeReserve).
   const leftCornerWidth = sidebarOpen ? 0 : leftReserve
-  const rightCornerWidth = auxOpen ? 0 : rightReserve
+  const rightCornerWidth = auxOpen ? extensionAuxOverhang : rightReserve
   // The conversation column covers the whole middle area, the file column
   // hidden under it: there is no file column (conversation mode), or the
   // conversation is maximized over it.
@@ -1015,6 +1013,11 @@ function FolderWorkspaceShell({ children }: { children: React.ReactNode }) {
     () => ({ flexGrow: 0, flexShrink: 0, flexBasis: `${shellSides.right}px` }),
     [shellSides.right]
   )
+  // How far the extensions' workspace buttons reach past the aux panel as
+  // drawn: the middle column's right corner reserves it (extensions §8.5).
+  const extensionAuxOverhang = useExtensionWorkspaceActionsAuxOverhangFor(
+    auxOpen ? shellSides.right : null
+  )
 
   // The terminal's height in px: the requested height, capped so the workspace
   // above keeps MIN_WORKSPACE_HEIGHT_PX — but, like the side columns, never
@@ -1343,7 +1346,9 @@ function FolderWorkspaceShell({ children }: { children: React.ReactNode }) {
                 defaultSize={Math.max(15, 100 - terminalStart)}
                 minSize={15}
               >
-                {workspaceElement}
+                <ExtensionAuxOverhangProvider value={extensionAuxOverhang}>
+                  {workspaceElement}
+                </ExtensionAuxOverhangProvider>
               </ResizablePanel>
 
               {/* Closed, the handle gives up its BOX, not just its paint — and
@@ -1515,12 +1520,15 @@ function WorkspaceLayoutInner({ children }: { children: React.ReactNode }) {
           <TaskProvider>
             <AcpConnectionsProvider>
               <DelegationProvider>
+                <ConversationStatusEventBridge />
                 {/* Tag definitions (names, colours) for every chip in this
                     window; which tags a conversation carries rides on its
                     summary instead. */}
                 <ConversationTagsSync />
-                <ConversationStatusEventBridge />
                 <AssistantsSync />
+                {/* Extension contributions (plan §8.1); does nothing while
+                    "Experimental: Extensions" is off. */}
+                <ExtensionsSync />
                 {/* The tag manager, opened from tag pickers, folder menus and
                     the sidebar's tag filter — all popovers or menus that
                     unmount as they close, so none can host it. */}
@@ -1528,8 +1536,6 @@ function WorkspaceLayoutInner({ children }: { children: React.ReactNode }) {
                 <ConversationRuntimeProvider>
                   <WorkspaceProvider>
                     <TabProvider>
-                      <WebPopoutWorkspaceGuard />
-                      <WorkspaceDocumentTitle />
                       <TabKeysSync />
                       <BrowserEventsBridge />
                       {/* Beside the events bridge and not inside it: that one
@@ -1558,6 +1564,10 @@ function WorkspaceLayoutInner({ children }: { children: React.ReactNode }) {
                             <SearchDialogProvider>
                               <AutomationsViewProvider>
                                 <TasksViewProvider>
+                                  {/* Hands back unsent guidance of a task
+                                        deleted meanwhile, whichever page is
+                                        open. */}
+                                  <GuideDraftRescue />
                                   {/* Always mounted, like the two view
                                         providers around it: the Harness page
                                         unmounts whenever its route is left,
@@ -1577,7 +1587,6 @@ function WorkspaceLayoutInner({ children }: { children: React.ReactNode }) {
                                       <PersonalAgentViewScope>
                                         <WorkbenchRouteProvider>
                                           <WorkbenchRouteConversationSync />
-                                          <ConversationAwaitingReplyClearer />
                                           {/* Inside WorkbenchRouteProvider: they
                                               show the conversations for the one
                                               they open, which may be the tab
@@ -1607,6 +1616,14 @@ function WorkspaceLayoutInner({ children }: { children: React.ReactNode }) {
                                               page's own ?harness=, or the address
                                               PetFocusBridge claimed. */}
                                           <HarnessLinkBootstrap />
+                                          {/* Inside WorkbenchRouteProvider and
+                                              the aux panel's provider: an
+                                              extension's "open panel" and a
+                                              notification's "open" act through
+                                              both. Both do nothing while
+                                              "Experimental: Extensions" is off. */}
+                                          <ExtensionUiEvents />
+                                          <CommandPaletteHost />
                                           <FolderLayoutShell>
                                             {children}
                                           </FolderLayoutShell>

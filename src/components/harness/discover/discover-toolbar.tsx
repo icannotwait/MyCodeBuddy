@@ -25,9 +25,11 @@ import { useHarnessSlot, useHarnessView } from "@/contexts/harness-view-context"
 import { useImeGuard } from "@/hooks/use-ime-guard"
 import {
   applyDiscoverFilters,
+  DISCOVER_CONFIG,
   DISCOVER_FILTERS,
   DISCOVER_KIND_FILTERS,
   DISCOVER_LAYOUT,
+  discoverKindsOffered,
   ensureDiscoverList,
   setDiscoverLayout,
   setDiscoverText,
@@ -54,8 +56,8 @@ const KIND_SEGMENT_CLASS = cn(
   "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full px-3 text-[0.8125rem] font-medium whitespace-nowrap",
   "@2xl/discover:px-3.5",
   "text-muted-foreground outline-none transition-colors hover:text-foreground",
-  // Inset: the track scrolls sideways when the labels outgrow it, and a
-  // scroller clips a ring drawn outside the segment.
+  // Inset: a ring drawn outside the segment would run into its neighbours
+  // once the track wraps.
   "focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
   "data-[state=on]:bg-background data-[state=on]:text-foreground data-[state=on]:shadow-sm"
 )
@@ -244,11 +246,13 @@ export function DiscoverKindSwitch({
   const t = useTranslations("Harness.discover")
   const labels = useDiscoverLabels()
   const [filters] = useHarnessSlot(DISCOVER_FILTERS)
+  const [config] = useHarnessSlot(DISCOVER_CONFIG)
   const narrowed =
     filters.text.trim() !== "" ||
     filters.tag !== null ||
     filters.runtime !== null
   const format = new Intl.NumberFormat(labels.locale)
+  const kinds = discoverKindsOffered(config.value, filters.kind)
 
   return (
     <ToggleGroup.Root
@@ -260,9 +264,14 @@ export function DiscoverKindSwitch({
         if (isKindFilter(value)) apply.filter({ kind: value })
       }}
       aria-label={t("kinds.label")}
-      className="no-scrollbar mx-auto flex h-9 max-w-full min-w-0 items-center gap-0.5 overflow-x-auto rounded-full bg-muted/70 p-0.5 ws-msg-chip"
+      // Wraps rather than scrolls: with longer labels (English, German…) or a
+      // narrow window the kinds outgrow one row, and a sideways scroller
+      // without a scrollbar leaves the last ones out of reach of a mouse
+      // wheel. The radius is half of one row's height, so a single row is
+      // the same pill as before and several rows a rounded block.
+      className="mx-auto flex max-w-full min-w-0 flex-wrap items-center justify-center gap-0.5 rounded-[1.125rem] bg-muted/70 p-0.5 ws-msg-chip"
     >
-      {DISCOVER_KIND_FILTERS.map((kind) => {
+      {kinds.map((kind) => {
         const total = narrowed ? undefined : totals?.[kind]
         return (
           <ToggleGroup.Item

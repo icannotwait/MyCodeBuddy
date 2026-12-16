@@ -20,22 +20,7 @@ import {
   type SetStateAction,
 } from "react"
 import { useTranslations } from "next-intl"
-import { toast } from "sonner"
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog"
 import { useActiveFolder } from "@/contexts/active-folder-context"
-import {
-  checkDirtyClose,
-  pickActiveAfterBulkClose,
-} from "@/contexts/workspace-dirty-close"
 import { MonacoModelProvider } from "@/contexts/monaco-model-context"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useTabStore, isTabInScope } from "@/stores/tab-store"
@@ -52,7 +37,7 @@ import {
   saveFileContent,
   saveFileCopy,
 } from "@/lib/api"
-import type { FileEditContent, GrokSessionImageMimeType } from "@/lib/types"
+import type { FileEditContent } from "@/lib/types"
 import {
   expandHomePath,
   findOwningFolder,
@@ -86,14 +71,6 @@ import {
 } from "@/lib/image-diff"
 import { toErrorMessage } from "@/lib/app-error"
 import {
-  buildSuggestedTranslationName,
-  buildTranslationTabId,
-  isCurrentTranslateRequestGen,
-  nextTranslateRequestGen,
-  type DocumentTranslateFormat,
-  type TranslationTransientMeta,
-} from "@/lib/document-translate"
-import {
   HIDDEN_TAB_CONTENT_BUDGET_CHARS,
   selectTabsToUnload,
 } from "@/lib/file-tab-memory"
@@ -107,10 +84,6 @@ import {
   useOfficeAutoPreview,
 } from "@/lib/office-preview-prefs"
 import { subscribe } from "@/lib/platform"
-import {
-  GROK_SESSION_IMAGE_MIME_BY_EXTENSION,
-  parseGrokSessionImageRef,
-} from "@/lib/markdown/grok-session-image"
 import {
   browserTabHiddenAt,
   getBrowserTabState,
@@ -156,25 +129,11 @@ function closedBrowserTab(tab: BrowserWorkspaceTab, index: number) {
 }
 
 export type WorkspacePane = "conversation" | "files"
-export type { TranslationTransientMeta, DocumentTranslateFormat }
 
 type FileLikeTabKind = "file" | "diff" | "rich-diff"
 type FileWorkspaceTabKind = FileLikeTabKind | "browser"
 type FileSaveState = "idle" | "saving" | "error"
 type LineEnding = "lf" | "crlf" | "mixed" | "none"
-
-export type FileSnapshotSource = {
-  type: "grok-session-image"
-  conversationId: number
-  href: string
-}
-
-export type ResolvedImagePreviewInput = {
-  path: string
-  mimeType: GrokSessionImageMimeType
-  dataBase64: string
-  source: FileSnapshotSource
-}
 
 /** Seed of a built-in browser tab. Live state (url, title, loading, history)
  *  lives in `lib/browser/browser-tab-store`, keyed by the tab id, so page
@@ -236,31 +195,7 @@ interface FileWorkspaceTabBase {
   // workspace watcher while the tab was inactive or otherwise not yet
   // resolved against disk. Cleared by any successful content reload.
   stale?: boolean
-  // True after at least one successful content settle for this tab. Cold
-  // open failures (never true) remove the tab; warm failures keep content.
-  hasLoadedSuccessfully: boolean
-  snapshotSource?: FileSnapshotSource
-  /**
-   * Pathless in-memory result tabs (document translation). Not disk-watched;
-   * pinned against content eviction until the user closes the tab.
-   */
-  transient?: TranslationTransientMeta
 }
-
-export type OpenFileOptions = {
-  line?: number
-  reload?: boolean
-  folderId?: number
-  /** default true for openFilePreview; false for office auto-preview */
-  maximizeOnSuccess?: boolean
-  background?: boolean
-  index?: number
-}
-
-/** Settle outcome for openFilePreview (Save-as chaining and callers). */
-export type OpenFileSettleResult =
-  | { ok: true; tabId: string }
-  | { ok: false; reason: "resolve" | "load" | "closed" | "stale" }
 
 /** A file, a unified diff, or a rich (side-by-side) diff. */
 export interface FileLikeWorkspaceTab extends FileWorkspaceTabBase {
@@ -280,15 +215,6 @@ export interface BrowserWorkspaceTab extends FileWorkspaceTabBase {
 // tab can never carry browser state and a `browser` tab can never be dirty,
 // and the compiler should say so at every switch on `kind`.
 export type FileWorkspaceTab = FileLikeWorkspaceTab | BrowserWorkspaceTab
-
-function applyFileTabPatch(
-  tab: FileWorkspaceTab,
-  patch: object
-): FileWorkspaceTab {
-  // Spreading a Partial<union> widens `kind` and fails assignability.
-  // Patches only overlay shared fields; they never change the discriminant.
-  return { ...tab, ...patch } as FileWorkspaceTab
-}
 
 // The provider value is split across three contexts so high-frequency
 // fileTabs churn (per-keystroke content updates, watcher-driven reloads)
@@ -329,11 +255,14 @@ export interface WorkspaceActionsValue {
   // closed from. A tab that is already open is activated where it is.
   openFilePreview: (
     path: string,
-    options?: OpenFileOptions
-  ) => Promise<OpenFileSettleResult>
-  openResolvedImagePreview: (
-    input: ResolvedImagePreviewInput
-  ) => OpenFileSettleResult
+    options?: {
+      line?: number
+      reload?: boolean
+      folderId?: number
+      background?: boolean
+      index?: number
+    }
+  ) => Promise<string | null>
   // Refetch the open tab matching the absolute `path` without changing
   // activeFileTabId. No-op when no tab matches or when the tab has unsaved
   // local edits (use markTabsStale for that case).
@@ -389,33 +318,30 @@ export interface WorkspaceActionsValue {
   updateActiveFileContent: (content: string) => void
   updateFileTabContent: (tabId: string, content: string) => void
   saveActiveFile: (options?: { force?: boolean }) => Promise<boolean>
+  // Extension file viewers (plan §8.5 `fileViewers`). `fileTabBuffer`: a
+  // file tab's buffer with its revision (see `createFileTabBuffers`), or
+  // null for a tab that is not an open file. `tryUpdateFileTabContent`:
+  // edits the buffer as `updateFileTabContent` would, only when
+  // `baseRevision` is the current revision and nothing else changed the
+  // text before the edit committed. `saveFileTab`: the save flow every
+  // save takes (the active file's `saveActiveFile` is this for the active
+  // tab).
+  fileTabBuffer: (tabId: string) => FileTabBuffer | null
+  tryUpdateFileTabContent: (
+    tabId: string,
+    baseRevision: number,
+    content: string
+  ) => Promise<FileTabBufferUpdate>
+  saveFileTab: (
+    tabId: string,
+    options?: { force?: boolean }
+  ) => Promise<boolean>
   setFileTabComposing: (tabId: string, composing: boolean) => void
   reloadActiveFile: () => Promise<void>
   toggleFileTabPreview: (tabId: string) => void
   // Maximize one column over the other, or put it back. Fusion only, and at
   // most one at a time: maximizing one releases the other.
   toggleFilesMaximized: () => void
-  /**
-   * Bump the per-source translate request generation and return the new gen.
-   * Call at click time (with the content snapshot) before the async API.
-   */
-  beginTranslateRequest: (sourceTabId: string) => number
-  /**
-   * Insert a transient readonly translation result tab when `requestGen`
-   * still matches the latest gen for `sourceTabId`. Returns the new tab id,
-   * or null when the result is stale (newer request, or provider unmounted).
-   * Closing the source tab does not cancel an in-flight result.
-   */
-  openTranslationResultTab: (input: {
-    sourceTabId: string
-    requestGen: number
-    content: string
-    locale: string
-    format: DocumentTranslateFormat
-    sourcePath: string | null
-    sourceContentHash: string
-    sourceTitle: string
-  }) => string | null
   toggleConversationMaximized: () => void
   // Open (or re-activate) a built-in browser tab for an http(s) URL. One tab
   // per URL (fragment ignored): a second open activates the existing tab.
@@ -611,12 +537,6 @@ function isDirtyFileTab(tab: FileWorkspaceTab): boolean {
   return tab.kind === "file" && Boolean(tab.isDirty)
 }
 
-type PendingDirtyClose =
-  | { kind: "one"; tabId: string; title: string }
-  | { kind: "others"; keepTabId: string; targetIds: string[] }
-  | { kind: "all"; targetIds: string[] }
-  | { kind: "scope"; keepId: string | null }
-
 // Share one string instance when the git base equals the working copy —
 // the common case for files without uncommitted changes. Halves the
 // retained text per clean tracked file.
@@ -702,7 +622,6 @@ function loadingTab(
     lineEnding: "none",
     saveState: "idle",
     saveError: null,
-    hasLoadedSuccessfully: false,
   }
 }
 
@@ -728,18 +647,199 @@ async function withTimeout<T>(
 }
 
 /**
- * Soft side-read for rich-diff openers: a rejection becomes an empty-side
- * fallback with `ok: false`. One-side failure still yields a usable empty
- * panel; both-side failure is a cold open failure.
+ * A file tab's editor buffer as an extension file viewer sees it (plan §8.5
+ * `fileViewers`): its text, unsaved edits included, and a revision that moves
+ * whenever the text does.
  */
-function softSideRead<T>(
-  promise: Promise<T>,
-  fallback: T
-): Promise<{ ok: true; value: T } | { ok: false; value: T; error: unknown }> {
-  return promise.then(
-    (value) => ({ ok: true as const, value }),
-    (error: unknown) => ({ ok: false as const, value: fallback, error })
-  )
+export interface FileTabBuffer {
+  /** The tab's absolute path. */
+  path: string
+  content: string
+  revision: number
+  readonly: boolean
+  /** A load or reload is in flight; a write is refused until it settles. */
+  loading: boolean
+  /** The text is the file's (see {@link isFileTabLoaded}). */
+  loaded: boolean
+}
+
+/**
+ * Whether a file tab's text is the file's, as of its last read: it was read
+ * from disk at least once (an etag); it is not in the error state (a failed
+ * load or `rejectFileTab` writes the message as `content`, and a retry after
+ * a failed save empties a dirty buffer before reading, so a load error can
+ * sit in a dirty tab too; load and save failures share the flag, so both
+ * count); and a clean tab is not `stale` (the memory guardrail empties
+ * stale hidden tabs, and activation refetches them) nor holding other text
+ * than it last read.
+ */
+export function isFileTabLoaded(
+  tab: Pick<
+    FileLikeWorkspaceTab,
+    "etag" | "saveState" | "isDirty" | "stale" | "content" | "savedContent"
+  >
+): boolean {
+  if (tab.etag == null || tab.saveState === "error") return false
+  if (tab.isDirty) return true
+  return !tab.stale && tab.content === (tab.savedContent ?? "")
+}
+
+/** What {@link WorkspaceActionsValue.tryUpdateFileTabContent} did. */
+export type FileTabBufferUpdate =
+  | { ok: true; revision: number }
+  | {
+      ok: false
+      reason: "conflict" | "readonly" | "loading" | "unloaded" | "missing"
+    }
+
+/** The two buffer operations {@link createFileTabBuffers} builds. */
+export interface FileTabBuffers {
+  read: (tabId: string) => FileTabBuffer | null
+  tryUpdate: (
+    tabId: string,
+    baseRevision: number,
+    content: string
+  ) => Promise<FileTabBufferUpdate>
+}
+
+/**
+ * Buffer revisions for the extension file viewers, kept beside the tabs
+ * rather than in them so no existing path that changes a tab's content has
+ * to know about them: a read compares the tab's text with the text the last
+ * revision was given for, and a different text gets the next revision. An
+ * external reload, a keystroke and an extension's write all move it that
+ * way. Text that comes back to the very string a revision was given for
+ * keeps that revision (a write based on it loses nothing).
+ *
+ * Revisions come from one counter, so a tab id that is closed and opened
+ * again never sees a revision it had before.
+ *
+ * A write is checked against the revision and handed to `write` with the
+ * text it was checked against. `write` applies it only where the tab still
+ * has that text (a reload queued meanwhile wins) and resolves once its own
+ * outcome is committed, `true` if the text went in; `tabs()` then shows
+ * the committed state.
+ */
+export function createFileTabBuffers(deps: {
+  tabs: () => readonly FileWorkspaceTab[]
+  write: (
+    tabId: string,
+    baseContent: string,
+    content: string
+  ) => Promise<boolean>
+}): FileTabBuffers {
+  const revisions = new Map<string, { content: string; revision: number }>()
+  let lastRevision = 0
+
+  const read = (tabId: string): FileTabBuffer | null => {
+    const tabs = deps.tabs()
+    // Forget the tabs that are gone.
+    for (const id of revisions.keys()) {
+      if (!tabs.some((tab) => tab.id === id)) revisions.delete(id)
+    }
+    const tab = tabs.find((candidate) => candidate.id === tabId)
+    if (!tab || tab.kind !== "file" || !tab.path) {
+      revisions.delete(tabId)
+      return null
+    }
+    let entry = revisions.get(tabId)
+    if (!entry || entry.content !== tab.content) {
+      lastRevision += 1
+      entry = { content: tab.content, revision: lastRevision }
+      revisions.set(tabId, entry)
+    }
+    return {
+      path: tab.path,
+      content: tab.content,
+      revision: entry.revision,
+      readonly: Boolean(tab.readonly),
+      loading: tab.loading,
+      loaded: isFileTabLoaded(tab),
+    }
+  }
+
+  const tryUpdate = async (
+    tabId: string,
+    baseRevision: number,
+    content: string
+  ): Promise<FileTabBufferUpdate> => {
+    const current = read(tabId)
+    if (!current) return { ok: false, reason: "missing" }
+    if (current.readonly) return { ok: false, reason: "readonly" }
+    if (current.loading) return { ok: false, reason: "loading" }
+    if (!current.loaded) return { ok: false, reason: "unloaded" }
+    if (current.revision !== baseRevision) {
+      return { ok: false, reason: "conflict" }
+    }
+    if (current.content === content) {
+      return { ok: true, revision: current.revision }
+    }
+    const applied = await deps.write(tabId, current.content, content)
+    const after = read(tabId)
+    if (!after) return { ok: false, reason: "missing" }
+    if (!applied || after.content !== content) {
+      return { ok: false, reason: "conflict" }
+    }
+    return { ok: true, revision: after.revision }
+  }
+
+  return { read, tryUpdate }
+}
+
+/**
+ * An extension viewer's edit queued on the tab state: what its updater did
+ * the last time React ran it (`created`: the tab object it produced), and
+ * how it settles. `cancelled` (the workspace unmounted) makes a later run
+ * refuse.
+ */
+interface PendingViewerEdit {
+  tabId: string
+  baseContent: string
+  content: string
+  created: FileWorkspaceTab | null
+  rejected: boolean
+  cancelled: boolean
+  settle: (applied: boolean) => void
+}
+
+/**
+ * The committed outcome of `edit` in `tabs` (a committed state): `true` it
+ * went in, `false` it did not (refused, overwritten, or the tab is gone),
+ * `null` not decided by this commit (its updater has not run, or ran in a
+ * render that is not committed yet).
+ */
+function viewerEditOutcome(
+  edit: PendingViewerEdit,
+  tabs: readonly FileWorkspaceTab[]
+): boolean | null {
+  const tab = tabs.find((candidate) => candidate.id === edit.tabId)
+  if (!tab || tab.kind !== "file") return false
+  if (edit.created !== null && tab === edit.created) return true
+  if (edit.rejected) return false
+  if (edit.created === null) return null
+  if (tab.content === edit.content) return true
+  if (tab.content !== edit.baseContent) return false
+  return null
+}
+
+/** Listeners of the open file tabs (see {@link subscribeOpenFileTabs}). */
+const openFileTabListeners = new Set<
+  (openTabIds: ReadonlySet<string>) => void
+>()
+
+/**
+ * Calls `listener` with the ids of every open file tab (all scopes) each
+ * time a commit changes that set, from the one `WorkspaceProvider` (which is
+ * mounted for the whole workspace, whatever panes are shown). For state kept
+ * per tab outside the provider (the extension file viewer choice).
+ */
+export function subscribeOpenFileTabs(
+  listener: (openTabIds: ReadonlySet<string>) => void
+): () => void {
+  openFileTabListeners.add(listener)
+  return () => {
+    openFileTabListeners.delete(listener)
+  }
 }
 
 interface WorkspaceProviderProps {
@@ -748,7 +848,6 @@ interface WorkspaceProviderProps {
 
 export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
   const t = useTranslations("Folder.workspaceContext")
-  const tFiles = useTranslations("Folder.fileWorkspace")
   const { activeFolder } = useActiveFolder()
   // Reactive: `useOpenFileTabsWatch` re-derives its per-root FS subscriptions
   // when the registered-folder set changes. Low-frequency (open/close folder).
@@ -880,12 +979,6 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
   const [externalConflictQueue, setExternalConflictQueue] = useState<
     WorkspaceExternalConflict[]
   >([])
-  const [pendingDirtyClose, setPendingDirtyClose] =
-    useState<PendingDirtyClose | null>(null)
-  const pendingDirtyCloseRef = useRef<PendingDirtyClose | null>(null)
-  useEffect(() => {
-    pendingDirtyCloseRef.current = pendingDirtyClose
-  }, [pendingDirtyClose])
   const externalConflictQueueRef = useRef<WorkspaceExternalConflict[]>([])
   // key(folderId,path) -> last announced signature. Suppresses re-prompt
   // flicker when repeated events report the same divergence.
@@ -905,9 +998,6 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
   // are synced in effects (post-commit), giving the same staleness window a
   // recreated closure would have had — never fresher, never older.
   const activeFileTabIdRef = useRef<string | null>(null)
-  // Tab ids that should maximize the files pane on their first successful
-  // settle (user-initiated opens). Never set at seed time.
-  const pendingMaximizeOnSuccessRef = useRef<Set<string>>(new Set())
   const activeFolderRef = useRef<{ id: number; path: string } | null>(null)
   const fileRevealRequestIdRef = useRef(0)
   // tabId -> generation of its current in-flight fetch. Serves two roles:
@@ -918,47 +1008,10 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
   //       matches — preventing an orphaned fetch (after close+reopen, or
   //       a superseding refresh) from clobbering the tab.
   const inFlightLoadsRef = useRef<Map<string, number>>(new Map())
-  // tabId -> shared settle Deferred for the current openFilePreview gen.
-  // Concurrent openFilePreview calls that hit the in-flight dedup await this
-  // so they observe the real settle outcome (not a premature ok:true).
-  // `gen` scopes the Deferred so a late settle from a prior open (close +
-  // reopen same path) cannot resolve or delete the newer generation's entry.
-  const openSettleDeferredRef = useRef<
-    Map<
-      string,
-      {
-        gen: number
-        promise: Promise<OpenFileSettleResult>
-        resolve: (result: OpenFileSettleResult) => void
-      }
-    >
-  >(new Map())
   const nextLoadGenRef = useRef(0)
-  // Persistent per-tab fence for trusted snapshot replacements. Unlike the
-  // snapshotSource marker, this survives a later ordinary conversion, so an
-  // automatic read that started before snapshot B cannot mutate ordinary A
-  // after B has already been converted back to disk-backed content.
-  const snapshotIncarnationByTabIdRef = useRef<Map<string, number>>(new Map())
-  const nextSnapshotIncarnationRef = useRef(0)
-  // Monotonic logical identity for every tab id. A path may cycle through
-  // ordinary A -> closed -> trusted snapshot B -> ordinary A while an older
-  // save is still awaiting I/O. The id alone cannot distinguish those
-  // incarnations, so every whole-tab creation/replacement/close advances this
-  // fence and async saves capture it before their first await.
-  const tabIncarnationByTabIdRef = useRef<Map<string, number>>(new Map())
-  const nextTabIncarnationRef = useRef(0)
   // Most-recently-active tab ids, most recent first. Drives the memory
   // guardrail's least-recently-active eviction order.
   const tabRecencyRef = useRef<string[]>([])
-  // Drop late translation results after provider unmount.
-  const providerAliveRef = useRef(true)
-
-  useEffect(() => {
-    providerAliveRef.current = true
-    return () => {
-      providerAliveRef.current = false
-    }
-  }, [])
   const composingFileTabIdsRef = useRef<Set<string>>(new Set())
   const deferredSaveTabsRef = useRef<Map<string, { force?: boolean }>>(
     new Map()
@@ -1185,28 +1238,9 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
         return
       }
       setActiveFileTabId(tabId)
-      activeFileTabIdRef.current = tabId
       activateFilePane()
     },
     [setActiveFileTabId, activateFilePane]
-  )
-
-  const bumpTabIncarnation = useCallback((tabId: string): number => {
-    nextTabIncarnationRef.current += 1
-    const incarnation = nextTabIncarnationRef.current
-    tabIncarnationByTabIdRef.current.set(tabId, incarnation)
-    return incarnation
-  }, [])
-
-  const currentTabIncarnation = useCallback(
-    (tabId: string): number => tabIncarnationByTabIdRef.current.get(tabId) ?? 0,
-    []
-  )
-
-  const isTabIncarnationCurrent = useCallback(
-    (tabId: string, incarnation: number): boolean =>
-      currentTabIncarnation(tabId) === incarnation,
-    [currentTabIncarnation]
   )
 
   // Insert a freshly created (loading, empty) tab at `index` (clamped), or at
@@ -1219,8 +1253,6 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       index?: number,
       requestedScope?: TabScope
     ) => {
-      if (fileTabsRef.current.some((tab) => tab.id === nextTab.id)) return
-      bumpTabIncarnation(nextTab.id)
       const scope = requestedScope ?? openingScope(nextTab.folderId)
       useFolderTabsStore.getState().addFile(nextTab.id, scope, !background)
       setFileTabs((prev) => {
@@ -1236,29 +1268,11 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
         (useFolderTabsStore.getState().enabled &&
           scope !== useFolderTabsStore.getState().scope)
       ) {
-        if (scope === openingScope()) {
+        if (scope === openingScope())
           setActiveFileTabId((prev) => prev ?? nextTab.id)
-          if (activeFileTabIdRef.current == null) {
-            activeFileTabIdRef.current = nextTab.id
-          }
-        }
       } else {
         setActiveFileTabId(nextTab.id)
-        activeFileTabIdRef.current = nextTab.id
         activateFilePane()
-      }
-      // Keep fileTabsRef current for settle paths that run after await within
-      // the same turn (tests / microtask-resolved reads).
-      if (!fileTabsRef.current.some((t) => t.id === nextTab.id)) {
-        const at =
-          index == null
-            ? fileTabsRef.current.length
-            : Math.max(0, Math.min(index, fileTabsRef.current.length))
-        fileTabsRef.current = [
-          ...fileTabsRef.current.slice(0, at),
-          nextTab,
-          ...fileTabsRef.current.slice(at),
-        ]
       }
       // Open HTML/Markdown file tabs in the rendered preview by default rather
       // than the source editor. Only runs on first seed: reloads go through
@@ -1278,7 +1292,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
         })
       }
     },
-    [activateFilePane, bumpTabIncarnation, setActiveFileTabId]
+    [setActiveFileTabId, activateFilePane]
   )
 
   const browserTabRecord = useCallback(
@@ -1310,7 +1324,6 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
         content: "",
         loading: true,
         readonly: true,
-        hasLoadedSuccessfully: false,
         browser: {
           initialUrl: url,
           openerTabId,
@@ -1768,35 +1781,28 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
     )
   }, [])
 
-  // Reset an errored tab for retry. Prefer last-known-good buffer
-  // (`savedContent`) so a warm fail cannot leave the tab blank after
-  // rejectFileTab wrote an error body into `content`.
+  // Reset an errored tab to a clean cold-load state. The previous error
+  // message is currently stored in `content`; clear it so the next load
+  // re-enters the placeholder branch instead of flashing the error string.
   const markErrorRetry = useCallback(
     (tabId: string, kind: FileWorkspaceTabKind) => {
-      const patchTab = (tab: FileWorkspaceTab): FileWorkspaceTab => {
-        if (tab.id !== tabId) return tab
-        // Error body is in content; restore from savedContent when present.
-        // Otherwise keep prior content only if it was not an error state.
-        const restoreContent =
-          typeof tab.savedContent === "string" && tab.savedContent.length > 0
-            ? tab.savedContent
-            : tab.saveState === "error"
-              ? ""
-              : tab.content
-        return {
-          ...tab,
-          loading: true,
-          content: restoreContent,
-          originalContent:
-            kind === "rich-diff" ? undefined : tab.originalContent,
-          modifiedContent:
-            kind === "rich-diff" ? undefined : tab.modifiedContent,
-          saveState: "idle" as const,
-          saveError: null,
-        }
-      }
-      setFileTabs((prev) => prev.map(patchTab))
-      fileTabsRef.current = fileTabsRef.current.map(patchTab)
+      setFileTabs((prev) =>
+        prev.map((tab) =>
+          tab.id === tabId
+            ? {
+                ...tab,
+                loading: true,
+                content: "",
+                originalContent:
+                  kind === "rich-diff" ? undefined : tab.originalContent,
+                modifiedContent:
+                  kind === "rich-diff" ? undefined : tab.modifiedContent,
+                saveState: "idle",
+                saveError: null,
+              }
+            : tab
+        )
+      )
     },
     []
   )
@@ -1817,78 +1823,9 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
         return updated
       })
       setActiveFileTabId(nextTab.id)
-      activeFileTabIdRef.current = nextTab.id
       activateFilePane()
     },
     [setActiveFileTabId, activateFilePane]
-  )
-
-  const startOpenSettle = useCallback((tabId: string, gen: number) => {
-    let resolve!: (result: OpenFileSettleResult) => void
-    const promise = new Promise<OpenFileSettleResult>((res) => {
-      resolve = res
-    })
-    openSettleDeferredRef.current.set(tabId, { gen, promise, resolve })
-    return promise
-  }, [])
-
-  const finishOpenSettle = useCallback(
-    (tabId: string, gen: number, result: OpenFileSettleResult) => {
-      const deferred = openSettleDeferredRef.current.get(tabId)
-      // Only the matching generation may resolve/delete the Deferred.
-      if (!deferred || deferred.gen !== gen) return
-      openSettleDeferredRef.current.delete(tabId)
-      deferred.resolve(result)
-    },
-    []
-  )
-
-  // Finish an in-flight open settle as "closed" for the gen currently tracked
-  // on inFlightLoadsRef (if any). Captures gen before deleting the marker so
-  // a subsequent reopen can start a new gen Deferred safely.
-  const finishOpenSettleClosed = useCallback(
-    (tabId: string) => {
-      const gen = inFlightLoadsRef.current.get(tabId)
-      inFlightLoadsRef.current.delete(tabId)
-      if (gen === undefined) return
-      finishOpenSettle(tabId, gen, { ok: false, reason: "closed" })
-    },
-    [finishOpenSettle]
-  )
-
-  // Eager same-turn ref patch so warm/cold classification after await does
-  // not depend on React committing the matching setFileTabs.
-  const patchFileTabRef = useCallback((tabId: string, patch: object) => {
-    fileTabsRef.current = fileTabsRef.current.map((tab) =>
-      tab.id === tabId ? applyFileTabPatch(tab, patch) : tab
-    )
-  }, [])
-
-  // Commit a disk-backed ready shape as one logical transition. In
-  // particular, converting a trusted image snapshot must not merely overlay
-  // bytes onto its image state: language and every mode-specific field come
-  // from the path-derived seed/result. Advancing the general incarnation at
-  // that boundary also fences saves belonging to a prior same-id tab.
-  const commitPathReadyTab = useCallback(
-    (tabId: string, patch: Partial<FileWorkspaceTab>): boolean => {
-      const current = fileTabsRef.current.find((tab) => tab.id === tabId)
-      if (!current || current.kind !== "file") return false
-      const incarnation = current.snapshotSource
-        ? bumpTabIncarnation(tabId)
-        : currentTabIncarnation(tabId)
-      const apply = (tabs: FileWorkspaceTab[]): FileWorkspaceTab[] =>
-        tabs.map((tab) =>
-          tab.id === tabId &&
-          tab.kind === "file" &&
-          isTabIncarnationCurrent(tabId, incarnation)
-            ? applyFileTabPatch(tab, patch)
-            : tab
-        )
-      fileTabsRef.current = apply(fileTabsRef.current)
-      setFileTabs(apply)
-      return true
-    },
-    [bumpTabIncarnation, currentTabIncarnation, isTabIncarnationCurrent]
   )
 
   // Orchestrates the "I want to start (or restart) a load for this tab" flow.
@@ -1902,44 +1839,15 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
     return gen
   }, [])
 
-  const currentSnapshotIncarnation = useCallback(
-    (tabId: string): number =>
-      snapshotIncarnationByTabIdRef.current.get(tabId) ?? 0,
-    []
-  )
-
-  const isSnapshotIncarnationCurrent = useCallback(
-    (tabId: string, incarnation: number): boolean =>
-      currentSnapshotIncarnation(tabId) === incarnation,
-    [currentSnapshotIncarnation]
-  )
-
-  const supersedeFetchGeneration = useCallback(
-    (tabId: string): number => {
-      const previous = inFlightLoadsRef.current.get(tabId)
-      if (previous !== undefined) {
-        finishOpenSettle(tabId, previous, { ok: false, reason: "stale" })
-      }
-      pendingMaximizeOnSuccessRef.current.delete(tabId)
-      return beginFetchGeneration(tabId)
-    },
-    [beginFetchGeneration, finishOpenSettle]
-  )
-
   const decideLoad = useCallback(
     (
       seed: FileWorkspaceTab,
       reload: boolean,
-      options?: {
-        maximizeOnSuccess?: boolean
-        background?: boolean
-        index?: number
-        scope?: TabScope
-      }
+      background = false,
+      index?: number,
+      requestedScope?: TabScope
     ): LoadDecision => {
-      const background = options?.background === true
-      const index = options?.index
-      const scope = options?.scope ?? openingScope(seed.folderId)
+      const scope = requestedScope ?? openingScope(seed.folderId)
       // Dedup synchronously. inFlightLoadsRef is updated immediately on
       // generation start, so rapid re-clicks within a single event loop
       // turn collapse here — unlike fileTabsRef.current, which only
@@ -1956,14 +1864,10 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
         // flight — do not resurrect it as a phantom tab.
         if (reload) return { kind: "skip" }
         seedLoadingTab(seed, background, index, scope)
-        if (options?.maximizeOnSuccess) {
-          pendingMaximizeOnSuccessRef.current.add(seed.id)
-        }
         return { kind: "fetch", gen: beginFetchGeneration(seed.id) }
       }
 
       activateTab(existing.id, background, scope)
-      // Existing-tab activate: never enqueue maximize-on-success.
 
       if (existing.saveState === "error") {
         markErrorRetry(existing.id, existing.kind)
@@ -1977,10 +1881,8 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       // unsaved edits.
       const stalePromotesReload =
         existing.kind === "file" && existing.stale === true && !existing.isDirty
-      const snapshotPromotesReload =
-        existing.kind === "file" && existing.snapshotSource !== undefined
 
-      if (!reload && !stalePromotesReload && !snapshotPromotesReload) {
+      if (!reload && !stalePromotesReload) {
         // Cache hit — nothing to do.
         return { kind: "skip" }
       }
@@ -2041,103 +1943,19 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
 
   const resolveTab = useCallback(
     (tabId: string, content: string, loading = false) => {
-      const patch = loading
-        ? { content, loading }
-        : {
-            content,
-            loading: false,
-            hasLoadedSuccessfully: true as const,
-            saveState: "idle" as const,
-          }
       setFileTabs((prev) =>
         prev.map((tab) =>
-          tab.id === tabId ? applyFileTabPatch(tab, patch) : tab
+          tab.id === tabId
+            ? {
+                ...tab,
+                content,
+                loading,
+              }
+            : tab
         )
       )
-      if (!loading) {
-        patchFileTabRef(tabId, patch)
-      }
     },
-    [patchFileTabRef]
-  )
-
-  // Remove a tab without dirty confirm (cold-open / cold-diff failure path).
-  // Mirrors closeFileTab's active-id repair and in-flight cleanup.
-  const removeFileTabId = useCallback(
-    (tabId: string) => {
-      pendingMaximizeOnSuccessRef.current.delete(tabId)
-      // Do not finishOpenSettle here: cold-fail callers still need to
-      // resolve the Deferred with reason "load". User close paths finish
-      // settle themselves with reason "closed".
-      setFileTabs((prev) => {
-        const idx = prev.findIndex((tab) => tab.id === tabId)
-        if (idx < 0) return prev
-
-        const next = prev.filter((candidate) => candidate.id !== tabId)
-
-        setActiveFileTabId((current) => {
-          if (current !== tabId) return current
-          if (next.length === 0) {
-            activateConversationPane()
-            activeFileTabIdRef.current = null
-            return null
-          }
-          const nextIdx = Math.min(idx, next.length - 1)
-          const nextId = next[nextIdx].id
-          activeFileTabIdRef.current = nextId
-          return nextId
-        })
-
-        setPreviewFileTabIds((ids) => {
-          if (!ids.has(tabId)) return ids
-          const updated = new Set(ids)
-          updated.delete(tabId)
-          return updated
-        })
-
-        inFlightLoadsRef.current.delete(tabId)
-        fileTabsRef.current = next
-        return next
-      })
-    },
-    [activateConversationPane]
-  )
-
-  const maybeMaximizeAfterSuccess = useCallback((tabId: string) => {
-    if (!pendingMaximizeOnSuccessRef.current.has(tabId)) return
-    pendingMaximizeOnSuccessRef.current.delete(tabId)
-    if (activeFileTabIdRef.current === tabId) {
-      setMaximizedPane("files")
-    }
-  }, [])
-
-  // Cold/warm open failure matrix (files + diffs). rejectFileTab is separate.
-  const failOpenTab = useCallback(
-    (tabId: string, displayName: string, error: unknown) => {
-      const detail = toErrorMessage(error)
-      console.error("[file-open]", tabId, detail)
-      pendingMaximizeOnSuccessRef.current.delete(tabId)
-      const existing = fileTabsRef.current.find((t) => t.id === tabId)
-      if (existing?.hasLoadedSuccessfully) {
-        // Warm keep: restore last-known-good if markErrorRetry / reject left
-        // content empty or only an error body while savedContent still holds
-        // the prior buffer.
-        const patchTab = (tab: FileWorkspaceTab): FileWorkspaceTab => {
-          if (tab.id !== tabId) return tab
-          const hasBody = tab.content.length > 0
-          const saved =
-            typeof tab.savedContent === "string" ? tab.savedContent : ""
-          const content = hasBody ? tab.content : saved
-          return { ...tab, content, loading: false }
-        }
-        setFileTabs((prev) => prev.map(patchTab))
-        fileTabsRef.current = fileTabsRef.current.map(patchTab)
-      } else {
-        removeFileTabId(tabId)
-      }
-      toast.error(t("unableOpenFile", { name: displayName }))
-    },
-    [removeFileTabId, t]
+    []
   )
 
   const rejectTab = useCallback(
@@ -2169,30 +1987,15 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       modifiedContent: string,
       loading = false
     ) => {
-      const patch = loading
-        ? {
-            originalContent,
-            modifiedContent,
-            content: "",
-            loading: true,
-          }
-        : {
-            originalContent,
-            modifiedContent,
-            content: "",
-            loading: false,
-            hasLoadedSuccessfully: true as const,
-          }
       setFileTabs((prev) =>
         prev.map((tab) =>
-          tab.id === tabId ? applyFileTabPatch(tab, patch) : tab
+          tab.id === tabId
+            ? { ...tab, originalContent, modifiedContent, content: "", loading }
+            : tab
         )
       )
-      if (!loading) {
-        patchFileTabRef(tabId, patch)
-      }
     },
-    [patchFileTabRef]
+    []
   )
 
   const resolveImageDiffTab = useCallback(
@@ -2228,26 +2031,12 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       const tabId = buildFileTabId({ kind: "file", path: absPath })
       const existing = fileTabsRef.current.find((t) => t.id === tabId)
       if (!existing || existing.kind !== "file") return
-      if (existing.snapshotSource || existing.isDirty) return
+      if (existing.isDirty) return
       if (inFlightLoadsRef.current.has(tabId)) return
-      const snapshotIncarnation = currentSnapshotIncarnation(tabId)
 
       const binary = binaryPreviewKind(absPath)
 
-      setFileTabs((prev) =>
-        prev.map((tab) =>
-          tab.id === tabId &&
-          !tab.snapshotSource &&
-          isSnapshotIncarnationCurrent(tabId, snapshotIncarnation)
-            ? {
-                ...tab,
-                loading: true,
-                saveState: "idle",
-                saveError: null,
-              }
-            : tab
-        )
-      )
+      markTabRefreshing(tabId)
       const gen = beginFetchGeneration(tabId)
 
       try {
@@ -2257,37 +2046,22 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
             15_000,
             t("previewRequestTimedOut")
           )
-          if (!isSnapshotIncarnationCurrent(tabId, snapshotIncarnation)) {
-            settleFetch(tabId, gen)
-            return
-          }
           if (!settleFetch(tabId, gen)) return
-          const imagePatch = {
-            content: dataUrl,
-            savedContent: dataUrl,
-            readonly: true as const,
-            loading: false,
-            saveState: "idle" as const,
-            saveError: null,
-            stale: false,
-            hasLoadedSuccessfully: true as const,
-          }
           setFileTabs((prev) =>
             prev.map((tab) =>
-              tab.id === tabId &&
-              !tab.snapshotSource &&
-              isSnapshotIncarnationCurrent(tabId, snapshotIncarnation)
-                ? applyFileTabPatch(tab, imagePatch)
+              tab.id === tabId
+                ? {
+                    ...tab,
+                    content: dataUrl,
+                    readonly: true,
+                    loading: false,
+                    saveState: "idle",
+                    saveError: null,
+                    stale: false,
+                  }
                 : tab
             )
           )
-          if (
-            !fileTabsRef.current.find((tab) => tab.id === tabId)
-              ?.snapshotSource &&
-            isSnapshotIncarnationCurrent(tabId, snapshotIncarnation)
-          ) {
-            patchFileTabRef(tabId, imagePatch)
-          }
           return
         }
 
@@ -2299,62 +2073,38 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
           15_000,
           t("previewRequestTimedOut")
         )
-        if (!isSnapshotIncarnationCurrent(tabId, snapshotIncarnation)) {
-          settleFetch(tabId, gen)
-          return
-        }
         if (!settleFetch(tabId, gen)) return
-        const textPatch = {
-          content: result.content,
-          gitBaseContent: dedupeGitBase(result.content, gitBaseContent),
-          savedContent: result.content,
-          isDirty: false,
-          etag: result.etag,
-          mtimeMs: result.mtime_ms,
-          readonly: result.readonly,
-          lineEnding: result.line_ending,
-          saveState: "idle" as const,
-          saveError: null,
-          loading: false,
-          stale: false,
-          hasLoadedSuccessfully: true as const,
-        }
         setFileTabs((prev) =>
           prev.map((tab) =>
-            tab.id === tabId &&
-            !tab.snapshotSource &&
-            isSnapshotIncarnationCurrent(tabId, snapshotIncarnation)
-              ? applyFileTabPatch(tab, textPatch)
+            tab.id === tabId
+              ? {
+                  ...tab,
+                  content: result.content,
+                  gitBaseContent: dedupeGitBase(result.content, gitBaseContent),
+                  savedContent: result.content,
+                  isDirty: false,
+                  etag: result.etag,
+                  mtimeMs: result.mtime_ms,
+                  readonly: result.readonly,
+                  lineEnding: result.line_ending,
+                  saveState: "idle",
+                  saveError: null,
+                  loading: false,
+                  stale: false,
+                }
               : tab
           )
         )
-        if (
-          !fileTabsRef.current.find((tab) => tab.id === tabId)
-            ?.snapshotSource &&
-          isSnapshotIncarnationCurrent(tabId, snapshotIncarnation)
-        ) {
-          patchFileTabRef(tabId, textPatch)
-        }
       } catch (error) {
-        if (!isSnapshotIncarnationCurrent(tabId, snapshotIncarnation)) {
-          settleFetch(tabId, gen)
-          return
-        }
         if (!settleFetch(tabId, gen)) return
-        // Warm toast if previously loaded; no-op path when tab was closed
-        // (settle already returned false above). Never invent error tabs.
-        const stillOpen = fileTabsRef.current.some((t) => t.id === tabId)
-        if (!stillOpen) return
-        failOpenTab(tabId, fileName(absPath), error)
+        rejectTab(tabId, toErrorMessage(error))
       }
     },
     [
       beginFetchGeneration,
-      currentSnapshotIncarnation,
-      failOpenTab,
       fetchGitBase,
-      isSnapshotIncarnationCurrent,
-      patchFileTabRef,
+      markTabRefreshing,
+      rejectTab,
       settleFetch,
       t,
     ]
@@ -2364,70 +2114,44 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
   // reload (clean) or a conflict prompt (dirty). The watcher calls this for
   // dirty non-active tabs when an external change is observed, since silently
   // reloading would discard the user's unsaved edits.
-  const markTabsStale = useCallback(
-    (rawPath: string) => {
-      const tabId = buildFileTabId({
-        kind: "file",
-        path: normalizeAbsPath(rawPath),
-      })
-      const snapshotIncarnation = currentSnapshotIncarnation(tabId)
-      setFileTabs((prev) => {
-        if (!isSnapshotIncarnationCurrent(tabId, snapshotIncarnation)) {
-          return prev
-        }
-        const idx = prev.findIndex((tab) => tab.id === tabId)
-        if (idx < 0) return prev
-        const tab = prev[idx]
-        if (tab.snapshotSource || tab.stale === true) return prev
-        const updated = [...prev]
-        updated[idx] = { ...tab, stale: true }
-        return updated
-      })
-    },
-    [currentSnapshotIncarnation, isSnapshotIncarnationCurrent]
-  )
+  const markTabsStale = useCallback((rawPath: string) => {
+    const tabId = buildFileTabId({
+      kind: "file",
+      path: normalizeAbsPath(rawPath),
+    })
+    setFileTabs((prev) => {
+      const idx = prev.findIndex((tab) => tab.id === tabId)
+      if (idx < 0) return prev
+      const tab = prev[idx]
+      if (tab.stale === true) return prev
+      const updated = [...prev]
+      updated[idx] = { ...tab, stale: true }
+      return updated
+    })
+  }, [])
 
   // Batch variant for the watcher's lazy background pass: N affected
   // background tabs cost ONE setState and zero disk reads. Patches ONLY
   // the `stale` flag — never content or any other field — so it composes
   // safely with concurrent keystroke updaters in the same React batch.
-  const markTabsStaleBatch = useCallback(
-    (rawPaths: string[]) => {
-      if (rawPaths.length === 0) return
-      const tabIds = new Set(
-        rawPaths.map((rawPath) =>
-          buildFileTabId({ kind: "file", path: normalizeAbsPath(rawPath) })
-        )
+  const markTabsStaleBatch = useCallback((rawPaths: string[]) => {
+    if (rawPaths.length === 0) return
+    const tabIds = new Set(
+      rawPaths.map((rawPath) =>
+        buildFileTabId({ kind: "file", path: normalizeAbsPath(rawPath) })
       )
-      const snapshotIncarnations = new Map(
-        [...tabIds].map((tabId) => [tabId, currentSnapshotIncarnation(tabId)])
-      )
-      setFileTabs((prev) => {
-        let changed = false
-        const next = prev.map((tab) => {
-          if (
-            !tabIds.has(tab.id) ||
-            tab.kind !== "file" ||
-            tab.snapshotSource
-          ) {
-            return tab
-          }
-          const snapshotIncarnation = snapshotIncarnations.get(tab.id)
-          if (
-            snapshotIncarnation === undefined ||
-            !isSnapshotIncarnationCurrent(tab.id, snapshotIncarnation)
-          ) {
-            return tab
-          }
-          if (tab.stale === true) return tab
-          changed = true
-          return { ...tab, stale: true }
-        })
-        return changed ? next : prev
+    )
+    setFileTabs((prev) => {
+      let changed = false
+      const next = prev.map((tab) => {
+        if (!tabIds.has(tab.id) || tab.kind !== "file") return tab
+        if (tab.stale === true) return tab
+        changed = true
+        return { ...tab, stale: true }
       })
-    },
-    [currentSnapshotIncarnation, isSnapshotIncarnationCurrent]
-  )
+      return changed ? next : prev
+    })
+  }, [])
 
   // Write a prefetched FileEditContent into the matching tab. The change-
   // detection watcher uses this after its resolver has already read the
@@ -2454,10 +2178,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       // setFileTabs updater below, where prev reflects every earlier
       // queued updater (including the keystroke).
       const existing = fileTabsRef.current.find((t) => t.id === tabId)
-      if (!existing || existing.kind !== "file" || existing.snapshotSource) {
-        return
-      }
-      const snapshotIncarnation = currentSnapshotIncarnation(tabId)
+      if (!existing || existing.kind !== "file") return
 
       const gen = beginFetchGeneration(tabId)
       const fetchedEtag = fetched.etag
@@ -2471,10 +2192,6 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       setFileTabs((prev) =>
         prev.map((tab) => {
           if (tab.id !== tabId || tab.kind !== "file") return tab
-          if (tab.snapshotSource) return tab
-          if (!isSnapshotIncarnationCurrent(tabId, snapshotIncarnation)) {
-            return tab
-          }
           if (tab.isDirty) return { ...tab, stale: true }
           return {
             ...tab,
@@ -2489,7 +2206,6 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
             stale: false,
             saveState: "idle",
             saveError: null,
-            hasLoadedSuccessfully: true,
           }
         })
       )
@@ -2511,9 +2227,8 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       // openFilePreview reload / close+reopen changed the tab, the tab
       // carries a different etag. The final write checks tab.etag ===
       // fetchedEtag inside the updater so a stale fetch can never paint
-      // gutter decorations onto a tab whose content has moved on. The
-      // persistent snapshot incarnation additionally closes A→B→A, where
-      // a later ordinary conversion could coincidentally restore the etag.
+      // gitter decorations onto a tab whose content has moved on. No
+      // separate generation token needed — etag is the natural fingerprint.
       void (async () => {
         try {
           const gitBaseContent = await withTimeout(
@@ -2521,14 +2236,9 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
             15_000,
             t("previewRequestTimedOut")
           )
-          if (!isSnapshotIncarnationCurrent(tabId, snapshotIncarnation)) return
           setFileTabs((prev) =>
             prev.map((tab) => {
               if (tab.id !== tabId || tab.kind !== "file") return tab
-              if (tab.snapshotSource) return tab
-              if (!isSnapshotIncarnationCurrent(tabId, snapshotIncarnation)) {
-                return tab
-              }
               if (tab.etag !== fetchedEtag) return tab
               return {
                 ...tab,
@@ -2541,14 +2251,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
         }
       })()
     },
-    [
-      beginFetchGeneration,
-      currentSnapshotIncarnation,
-      fetchGitBase,
-      isSnapshotIncarnationCurrent,
-      settleFetch,
-      t,
-    ]
+    [beginFetchGeneration, fetchGitBase, settleFetch, t]
   )
 
   // Mark a clean open tab as load-failed. Used by the change-detection
@@ -2564,10 +2267,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       // Outer existence check only; the dirty guard is atomic inside the
       // updater (see applyExternalReload for the same race shape).
       const existing = fileTabsRef.current.find((t) => t.id === tabId)
-      if (!existing || existing.kind !== "file" || existing.snapshotSource) {
-        return
-      }
-      const snapshotIncarnation = currentSnapshotIncarnation(tabId)
+      if (!existing || existing.kind !== "file") return
 
       // Bump generation so any concurrent fetch's settle is invalidated
       // and cannot overwrite the error message we are about to write.
@@ -2575,24 +2275,13 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       setFileTabs((prev) =>
         prev.map((tab) => {
           if (tab.id !== tabId || tab.kind !== "file") return tab
-          if (tab.snapshotSource) return tab
-          if (!isSnapshotIncarnationCurrent(tabId, snapshotIncarnation)) {
-            return tab
-          }
           // Symmetric with applyExternalReload's dirty refusal: surface
           // the divergence via stale rather than silently no-op. Callers
           // typically also call markTabsStale, so this is usually
           // idempotent; the in-updater write protects direct callers.
           if (tab.isDirty) return { ...tab, stale: true }
-          // Preserve last-known-good buffer (text savedContent or image data
-          // URL in content) so markErrorRetry / warm fail can restore it.
-          const preservedSaved =
-            typeof tab.savedContent === "string" && tab.savedContent.length > 0
-              ? tab.savedContent
-              : tab.content
           return {
             ...tab,
-            savedContent: preservedSaved,
             content: t("unableLoadContent", { message: errorMessage }),
             loading: false,
             stale: false,
@@ -2601,267 +2290,106 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
           }
         })
       )
-      // Mirror ref so same-turn openFilePreview retry sees savedContent.
-      fileTabsRef.current = fileTabsRef.current.map((tab) => {
-        if (
-          tab.id !== tabId ||
-          tab.kind !== "file" ||
-          tab.snapshotSource ||
-          tab.isDirty ||
-          !isSnapshotIncarnationCurrent(tabId, snapshotIncarnation)
-        ) {
-          return tab
-        }
-        const preservedSaved =
-          typeof tab.savedContent === "string" && tab.savedContent.length > 0
-            ? tab.savedContent
-            : tab.content
-        return {
-          ...tab,
-          savedContent: preservedSaved,
-          content: t("unableLoadContent", { message: errorMessage }),
-          loading: false,
-          stale: false,
-          saveState: "error" as const,
-          saveError: errorMessage,
-        }
-      })
       settleFetch(tabId, gen)
     },
-    [
-      beginFetchGeneration,
-      currentSnapshotIncarnation,
-      isSnapshotIncarnationCurrent,
-      settleFetch,
-      t,
-    ]
-  )
-
-  const openResolvedImagePreview = useCallback(
-    (input: ResolvedImagePreviewInput): OpenFileSettleResult => {
-      const parsedSource = parseGrokSessionImageRef(input.source.href)
-      if (
-        !isAbsoluteFilePath(input.path) ||
-        input.source.type !== "grok-session-image" ||
-        !Number.isInteger(input.source.conversationId) ||
-        input.source.conversationId <= 0 ||
-        !parsedSource ||
-        parsedSource.path !== input.source.href ||
-        GROK_SESSION_IMAGE_MIME_BY_EXTENSION[parsedSource.extension] !==
-          input.mimeType ||
-        typeof input.dataBase64 !== "string" ||
-        input.dataBase64.trim().length === 0
-      ) {
-        return { ok: false, reason: "resolve" }
-      }
-
-      let absPath = normalizeAbsPath(input.path)
-      const owning = findOwningFolder(
-        absPath,
-        useAppWorkspaceStore.getState().allFolders
-      )
-      if (owning) absPath = joinRootRel(owning.rootPath, owning.relPath)
-      if (!splitAbsPath(absPath)) return { ok: false, reason: "resolve" }
-
-      const tabId = buildFileTabId({ kind: "file", path: absPath })
-      const existing = fileTabsRef.current.find((tab) => tab.id === tabId)
-      // A resolved image is a whole-tab replacement. It may refresh an
-      // existing trusted snapshot, but it must never destroy an ordinary
-      // unsaved buffer or a write currently owned by that ordinary tab.
-      if (
-        existing?.kind === "file" &&
-        (existing.isDirty || existing.saveState === "saving")
-      ) {
-        return { ok: false, reason: "stale" }
-      }
-
-      nextSnapshotIncarnationRef.current += 1
-      snapshotIncarnationByTabIdRef.current.set(
-        tabId,
-        nextSnapshotIncarnationRef.current
-      )
-      const tabIncarnation = bumpTabIncarnation(tabId)
-      const gen = supersedeFetchGeneration(tabId)
-      const imageContent = `data:${input.mimeType};base64,${input.dataBase64}`
-      const nextTab: FileWorkspaceTab = {
-        id: tabId,
-        kind: "file",
-        folderId: null,
-        title: fileName(absPath),
-        description: absPath,
-        path: absPath,
-        language: "image",
-        content: imageContent,
-        loading: false,
-        savedContent: imageContent,
-        isDirty: false,
-        etag: null,
-        mtimeMs: null,
-        readonly: true,
-        lineEnding: "none",
-        saveState: "idle",
-        saveError: null,
-        stale: false,
-        hasLoadedSuccessfully: true,
-        snapshotSource: { ...input.source },
-      }
-      const upsert = (tabs: FileWorkspaceTab[]) => {
-        const index = tabs.findIndex((tab) => tab.id === tabId)
-        if (!isTabIncarnationCurrent(tabId, tabIncarnation)) return tabs
-        if (index < 0) return [...tabs, nextTab]
-        const current = tabs[index]
-        if (
-          current.kind === "file" &&
-          (current.isDirty || current.saveState === "saving")
-        ) {
-          return tabs
-        }
-        const next = [...tabs]
-        next[index] = nextTab
-        return next
-      }
-      fileTabsRef.current = upsert(fileTabsRef.current)
-      setFileTabs(upsert)
-      settleFetch(tabId, gen)
-      setPendingFileReveal(null)
-      setActiveFileTabId(tabId)
-      activeFileTabIdRef.current = tabId
-      activateFilePane()
-      setMaximizedPane("files")
-      return { ok: true, tabId }
-    },
-    [
-      activateFilePane,
-      bumpTabIncarnation,
-      isTabIncarnationCurrent,
-      settleFetch,
-      supersedeFetchGeneration,
-    ]
+    [beginFetchGeneration, settleFetch, t]
   )
 
   const openFilePreview = useCallback(
     async (
       rawPath: string,
-      options?: OpenFileOptions
-    ): Promise<OpenFileSettleResult> => {
-      const openedAtSnapshotIncarnation = nextSnapshotIncarnationRef.current
-      const maximizeOnSuccess = options?.maximizeOnSuccess !== false
+      options?: {
+        line?: number
+        reload?: boolean
+        folderId?: number
+        background?: boolean
+        index?: number
+      }
+    ) => {
       const targetScope = openingScope(options?.folderId)
       const targetFolderId =
         options?.folderId ??
         (typeof targetScope === "number" ? targetScope : undefined)
-      const background =
-        options?.background === true ||
-        (useFolderTabsStore.getState().enabled &&
-          useFolderTabsStore.getState().scope !== targetScope)
       const absPath = await resolveOpenAbsolutePath(rawPath, targetFolderId)
-      if (!absPath) {
-        toast.error(t("unableOpenFile", { name: fileName(rawPath) }))
-        return { ok: false, reason: "resolve" }
-      }
+      if (!absPath) return null
       const io = splitAbsPath(absPath)
-      if (!io) {
-        toast.error(t("unableOpenFile", { name: fileName(absPath) }))
-        return { ok: false, reason: "resolve" }
-      }
-      const tabId = buildFileTabId({ kind: "file", path: absPath })
-      if (currentSnapshotIncarnation(tabId) > openedAtSnapshotIncarnation) {
-        return { ok: false, reason: "stale" }
-      }
-      const requestedLine =
-        typeof options?.line === "number" && Number.isFinite(options.line)
-          ? Math.max(1, Math.floor(options.line))
-          : null
-      // A background open never touches the pending reveal: it is not
-      // asking the file column to scroll anywhere, and clearing the field
-      // would cancel a reveal some other opener is waiting on.
-      if (!background) {
-        if (requestedLine) {
-          fileRevealRequestIdRef.current += 1
-          setPendingFileReveal({
-            requestId: fileRevealRequestIdRef.current,
-            path: absPath,
-            line: requestedLine,
-          })
-        } else {
-          setPendingFileReveal(null)
+      if (!io) return null
+      // The load runs in an inner closure purely so every early `return`
+      // below stays a plain "stop here" — the resolved absolute path is the
+      // caller's answer either way, and surfaces that mirror the tab
+      // elsewhere (the transcript's file viewer drawer) need it to find the
+      // tab this call created.
+      await (async () => {
+        const background =
+          options?.background === true ||
+          (useFolderTabsStore.getState().enabled &&
+            useFolderTabsStore.getState().scope !== targetScope)
+        const requestedLine =
+          typeof options?.line === "number" && Number.isFinite(options.line)
+            ? Math.max(1, Math.floor(options.line))
+            : null
+        // A background open never touches the pending reveal: it is not
+        // asking the file column to scroll anywhere, and clearing the field
+        // would cancel a reveal some other opener is waiting on.
+        if (!background) {
+          if (requestedLine) {
+            fileRevealRequestIdRef.current += 1
+            setPendingFileReveal({
+              requestId: fileRevealRequestIdRef.current,
+              path: absPath,
+              line: requestedLine,
+            })
+          } else {
+            setPendingFileReveal(null)
+          }
         }
-      }
-      const displayName = fileName(absPath)
-      const binary = binaryPreviewKind(absPath)
-      const office = !binary && isOfficePreviewable(absPath)
-      const seed = loadingTab(
-        tabId,
-        null,
-        "file",
-        displayName,
-        absPath,
-        absPath,
-        binary ?? (office ? "office" : languageFromPath(absPath))
-      )
+        const tabId = buildFileTabId({ kind: "file", path: absPath })
+        const binary = binaryPreviewKind(absPath)
+        const office = !binary && isOfficePreviewable(absPath)
+        const seed = loadingTab(
+          tabId,
+          null,
+          "file",
+          fileName(absPath),
+          absPath,
+          absPath,
+          binary ?? (office ? "office" : languageFromPath(absPath))
+        )
 
-      const decision = decideLoad(seed, options?.reload ?? false, {
-        maximizeOnSuccess,
-        background,
-        index: options?.index,
-        scope: targetScope,
-      })
-      if (decision.kind === "skip") {
-        const stillOpen = fileTabsRef.current.some((t) => t.id === tabId)
-        if (!stillOpen) return { ok: false, reason: "closed" }
-        // Concurrent open while first request is still in flight: await the
-        // shared Deferred so callers observe the real settle outcome.
-        const pending = openSettleDeferredRef.current.get(tabId)
-        if (pending) return pending.promise
-        return { ok: true, tabId }
-      }
-      const { gen } = decision
-      // Share settle outcome with concurrent openFilePreview callers and with
-      // close mid-flight (finishOpenSettleClosed resolves this Deferred).
-      // Primary and concurrent callers all await the same gen-scoped promise,
-      // returned immediately so a user close can settle as "closed" without
-      // waiting for the network.
-      const settlePromise = startOpenSettle(tabId, gen)
-      const settle = (result: OpenFileSettleResult): void => {
-        finishOpenSettle(tabId, gen, result)
-      }
+        useFolderTabsStore
+          .getState()
+          .addFile(tabId, targetScope, options?.background !== true)
+        const decision = decideLoad(
+          seed,
+          options?.reload ?? false,
+          background,
+          options?.index,
+          targetScope
+        )
+        if (decision.kind === "skip") return
+        const { gen } = decision
 
-      void (async () => {
         try {
           // Office files (.docx/.xlsx/.pptx) are binary OpenXML — never read as
           // text. The OfficePreview component renders them via the OfficeCLI
           // backend on its own, so just settle the tab as a ready preview shell.
           if (office) {
-            if (!settleFetch(tabId, gen)) {
-              settle({ ok: false, reason: "stale" })
-              return
-            }
-            const officePatch = {
-              language: seed.language,
-              content: "",
-              originalContent: undefined,
-              modifiedContent: undefined,
-              gitBaseContent: undefined,
-              savedContent: "",
-              isDirty: false,
-              etag: null,
-              mtimeMs: null,
-              readonly: true as const,
-              lineEnding: "none" as const,
-              loading: false,
-              saveState: "idle" as const,
-              saveError: null,
-              stale: false,
-              hasLoadedSuccessfully: true as const,
-              snapshotSource: undefined,
-              transient: undefined,
-            }
-            if (!commitPathReadyTab(tabId, officePatch)) {
-              settle({ ok: false, reason: "stale" })
-              return
-            }
-            maybeMaximizeAfterSuccess(tabId)
-            settle({ ok: true, tabId })
+            if (!settleFetch(tabId, gen)) return
+            setFileTabs((prev) =>
+              prev.map((tab) =>
+                tab.id === tabId
+                  ? {
+                      ...tab,
+                      content: "",
+                      readonly: true,
+                      loading: false,
+                      saveState: "idle",
+                      saveError: null,
+                      stale: false,
+                    }
+                  : tab
+              )
+            )
             return
           }
 
@@ -2873,36 +2401,22 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
               15_000,
               t("previewRequestTimedOut")
             )
-            if (!settleFetch(tabId, gen)) {
-              settle({ ok: false, reason: "stale" })
-              return
-            }
-            const imagePatch = {
-              language: seed.language,
-              content: dataUrl,
-              originalContent: undefined,
-              modifiedContent: undefined,
-              gitBaseContent: undefined,
-              savedContent: dataUrl,
-              isDirty: false,
-              etag: null,
-              mtimeMs: null,
-              readonly: true as const,
-              lineEnding: "none" as const,
-              loading: false,
-              saveState: "idle" as const,
-              saveError: null,
-              stale: false,
-              hasLoadedSuccessfully: true as const,
-              snapshotSource: undefined,
-              transient: undefined,
-            }
-            if (!commitPathReadyTab(tabId, imagePatch)) {
-              settle({ ok: false, reason: "stale" })
-              return
-            }
-            maybeMaximizeAfterSuccess(tabId)
-            settle({ ok: true, tabId })
+            if (!settleFetch(tabId, gen)) return
+            setFileTabs((prev) =>
+              prev.map((tab) =>
+                tab.id === tabId
+                  ? {
+                      ...tab,
+                      content: dataUrl,
+                      readonly: true,
+                      loading: false,
+                      saveState: "idle",
+                      saveError: null,
+                      stale: false,
+                    }
+                  : tab
+              )
+            )
             return
           }
 
@@ -2914,94 +2428,49 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
             15_000,
             t("previewRequestTimedOut")
           )
-          if (!settleFetch(tabId, gen)) {
-            settle({ ok: false, reason: "stale" })
-            return
-          }
-          const textPatch = {
-            language: seed.language,
-            content: result.content,
-            originalContent: undefined,
-            modifiedContent: undefined,
-            gitBaseContent: dedupeGitBase(result.content, gitBaseContent),
-            savedContent: result.content,
-            isDirty: false,
-            etag: result.etag,
-            mtimeMs: result.mtime_ms,
-            readonly: result.readonly,
-            lineEnding: result.line_ending,
-            saveState: "idle" as const,
-            saveError: null,
-            loading: false,
-            stale: false,
-            hasLoadedSuccessfully: true as const,
-            snapshotSource: undefined,
-            transient: undefined,
-          }
-          if (!commitPathReadyTab(tabId, textPatch)) {
-            settle({ ok: false, reason: "stale" })
-            return
-          }
-          maybeMaximizeAfterSuccess(tabId)
-          settle({ ok: true, tabId })
+          if (!settleFetch(tabId, gen)) return
+          setFileTabs((prev) =>
+            prev.map((tab) =>
+              tab.id === tabId
+                ? {
+                    ...tab,
+                    content: result.content,
+                    gitBaseContent: dedupeGitBase(
+                      result.content,
+                      gitBaseContent
+                    ),
+                    savedContent: result.content,
+                    isDirty: false,
+                    etag: result.etag,
+                    mtimeMs: result.mtime_ms,
+                    readonly: result.readonly,
+                    lineEnding: result.line_ending,
+                    saveState: "idle",
+                    saveError: null,
+                    loading: false,
+                    stale: false,
+                  }
+                : tab
+            )
+          )
         } catch (error) {
-          if (!settleFetch(tabId, gen)) {
-            settle({ ok: false, reason: "stale" })
-            return
-          }
+          if (!settleFetch(tabId, gen)) return
           if (requestedLine) {
             setPendingFileReveal((prev) =>
               prev && prev.path === absPath ? null : prev
             )
           }
-          // A PDF or image that fails to read has to stay on the tab. Removing
-          // it (the text-file first-open failure) would look like the open
-          // never happened, and the next attempt could fall through to a text
-          // read of the same bytes.
-          if (binary) {
-            const existing = fileTabsRef.current.find((tab) => tab.id === tabId)
-            if (existing?.hasLoadedSuccessfully) {
-              failOpenTab(tabId, displayName, error)
-              settle({ ok: false, reason: "load" })
-              return
-            }
-            const message = toErrorMessage(error)
-            const errorPatch = {
-              language: seed.language,
-              content: t("unableLoadContent", { message }),
-              savedContent: "",
-              readonly: true as const,
-              loading: false,
-              saveState: "error" as const,
-              saveError: message,
-              hasLoadedSuccessfully: false as const,
-            }
-            if (!commitPathReadyTab(tabId, errorPatch)) {
-              settle({ ok: false, reason: "stale" })
-              return
-            }
-            toast.error(t("unableOpenFile", { name: displayName }))
-            settle({ ok: false, reason: "load" })
-            return
-          }
-          failOpenTab(tabId, displayName, error)
-          settle({ ok: false, reason: "load" })
+          rejectTab(tabId, toErrorMessage(error))
         }
       })()
-
-      return settlePromise
+      return absPath
     },
     [
-      commitPathReadyTab,
       decideLoad,
-      currentSnapshotIncarnation,
-      failOpenTab,
       fetchGitBase,
-      finishOpenSettle,
-      maybeMaximizeAfterSuccess,
+      rejectTab,
       resolveOpenAbsolutePath,
       settleFetch,
-      startOpenSettle,
       t,
     ]
   )
@@ -3145,11 +2614,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
           if (settleFetch(tabId, gen))
             resolveTab(tabId, result || t("noChanges"), false)
         } catch (error) {
-          if (settleFetch(tabId, gen)) {
-            const name =
-              fileTabsRef.current.find((t) => t.id === tabId)?.title ?? "diff"
-            failOpenTab(tabId, name, error)
-          }
+          if (settleFetch(tabId, gen)) rejectTab(tabId, toErrorMessage(error))
         }
         return
       }
@@ -3190,11 +2655,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
           if (settleFetch(tabId, gen))
             resolveTab(tabId, result || t("noChanges"), false)
         } catch (error) {
-          if (settleFetch(tabId, gen)) {
-            const name =
-              fileTabsRef.current.find((t) => t.id === tabId)?.title ?? "diff"
-            failOpenTab(tabId, name, error)
-          }
+          if (settleFetch(tabId, gen)) rejectTab(tabId, toErrorMessage(error))
         }
         return
       }
@@ -3228,11 +2689,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
           if (settleFetch(tabId, gen))
             resolveTab(tabId, result || t("noChanges"), false)
         } catch (error) {
-          if (settleFetch(tabId, gen)) {
-            const name =
-              fileTabsRef.current.find((t) => t.id === tabId)?.title ?? "diff"
-            failOpenTab(tabId, name, error)
-          }
+          if (settleFetch(tabId, gen)) rejectTab(tabId, toErrorMessage(error))
         }
         return
       }
@@ -3274,41 +2731,27 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
         return
       }
       try {
-        const [originalSide, modifiedSide] = await withTimeout(
+        const [originalContent, modifiedResult] = await withTimeout(
           Promise.all([
-            softSideRead(gitShowFile(folderPath, path), ""),
-            softSideRead(readFilePreview(folderPath, path), {
+            gitShowFile(folderPath, path).catch(() => ""),
+            readFilePreview(folderPath, path).catch(() => ({
               content: "",
               path: "",
-            }),
+            })),
           ]),
           20_000,
           t("diffRequestTimedOut")
         )
-        if (!settleFetch(tabId, gen)) return
-        if (!originalSide.ok && !modifiedSide.ok) {
-          const name =
-            fileTabsRef.current.find((t) => t.id === tabId)?.title ?? "diff"
-          failOpenTab(tabId, name, originalSide.error)
-          return
-        }
-        resolveRichDiffTab(
-          tabId,
-          originalSide.value,
-          modifiedSide.value.content
-        )
+        if (settleFetch(tabId, gen))
+          resolveRichDiffTab(tabId, originalContent, modifiedResult.content)
       } catch (error) {
-        if (settleFetch(tabId, gen)) {
-          const name =
-            fileTabsRef.current.find((t) => t.id === tabId)?.title ?? "diff"
-          failOpenTab(tabId, name, error)
-        }
+        if (settleFetch(tabId, gen)) rejectTab(tabId, toErrorMessage(error))
       }
     },
     [
       beginDiffLoad,
-      failOpenTab,
       loadImageRichDiff,
+      rejectTab,
       resolveTab,
       resolveRichDiffTab,
       resolveTargetFolder,
@@ -3380,35 +2823,21 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
           return
         }
         try {
-          const [originalSide, modifiedSide] = await withTimeout(
+          const [originalContent, modifiedResult] = await withTimeout(
             Promise.all([
-              softSideRead(gitShowFile(folderPath, path, targetBranch), ""),
-              softSideRead(readFilePreview(folderPath, path), {
+              gitShowFile(folderPath, path, targetBranch).catch(() => ""),
+              readFilePreview(folderPath, path).catch(() => ({
                 content: "",
                 path: "",
-              }),
+              })),
             ]),
             20_000,
             t("branchCompareRequestTimedOut")
           )
-          if (!settleFetch(tabId, gen)) return
-          if (!originalSide.ok && !modifiedSide.ok) {
-            const name =
-              fileTabsRef.current.find((t) => t.id === tabId)?.title ?? "diff"
-            failOpenTab(tabId, name, originalSide.error)
-            return
-          }
-          resolveRichDiffTab(
-            tabId,
-            originalSide.value,
-            modifiedSide.value.content
-          )
+          if (settleFetch(tabId, gen))
+            resolveRichDiffTab(tabId, originalContent, modifiedResult.content)
         } catch (error) {
-          if (settleFetch(tabId, gen)) {
-            const name =
-              fileTabsRef.current.find((t) => t.id === tabId)?.title ?? "diff"
-            failOpenTab(tabId, name, error)
-          }
+          if (settleFetch(tabId, gen)) rejectTab(tabId, toErrorMessage(error))
         }
         return
       }
@@ -3434,17 +2863,13 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
         if (settleFetch(tabId, gen))
           resolveTab(tabId, result || t("noChanges"), false)
       } catch (error) {
-        if (settleFetch(tabId, gen)) {
-          const name =
-            fileTabsRef.current.find((t) => t.id === tabId)?.title ?? "diff"
-          failOpenTab(tabId, name, error)
-        }
+        if (settleFetch(tabId, gen)) rejectTab(tabId, toErrorMessage(error))
       }
     },
     [
       beginDiffLoad,
-      failOpenTab,
       loadImageRichDiff,
+      rejectTab,
       resolveRichDiffTab,
       resolveTab,
       resolveTargetFolder,
@@ -3517,28 +2942,18 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
           return
         }
         try {
-          const [originalSide, modifiedSide] = await withTimeout(
+          const [originalContent, modifiedContent] = await withTimeout(
             Promise.all([
-              softSideRead(gitShowFile(folderPath, path, `${commit}~1`), ""),
-              softSideRead(gitShowFile(folderPath, path, commit), ""),
+              gitShowFile(folderPath, path, `${commit}~1`).catch(() => ""),
+              gitShowFile(folderPath, path, commit).catch(() => ""),
             ]),
             20_000,
             t("commitDiffRequestTimedOut")
           )
-          if (!settleFetch(tabId, gen)) return
-          if (!originalSide.ok && !modifiedSide.ok) {
-            const name =
-              fileTabsRef.current.find((t) => t.id === tabId)?.title ?? "diff"
-            failOpenTab(tabId, name, originalSide.error)
-            return
-          }
-          resolveRichDiffTab(tabId, originalSide.value, modifiedSide.value)
+          if (settleFetch(tabId, gen))
+            resolveRichDiffTab(tabId, originalContent, modifiedContent)
         } catch (error) {
-          if (settleFetch(tabId, gen)) {
-            const name =
-              fileTabsRef.current.find((t) => t.id === tabId)?.title ?? "diff"
-            failOpenTab(tabId, name, error)
-          }
+          if (settleFetch(tabId, gen)) rejectTab(tabId, toErrorMessage(error))
         }
       } else {
         const seed = loadingTab(
@@ -3562,18 +2977,14 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
           if (settleFetch(tabId, gen))
             resolveTab(tabId, result || t("noDiffOutput"), false)
         } catch (error) {
-          if (settleFetch(tabId, gen)) {
-            const name =
-              fileTabsRef.current.find((t) => t.id === tabId)?.title ?? "diff"
-            failOpenTab(tabId, name, error)
-          }
+          if (settleFetch(tabId, gen)) rejectTab(tabId, toErrorMessage(error))
         }
       }
     },
     [
       beginDiffLoad,
-      failOpenTab,
       loadImageRichDiff,
+      rejectTab,
       resolveTab,
       resolveRichDiffTab,
       resolveTargetFolder,
@@ -3611,7 +3022,6 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
         language: "diff",
         content: diffContent,
         loading: false,
-        hasLoadedSuccessfully: true,
       }
 
       replaceTabContent(tab)
@@ -3639,7 +3049,6 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
         loading: false,
         originalContent: diskContent,
         modifiedContent: unsavedContent,
-        hasLoadedSuccessfully: true,
       }
 
       replaceTabContent(tab)
@@ -3789,32 +3198,6 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
 
       const io = splitAbsPath(tab.path)
       if (!io) return false
-      const saveIncarnation = currentTabIncarnation(tabId)
-      const isCurrentSaveOwner = (): boolean =>
-        isTabIncarnationCurrent(tabId, saveIncarnation) &&
-        fileTabsRef.current.some(
-          (candidate) =>
-            candidate.id === tabId &&
-            candidate.kind === "file" &&
-            candidate.path === tab.path
-        )
-      const updateCurrentSaveOwner = (
-        update: (candidate: FileWorkspaceTab) => FileWorkspaceTab
-      ): boolean => {
-        if (!isCurrentSaveOwner()) return false
-        const updateTabs = (tabs: FileWorkspaceTab[]): FileWorkspaceTab[] =>
-          tabs.map((candidate) =>
-            candidate.id === tabId &&
-            candidate.kind === "file" &&
-            candidate.path === tab.path &&
-            isTabIncarnationCurrent(tabId, saveIncarnation)
-              ? update(candidate)
-              : candidate
-          )
-        fileTabsRef.current = updateTabs(fileTabsRef.current)
-        setFileTabs(updateTabs)
-        return true
-      }
 
       // Divergence guard (covers EVERY write path — manual save, 5s
       // autosave, blur/switch/close saves — because they all funnel here):
@@ -3832,12 +3215,10 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       if ((tab.stale || unwatched) && !options?.force) {
         try {
           const latest = await readFileForEdit(io.rootPath, io.ioPath)
-          if (!isCurrentSaveOwner()) return false
           if ((latest.etag ?? null) !== (tab.etag ?? null)) {
             // Forced: the user just asked to save and the save is being
             // refused — the dialog must re-appear even if this divergence
             // was announced before and dismissed/compared.
-            if (!isCurrentSaveOwner()) return false
             enqueueExternalConflict(
               {
                 path: tab.path,
@@ -3850,15 +3231,16 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
             return false
           }
         } catch (error) {
-          if (!isCurrentSaveOwner()) return false
           // Disk unreadable (deleted/locked). Keep the dirty buffer and
           // fail the save visibly; the user decides via the error state.
           const message = toErrorMessage(error)
-          updateCurrentSaveOwner((candidate) => ({
-            ...candidate,
-            saveState: "error",
-            saveError: message,
-          }))
+          setFileTabs((prev) =>
+            prev.map((candidate) =>
+              candidate.id === tabId
+                ? { ...candidate, saveState: "error", saveError: message }
+                : candidate
+            )
+          )
           return false
         }
       }
@@ -3866,22 +3248,19 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       const contentAtSaveStart = tab.content
       const expectedEtag = options?.force ? null : (tab.etag ?? null)
 
-      if (!isCurrentSaveOwner()) return false
-      if (
-        !updateCurrentSaveOwner((candidate) => ({
-          ...candidate,
-          saveState: "saving",
-          saveError: null,
-        }))
-      ) {
-        return false
-      }
+      setFileTabs((prev) =>
+        prev.map((candidate) =>
+          candidate.id === tabId
+            ? {
+                ...candidate,
+                saveState: "saving",
+                saveError: null,
+              }
+            : candidate
+        )
+      )
 
       try {
-        // Recheck after the state/ref transition and immediately before the
-        // write call. A synchronous close/replacement must not let an old
-        // save start against a new same-id tab.
-        if (!isCurrentSaveOwner()) return false
         const result = await withTimeout(
           saveFileContent(
             io.rootPath,
@@ -3892,15 +3271,17 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
           20_000,
           t("saveRequestTimedOut")
         )
-        if (!isCurrentSaveOwner()) return false
 
         // One-shot echo record: the watcher will see this write as a
         // change event; suppress that single event for this path.
-        if (!isCurrentSaveOwner()) return false
         recordSelfWriteEcho(tab.path, result.etag)
 
-        if (
-          !updateCurrentSaveOwner((candidate) => {
+        setFileTabs((prev) =>
+          prev.map((candidate) => {
+            if (candidate.id !== tabId || candidate.kind !== "file") {
+              return candidate
+            }
+
             const savedContent = contentAtSaveStart
             return {
               ...candidate,
@@ -3917,34 +3298,135 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
               saveError: null,
             }
           })
-        ) {
-          return false
-        }
+        )
 
         return true
       } catch (error) {
-        if (!isCurrentSaveOwner()) return false
         const message = toErrorMessage(error)
-        updateCurrentSaveOwner((candidate) => ({
-          ...candidate,
-          saveState: "error",
-          saveError: message,
-        }))
+        setFileTabs((prev) =>
+          prev.map((candidate) =>
+            candidate.id === tabId
+              ? {
+                  ...candidate,
+                  saveState: "error",
+                  saveError: message,
+                }
+              : candidate
+          )
+        )
         return false
       }
     },
-    [
-      currentTabIncarnation,
-      enqueueExternalConflict,
-      isTabIncarnationCurrent,
-      recordSelfWriteEcho,
-      t,
-    ]
+    [enqueueExternalConflict, recordSelfWriteEcho, t]
   )
 
   useEffect(() => {
     saveFileTabRef.current = saveFileTab
   }, [saveFileTab])
+
+  // Extension file viewers' buffer revisions, built on first use (never
+  // during render). A viewer's edit follows `updateFileTabContent`'s rules,
+  // applies only over the text it was checked against (in the state React
+  // holds when it runs, so a reload queued before it wins), and settles from
+  // its own committed outcome, never before (no deadline: React may commit
+  // an updater's result computed at dispatch without running it again, so
+  // an edit cannot be called off once queued). One whose workspace goes
+  // away settles as not applied.
+  const pendingViewerEditsRef = useRef(new Set<PendingViewerEdit>())
+  useEffect(() => {
+    for (const edit of [...pendingViewerEditsRef.current]) {
+      const outcome = viewerEditOutcome(edit, fileTabs)
+      if (outcome !== null) edit.settle(outcome)
+    }
+  }, [fileTabs])
+  useEffect(() => {
+    const pending = pendingViewerEditsRef.current
+    return () => {
+      for (const edit of [...pending]) {
+        edit.cancelled = true
+        edit.settle(false)
+      }
+    }
+  }, [])
+  const fileTabBuffersRef = useRef<FileTabBuffers | null>(null)
+  const getFileTabBuffers = useCallback((): FileTabBuffers => {
+    if (!fileTabBuffersRef.current) {
+      fileTabBuffersRef.current = createFileTabBuffers({
+        tabs: () => fileTabsRef.current,
+        write: (tabId, baseContent, content) =>
+          new Promise<boolean>((resolve) => {
+            const edit: PendingViewerEdit = {
+              tabId,
+              baseContent,
+              content,
+              created: null,
+              rejected: false,
+              cancelled: false,
+              settle: (applied) => {
+                if (!pendingViewerEditsRef.current.delete(edit)) return
+                resolve(applied)
+              },
+            }
+            pendingViewerEditsRef.current.add(edit)
+            setFileTabs((prev) => {
+              let found = false
+              const next = prev.map((tab): FileWorkspaceTab => {
+                if (tab.id !== tabId || tab.kind !== "file") return tab
+                found = true
+                if (
+                  edit.cancelled ||
+                  tab.loading ||
+                  tab.readonly ||
+                  tab.content !== baseContent
+                ) {
+                  edit.rejected = true
+                  edit.created = null
+                  return tab
+                }
+                const savedContent = tab.savedContent ?? ""
+                const edited: FileWorkspaceTab = {
+                  ...tab,
+                  content,
+                  isDirty: content !== savedContent,
+                  saveState: tab.saveState === "saving" ? "saving" : "idle",
+                  saveError: null,
+                }
+                edit.rejected = false
+                edit.created = edited
+                return edited
+              })
+              if (!found) {
+                edit.rejected = true
+                edit.created = null
+              }
+              return next
+            })
+          }),
+      })
+    }
+    return fileTabBuffersRef.current
+  }, [])
+  const fileTabBuffer = useCallback(
+    (tabId: string) => getFileTabBuffers().read(tabId),
+    [getFileTabBuffers]
+  )
+  const tryUpdateFileTabContent = useCallback(
+    (tabId: string, baseRevision: number, content: string) =>
+      getFileTabBuffers().tryUpdate(tabId, baseRevision, content),
+    [getFileTabBuffers]
+  )
+  // The open file tabs, for state kept per tab outside the provider.
+  const openFileTabIdsKey = useMemo(
+    () => fileTabs.map((tab) => tab.id).join("\n"),
+    [fileTabs]
+  )
+  useEffect(() => {
+    if (openFileTabListeners.size === 0) return
+    const openTabIds: ReadonlySet<string> = new Set(
+      openFileTabIdsKey === "" ? [] : openFileTabIdsKey.split("\n")
+    )
+    for (const listener of [...openFileTabListeners]) listener(openTabIds)
+  }, [openFileTabIdsKey])
 
   const setFileTabComposing = useCallback(
     (tabId: string, composing: boolean) => {
@@ -3978,19 +3460,14 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       const tab = fileTabsRef.current.find(
         (candidate) => candidate.id === tabId
       )
-      if (!tab || tab.kind !== "file" || !tab.path || tab.snapshotSource) {
-        return
-      }
-      const snapshotIncarnation = currentSnapshotIncarnation(tabId)
+      if (!tab || tab.kind !== "file" || !tab.path) return
       const tabPath = tab.path
       const io = splitAbsPath(tabPath)
       if (!io) return
 
       setFileTabs((prev) =>
         prev.map((candidate) =>
-          candidate.id === tabId &&
-          !candidate.snapshotSource &&
-          isSnapshotIncarnationCurrent(tabId, snapshotIncarnation)
+          candidate.id === tabId
             ? {
                 ...candidate,
                 loading: true,
@@ -4010,12 +3487,9 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
           15_000,
           t("reloadRequestTimedOut")
         )
-        if (!isSnapshotIncarnationCurrent(tabId, snapshotIncarnation)) return
         setFileTabs((prev) =>
           prev.map((candidate) =>
-            candidate.id === tabId &&
-            !candidate.snapshotSource &&
-            isSnapshotIncarnationCurrent(tabId, snapshotIncarnation)
+            candidate.id === tabId
               ? {
                   ...candidate,
                   content: result.content,
@@ -4038,13 +3512,10 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
           )
         )
       } catch (error) {
-        if (!isSnapshotIncarnationCurrent(tabId, snapshotIncarnation)) return
         const message = toErrorMessage(error)
         setFileTabs((prev) =>
           prev.map((candidate) =>
-            candidate.id === tabId &&
-            !candidate.snapshotSource &&
-            isSnapshotIncarnationCurrent(tabId, snapshotIncarnation)
+            candidate.id === tabId
               ? {
                   ...candidate,
                   loading: false,
@@ -4056,7 +3527,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
         )
       }
     },
-    [currentSnapshotIncarnation, fetchGitBase, isSnapshotIncarnationCurrent, t]
+    [fetchGitBase, t]
   )
 
   const reloadActiveFile = useCallback(async () => {
@@ -4076,13 +3547,12 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
         void saveFileTab(activeId)
       }
       setActiveFileTabId(tabId)
-      activeFileTabIdRef.current = tabId
       activateFilePane()
     },
     [setActiveFileTabId, activateFilePane, saveFileTab]
   )
 
-  const closeFileTabNow = useCallback(
+  const closeFileTab = useCallback(
     (tabId: string, options?: { allScopes?: boolean }) => {
       const folderTabs = useFolderTabsStore.getState()
       if (
@@ -4099,16 +3569,24 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
           return
         }
       }
-      if (!fileTabsRef.current.some((tab) => tab.id === tabId)) return
-      bumpTabIncarnation(tabId)
-      fileTabsRef.current = fileTabsRef.current.filter(
-        (candidate) => candidate.id !== tabId
-      )
+      // Folder-tabs selection is per scope and lives in the store, which the
+      // updater below must not write: it is derived from the scope's
+      // references until the committed close drops them (`pendingForgetRef`).
+      const scopeRefs = folderTabs.enabled
+        ? (folderTabs.fileRefs[folderTabs.scope] ?? [])
+        : null
       setFileTabs((prev) => {
         const idx = prev.findIndex((tab) => tab.id === tabId)
         if (idx < 0) return prev
 
         const tab = prev[idx]
+        if (isDirtyFileTab(tab)) {
+          const confirmed = window.confirm(
+            t("confirmCloseDirtyTab", { title: tab.title })
+          )
+          if (!confirmed) return prev
+        }
+
         // `pushClosedTab` keys on the tab id and moves an existing entry to the
         // top, so recording from inside this updater survives React invoking it
         // more than once (StrictMode, or a discarded render replayed).
@@ -4122,14 +3600,9 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
 
         pendingForgetRef.current.add(tabId)
         const next = prev.filter((candidate) => candidate.id !== tabId)
-        const scopeRefs = folderTabs.enabled
-          ? (folderTabs.fileRefs[folderTabs.scope] ?? [])
-          : null
 
         if (scopeRefs) {
-          // Folder-tabs selection is per scope. Judge the pane by what this
-          // scope still shows; the store derives the selection when the
-          // committed close drops the reference.
+          // Same pane rules as below, judged by what this scope still shows.
           if (selectedFileIdRef.current === tabId) {
             const scopeKeepsTabs = scopeRefs.some(
               (id) =>
@@ -4143,17 +3616,20 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
             if (current !== tabId) return current
             if (next.length === 0) {
               activateConversationPane()
-              activeFileTabIdRef.current = null
               return null
             }
             const nextIdx = Math.min(idx, next.length - 1)
-            const nextId = next[nextIdx].id
-            activeFileTabIdRef.current = nextId
-            // Not while a maximized conversation covers the file column: the
-            // close came from elsewhere (an agent closing its page), and
-            // activating the column would pull it out from under the reader.
+            // Closing the active file tab (via its X) keeps the user in the file
+            // column, so focus the files pane — mirroring the conversation
+            // closeTab. The section pointer-capture used to do this; the tab strip
+            // now sits outside the pane-activation wrapper, so do it explicitly.
+            // Not while a maximized conversation covers the column: the strip
+            // is hidden then, so the close came from elsewhere (an agent closing
+            // its page, a page closing itself), the user is not in the file
+            // column, and activating it would pull the column out from under
+            // the conversation they are reading.
             if (!conversationMaximizedRef.current) activateFilePane()
-            return nextId
+            return next[nextIdx].id
           })
         }
 
@@ -4164,40 +3640,14 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
           return updated
         })
 
-        // Drop any in-flight marker and resolve the matching gen Deferred so
-        // reopening this path starts an independent open settle.
-        finishOpenSettleClosed(tabId)
-        pendingMaximizeOnSuccessRef.current.delete(tabId)
+        // Drop any in-flight marker so reopening this path does not get
+        // deduped against a now-orphaned fetch.
+        inFlightLoadsRef.current.delete(tabId)
 
         return next
       })
     },
-    [
-      activateConversationPane,
-      activateFilePane,
-      bumpTabIncarnation,
-      finishOpenSettleClosed,
-      setActiveFileTabId,
-    ]
-  )
-
-  const closeFileTab = useCallback(
-    (tabId: string, options?: { allScopes?: boolean }) => {
-      const check = checkDirtyClose(fileTabsRef.current, isDirtyFileTab, {
-        kind: "one",
-        tabId,
-      })
-      if (check.requiresConfirmation) {
-        setPendingDirtyClose({
-          kind: "one",
-          tabId,
-          title: check.dirtyTitle ?? "",
-        })
-        return
-      }
-      closeFileTabNow(tabId, options)
-    },
-    [closeFileTabNow]
+    [setActiveFileTabId, activateConversationPane, activateFilePane, t]
   )
 
   // Folder-tabs "close others" / "close all": ONE operation over the active
@@ -4206,7 +3656,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
   // asks nothing); the rest close behind a single confirmation when any of
   // them has unsaved edits — cancelling closes nothing, as in normal mode.
   const closeScopeFileTabs = useCallback(
-    (keepId: string | null, alreadyConfirmed = false) => {
+    (keepId: string | null) => {
       const folderTabs = useFolderTabsStore.getState()
       const scope = folderTabs.scope
       const ids = (folderTabs.fileRefs[scope] ?? []).filter(
@@ -4219,15 +3669,17 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
         )
       const closing = new Set(ids.filter((id) => !elsewhere(id)))
       if (
-        !alreadyConfirmed &&
         fileTabsRef.current.some(
           (tab) => closing.has(tab.id) && isDirtyFileTab(tab)
+        ) &&
+        !window.confirm(
+          t(
+            keepId == null
+              ? "confirmCloseAllDirtyTabs"
+              : "confirmCloseOtherDirtyTabs"
+          )
         )
       ) {
-        // Same AlertDialog as the other dirty closes. A blocking confirm
-        // inside this callback re-entered under StrictMode and froze the
-        // webview; the dialog confirms once, then replays the close.
-        setPendingDirtyClose({ kind: "scope", keepId })
         return
       }
       for (const id of ids) {
@@ -4265,48 +3717,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
         return updated
       })
     },
-    [activateConversationPane, activateFilePane]
-  )
-
-  const closeOtherFileTabsNow = useCallback(
-    (tabId: string) => {
-      if (!fileTabsRef.current.some((tab) => tab.id === tabId)) return
-      const closingIds = fileTabsRef.current
-        .filter((tab) => tab.id !== tabId)
-        .map((tab) => tab.id)
-      for (const closingId of closingIds) {
-        bumpTabIncarnation(closingId)
-      }
-      fileTabsRef.current = fileTabsRef.current.filter(
-        (tab) => tab.id === tabId
-      )
-      setFileTabs((prev) => {
-        const remaining = prev.filter((tab) => tab.id === tabId)
-        if (remaining.length === 0) return prev
-
-        const slots = batchCloseSlots(prev, (tab) => tab.id !== tabId)
-        for (const [closing, slot] of slots) {
-          finishOpenSettleClosed(closing.id)
-          pendingMaximizeOnSuccessRef.current.delete(closing.id)
-          // `pushClosedTab` is idempotent per tab id, which is what makes this
-          // safe inside an updater React may invoke more than once.
-          const closed = snapshotFileTab(closing, slot)
-          if (closed) pushClosedTab(closed)
-          if (closing.kind === "browser") {
-            pushClosedTab(closedBrowserTab(closing, slot))
-            releaseBrowserTab(closing.id)
-          }
-          inFlightLoadsRef.current.delete(closing.id)
-          pendingForgetRef.current.add(closing.id)
-        }
-
-        setActiveFileTabId(tabId)
-        activeFileTabIdRef.current = tabId
-        activateFilePane()
-        return remaining
-      })
-    },
-    [activateFilePane, bumpTabIncarnation, finishOpenSettleClosed]
+    [activateConversationPane, activateFilePane, t]
   )
 
   const closeOtherFileTabs = useCallback(
@@ -4315,32 +3726,50 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
         closeScopeFileTabs(tabId)
         return
       }
-      // Missing keep tab → no-op (matches pre-existing closeOtherFileTabs).
-      if (!fileTabsRef.current.some((tab) => tab.id === tabId)) return
-      const check = checkDirtyClose(fileTabsRef.current, isDirtyFileTab, {
-        kind: "others",
-        keepTabId: tabId,
+      setFileTabs((prev) => {
+        const remaining = prev.filter((tab) => tab.id === tabId)
+        if (remaining.length === 0) return prev
+
+        const closingTabs = prev.filter((tab) => tab.id !== tabId)
+        if (closingTabs.some(isDirtyFileTab)) {
+          const confirmed = window.confirm(t("confirmCloseOtherDirtyTabs"))
+          if (!confirmed) return prev
+        }
+
+        // `pushClosedTab` is idempotent per tab id, which is what makes this
+        // safe inside an updater React may invoke more than once.
+        const slots = batchCloseSlots(prev, (tab) => tab.id !== tabId)
+        for (const [closing, slot] of slots) {
+          const closed = snapshotFileTab(closing, slot)
+          if (closed) pushClosedTab(closed)
+          if (closing.kind === "browser") {
+            pushClosedTab(closedBrowserTab(closing, slot))
+            releaseBrowserTab(closing.id)
+          }
+          pendingForgetRef.current.add(closing.id)
+          inFlightLoadsRef.current.delete(closing.id)
+        }
+
+        setActiveFileTabId(tabId)
+        activateFilePane()
+        return remaining
       })
-      if (check.requiresConfirmation) {
-        const targetIds = fileTabsRef.current
-          .filter((tab) => tab.id !== tabId)
-          .map((tab) => tab.id)
-        setPendingDirtyClose({ kind: "others", keepTabId: tabId, targetIds })
-        return
-      }
-      closeOtherFileTabsNow(tabId)
     },
-    [closeOtherFileTabsNow, closeScopeFileTabs]
+    [setActiveFileTabId, activateFilePane, closeScopeFileTabs, t]
   )
 
-  const closeAllFileTabsNow = useCallback(() => {
-    for (const tab of fileTabsRef.current) {
-      bumpTabIncarnation(tab.id)
+  const closeAllFileTabs = useCallback(() => {
+    if (useFolderTabsStore.getState().enabled) {
+      closeScopeFileTabs(null)
+      return
     }
-    fileTabsRef.current = []
     setFileTabs((prev) => {
+      if (prev.some(isDirtyFileTab)) {
+        const confirmed = window.confirm(t("confirmCloseAllDirtyTabs"))
+        if (!confirmed) return prev
+      }
+
       for (const [tab, slot] of batchCloseSlots(prev)) {
-        finishOpenSettleClosed(tab.id)
         const closed = snapshotFileTab(tab, slot)
         if (closed) pushClosedTab(closed)
         if (tab.kind === "browser") {
@@ -4351,126 +3780,12 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
 
       for (const tab of prev) pendingForgetRef.current.add(tab.id)
       inFlightLoadsRef.current.clear()
-      openSettleDeferredRef.current.clear()
-      pendingMaximizeOnSuccessRef.current.clear()
       setActiveFileTabId(null)
-      activeFileTabIdRef.current = null
       setPreviewFileTabIds(new Set())
       activateConversationPane()
       return []
     })
-  }, [activateConversationPane, bumpTabIncarnation, finishOpenSettleClosed])
-
-  /**
-   * Close exactly the snapshotted ids (used after dirty-close confirm).
-   * Optional preferredActiveId: after close-others confirm, activate the
-   * keep tab when it still exists (do not fall back to next[last]).
-   */
-  const closeFileTabsByIdsNow = useCallback(
-    (ids: readonly string[], preferredActiveId?: string | null) => {
-      const idSet = new Set(ids)
-      if (idSet.size === 0) return
-      const closingIds = fileTabsRef.current
-        .filter((tab) => idSet.has(tab.id))
-        .map((tab) => tab.id)
-      if (closingIds.length === 0) return
-      for (const closingId of closingIds) {
-        bumpTabIncarnation(closingId)
-      }
-      fileTabsRef.current = fileTabsRef.current.filter(
-        (tab) => !idSet.has(tab.id)
-      )
-      setFileTabs((prev) => {
-        const slots = batchCloseSlots(prev, (tab) => idSet.has(tab.id))
-        if (slots.length === 0) return prev
-        for (const [closing, slot] of slots) {
-          finishOpenSettleClosed(closing.id)
-          pendingMaximizeOnSuccessRef.current.delete(closing.id)
-          const closed = snapshotFileTab(closing, slot)
-          if (closed) pushClosedTab(closed)
-          if (closing.kind === "browser") {
-            pushClosedTab(closedBrowserTab(closing, slot))
-            releaseBrowserTab(closing.id)
-          }
-          inFlightLoadsRef.current.delete(closing.id)
-        }
-        const next = prev.filter((tab) => !idSet.has(tab.id))
-        setPreviewFileTabIds((prevPreview) => {
-          let changed = false
-          const updated = new Set(prevPreview)
-          for (const id of idSet) {
-            if (updated.delete(id)) changed = true
-          }
-          return changed ? updated : prevPreview
-        })
-        setActiveFileTabId((current) => {
-          const remainingIds = next.map((tab) => tab.id)
-          const nextId = pickActiveAfterBulkClose(
-            remainingIds,
-            current,
-            idSet,
-            preferredActiveId
-          )
-          if (nextId === current) return current
-          if (nextId == null) {
-            activateConversationPane()
-            activeFileTabIdRef.current = null
-            return null
-          }
-          activeFileTabIdRef.current = nextId
-          activateFilePane()
-          return nextId
-        })
-        return next
-      })
-    },
-    [
-      activateConversationPane,
-      activateFilePane,
-      bumpTabIncarnation,
-      finishOpenSettleClosed,
-    ]
-  )
-
-  const closeAllFileTabs = useCallback(() => {
-    if (useFolderTabsStore.getState().enabled) {
-      closeScopeFileTabs(null)
-      return
-    }
-    const check = checkDirtyClose(fileTabsRef.current, isDirtyFileTab, {
-      kind: "all",
-    })
-    if (check.requiresConfirmation) {
-      setPendingDirtyClose({
-        kind: "all",
-        targetIds: fileTabsRef.current.map((tab) => tab.id),
-      })
-      return
-    }
-    closeAllFileTabsNow()
-  }, [closeAllFileTabsNow, closeScopeFileTabs])
-
-  // HARD RULE: effects OUTSIDE setState updaters (StrictMode double-invoke).
-  const confirmDirtyClose = useCallback(() => {
-    const current = pendingDirtyCloseRef.current
-    if (!current) return
-    pendingDirtyCloseRef.current = null
-    setPendingDirtyClose(null)
-    if (current.kind === "one") {
-      closeFileTabNow(current.tabId)
-      return
-    }
-    if (current.kind === "others") {
-      // Keep-tab activation must match clean closeOtherFileTabsNow.
-      closeFileTabsByIdsNow(current.targetIds, current.keepTabId)
-      return
-    }
-    if (current.kind === "scope") {
-      closeScopeFileTabs(current.keepId, true)
-      return
-    }
-    closeFileTabsByIdsNow(current.targetIds)
-  }, [closeFileTabNow, closeFileTabsByIdsNow, closeScopeFileTabs])
+  }, [setActiveFileTabId, activateConversationPane, closeScopeFileTabs, t])
 
   const reorderFileTabs = useCallback((tabs: FileWorkspaceTab[]) => {
     const folderTabs = useFolderTabsStore.getState()
@@ -4502,10 +3817,8 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
   // budget, drop the least-recently-active buffers (content + git base;
   // metadata/etag survive) and flag them stale — activation refetches
   // through the existing stale machinery. Dirty/loading/saving tabs are
-  // never touched. Transient translation tabs are pathless (no disk
-  // refetch) and must keep their content until the user closes them.
-  // Converges in one pass: unloaded tabs hold no content, so they stop
-  // being candidates.
+  // never touched. Converges in one pass: unloaded tabs hold no content,
+  // so they stop being candidates.
   useEffect(() => {
     const candidates = fileTabs
       .filter(
@@ -4515,9 +3828,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
           !tab.isDirty &&
           !tab.loading &&
           tab.saveState !== "saving" &&
-          tab.content.length > 0 &&
-          !tab.snapshotSource &&
-          tab.transient?.type !== "translation"
+          tab.content.length > 0
       )
       .map((tab) => ({
         id: tab.id,
@@ -4537,28 +3848,13 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       HIDDEN_TAB_CONTENT_BUDGET_CHARS
     )
     if (toUnload.size === 0) return
-    const snapshotIncarnations = new Map(
-      [...toUnload].map((tabId) => [tabId, currentSnapshotIncarnation(tabId)])
-    )
 
     setFileTabs((prev) =>
       prev.map((tab) => {
         if (!toUnload.has(tab.id) || tab.kind !== "file") return tab
-        const snapshotIncarnation = snapshotIncarnations.get(tab.id)
-        if (
-          snapshotIncarnation === undefined ||
-          !isSnapshotIncarnationCurrent(tab.id, snapshotIncarnation)
-        ) {
-          return tab
-        }
         // Atomic re-check: a keystroke/save enqueued in the same batch
         // must win over the eviction.
-        if (
-          tab.snapshotSource ||
-          tab.isDirty ||
-          tab.loading ||
-          tab.saveState === "saving"
-        ) {
+        if (tab.isDirty || tab.loading || tab.saveState === "saving") {
           return tab
         }
         return {
@@ -4570,12 +3866,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
         }
       })
     )
-  }, [
-    fileTabs,
-    activeFileTabId,
-    currentSnapshotIncarnation,
-    isSnapshotIncarnationCurrent,
-  ])
+  }, [fileTabs, activeFileTabId])
 
   // Once the active tab is clean and settled (e.g. the user reloaded, or a
   // successful save resolved the divergence), any conflict recorded for
@@ -4605,7 +3896,6 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
   useOpenFileTabsWatch({
     fileTabs,
     fileTabsRef,
-    snapshotIncarnationByTabIdRef,
     activeFileTabIdRef,
     activeFileTab,
     allFolders,
@@ -4631,110 +3921,6 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
     })
   }, [])
 
-  const beginTranslateRequest = useCallback((sourceTabId: string) => {
-    // Module-scoped gens survive WorkspaceProvider remounts so a completed
-    // translate_document is not discarded solely because the React tree
-    // rebuilt while the long-running IPC was in flight.
-    return nextTranslateRequestGen(sourceTabId)
-  }, [])
-
-  const openTranslationResultTab = useCallback(
-    (input: {
-      sourceTabId: string
-      requestGen: number
-      content: string
-      locale: string
-      format: DocumentTranslateFormat
-      sourcePath: string | null
-      sourceContentHash: string
-      sourceTitle: string
-    }): string | null => {
-      if (!providerAliveRef.current) return null
-      if (!isCurrentTranslateRequestGen(input.sourceTabId, input.requestGen)) {
-        return null
-      }
-      if (typeof input.content !== "string" || !input.content.trim()) {
-        return null
-      }
-
-      const sourceName =
-        input.sourceTitle ||
-        (input.sourcePath
-          ? input.sourcePath.replace(/\\/g, "/").split("/").pop() || "document"
-          : "document")
-      const suggestedName = buildSuggestedTranslationName(
-        sourceName,
-        input.locale
-      )
-      const tabId = buildTranslationTabId(
-        input.sourceTabId,
-        input.locale,
-        input.requestGen
-      )
-      const language = input.format === "plainText" ? "plaintext" : "markdown"
-      const title = tFiles("translationTabTitle", {
-        name: sourceName,
-        locale: input.locale,
-      })
-
-      const transient: TranslationTransientMeta = {
-        type: "translation",
-        sourceTabId: input.sourceTabId,
-        sourcePath: input.sourcePath,
-        sourceContentHash: input.sourceContentHash,
-        locale: input.locale,
-        format: input.format,
-        suggestedName,
-      }
-
-      const tab: FileWorkspaceTab = {
-        id: tabId,
-        kind: "file",
-        folderId: null,
-        title,
-        description: suggestedName,
-        path: null,
-        language,
-        content: input.content,
-        loading: false,
-        savedContent: input.content,
-        isDirty: false,
-        etag: null,
-        mtimeMs: null,
-        readonly: true,
-        lineEnding: "lf",
-        saveState: "idle",
-        saveError: null,
-        hasLoadedSuccessfully: true,
-        transient,
-      }
-
-      // Replace existing same-id tab (re-run with same gen is rare) or append.
-      setFileTabs((prev) => {
-        const idx = prev.findIndex((t) => t.id === tabId)
-        const next =
-          idx >= 0 ? prev.map((t, i) => (i === idx ? tab : t)) : [...prev, tab]
-        fileTabsRef.current = next
-        return next
-      })
-      setActiveFileTabId(tabId)
-      activeFileTabIdRef.current = tabId
-      activateFilePane()
-      // User-initiated translate success → maximize (same policy as open).
-      setMaximizedPane("files")
-      if (language === "markdown") {
-        setPreviewFileTabIds((prev) => {
-          if (prev.has(tabId)) return prev
-          const next = new Set(prev)
-          next.add(tabId)
-          return next
-        })
-      }
-      return tabId
-    },
-    [activateFilePane, tFiles]
-  )
-
   // Stable for the provider's lifetime: every callback reads mutable state
   // through refs or functional updaters, never through render-scoped
   // closures, so this memo's inputs only change if a callback identity
@@ -4750,7 +3936,6 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       closeAllFileTabs,
       reorderFileTabs,
       openFilePreview,
-      openResolvedImagePreview,
       reloadOpenFileBackground,
       applyExternalReload,
       markTabsStale,
@@ -4764,12 +3949,13 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       updateActiveFileContent,
       updateFileTabContent,
       saveActiveFile,
+      fileTabBuffer,
+      tryUpdateFileTabContent,
+      saveFileTab,
       setFileTabComposing,
       reloadActiveFile,
       toggleFileTabPreview,
       toggleFilesMaximized,
-      beginTranslateRequest,
-      openTranslationResultTab,
       toggleConversationMaximized,
       openBrowserTab,
       adoptBrowserTab,
@@ -4787,7 +3973,6 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       closeAllFileTabs,
       reorderFileTabs,
       openFilePreview,
-      openResolvedImagePreview,
       reloadOpenFileBackground,
       applyExternalReload,
       markTabsStale,
@@ -4801,12 +3986,13 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       updateActiveFileContent,
       updateFileTabContent,
       saveActiveFile,
+      fileTabBuffer,
+      tryUpdateFileTabContent,
+      saveFileTab,
       setFileTabComposing,
       reloadActiveFile,
       toggleFileTabPreview,
       toggleFilesMaximized,
-      beginTranslateRequest,
-      openTranslationResultTab,
       toggleConversationMaximized,
       openBrowserTab,
       adoptBrowserTab,
@@ -4874,40 +4060,6 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
             <MonacoModelProvider fileTabs={fileTabs}>
               {children}
             </MonacoModelProvider>
-            <AlertDialog
-              open={pendingDirtyClose !== null}
-              onOpenChange={(open) => {
-                if (!open) setPendingDirtyClose(null)
-              }}
-            >
-              <AlertDialogContent>
-                <AlertDialogHeader>
-                  <AlertDialogTitle>{t("dirtyCloseTitle")}</AlertDialogTitle>
-                  <AlertDialogDescription>
-                    {pendingDirtyClose?.kind === "one"
-                      ? t("confirmCloseDirtyTab", {
-                          title: pendingDirtyClose.title,
-                        })
-                      : pendingDirtyClose?.kind === "others" ||
-                          (pendingDirtyClose?.kind === "scope" &&
-                            pendingDirtyClose.keepId != null)
-                        ? t("confirmCloseOtherDirtyTabs")
-                        : pendingDirtyClose
-                          ? t("confirmCloseAllDirtyTabs")
-                          : null}
-                  </AlertDialogDescription>
-                </AlertDialogHeader>
-                <AlertDialogFooter>
-                  <AlertDialogCancel>{t("dirtyCloseCancel")}</AlertDialogCancel>
-                  <AlertDialogAction
-                    variant="destructive"
-                    onClick={confirmDirtyClose}
-                  >
-                    {t("dirtyCloseConfirm")}
-                  </AlertDialogAction>
-                </AlertDialogFooter>
-              </AlertDialogContent>
-            </AlertDialog>
           </WorkspaceFileTabsContext.Provider>
         </WorkspaceExternalConflictContext.Provider>
       </WorkspaceViewContext.Provider>

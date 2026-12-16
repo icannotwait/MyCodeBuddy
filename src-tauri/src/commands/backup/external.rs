@@ -99,9 +99,7 @@ pub fn add_external_sources(
     )
 }
 
-/// Pack caller-resolved sources (DeepSeek runtime env, tests) with the same
-/// SQLite snapshot / progress path as [`add_external_sources`].
-pub(crate) fn add_external_sources_with(
+fn add_external_sources_with(
     builder: &mut ArchiveBuilder,
     scratch: &Path,
     sources: &[ExternalSource],
@@ -307,7 +305,10 @@ fn pack_sqlite_store(
         }
         Err(reason) => {
             let _ = std::fs::remove_file(&snap);
-            tracing::error!("[BACKUP] {} not archived: {reason}", live_db.display());
+            tracing::error!(
+                "[BACKUP] {} not archived: {reason}",
+                live_db.display()
+            );
             degraded.push(DegradedSqlite {
                 agent: agent.to_string(),
                 archive_path: entry_name.to_string(),
@@ -325,7 +326,7 @@ fn page_copy_readonly(src: &Path, dest: &Path) -> Result<(), rusqlite::Error> {
         src,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    conn.backup(rusqlite::DatabaseName::Main, dest, None)
+    conn.backup(rusqlite::MAIN_DB, dest, rusqlite::backup::NO_PROGRESS)
 }
 
 /// Byte-level identity of a store *group*, used to prove the main file and its
@@ -450,18 +451,18 @@ fn recover_on_private_copy(
 fn recover_and_page_copy(copy_db: &Path, dest: &Path) -> Result<(), rusqlite::Error> {
     let _ = std::fs::remove_file(dest);
     let conn = Connection::open(copy_db)?;
-    conn.backup(rusqlite::DatabaseName::Main, dest, None)
+    conn.backup(rusqlite::MAIN_DB, dest, rusqlite::backup::NO_PROGRESS)
 }
 
 /// Scan a (plaintext) backup ZIP for external entries whose live target already
 /// exists, so the UI can surface conflicts before any write.
-pub(crate) fn scan_external_conflicts(
+pub fn scan_external_conflicts(
     zip_path: &Path,
 ) -> Result<Vec<ExternalConflict>, AppCommandError> {
     scan_external_conflicts_with_sources(zip_path, &external_transcript_sources())
 }
 
-pub(crate) fn scan_external_conflicts_with_sources(
+fn scan_external_conflicts_with_sources(
     zip_path: &Path,
     sources: &[ExternalSource],
 ) -> Result<Vec<ExternalConflict>, AppCommandError> {
@@ -471,13 +472,18 @@ pub(crate) fn scan_external_conflicts_with_sources(
     let mut conflicts = Vec::new();
     for i in 0..ar.len() {
         let entry = ar.by_index(i).map_err(|_| unknown_format_error())?;
-        if entry.is_dir() {
-            continue;
-        }
-        let Some(rel) = entry.enclosed_name() else {
+        // The name as stored, judged as restore judges it
+        // (`archive::extract_all`): one this system cannot use is skipped
+        // there, so it can conflict with nothing here. A directory entry
+        // (trailing `/`) has an empty last segment and is passed over too —
+        // `entry.is_dir()` would also take a Unix file whose name ends in `\`.
+        let Ok(name) = entry.name() else {
             continue;
         };
-        let rel_str = to_slash(&rel);
+        let rel_str = name.into_owned();
+        if super::archive::host_rel_path(&rel_str).is_none() {
+            continue;
+        }
         let Some((agent, base, target)) = map_external_to_target(&rel_str, sources) else {
             continue;
         };
@@ -538,34 +544,55 @@ pub struct ExternalRestoreReport {
 /// Write already-extracted `external/<agent>/…` files from `staged_external`
 /// back to their original CLI locations, honoring `policy`. Never overwrites a
 /// conflicting file under `SkipExisting`.
+///
+/// `unextracted` lists the archive entries staging skipped because their names
+/// cannot be files on this system (`archive::extract_all`): they are absent
+/// from `staged_external` but were in the archive, which matters to the checks
+/// below that ask what the archive carried.
 pub fn restore_external_from_staging(
     staged_external: &Path,
+    unextracted: &[String],
     policy: ConflictPolicy,
     cancel: &CancellationToken,
 ) -> Result<ExternalRestoreReport, AppCommandError> {
-    restore_external_with_sources(
+    restore_external_with(
         staged_external,
         &external_transcript_sources(),
+        unextracted,
         policy,
         cancel,
     )
 }
 
-pub(crate) fn restore_external_with_sources(
+#[cfg(test)]
+fn restore_external_with_sources(
     staged_external: &Path,
     sources: &[ExternalSource],
     policy: ConflictPolicy,
     cancel: &CancellationToken,
 ) -> Result<ExternalRestoreReport, AppCommandError> {
+    restore_external_with(staged_external, sources, &[], policy, cancel)
+}
+
+fn restore_external_with(
+    staged_external: &Path,
+    sources: &[ExternalSource],
+    unextracted: &[String],
+    policy: ConflictPolicy,
+    cancel: &CancellationToken,
+) -> Result<ExternalRestoreReport, AppCommandError> {
     let mut report = ExternalRestoreReport::default();
+    // Lowercased: on a case-insensitive staging volume `Run/` and `run/` from
+    // the archive land in one directory, and the walk below spells it however
+    // the first one did. Over-matching only refuses more, which is safe.
+    let unextracted: HashSet<String> = unextracted.iter().map(|n| n.to_lowercase()).collect();
 
     for entry in walkdir::WalkDir::new(staged_external).follow_links(false) {
         if cancel.is_cancelled() {
             return Err(cancelled_error());
         }
-        let entry = entry.map_err(|e| {
-            AppCommandError::io_error("Walk staged transcripts").with_detail(e.to_string())
-        })?;
+        let entry = entry
+            .map_err(|e| AppCommandError::io_error("Walk staged transcripts").with_detail(e.to_string()))?;
         if !entry.file_type().is_file() {
             continue;
         }
@@ -602,7 +629,11 @@ pub(crate) fn restore_external_with_sources(
         // header does not record the current WAL's salt), so refuse: the live
         // store keeps its own good copy, and SideLocation hands the raw files
         // over for the user to decide about.
-        if sqlite_store && sidecar_of(entry.path(), "-wal").exists() {
+        // The `-wal` counts as packed when staging skipped it for its name (it
+        // is one character longer, so it can be the only one over a length
+        // limit): the pair is just as unprovable, only half of it is missing.
+        let wal_unextracted = unextracted.contains(&format!("{archive_path}-wal").to_lowercase());
+        if sqlite_store && (sidecar_of(entry.path(), "-wal").exists() || wal_unextracted) {
             report.refused.push(RefusedExternal {
                 archive_path,
                 target_path: target.to_string_lossy().into_owned(),
@@ -656,11 +687,7 @@ fn restore_one(
     // parent is a symlink — otherwise `create_dir_all`/rename would follow it
     // and write outside the agent's tree.
     if !parent_chain_is_safe(base, parent) {
-        tracing::warn!(
-            "[RESTORE] external: symlinked parent under {}, skipping {}",
-            base.display(),
-            target.display()
-        );
+        tracing::warn!("[RESTORE] external: symlinked parent under {}, skipping {}", base.display(), target.display());
         return FileOutcome::Failed;
     }
     if let Err(e) = std::fs::create_dir_all(parent) {
@@ -685,25 +712,17 @@ fn restore_one(
             // race. On a copy failure, remove the partial file we just created
             // so no half-written transcript is left at the live path.
             match OpenOptions::new().write(true).create_new(true).open(target) {
-                Ok(mut out) => {
-                    match File::open(src).and_then(|mut i| std::io::copy(&mut i, &mut out)) {
-                        Ok(_) => FileOutcome::Written,
-                        Err(e) => {
-                            tracing::error!(
-                                "[RESTORE] external: write {} failed: {e}",
-                                target.display()
-                            );
-                            let _ = std::fs::remove_file(target);
-                            FileOutcome::Failed
-                        }
+                Ok(mut out) => match File::open(src).and_then(|mut i| std::io::copy(&mut i, &mut out)) {
+                    Ok(_) => FileOutcome::Written,
+                    Err(e) => {
+                        tracing::error!("[RESTORE] external: write {} failed: {e}", target.display());
+                        let _ = std::fs::remove_file(target);
+                        FileOutcome::Failed
                     }
-                }
+                },
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => FileOutcome::Skipped,
                 Err(e) => {
-                    tracing::error!(
-                        "[RESTORE] external: create {} failed: {e}",
-                        target.display()
-                    );
+                    tracing::error!("[RESTORE] external: create {} failed: {e}", target.display());
                     FileOutcome::Failed
                 }
             }
@@ -720,10 +739,7 @@ fn restore_one(
                 Ok(())
             })();
             if let Err(e) = write {
-                tracing::error!(
-                    "[RESTORE] external: stage temp for {} failed: {e}",
-                    target.display()
-                );
+                tracing::error!("[RESTORE] external: stage temp for {} failed: {e}", target.display());
                 let _ = std::fs::remove_file(&tmp);
                 return FileOutcome::Failed;
             }
@@ -733,10 +749,7 @@ fn restore_one(
                 let _ = std::fs::remove_file(target);
             }
             if let Err(e) = std::fs::rename(&tmp, target) {
-                tracing::error!(
-                    "[RESTORE] external: publish {} failed: {e}",
-                    target.display()
-                );
+                tracing::error!("[RESTORE] external: publish {} failed: {e}", target.display());
                 let _ = std::fs::remove_file(&tmp);
                 return FileOutcome::Failed;
             }
@@ -917,10 +930,7 @@ fn publish_sqlite(src: &Path, target: &Path, parent: &Path) -> FileOutcome {
             Ok(()) => dismantled = true,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
-                tracing::error!(
-                    "[RESTORE] external: remove {} failed: {e}",
-                    victim.display()
-                );
+                tracing::error!("[RESTORE] external: remove {} failed: {e}", victim.display());
                 return fail_publication(&tmp, target, dismantled);
             }
         }
@@ -941,10 +951,7 @@ fn publish_sqlite(src: &Path, target: &Path, parent: &Path) -> FileOutcome {
     // 5. Single rename — the archive holds exactly one file per store, so
     //    there is no multi-file publication to be interrupted halfway.
     if let Err(e) = std::fs::rename(&tmp, target) {
-        tracing::error!(
-            "[RESTORE] external: publish {} failed: {e}",
-            target.display()
-        );
+        tracing::error!("[RESTORE] external: publish {} failed: {e}", target.display());
         return fail_publication(&tmp, target, dismantled);
     }
     // Past the point of no return: the new database is in place, so a failure
@@ -1086,7 +1093,6 @@ fn to_slash(rel: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parsers::external_transcript_sources;
 
     fn dir_source(agent: &'static str, root: PathBuf) -> ExternalSource {
         ExternalSource {
@@ -1151,8 +1157,7 @@ mod tests {
         assert_eq!(base, store.root);
         assert_eq!(target, store.root.join("objects").join("aa").join(&hex));
         assert!(
-            map_external_to_target("external/deepseek-attachments/tmp/staged", store_only)
-                .is_none()
+            map_external_to_target("external/deepseek-attachments/tmp/staged", store_only).is_none()
         );
         assert!(map_external_to_target(
             "external/deepseek-attachments/request-images/aa/bb",
@@ -1216,9 +1221,13 @@ mod tests {
         let cancel = CancellationToken::new();
 
         // SkipExisting: conflict reported + untouched; fresh file restored.
-        let report =
-            restore_external_with_sources(&staged, &sources, ConflictPolicy::SkipExisting, &cancel)
-                .unwrap();
+        let report = restore_external_with_sources(
+            &staged,
+            &sources,
+            ConflictPolicy::SkipExisting,
+            &cancel,
+        )
+        .unwrap();
         assert_eq!(report.skipped_conflicts.len(), 1);
         assert!(report.skipped_conflicts[0].ends_with("exists.jsonl"));
         assert_eq!(
@@ -2121,10 +2130,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(
-            !sidecar_of(&live_db, "-wal").exists(),
-            "the wal was removed"
-        );
+        assert!(!sidecar_of(&live_db, "-wal").exists(), "the wal was removed");
         let preserved: Vec<PathBuf> = std::fs::read_dir(&live_dir)
             .unwrap()
             .filter_map(|e| e.ok())
@@ -2209,6 +2215,41 @@ mod tests {
             RefusalReason::LegacyUnprovableSqlitePair
         );
         assert!(report.refused[0].archive_path.ends_with("store.db"));
+    }
+
+    /// Staging skipped the pair's `-wal` for its name, so only the `.db` was
+    /// extracted: the pair is still refused, not restored half.
+    #[test]
+    fn legacy_pair_with_an_unextracted_wal_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("external");
+        let chats = staged.join("cursor").join("abc");
+        std::fs::create_dir_all(&chats).unwrap();
+        std::fs::write(chats.join("store.db"), b"ARCHIVE-DB").unwrap();
+
+        let live_root = dir.path().join("live");
+        let live_db = live_root.join("abc").join("store.db");
+        std::fs::create_dir_all(live_db.parent().unwrap()).unwrap();
+        std::fs::write(&live_db, b"MINE").unwrap();
+
+        let sources = vec![sqlite_dir_source("cursor", live_root.clone())];
+        // Spelled as the archive had it; staging merged it into `abc/`.
+        let unextracted = vec!["external/cursor/ABC/store.db-wal".to_string()];
+        let report = restore_external_with(
+            &staged,
+            &sources,
+            &unextracted,
+            ConflictPolicy::Overwrite,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read(&live_db).unwrap(), b"MINE");
+        assert_eq!(report.refused.len(), 1, "{report:?}");
+        assert_eq!(
+            report.refused[0].reason,
+            RefusalReason::LegacyUnprovableSqlitePair
+        );
     }
 
     /// The refusal is per entry, not per source: a store in the same legacy

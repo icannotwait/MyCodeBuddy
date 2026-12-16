@@ -102,6 +102,12 @@ pub struct StagedRestore {
     /// not touched.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused_external: Vec<super::external::RefusedExternal>,
+    /// Files in the archive whose names cannot be file names on this system
+    /// (a Linux `a\b` restored on Windows), as the archive names them. They
+    /// were not restored; everything else was. At most
+    /// [`archive::MAX_UNSUPPORTED_NAMES`] — past that, staging fails instead.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped_unsupported_names: Vec<String>,
     /// Set when the requested external mode could not be honored and a safer
     /// one was used instead. Never an error: the core restore is already
     /// committed by this point, so failing the call would tell the UI "don't
@@ -166,12 +172,23 @@ struct PendingRestore {
 
 impl PendingRestore {
     /// Sections this marker authorizes, normalized against the table this
-    /// binary knows.
+    /// binary knows. The extensions' part is not a section: it is read from
+    /// the raw list ([`Self::extensions_declared`]).
     fn sections(&self) -> Vec<String> {
         match self.managed_sections.as_deref() {
-            Some(list) => sections::normalize_section_ids(list),
+            Some(list) => {
+                sections::normalize_section_ids(&super::extensions::without_extensions(list))
+            }
             None => legacy_section_ids(),
         }
+    }
+
+    /// Whether this marker authorizes replacing the extensions root
+    /// (`super::extensions`), as one more unit after the sections.
+    fn extensions_declared(&self) -> bool {
+        self.managed_sections
+            .as_deref()
+            .is_some_and(super::extensions::declares_extensions)
     }
 }
 
@@ -237,7 +254,7 @@ pub(crate) async fn stage_restore_core(
     // The manifest already knows the plaintext total, so extraction reports a
     // real fraction rather than sitting indeterminate.
     let total = manifest.total_bytes();
-    tokio::task::spawn_blocking(move || -> Result<(), AppCommandError> {
+    let skipped_unsupported_names = tokio::task::spawn_blocking(move || {
         let mut prog = |path: &str, processed: u64| {
             emit_progress(
                 &emitter_c,
@@ -248,17 +265,23 @@ pub(crate) async fn stage_restore_core(
                 Some(path.to_string()),
             );
         };
-        archive::extract_all(&zip_c, &staging_c, &manifest_c, &cancel_c, &mut prog)?;
-        archive::verify_checksums(&staging_c, &manifest_c, &cancel_c)
+        let skipped = archive::extract_all(&zip_c, &staging_c, &manifest_c, &cancel_c, &mut prog)?;
+        archive::verify_checksums(&staging_c, &manifest_c, &skipped, &cancel_c)?;
+        // The links of the extensions' installed revisions, which the
+        // archive carries as a list (`super::extensions`).
+        super::extensions::restore_links(&staging_c)?;
+        Ok::<_, AppCommandError>(skipped)
     })
     .await
     .map_err(spawn_err)??;
+    if !skipped_unsupported_names.is_empty() {
+        tracing::warn!(
+            "[RESTORE] skipped {} file(s) whose names this system cannot use: {:?}",
+            skipped_unsupported_names.len(),
+            skipped_unsupported_names
+        );
+    }
     emit(emitter, op_id, BackupPhase::Verifying);
-    crate::roundtable::RoundtableStore::validate_backup_objects(
-        &staging_root.join("db/codeg.db"),
-        &staging_root.join("roundtable-objects"),
-    )
-    .await?;
 
     // Force-create the staged directory of every `AlwaysReplace` section this
     // archive DECLARES, so "the backup had nothing here" is representable and
@@ -289,6 +312,7 @@ pub(crate) async fn stage_restore_core(
         restored_external_path: None,
         skipped_conflicts: Vec::new(),
         refused_external: Vec::new(),
+        skipped_unsupported_names,
         external_downgraded: None,
     })
 }
@@ -344,7 +368,16 @@ pub(crate) async fn dispatch_external_after_stage(
         }
     }
 
-    match handle_external(&staging_root, data_dir, &staged.manifest, effective, cancel).await {
+    match handle_external(
+        &staging_root,
+        data_dir,
+        &staged.manifest,
+        &staged.skipped_unsupported_names,
+        effective,
+        cancel,
+    )
+    .await
+    {
         Ok((path, report)) => {
             if let (Some(d), Some(p)) = (staged.external_downgraded.as_mut(), path.as_ref()) {
                 d.path = p.clone();
@@ -369,7 +402,9 @@ pub(crate) async fn dispatch_external_after_stage(
 /// Agents whose process could still be holding a transcript open. A torn-down
 /// or errored connection has no writer behind it, so counting it would
 /// downgrade a restore that was perfectly safe.
-async fn live_agent_names(connections: &crate::acp::manager::ConnectionManager) -> Vec<String> {
+async fn live_agent_names(
+    connections: &crate::acp::manager::ConnectionManager,
+) -> Vec<String> {
     // One call, not "list the map then ask about draining": `disconnect`
     // removes the map entry and registers the draining child under a single
     // lock, and only this query observes both under that same lock. Reading
@@ -550,13 +585,15 @@ pub fn rollback_to_snapshot_core(
     // anything else.
     let mut declared: Vec<String> = manifest.present.clone();
     declared.extend(manifest.absent.iter().cloned());
+    // The extensions root is a unit of its own (`super::extensions`), kept
+    // through the normalization so a rollback puts it back or removes it too.
     let pending = PendingRestore {
         staging_dir: dir.to_string_lossy().into_owned(),
         created_at: Utc::now().to_rfc3339(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         latest_migration: String::new(),
-        managed_sections: Some(sections::normalize_section_ids(&declared)),
-        absent_sections: sections::normalize_section_ids(&manifest.absent),
+        managed_sections: Some(super::extensions::normalize_declaration(&declared)),
+        absent_sections: super::extensions::normalize_declaration(&manifest.absent),
     };
     commit_pending_marker(data_dir, &pending)?;
     Ok(dir.to_string_lossy().into_owned())
@@ -601,13 +638,32 @@ pub fn discard_pending_restore_core(data_dir: &Path) -> Result<bool, AppCommandE
 /// `paths::*` resolvers (production), then delegates to
 /// [`apply_pending_restore_with_paths`]. Tests call the inner fn with temp
 /// paths so they never touch the real `~/.codeg`.
-pub fn apply_pending_restore_on_startup(data_dir: &Path) -> Result<RestoreApplied, std::io::Error> {
+pub fn apply_pending_restore_on_startup(
+    data_dir: &Path,
+) -> Result<RestoreApplied, std::io::Error> {
     apply_pending_restore_with_paths(data_dir, &LiveRoots::resolve(data_dir))
 }
 
 pub(crate) fn apply_pending_restore_with_paths(
     data_dir: &Path,
     live_roots: &LiveRoots,
+) -> Result<RestoreApplied, std::io::Error> {
+    apply_pending_restore_with(data_dir, live_roots, &super::extensions::live_extensions)
+}
+
+/// [`apply_pending_restore_with_paths`] with the installer's backup side
+/// given: `extensions(data_dir)` names the live extensions root and takes
+/// `extensions.lock`. Called only when the marker carries the extensions'
+/// part.
+///
+/// Lock order (plan deltas D35): plugins → skills → extensions. The
+/// extensions lock is taken last and held until every unit has moved; not
+/// had in time, nothing moves and the marker stays for the next start, like
+/// the other two.
+pub(crate) fn apply_pending_restore_with(
+    data_dir: &Path,
+    live_roots: &LiveRoots,
+    extensions: &super::extensions::ExtensionsSide,
 ) -> Result<RestoreApplied, std::io::Error> {
     let marker = data_dir.join(PENDING_MARKER);
     if !marker.is_file() {
@@ -632,8 +688,7 @@ pub(crate) fn apply_pending_restore_with_paths(
 
     tracing::info!(
         "[RESTORE] applying staged restore (backup app_version={}, migration={})",
-        pending.app_version,
-        pending.latest_migration
+        pending.app_version, pending.latest_migration
     );
 
     // The snapshot directory is DERIVED from the marker, so every retry of the
@@ -643,11 +698,16 @@ pub(crate) fn apply_pending_restore_with_paths(
     let backup_dir = data_dir.join(SAFETY_DIR).join(snapshot_dir_name(&pending));
     std::fs::create_dir_all(&backup_dir)?;
 
-    let units = swap_units(&staging, data_dir, live_roots, &backup_dir, &pending);
-    // Written once, before anything moves — on a retry the live tree is already
-    // half-swapped and would misreport what was originally there.
-    write_snapshot_manifest(&backup_dir, &pending.created_at, &units)?;
-
+    let extensions_backup = pending.extensions_declared().then(|| extensions(data_dir));
+    let mut units = swap_units(&staging, data_dir, live_roots, &backup_dir, &pending);
+    if let Some(backup) = &extensions_backup {
+        units.push(extensions_unit(
+            &staging,
+            &backup_dir,
+            &backup.extensions_root(),
+            &pending,
+        ));
+    }
     let state_dir = staging.join(SWAP_STATE_DIR);
     // The plugins' files, their record and the skills-only members in the
     // skill store are one state: replaced under the plugins lock (taken
@@ -678,8 +738,38 @@ pub(crate) fn apply_pending_restore_with_paths(
         })?),
         None => None,
     };
+    // The extensions root is replaced under `extensions.lock`, taken after
+    // the plugins and skills locks (D35) and held until the last move.
+    let extensions_lock = match &extensions_backup {
+        Some(backup) => Some(
+            backup
+                .lock_blocking(crate::skills::lock::RESTORE_LOCK_WAIT)
+                .map_err(|err| {
+                    std::io::Error::other(format!(
+                        "{err}; the restore will be applied at the next start"
+                    ))
+                })?,
+        ),
+        None => None,
+    };
+    // Written once, before anything moves — on a retry the live tree is already
+    // half-swapped and would misreport what was originally there. Under the
+    // locks, so what it records (the extensions root's presence included)
+    // cannot change before the swap, and a start that cannot have them leaves
+    // no rollback-capable snapshot behind.
+    write_snapshot_manifest(&backup_dir, &pending.created_at, &units)?;
+    // A restore without the extensions' part keeps the live extensions, so it
+    // keeps the user's "Extensions: off" with them (see
+    // `remember_live_extensions_off`).
+    let keeps_live_extensions = extensions_backup.is_none();
+    if keeps_live_extensions {
+        remember_live_extensions_off(&state_dir, data_dir)?;
+    }
     for unit in &units {
         swap_unit(&state_dir, unit)?;
+    }
+    if keeps_live_extensions {
+        carry_extensions_off(&state_dir, data_dir)?;
     }
     if let Some(unit) = skills_unit {
         // The link record from before the restore knows the copies made
@@ -699,6 +789,7 @@ pub(crate) fn apply_pending_restore_with_paths(
             .map(|unit| unit.snapshot.clone());
         mark_plugins_restored(ctx, guard, before.as_deref())?;
     }
+    drop(extensions_lock);
     drop(plugins_lock);
 
     // Commit only after a fully successful swap. On a mid-swap crash we return
@@ -830,6 +921,26 @@ fn swap_units(
     units
 }
 
+/// The extensions root as one unit (`super::extensions`): staged, and kept in
+/// the safety snapshot, under the unit id like a section, so a rollback
+/// replays the snapshot as it replays a staging directory. Removed rather
+/// than replaced when a rollback returns to a state without a root.
+fn extensions_unit(
+    staging: &Path,
+    backup_dir: &Path,
+    live: &Path,
+    pending: &PendingRestore,
+) -> SwapUnit {
+    let id = super::extensions::EXTENSIONS_SECTION_ID;
+    SwapUnit {
+        id: id.to_string(),
+        staged: staging.join(id),
+        live: live.to_path_buf(),
+        snapshot: backup_dir.join(id),
+        evict_when_absent: pending.absent_sections.iter().any(|absent| absent == id),
+    }
+}
+
 /// Move `live` aside, then move `staged` into place — at most once per unit,
 /// however many times the swap is retried.
 ///
@@ -840,13 +951,18 @@ fn swap_units(
 /// see `live.exists()` and move the *already-restored* data into the snapshot,
 /// destroying the pre-restore copy it is supposed to preserve.
 fn swap_unit(state_dir: &Path, unit: &SwapUnit) -> std::io::Result<()> {
+    let mode = if unit.id == super::extensions::EXTENSIONS_SECTION_ID {
+        CopyMode::ExtensionsRoot
+    } else {
+        CopyMode::Plain
+    };
     match read_swap_state(state_dir, &unit.id) {
         Some(SwapState::Published) => return Ok(()),
         // The backup step is done; touching it again is exactly the hazard.
         Some(SwapState::BackedUp) => {}
         None => {
             if (unit.evict_when_absent || unit.staged.exists()) && unit.live.exists() {
-                move_path(&unit.live, &unit.snapshot)?;
+                move_path(&unit.live, &unit.snapshot, mode)?;
             }
             // Durable BEFORE the next move: if this record were lost while the
             // move survived, the retry would fall back into the case above.
@@ -854,7 +970,7 @@ fn swap_unit(state_dir: &Path, unit: &SwapUnit) -> std::io::Result<()> {
         }
     }
     if unit.staged.exists() {
-        move_path(&unit.staged, &unit.live)?;
+        move_path(&unit.staged, &unit.live, mode)?;
     }
     write_swap_state(state_dir, &unit.id, SwapState::Published)
 }
@@ -872,6 +988,99 @@ impl SwapState {
             SwapState::Published => "published",
         }
     }
+}
+
+/// The swap-state entry recording whether the live database had
+/// "Experimental: Extensions" turned off before this restore replaced it.
+/// Not a unit id: no unit is named like this.
+const EXTENSIONS_OFF_STATE: &str = "experimental-extensions";
+
+/// Before anything moves, when the restore keeps the live extensions: note
+/// whether the live database stores "Experimental: Extensions" as off.
+///
+/// Extensions are on unless `"false"` is stored, and a backup made before
+/// extensions existed has no value at all; restored as it is, it would turn
+/// back on the extensions the user had turned off, which this restore keeps.
+/// Written once, before the database moves: a retry finds the record (the
+/// live database may already be the restored one by then). A record missing
+/// after the database unit started moving (a marker this build did not
+/// start) is not guessed at. An unreadable live database is no opt-out.
+fn remember_live_extensions_off(state_dir: &Path, data_dir: &Path) -> std::io::Result<()> {
+    if state_dir.join(EXTENSIONS_OFF_STATE).exists()
+        || read_swap_state(state_dir, DB_STAGING_DIR).is_some()
+    {
+        return Ok(());
+    }
+    let live_db = data_dir.join(crate::db::database_file_name());
+    let off = match read_extensions_switch(&live_db) {
+        Ok(stored) => stored.as_deref() == Some("false"),
+        Err(err) => {
+            tracing::warn!("[RESTORE] could not read the live extensions switch: {err}");
+            false
+        }
+    };
+    write_state_file(
+        state_dir,
+        EXTENSIONS_OFF_STATE,
+        if off { "off" } else { "on" },
+    )
+}
+
+/// The stored "Experimental: Extensions" value of the database at `db`
+/// (`None`: not stored, or no database there). Read-only.
+fn read_extensions_switch(db: &Path) -> rusqlite::Result<Option<String>> {
+    use rusqlite::{OpenFlags, OptionalExtension};
+    if !db.is_file() {
+        return Ok(None);
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.query_row(
+        "SELECT value FROM app_metadata WHERE key = ?1 AND deleted_at IS NULL",
+        [crate::commands::experimental::KEY_EXPERIMENTAL_EXTENSIONS],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+/// After the swap: when the live database had extensions off and the
+/// restored one stores no value, store `"false"` in it. A value the backup
+/// does store is the backup's to keep. Repeating it is harmless. A failure
+/// fails the restore like any other step: the marker and the record stay,
+/// startup stops, and the next start writes it (the swaps are not
+/// repeated) — booting without it would start the extensions the user
+/// turned off.
+fn carry_extensions_off(state_dir: &Path, data_dir: &Path) -> std::io::Result<()> {
+    let recorded = std::fs::read_to_string(state_dir.join(EXTENSIONS_OFF_STATE));
+    if recorded.ok().as_deref().map(str::trim) != Some("off") {
+        return Ok(());
+    }
+    let live_db = data_dir.join(crate::db::database_file_name());
+    store_extensions_off_if_unset(&live_db).map_err(|err| {
+        std::io::Error::other(format!(
+            "could not keep \"Experimental: Extensions\" off in the restored database: {err}; \
+             the restore will be finished at the next start"
+        ))
+    })
+}
+
+fn store_extensions_off_if_unset(db: &Path) -> rusqlite::Result<()> {
+    let conn = rusqlite::Connection::open(db)?;
+    // The timestamp as the app's own writes store it.
+    let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, false);
+    conn.execute(
+        "INSERT INTO app_metadata (key, value, created_at, updated_at) \
+         VALUES (?1, 'false', ?2, ?2) \
+         ON CONFLICT(key) DO UPDATE SET value = 'false', updated_at = ?2, deleted_at = NULL \
+         WHERE app_metadata.deleted_at IS NOT NULL",
+        rusqlite::params![
+            crate::commands::experimental::KEY_EXPERIMENTAL_EXTENSIONS,
+            now
+        ],
+    )?;
+    Ok(())
 }
 
 fn read_swap_state(state_dir: &Path, id: &str) -> Option<SwapState> {
@@ -892,10 +1101,16 @@ fn read_swap_state(state_dir: &Path, id: &str) -> Option<SwapState> {
 /// machine exists to prevent. A rename is all-or-nothing, so the file is
 /// always one of the two valid values.
 fn write_swap_state(state_dir: &Path, id: &str, state: SwapState) -> std::io::Result<()> {
+    write_state_file(state_dir, id, state.as_str())
+}
+
+/// One entry of the swap-state directory, written durably and atomically
+/// ([`write_swap_state`]).
+fn write_state_file(state_dir: &Path, id: &str, contents: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(state_dir)?;
     let tmp = state_dir.join(format!(".{id}.tmp"));
     let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(state.as_str().as_bytes())?;
+    f.write_all(contents.as_bytes())?;
     f.sync_all()?;
     drop(f);
     std::fs::rename(&tmp, state_dir.join(id))?;
@@ -976,16 +1191,27 @@ fn snapshot_dir_name(pending: &PendingRestore) -> String {
     format!("{stamp}-{op}")
 }
 
+/// How a move across filesystems creates what it copies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyMode {
+    /// As it always has.
+    Plain,
+    /// The extensions root (`super::extensions`): an extension's private
+    /// data is created owner-only from the start and keeps that mode. Only
+    /// this unit's copy judges paths that way, so no other tree is affected.
+    ExtensionsRoot,
+}
+
 /// Rename `src` → `dst`, falling back to recursive copy + remove across
 /// filesystem boundaries (CODEG_HOME / CODEG_DATA_DIR may differ).
-fn move_path(src: &Path, dst: &Path) -> std::io::Result<()> {
+fn move_path(src: &Path, dst: &Path, mode: CopyMode) -> std::io::Result<()> {
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
     }
     if std::fs::rename(src, dst).is_ok() {
         return Ok(());
     }
-    copy_recursive(src, dst)?;
+    copy_recursive(src, dst, mode)?;
     if src.is_dir() {
         std::fs::remove_dir_all(src)?;
     } else {
@@ -994,7 +1220,7 @@ fn move_path(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+fn copy_recursive(src: &Path, dst: &Path, mode: CopyMode) -> std::io::Result<()> {
     if src.is_dir() {
         std::fs::create_dir_all(dst)?;
         // Every directory that gains an entry has to be flushed, not just the
@@ -1016,14 +1242,28 @@ fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
             let rel = entry.path().strip_prefix(src).unwrap_or(entry.path());
             let target = dst.join(rel);
             if entry.file_type().is_dir() {
-                std::fs::create_dir_all(&target)?;
+                // An extension's private data directory is created owner-only
+                // (`super::extensions`); every other one as it always was.
+                let private = mode == CopyMode::ExtensionsRoot
+                    && super::extensions::create_copied_dir(entry.path(), &target)?;
+                if !private {
+                    std::fs::create_dir_all(&target)?;
+                }
                 dirs.insert(target);
             } else if entry.file_type().is_file() {
                 if let Some(parent) = target.parent() {
                     std::fs::create_dir_all(parent)?;
                     dirs.insert(parent.to_path_buf());
                 }
-                copy_durable(entry.path(), &target)?;
+                copy_durable(entry.path(), &target, mode)?;
+            } else if mode == CopyMode::ExtensionsRoot && entry.file_type().is_symlink() {
+                // A package's links are part of its revision (its tree hash
+                // covers them); every other tree skips links as it always has.
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)?;
+                    dirs.insert(parent.to_path_buf());
+                }
+                super::extensions::copy_link(entry.path(), &target)?;
             }
         }
         // Deepest first — a child must exist before the parent entry naming it
@@ -1036,7 +1276,7 @@ fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        copy_durable(src, dst)?;
+        copy_durable(src, dst, mode)?;
         if let Some(parent) = dst.parent() {
             sync_dir(parent)?;
         }
@@ -1052,14 +1292,24 @@ fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// loss can leave "the snapshot is recorded as taken" while the snapshot's
 /// bytes were never written — and the retry, trusting the record, skips the
 /// backup step and the pre-restore data is gone for good.
-fn copy_durable(src: &Path, dst: &Path) -> std::io::Result<()> {
+fn copy_durable(src: &Path, dst: &Path, mode: CopyMode) -> std::io::Result<()> {
     // Copied by hand rather than with `fs::copy` so we end up holding a
     // WRITE handle: `sync_all` is `FlushFileBuffers` on Windows, which
     // requires `GENERIC_WRITE` and fails with ACCESS_DENIED on the read-only
     // handle `File::open` would give — that would break every
     // cross-filesystem move on Windows, not just the durability of one.
     let mut input = std::fs::File::open(src)?;
-    let mut out = std::fs::File::create(dst)?;
+    // An extension's private data is created owner-only from the start
+    // (`super::extensions`); every other file as it always was.
+    let private = match mode {
+        CopyMode::ExtensionsRoot => super::extensions::create_copied_file(src, dst)?,
+        CopyMode::Plain => None,
+    };
+    let owner_only = private.is_some();
+    let mut out = match private {
+        Some(file) => file,
+        None => std::fs::File::create(dst)?,
+    };
     std::io::copy(&mut input, &mut out)?;
     // Carry the source's mode across, as `fs::copy` would have. BEFORE the
     // flush, so the fsync covers it and the change cannot be lost to a crash —
@@ -1067,7 +1317,11 @@ fn copy_durable(src: &Path, dst: &Path) -> std::io::Result<()> {
     // whatever the umask allows is not an acceptable way to copy it. Setting
     // it on the path while our write handle is still open keeps a read-only
     // mode from blocking the flush.
-    std::fs::set_permissions(dst, input.metadata()?.permissions())?;
+    // An owner-only file keeps the mode it was created with: the source's
+    // could be wider.
+    if !owner_only {
+        std::fs::set_permissions(dst, input.metadata()?.permissions())?;
+    }
     out.sync_all()?;
     Ok(())
 }
@@ -1096,6 +1350,7 @@ async fn handle_external(
     staging_root: &Path,
     data_dir: &Path,
     manifest: &BackupManifest,
+    unextracted: &[String],
     mode: ExternalRestoreMode,
     cancel: &CancellationToken,
 ) -> Result<(Option<String>, super::external::ExternalRestoreReport), AppCommandError> {
@@ -1115,20 +1370,23 @@ async fn handle_external(
             let dest = data_dir.join(RESTORED_TRANSCRIPTS_DIR).join(stamp);
             let staged_c = staged_external.clone();
             let dest_c = dest.clone();
-            tokio::task::spawn_blocking(move || move_path(&staged_c, &dest_c))
+            tokio::task::spawn_blocking(move || move_path(&staged_c, &dest_c, CopyMode::Plain))
                 .await
                 .map_err(spawn_err)?
                 .map_err(AppCommandError::io)?;
-            Ok((
-                Some(dest.to_string_lossy().into_owned()),
-                Default::default(),
-            ))
+            Ok((Some(dest.to_string_lossy().into_owned()), Default::default()))
         }
         ExternalRestoreMode::OriginalLocations { on_conflict } => {
             let staged_c = staged_external.clone();
+            let unextracted_c = unextracted.to_vec();
             let cancel_c = cancel.clone();
             let report = tokio::task::spawn_blocking(move || {
-                super::external::restore_external_from_staging(&staged_c, on_conflict, &cancel_c)
+                super::external::restore_external_from_staging(
+                    &staged_c,
+                    &unextracted_c,
+                    on_conflict,
+                    &cancel_c,
+                )
             })
             .await
             .map_err(spawn_err)??;
@@ -1156,22 +1414,19 @@ fn write_pending_marker(
     )
 }
 
-fn commit_pending_marker(data_dir: &Path, pending: &PendingRestore) -> Result<(), AppCommandError> {
-    let json = serde_json::to_vec_pretty(pending).map_err(|e| {
-        AppCommandError::task_execution_failed("Serialize restore marker")
-            .with_detail(e.to_string())
-    })?;
+fn commit_pending_marker(
+    data_dir: &Path,
+    pending: &PendingRestore,
+) -> Result<(), AppCommandError> {
+    let json = serde_json::to_vec_pretty(pending)
+        .map_err(|e| AppCommandError::task_execution_failed("Serialize restore marker").with_detail(e.to_string()))?;
     let marker = data_dir.join(PENDING_MARKER);
     // Atomic, no-clobber claim: `create_new` lets exactly one concurrent stage
     // commit. A second one fails with AlreadyExists rather than racing a rename
     // and silently committing a different staging dir. A crash mid-write leaves
     // a partial marker, which `apply_pending_restore_*` treats as malformed and
     // discards (its staging is then reaped by `cleanup_transient_dirs`).
-    let mut f = match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&marker)
-    {
+    let mut f = match OpenOptions::new().write(true).create_new(true).open(&marker) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             return Err(already_pending_error())
@@ -1185,9 +1440,11 @@ fn commit_pending_marker(data_dir: &Path, pending: &PendingRestore) -> Result<()
 /// Sections an archive declares, normalized to this binary's table. An archive
 /// written before the field existed is normalized to the legacy three — the
 /// only sections that format ever managed — rather than to the full table.
+/// The extensions' part, when declared, stays in the list (last) for the
+/// marker; it is no section, so `sections::find_section` skips it.
 fn manifest_section_ids(manifest: &BackupManifest) -> Vec<String> {
     match manifest.managed_sections.as_deref() {
-        Some(list) => sections::normalize_section_ids(list),
+        Some(list) => super::extensions::normalize_declaration(list),
         None => legacy_section_ids(),
     }
 }
@@ -1217,11 +1474,7 @@ fn sanitize_stamp(rfc3339: &str) -> String {
 }
 
 fn emit(emitter: &EventEmitter, op_id: &str, phase: BackupPhase) {
-    emit_event(
-        emitter,
-        BACKUP_PROGRESS_EVENT,
-        BackupProgress::phase(op_id, phase),
-    );
+    emit_event(emitter, BACKUP_PROGRESS_EVENT, BackupProgress::phase(op_id, phase));
 }
 
 fn emit_progress(
@@ -1250,14 +1503,38 @@ fn spawn_err(e: tokio::task::JoinError) -> AppCommandError {
     AppCommandError::task_execution_failed("Restore task failed").with_detail(e.to_string())
 }
 
-pub fn refuse_missing_roundtable_object() -> bool {
-    true
+/// The swap's private steps, for the extensions' tests (`super::extensions`).
+#[cfg(test)]
+pub(crate) mod test_access {
+    use std::path::Path;
+
+    /// `move_path`'s fallback across filesystems, as the extensions unit
+    /// moves its root.
+    pub(crate) fn copy_extensions_root(src: &Path, dst: &Path) -> std::io::Result<()> {
+        super::copy_recursive(src, dst, super::CopyMode::ExtensionsRoot)
+    }
+
+    /// `move_path`'s fallback across filesystems, as every other unit moves.
+    /// Only the Unix-only symlink test uses it.
+    #[cfg(unix)]
+    pub(crate) fn copy_plain(src: &Path, dst: &Path) -> std::io::Result<()> {
+        super::copy_recursive(src, dst, super::CopyMode::Plain)
+    }
+
+    /// Records the unit `id` of the restore staged at `staging` as moved
+    /// aside, as a start that stopped right after that step leaves it.
+    pub(crate) fn mark_backed_up(staging: &Path, id: &str) -> std::io::Result<()> {
+        super::write_swap_state(
+            &staging.join(super::SWAP_STATE_DIR),
+            id,
+            super::SwapState::BackedUp,
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement};
     use sea_orm_migration::MigratorTrait;
 
     fn known_migration() -> String {
@@ -1272,10 +1549,10 @@ mod tests {
     fn write_archive(dest: &Path, managed: Option<Vec<String>>, files: &[(&str, &[u8])]) {
         use super::super::manifest::{BACKUP_FORMAT_VERSION, BACKUP_KIND};
         let cancel = CancellationToken::new();
-        let scratch = dest
-            .parent()
-            .unwrap()
-            .join(format!("src-{}", uuid::Uuid::new_v4().simple()));
+        let scratch = dest.parent().unwrap().join(format!(
+            "src-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
         std::fs::create_dir_all(&scratch).unwrap();
         let mut b = archive::ArchiveBuilder::create(dest).unwrap();
         let mut prog = archive::null_progress();
@@ -1300,34 +1577,6 @@ mod tests {
         .unwrap();
     }
 
-    async fn legacy_database_bytes(
-        path: &Path,
-        manifest: Option<&crate::roundtable::SourceManifestV1>,
-    ) -> Vec<u8> {
-        let url = format!(
-            "sqlite:{}?mode=rwc",
-            urlencoding::encode(path.to_string_lossy().as_ref())
-        );
-        let conn = Database::connect(url).await.unwrap();
-        conn.execute_unprepared("CREATE TABLE legacy_settings (name TEXT)")
-            .await
-            .unwrap();
-        if let Some(manifest) = manifest {
-            conn.execute_unprepared("CREATE TABLE rt_source_manifests (body_json TEXT NOT NULL)")
-                .await
-                .unwrap();
-            conn.execute(Statement::from_sql_and_values(
-                DatabaseBackend::Sqlite,
-                "INSERT INTO rt_source_manifests(body_json) VALUES (?)",
-                [serde_json::to_string(manifest).unwrap().into()],
-            ))
-            .await
-            .unwrap();
-        }
-        conn.close().await.unwrap();
-        std::fs::read(path).unwrap()
-    }
-
     /// Restoring a pre-`managedSections` archive must not touch a section that
     /// format never knew about — otherwise fixing D1 would itself wipe every
     /// custom-agent transcript on the machine being restored onto.
@@ -1337,11 +1586,10 @@ mod tests {
         let data_dir = dir.path().join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
         let src = dir.path().join("legacy.zip");
-        let database = legacy_database_bytes(&dir.path().join("legacy.db"), None).await;
         write_archive(
             &src,
             None,
-            &[("db/codeg.db", &database), ("uploads/a.txt", b"A")],
+            &[("db/codeg.db", b"NEW-DB"), ("uploads/a.txt", b"A")],
         );
 
         let live_base = dir.path().join("live");
@@ -1350,9 +1598,15 @@ mod tests {
         std::fs::write(&transcript, b"KEEP-ME").unwrap();
 
         let cancel = CancellationToken::new();
-        stage_restore_core(&src, &data_dir, &EventEmitter::Noop, "lg", &cancel)
-            .await
-            .unwrap();
+        stage_restore_core(
+            &src,
+            &data_dir,
+                        &EventEmitter::Noop,
+            "lg",
+            &cancel,
+        )
+        .await
+        .unwrap();
 
         let staging = data_dir.join(STAGING_DIR).join("lg");
         assert!(
@@ -1368,235 +1622,6 @@ mod tests {
         assert_eq!(std::fs::read(&transcript).unwrap(), b"KEEP-ME");
     }
 
-    #[tokio::test]
-    async fn legacy_manifest_without_sections_rejects_invalid_database() {
-        let dir = tempfile::tempdir().unwrap();
-        let data_dir = dir.path().join("data");
-        let src = dir.path().join("legacy.zip");
-        write_archive(&src, None, &[("db/codeg.db", b"NEW-DB")]);
-        let error = stage_restore_core(
-            &src,
-            &data_dir,
-            &EventEmitter::Noop,
-            "invalid",
-            &CancellationToken::new(),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.code, crate::app_error::AppErrorCode::DatabaseError);
-        assert!(!data_dir.join(PENDING_MARKER).exists());
-    }
-
-    async fn referenced_roundtable_database(root: &Path) -> (Vec<u8>, String) {
-        use crate::roundtable::{
-            ObjectRef, RoundtableStore, SnapshotEncoding, SourceClass, SourceEntryV1,
-            SourceManifestV1,
-        };
-        use roundtable_protocol::Hash256;
-
-        let content = b"snapshot bytes";
-        let hash = Hash256::sha256(content);
-        let manifest = SourceManifestV1 {
-            schema_version: 1,
-            manifest_id: uuid::Uuid::new_v4().to_string().parse().unwrap(),
-            room_id: uuid::Uuid::new_v4().to_string().parse().unwrap(),
-            version: 1,
-            base_commit: None,
-            read_limit: 2,
-            entries: vec![SourceEntryV1 {
-                path: "source.txt".into(),
-                class: SourceClass::Tracked,
-                encoding: SnapshotEncoding::Utf8,
-                size: content.len() as u64,
-                mode: 0,
-                captured_at_ms: 0,
-                content_hash: hash,
-                line_offsets: vec![0],
-                text_admissible: true,
-                object: ObjectRef {
-                    object_id: hash.to_hex(),
-                    content_hash: hash,
-                    total_bytes: content.len() as u64,
-                },
-            }],
-            manifest_hash: Hash256::sha256(b"manifest"),
-        };
-        let database_path = root.join("legacy.db");
-        let database = legacy_database_bytes(&database_path, Some(&manifest)).await;
-        let objects = root.join("valid-objects");
-        std::fs::create_dir_all(&objects).unwrap();
-        std::fs::write(objects.join(hash.to_hex()), content).unwrap();
-        RoundtableStore::validate_backup_objects(&database_path, &objects)
-            .await
-            .expect("fixture references a real valid object");
-        (database, hash.to_hex())
-    }
-
-    #[tokio::test]
-    async fn legacy_manifest_without_sections_rejects_missing_or_corrupt_roundtable_objects() {
-        let dir = tempfile::tempdir().unwrap();
-        let (database, object_id) = referenced_roundtable_database(dir.path()).await;
-        for (name, corrupt, declared) in [
-            ("legacy-missing", false, false),
-            ("legacy-corrupt", true, false),
-            ("declared-missing", false, true),
-            ("declared-corrupt", true, true),
-        ] {
-            let data_dir = dir.path().join(name);
-            let src = dir.path().join(format!("{name}.zip"));
-            let object_path = format!("roundtable-objects/{object_id}");
-            let mut files = vec![("db/codeg.db", database.as_slice())];
-            if corrupt {
-                files.push((&object_path, b"SNAPSHOT BYTES"));
-            }
-            write_archive(
-                &src,
-                declared.then(|| vec!["roundtable-objects".into()]),
-                &files,
-            );
-            let error = stage_restore_core(
-                &src,
-                &data_dir,
-                &EventEmitter::Noop,
-                name,
-                &CancellationToken::new(),
-            )
-            .await
-            .unwrap_err();
-            if corrupt && !declared {
-                assert_eq!(error.code, crate::app_error::AppErrorCode::InvalidInput);
-            } else {
-                assert_eq!(error.code, crate::app_error::AppErrorCode::DatabaseError);
-                assert_eq!(
-                    error.message,
-                    "Roundtable backup objects are missing or corrupt"
-                );
-            }
-            assert!(!data_dir.join(PENDING_MARKER).exists());
-        }
-    }
-
-    #[tokio::test]
-    async fn legacy_manifest_without_sections_rejects_undeclared_valid_roundtable_objects() {
-        let dir = tempfile::tempdir().unwrap();
-        let (database, object_id) = referenced_roundtable_database(dir.path()).await;
-        let content = std::fs::read(dir.path().join("valid-objects").join(&object_id)).unwrap();
-        for (index, section) in [
-            "roundtable-objects",
-            "ROUNDTABLE-OBJECTS",
-            "roundtable-objects.",
-            "roundtable-objects ",
-            "roundtable-objects::$INDEX_ALLOCATION",
-        ]
-        .iter()
-        .enumerate()
-        {
-            let data_dir = dir.path().join(format!("data-{index}"));
-            let src = dir.path().join(format!("legacy-{index}.zip"));
-            write_archive(
-                &src,
-                None,
-                &[
-                    ("db/codeg.db", &database),
-                    (&format!("{section}/{object_id}"), &content),
-                ],
-            );
-            let result = stage_restore_core(
-                &src,
-                &data_dir,
-                &EventEmitter::Noop,
-                "undeclared",
-                &CancellationToken::new(),
-            )
-            .await;
-            assert!(
-                result.is_err(),
-                "legacy marker cannot authorize the referenced objects: {result:?}"
-            );
-            assert!(!data_dir.join(PENDING_MARKER).exists());
-        }
-    }
-
-    #[tokio::test]
-    async fn declared_roundtable_objects_restore_references_intact() {
-        let dir = tempfile::tempdir().unwrap();
-        let (database, object_id) = referenced_roundtable_database(dir.path()).await;
-        let content = std::fs::read(dir.path().join("valid-objects").join(&object_id)).unwrap();
-        let data_dir = dir.path().join("data");
-        let live_base = dir.path().join("live");
-        let src = dir.path().join("declared.zip");
-        write_archive(
-            &src,
-            Some(vec!["roundtable-objects".into()]),
-            &[
-                ("db/codeg.db", &database),
-                (&format!("roundtable-objects/{object_id}"), &content),
-            ],
-        );
-        stage_restore_core(
-            &src,
-            &data_dir,
-            &EventEmitter::Noop,
-            "declared",
-            &CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-        apply_pending_restore_with_paths(&data_dir, &LiveRoots::rooted_at(&live_base)).unwrap();
-        assert_eq!(
-            std::fs::read(live_base.join("roundtable-objects").join(&object_id)).unwrap(),
-            content
-        );
-        crate::roundtable::RoundtableStore::validate_backup_objects(
-            &data_dir.join(crate::db::database_file_name()),
-            &live_base.join("roundtable-objects"),
-        )
-        .await
-        .unwrap();
-        assert!(!data_dir.join(PENDING_MARKER).exists());
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn declared_roundtable_object_aliases_cannot_stage_unrestorable_references() {
-        let dir = tempfile::tempdir().unwrap();
-        let (database, object_id) = referenced_roundtable_database(dir.path()).await;
-        let content = std::fs::read(dir.path().join("valid-objects").join(&object_id)).unwrap();
-        for (index, section) in [
-            "ROUNDTABLE-OBJECTS",
-            "roundtable-objects.",
-            "roundtable-objects ",
-            "roundtable-objects::$INDEX_ALLOCATION",
-        ]
-        .iter()
-        .enumerate()
-        {
-            let data_dir = dir.path().join(format!("data-{index}"));
-            let src = dir.path().join(format!("alias-{index}.zip"));
-            write_archive(
-                &src,
-                Some(vec![(*section).into()]),
-                &[
-                    ("db/codeg.db", &database),
-                    (&format!("{section}/{object_id}"), &content),
-                ],
-            );
-            let result = stage_restore_core(
-                &src,
-                &data_dir,
-                &EventEmitter::Noop,
-                "alias",
-                &CancellationToken::new(),
-            )
-            .await;
-            assert!(
-                result.is_err(),
-                "alias declaration is dropped by marker normalization: {result:?}"
-            );
-            assert!(!data_dir.join(PENDING_MARKER).exists());
-        }
-    }
-
     /// Same guarantee one layer down: a marker written by the previous build
     /// has no `managedSections` key at all, and apply runs in the process that
     /// already has the new table.
@@ -1606,11 +1631,7 @@ mod tests {
         let data_dir = dir.path();
         let staging = data_dir.join(STAGING_DIR).join("op1");
         std::fs::create_dir_all(staging.join(DB_STAGING_DIR)).unwrap();
-        std::fs::write(
-            staging.join(DB_STAGING_DIR).join(DB_STAGING_NAME),
-            b"NEW-DB",
-        )
-        .unwrap();
+        std::fs::write(staging.join(DB_STAGING_DIR).join(DB_STAGING_NAME), b"NEW-DB").unwrap();
         std::fs::create_dir_all(staging.join("uploads")).unwrap();
         std::fs::write(staging.join("uploads").join("a.txt"), b"A").unwrap();
         std::fs::create_dir_all(staging.join("acp-transcripts")).unwrap();
@@ -1654,11 +1675,7 @@ mod tests {
         let data_dir = dir.path();
         let staging = data_dir.join(STAGING_DIR).join("op1");
         std::fs::create_dir_all(staging.join(DB_STAGING_DIR)).unwrap();
-        std::fs::write(
-            staging.join(DB_STAGING_DIR).join(DB_STAGING_NAME),
-            b"NEW-DB",
-        )
-        .unwrap();
+        std::fs::write(staging.join(DB_STAGING_DIR).join(DB_STAGING_NAME), b"NEW-DB").unwrap();
         std::fs::create_dir_all(staging.join("pets")).unwrap();
         std::fs::write(staging.join("pets").join("evil.png"), b"SMUGGLED").unwrap();
 
@@ -1713,6 +1730,108 @@ mod tests {
         assert_eq!(std::fs::read(&unit.snapshot).unwrap(), b"old");
     }
 
+    /// A database with the `app_metadata` table, storing `switch` (when
+    /// given) as "Experimental: Extensions".
+    fn metadata_db(path: &Path, switch: Option<&str>) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        metadata_db_table(path);
+        let conn = rusqlite::Connection::open(path).unwrap();
+        if let Some(value) = switch {
+            conn.execute(
+                "INSERT INTO app_metadata (key, value, created_at, updated_at) \
+                 VALUES (?1, ?2, 'x', 'x')",
+                rusqlite::params![
+                    crate::commands::experimental::KEY_EXPERIMENTAL_EXTENSIONS,
+                    value
+                ],
+            )
+            .unwrap();
+        }
+    }
+
+    /// Adds the `app_metadata` table to the database at `path`.
+    fn metadata_db_table(path: &Path) {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE app_metadata (id INTEGER PRIMARY KEY AUTOINCREMENT, \
+                 key TEXT NOT NULL UNIQUE, value TEXT NOT NULL, created_at TEXT NOT NULL, \
+                 updated_at TEXT NOT NULL, deleted_at TEXT NULL)",
+            )
+            .unwrap();
+    }
+
+    /// Restores a backup without the extensions' part (one made before
+    /// extensions existed) whose database stores `staged`, over a live
+    /// database storing `live`; returns what the restored database stores.
+    fn restore_switch_over(live: Option<&str>, staged: Option<&str>) -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        metadata_db(&data_dir.join(crate::db::database_file_name()), live);
+        let staging = data_dir.join(STAGING_DIR).join("op1");
+        metadata_db(&staging.join(DB_STAGING_DIR).join(DB_STAGING_NAME), staged);
+        write_marker(data_dir, &staging, &[]);
+
+        let roots = LiveRoots::rooted_at(&dir.path().join("live"));
+        apply_pending_restore_with_paths(data_dir, &roots).unwrap();
+        read_extensions_switch(&data_dir.join(crate::db::database_file_name())).unwrap()
+    }
+
+    /// Extensions are on unless "false" is stored, and a restore that keeps
+    /// the live extensions keeps the user's opt-out with them: a backup from
+    /// before extensions existed must not turn them back on.
+    #[test]
+    fn restore_keeping_live_extensions_keeps_them_off() {
+        assert_eq!(
+            restore_switch_over(Some("false"), None).as_deref(),
+            Some("false")
+        );
+    }
+
+    /// Only an opt-out is carried, and only into a database that stores no
+    /// value: one the backup stores is the backup's.
+    #[test]
+    fn restore_carries_only_an_opt_out_into_an_unset_switch() {
+        assert_eq!(restore_switch_over(None, None), None);
+        assert_eq!(restore_switch_over(Some("true"), None), None);
+        assert_eq!(
+            restore_switch_over(Some("false"), Some("true")).as_deref(),
+            Some("true")
+        );
+    }
+
+    /// A failed write of the carried opt-out fails the restore with the
+    /// marker and the record kept, and the next start writes it.
+    #[test]
+    fn restore_retries_a_failed_opt_out_write_at_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let live_db = data_dir.join(crate::db::database_file_name());
+        metadata_db(&live_db, Some("false"));
+        let staging = data_dir.join(STAGING_DIR).join("op1");
+        // A database without the table: the write fails.
+        let staged_db = staging.join(DB_STAGING_DIR).join(DB_STAGING_NAME);
+        std::fs::create_dir_all(staged_db.parent().unwrap()).unwrap();
+        rusqlite::Connection::open(&staged_db)
+            .unwrap()
+            .execute_batch("CREATE TABLE other (id INTEGER)")
+            .unwrap();
+        write_marker(data_dir, &staging, &[]);
+        let roots = LiveRoots::rooted_at(&dir.path().join("live"));
+
+        assert!(apply_pending_restore_with_paths(data_dir, &roots).is_err());
+        assert!(data_dir.join(PENDING_MARKER).is_file(), "marker survives");
+
+        // The restored database becomes writable; the next start finishes.
+        metadata_db_table(&live_db);
+        apply_pending_restore_with_paths(data_dir, &roots).unwrap();
+        assert!(!data_dir.join(PENDING_MARKER).exists());
+        assert_eq!(
+            read_extensions_switch(&live_db).unwrap().as_deref(),
+            Some("false")
+        );
+    }
+
     /// Write a marker for a staging dir under `data_dir`, declaring `sections`.
     fn write_marker(data_dir: &Path, staging: &Path, sections: &[&str]) {
         let marker = PendingRestore {
@@ -1745,11 +1864,7 @@ mod tests {
 
         let staging = data_dir.join(STAGING_DIR).join("op1");
         std::fs::create_dir_all(staging.join(DB_STAGING_DIR)).unwrap();
-        std::fs::write(
-            staging.join(DB_STAGING_DIR).join(DB_STAGING_NAME),
-            b"NEW-DB",
-        )
-        .unwrap();
+        std::fs::write(staging.join(DB_STAGING_DIR).join(DB_STAGING_NAME), b"NEW-DB").unwrap();
         std::fs::create_dir_all(staging.join("uploads")).unwrap();
         std::fs::write(staging.join("uploads").join("new.png"), b"NEW").unwrap();
         write_marker(data_dir, &staging, &["uploads"]);
@@ -1799,11 +1914,7 @@ mod tests {
         let data_dir = dir.path();
         let staging = data_dir.join(STAGING_DIR).join("op1");
         std::fs::create_dir_all(staging.join(DB_STAGING_DIR)).unwrap();
-        std::fs::write(
-            staging.join(DB_STAGING_DIR).join(DB_STAGING_NAME),
-            b"NEW-DB",
-        )
-        .unwrap();
+        std::fs::write(staging.join(DB_STAGING_DIR).join(DB_STAGING_NAME), b"NEW-DB").unwrap();
         // Staged uploads still present: the copy into live succeeded, the
         // source removal did not.
         std::fs::create_dir_all(staging.join("uploads")).unwrap();
@@ -1817,17 +1928,16 @@ mod tests {
         let snap = data_dir.join(SAFETY_DIR).join(snapshot_dir_name(&marker));
         std::fs::create_dir_all(snap.join("uploads")).unwrap();
         std::fs::write(snap.join("uploads").join("old.png"), b"ORIGINAL").unwrap();
-        write_swap_state(
-            &staging.join(SWAP_STATE_DIR),
-            "uploads",
-            SwapState::BackedUp,
-        )
-        .unwrap();
+        write_swap_state(&staging.join(SWAP_STATE_DIR), "uploads", SwapState::BackedUp).unwrap();
 
         // Live uploads is the half-restored copy.
         let live_base = dir.path().join("live");
         std::fs::create_dir_all(live_base.join("uploads")).unwrap();
-        std::fs::write(live_base.join("uploads").join("new.png"), b"FROM-BACKUP").unwrap();
+        std::fs::write(
+            live_base.join("uploads").join("new.png"),
+            b"FROM-BACKUP",
+        )
+        .unwrap();
 
         apply_pending_restore_with_paths(data_dir, &LiveRoots::rooted_at(&live_base)).unwrap();
 
@@ -1873,8 +1983,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join(SAFETY_DIR);
         for name in [
-            "20260101-000000-deadbeef",  // legacy naming, oldest
-            "20260901-120000-op-newest", // current naming, newest
+            "20260101-000000-deadbeef",     // legacy naming, oldest
+            "20260901-120000-op-newest",    // current naming, newest
             "20260501-000000-op-middle",
         ] {
             std::fs::create_dir_all(root.join(name)).unwrap();
@@ -1901,7 +2011,12 @@ mod tests {
     }
 
     /// Build a rollback-capable snapshot directory by hand.
-    fn write_snapshot(data_dir: &Path, id: &str, present: &[&str], absent: &[&str]) -> PathBuf {
+    fn write_snapshot(
+        data_dir: &Path,
+        id: &str,
+        present: &[&str],
+        absent: &[&str],
+    ) -> PathBuf {
         let dir = data_dir.join(SAFETY_DIR).join(id);
         std::fs::create_dir_all(&dir).unwrap();
         let manifest = SnapshotManifest {
@@ -1970,8 +2085,7 @@ mod tests {
         std::fs::create_dir_all(snap.join(DB_STAGING_DIR)).unwrap();
         std::fs::write(snap.join(DB_STAGING_DIR).join(DB_STAGING_NAME), b"OLD-DB").unwrap();
         std::fs::write(
-            snap.join(DB_STAGING_DIR)
-                .join(format!("{DB_STAGING_NAME}-wal")),
+            snap.join(DB_STAGING_DIR).join(format!("{DB_STAGING_NAME}-wal")),
             b"OLD-WAL",
         )
         .unwrap();
@@ -2038,6 +2152,7 @@ mod tests {
             restored_external_path: None,
             skipped_conflicts: Vec::new(),
             refused_external: Vec::new(),
+            skipped_unsupported_names: Vec::new(),
             external_downgraded: None,
         };
 
@@ -2069,10 +2184,7 @@ mod tests {
             std::fs::read(side.join("claude").join("projects").join("x.jsonl")).unwrap(),
             b"TRANSCRIPT"
         );
-        assert_eq!(
-            staged.restored_external_path.as_deref(),
-            Some(downgrade.path.as_str())
-        );
+        assert_eq!(staged.restored_external_path.as_deref(), Some(downgrade.path.as_str()));
     }
 
     /// The escape hatch must not eat the parachute. A rollback's marker points
@@ -2210,11 +2322,7 @@ mod tests {
         std::fs::write(data_dir.join(format!("{db_name}-wal")), b"OLD-WAL").unwrap();
         let staging = data_dir.join(STAGING_DIR).join("op1");
         std::fs::create_dir_all(staging.join(DB_STAGING_DIR)).unwrap();
-        std::fs::write(
-            staging.join(DB_STAGING_DIR).join(DB_STAGING_NAME),
-            b"NEW-DB",
-        )
-        .unwrap();
+        std::fs::write(staging.join(DB_STAGING_DIR).join(DB_STAGING_NAME), b"NEW-DB").unwrap();
 
         let marker = PendingRestore {
             staging_dir: staging.to_string_lossy().into_owned(),
@@ -2483,10 +2591,7 @@ mod tests {
         assert!(plugins["superpowers"]["hosts"].get("codex").is_some());
         let gemini = &plugins["superpowers"]["hosts"]["gemini"];
         assert_eq!(gemini["mode"], "skills");
-        assert_eq!(
-            gemini["repair"]["other_modes"],
-            serde_json::json!(["native"])
-        );
+        assert_eq!(gemini["repair"]["other_modes"], serde_json::json!(["native"]));
         assert_eq!(gemini["host_name"], "superpowers");
         assert!(!live.join("plugins/.ops/op-9.json").exists());
         assert!(!live.join("plugins/.restored").exists());
@@ -2542,11 +2647,7 @@ mod tests {
             "created_at": "2026-11-19T09:30:00.000Z"
         });
         std::fs::create_dir_all(ctx.ops_dir()).unwrap();
-        std::fs::write(
-            ctx.journal_path("op-5"),
-            serde_json::to_vec(&journal).unwrap(),
-        )
-        .unwrap();
+        std::fs::write(ctx.journal_path("op-5"), serde_json::to_vec(&journal).unwrap()).unwrap();
 
         let guard = ctx.lock_blocking().unwrap();
         let report = crate::harness::plugins::journal::recover(&ctx, &guard);

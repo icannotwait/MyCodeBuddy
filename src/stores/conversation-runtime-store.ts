@@ -6,49 +6,24 @@ import type {
   ToolCallInfo,
 } from "@/contexts/acp-connections-context"
 import {
+  acpGetPromptOriginal,
   getFolderConversation,
   getFolderConversationTurns,
-  saveTurnGenerationStat,
 } from "@/lib/api"
-import {
-  aliasRequestUsageIds,
-  getPublishedRequestUsage,
-} from "@/lib/request-usage-live"
-import {
-  hiddenUserTurnsFromDetail,
-  userOrdinalForCurrentTurn,
-} from "@/lib/request-usage-speed"
-import {
-  coldHistoryFetchOptions,
-  countUserTurns,
-  loadOlderHistoryFetchOptions,
-  prependHistoryPage,
-  preserveLoadedHistoryOnRefetch,
-  refetchHistoryFetchOptions,
-} from "@/lib/history-window"
-import { useWorkflowGraphStore } from "@/lib/workflow-graph-store"
-import {
-  cacheCompletedStreamingPartition,
-  clearCompletedStreamingPartitions,
-  completeStreamingMarkdown,
-  joinStreamingMarkdown,
-} from "@/lib/markdown/incremental-stream-blocks"
-import { streamingPerfRecorder } from "@/lib/perf/streaming-perf-recorder"
+import type { InstanceId } from "@/lib/extensions/types.gen"
 import { registerBackendScopedStoreReset } from "@/stores/backend-scoped-store-reset"
-import { liveTranscriptStore } from "@/stores/live-transcript-store"
 import type {
   AgentExecutionStats,
-  AgentType,
-  ContentBlock,
   AgentTranscriptEntry,
+  ContentBlock,
   ConversationTurnsPage,
   DbConversationDetail,
-  DelegationActivityView,
+  FeedbackRewrite,
   MessageTurn,
   PlanEntryInfo,
+  PromptOriginal,
   SessionStats,
   ToolCallStatus,
-  TurnOutcome,
   TurnUsage,
 } from "@/lib/types"
 import {
@@ -72,15 +47,12 @@ import { collapseLiveCollabBlocks } from "@/lib/collab-collapse"
 import { antigravityStepsOfCall, kimiTodoWriteEntries } from "@/lib/plan-parse"
 import { toErrorMessage } from "@/lib/app-error"
 import {
-  deriveNativeActivitiesFromToolCalls,
-  type ToolFieldForActivity,
-} from "@/lib/delegation-activity"
-import {
   BACKGROUND_TASK_MARKER,
   isAsyncLaunchAckText,
   parseBackgroundTaskMarker,
 } from "@/lib/background-agent"
 import { imageCardLabel, imageCardText } from "@/lib/image-tool-label"
+import { isContextCompactionMeta } from "@/lib/context-compaction"
 
 /**
  * Conversation-runtime shared state as a Zustand store — the per-conversation
@@ -104,33 +76,6 @@ export type ConversationSyncState = "idle" | "awaiting_persist"
 
 export type ConversationTimelinePhase = "persisted" | "optimistic" | "streaming"
 
-/**
- * Abort-fence identity for a user-stop cancel reconciliation coordinator.
- * `completionSeq` is the accepted `turn_complete` EventEnvelope.seq.
- * `cancelGeneration` is a dedicated per-session counter (not `fetchGeneration`).
- */
-export interface CancelCompletionKey {
-  conversationId: number
-  connectionId: string
-  completionSeq: number
-  activeTurnToken: string | null
-  providerTurnId: string
-  cancelGeneration: number
-}
-
-/** Sequential delays (ms) before each raw detail attempt — non-overlapping. */
-export const CANCEL_RECONCILE_DELAYS_MS = [100, 300, 1000] as const
-
-/**
- * Soft-fence age-out after Stop when no typed `user_stop` envelope is accepted.
- * Transitions to `ownerPreserve` (does **not** re-enable automatic destructive
- * sync). See design soft-fence state machine.
- */
-export const SOFT_FENCE_AGE_OUT_MS = 30_000
-
-/** Stable empty list for Zustand selectors when no activities exist. */
-export const EMPTY_DELEGATION_ACTIVITIES: DelegationActivityView[] = []
-
 export interface ConversationTimelineTurn {
   key: string
   turn: MessageTurn
@@ -149,8 +94,7 @@ export interface ConversationTimelineTurn {
    * Only ever set on turns projected from `detail.turns`. A locally promoted
    * turn is complete by construction (`COMPLETE_TURN` fires at TurnComplete),
    * and the marker in `detail` can outlive that completion indefinitely —
-   * `completeTurn` does not refetch on the same tick (and only hydrates a
-   * richer persist after tool-using turns), and the live-transcript viewer
+   * `completeTurn` deliberately never refetches, and the live-transcript viewer
    * has no settle-time refetch — so deriving this from the raw marker over the
    * whole timeline would strand a finished reply as "running" for the life of
    * the view.
@@ -226,8 +170,6 @@ export interface ConversationRuntimeSession {
   detail: DbConversationDetail | null
   detailLoading: boolean
   detailError: string | null
-  /** True while a "load older history" page fetch is in flight. */
-  detailHistoryLoadingOlder: boolean
 
   // ACP `session/load` failed in a way codeg cannot paper over: the agent
   // reports ResourceNotFound for the historical session_id, the session or
@@ -260,12 +202,6 @@ export interface ConversationRuntimeSession {
 
   // Temporary state
   optimisticTurns: MessageTurn[]
-  /**
-   * Optimistic user-turn ids that are queued locally and not yet on the wire.
-   * They stay visible in the timeline but must not flip `awaiting_persist` or
-   * be promoted by `COMPLETE_TURN` of a different in-flight prompt.
-   */
-  queuedOptimisticTurnIds?: string[]
   liveMessage: LiveMessage | null
 
   // Sync
@@ -284,11 +220,11 @@ export interface ConversationRuntimeSession {
   lastTurnOwned: boolean
 
   // Read-only delegation-child viewer marker. When true, `getTimelineTurns`
-  // suppresses the persisted copy of the active reply while this session is
-  // showing a live assistant turn or holds a just-promoted assistant in
-  // `localTurns`. An empty live message renders nothing and must not hide the
-  // persisted reply. Off for normal panels (which never set it). See
-  // `getTimelineTurns`.
+  // suppresses the persisted copy of the (single) reply turn while this
+  // session has a live or just-promoted reply — so the sub-agent dialog shows
+  // the kickoff + live/local reply exactly once, never a persisted partial
+  // beside the live stream. Off for normal panels (which never set it), so
+  // their multi-turn history is untouched. See `getTimelineTurns`.
   liveOwnsActiveTurn: boolean
 
   // Known kickoff prompt text for a delegation-child viewer (the parent's
@@ -304,12 +240,6 @@ export interface ConversationRuntimeSession {
   // Session-level stats (token usage, context window, etc.)
   sessionStats: SessionStats | null
 
-  /**
-   * Read-only native/Codeg activity projection for the latest assistant
-   * materialization (live stream and COMPLETE_TURN). Never replaces tool
-   * blocks; consumed by the sub-agent overlay when present.
-   */
-  delegationActivities: DelegationActivityView[]
   // Number of persisted assistant turns that predate this session's `localTurns`
   // — captured at send time (first optimistic turn of a batch), when `detail`
   // is settled history. A GLOBAL count over the full transcript
@@ -377,31 +307,50 @@ export interface ConversationRuntimeSession {
    *  the time it got there). They stay on screen as before; an edit does not
    *  wait on them (`handleEditUserTurn`). */
   unsentOptimisticIds?: string[]
+  /** The extension that sent each prompt an extension sent (plan deltas D4),
+   *  by the prompt's message id. Live only. */
+  promptSenders?: ReadonlyMap<string, InstanceId>
+  /** The send id of each prompt an extension rewrote, by its message id
+   *  (plan §7.3 "display"). A reloaded turn carries its own (`send_id`). */
+  promptSendIds?: ReadonlyMap<string, string>
+  /** What is known of each rewritten prompt, by send id. */
+  promptRewrites?: ReadonlyMap<string, PromptRewriteRecord>
+}
 
-  /** Terminal persistence failed to replace the last visible delegate reply. */
-  delegateSyncError: string | null
+/** A prompt an extension rewrote, as this session knows it. */
+export interface PromptRewriteRecord {
+  /** The extensions that rewrote it, in chain order; empty while unknown. */
+  extensions: InstanceId[]
+  /** What the user sent: `undefined` until asked for, `null` when Codeg
+   *  holds no original for it (`acp_get_prompt_original` answered nothing). */
+  original?: string | null
+}
 
-  /**
-   * Pending user-stop cancel reconciliation fence. While non-null, automatic
-   * destructive detail commits (`FETCH_DETAIL_SUCCESS` without preserveLive /
-   * viewer + delegate terminal sync) are suppressed. Cleared on the lifecycle
-   * table paths (success, exhaustion, Manual Reload, new prompt, remove, rebind).
-   */
-  pendingCancel: CancelCompletionKey | null
+/** What a `user_message` / `prompt_rewritten` echo says about where its
+ *  prompt came from and what happened to it (`appendViewerUserTurn`). */
+export interface ViewerUserTurnMarks {
+  /** Sent by this extension (`user_message.origin`, plan deltas D4). */
+  sentBy?: InstanceId | null
+  /** Rewritten by extensions (`prompt_rewritten`): the echo's blocks are the
+   *  approved display copy, which takes the place of the optimistic copy. */
+  rewrite?: { sendId: string; extensions: InstanceId[] } | null
+  /** The echo of a held prompt this client sent by its handle: the backend
+   *  may have admitted its original afresh, so the echo's blocks — what was
+   *  actually sent — take the place of the display copy shown meanwhile. */
+  replacesCopy?: boolean
+}
 
-  /**
-   * Stop-time soft cancel fence (pre-envelope). Suppresses automatic destructive
-   * detail commits until a full `pendingCancel` key starts, age-out →
-   * `ownerPreserve`, or an explicit exit clears suppress.
-   */
-  softFence: boolean
-
-  /**
-   * Durable suppress after soft-fence age-out, missing provider id, unbound
-   * detail id, Branch B, or coordinator retry exhaustion. Cleared only on new
-   * prompt, Manual Reload, session remove, or identity reset.
-   */
-  ownerPreserve: boolean
+/** The extension traces a user turn shows (`promptExtensionMarkOf`). */
+export interface PromptExtensionMark {
+  /** The extension that sent the prompt. */
+  sentBy: InstanceId | null
+  /** The extensions that rewrote it; `null` when it was not rewritten, or
+   *  when the rewrite cannot be found again (nothing is guessed). */
+  rewrittenBy: InstanceId[] | null
+  /** Its send id, to ask for the original by. */
+  sendId: string | null
+  /** The original, when it was asked for (see `PromptRewriteRecord`). */
+  original: string | null | undefined
 }
 
 interface ConversationRuntimeState {
@@ -419,131 +368,15 @@ const initialState: ConversationRuntimeState = {
 // a fresh array on every render for conversations that don't exist yet.
 const EMPTY_TIMELINE: ConversationTimelineTurn[] = []
 
-/**
- * Cache key for the historical (non-streaming) timeline. Ordinary live token
- * text is excluded so content-only `SET_LIVE_MESSAGE` appends reuse the same
- * historical array and entry references. Live identity (`id` / `startedAt`)
- * still invalidates once at turn start and once at handoff. `liveShowsReply`
- * and `steeringContentSignature` are the only live-content facts this scan
- * reads. The live message object itself is not part of the key.
- */
-interface HistoricalTimelineCacheKey {
-  detail: DbConversationDetail | null
-  localTurns: MessageTurn[]
-  backgroundTurns: BackgroundOverlayEntry[]
-  optimisticTurns: MessageTurn[]
-  queuedOptimisticTurnIds?: string[]
-  batchBoundaryIndex: number | null
-  batchBoundaryPrefixHash: string | null
-  lastTurnOwned: boolean
-  liveOwnsActiveTurn: boolean
-  delegationKickoffText: string | null
-  liveMessageId: string | null
-  liveStartedAt: number | null
-  /** True when the built live stream contains an assistant turn. */
-  liveShowsReply: boolean
-  /**
-   * Steering blocks only: text, blocks, and createdAt via `steeredContentKey`.
-   * A normal text delta does not change this.
-   */
-  steeringContentSignature: string
-  /**
-   * Invalidates the hide-persisted-reply decision when a truncated snapshot
-   * replaces a complete live message with the same id.
-   */
-  liveSnapshotOmittedToolCalls: number
-  liveSnapshotOmittedLiveToolRefs: number
-}
-
-interface HistoricalTimelineCacheEntry {
-  key: HistoricalTimelineCacheKey
-  value: ConversationTimelineTurn[]
-}
-
-/** Per-conversation historical timeline cache (session-keyed via conversationId). */
-const historicalTimelineCache = new Map<number, HistoricalTimelineCacheEntry>()
-
-function sameHistoricalKey(
-  left: HistoricalTimelineCacheKey,
-  right: HistoricalTimelineCacheKey
-): boolean {
-  return (
-    left.detail === right.detail &&
-    left.localTurns === right.localTurns &&
-    left.backgroundTurns === right.backgroundTurns &&
-    left.optimisticTurns === right.optimisticTurns &&
-    left.queuedOptimisticTurnIds === right.queuedOptimisticTurnIds &&
-    left.batchBoundaryIndex === right.batchBoundaryIndex &&
-    left.batchBoundaryPrefixHash === right.batchBoundaryPrefixHash &&
-    left.lastTurnOwned === right.lastTurnOwned &&
-    left.liveOwnsActiveTurn === right.liveOwnsActiveTurn &&
-    left.delegationKickoffText === right.delegationKickoffText &&
-    left.liveMessageId === right.liveMessageId &&
-    left.liveStartedAt === right.liveStartedAt &&
-    left.liveShowsReply === right.liveShowsReply &&
-    left.steeringContentSignature === right.steeringContentSignature &&
-    left.liveSnapshotOmittedToolCalls === right.liveSnapshotOmittedToolCalls &&
-    left.liveSnapshotOmittedLiveToolRefs ===
-      right.liveSnapshotOmittedLiveToolRefs
-  )
-}
-
-/**
- * Stable signature of steering blocks only (text, blocks, createdAt).
- * A normal text delta does not change it, and the live message object is
- * not stored on the historical key.
- */
-function steeringContentSignature(liveMessage: LiveMessage | null): string {
-  if (!liveMessage) return ""
-  let signature = ""
-  for (const block of liveMessage.content) {
-    if (block.type !== "steering") continue
-    signature += steeredContentKey(block.text, block.blocks)
-    signature += "\x1e"
-    signature += block.createdAt
-    signature += "\x1f"
-  }
-  return signature
-}
-
-function buildHistoricalKey(
-  session: ConversationRuntimeSession,
-  liveShowsReply: boolean
-): HistoricalTimelineCacheKey {
-  return {
-    detail: session.detail,
-    localTurns: session.localTurns,
-    backgroundTurns: session.backgroundTurns,
-    optimisticTurns: session.optimisticTurns,
-    queuedOptimisticTurnIds: session.queuedOptimisticTurnIds,
-    batchBoundaryIndex: session.batchBoundaryIndex,
-    batchBoundaryPrefixHash: session.batchBoundaryPrefixHash,
-    lastTurnOwned: session.lastTurnOwned,
-    liveOwnsActiveTurn: session.liveOwnsActiveTurn,
-    delegationKickoffText: session.delegationKickoffText,
-    liveMessageId: session.liveMessage?.id ?? null,
-    liveStartedAt: session.liveMessage?.startedAt ?? null,
-    liveShowsReply,
-    steeringContentSignature: steeringContentSignature(session.liveMessage),
-    liveSnapshotOmittedToolCalls:
-      session.liveMessage?.snapshotOmittedToolCalls ?? 0,
-    liveSnapshotOmittedLiveToolRefs:
-      session.liveMessage?.snapshotOmittedLiveToolRefs ?? 0,
-  }
-}
-
 type Action =
   | {
       type: "FETCH_DETAIL_START"
       conversationId: number
-      authoritative?: boolean
     }
   | {
       type: "FETCH_DETAIL_SUCCESS"
       conversationId: number
       detail: DbConversationDetail
-      /** Content present when this read started, before any newer wire events. */
-      readSnapshot?: ConversationRuntimeSession | null
       /**
        * Keep `liveMessage` / `optimisticTurns` / `localTurns` across this
        * detail load even though `syncState` isn't "awaiting_persist". The
@@ -554,34 +387,22 @@ type Action =
        * it, and a late-resolving partial could momentarily replace it).
        */
       preserveLive?: boolean
-      /** Manual Reload explicitly authorizes disk to replace all live overlays. */
-      authoritative?: boolean
-      /** Proven absolute transcript boundary for aligning this local overlay. */
-      localAlignmentBoundaryIndex?: number
       /**
        * Live turns this response supersedes, by id. Set only by a fork: it
        * re-points the row at a session whose history stops at the chosen turn,
-       * so only the completed turns present when the fork started are stale.
+       * so the turns THIS session streamed on the old session are stale — but
+       * only the ones that existed when the fork was requested. Anything the
+       * user started in the meantime (a queued auto-flush, a send racing the
+       * fork RPC, another client's turn) is not in the list and survives.
+       *
+       * Riding on the detail dispatch rather than clearing separately is what
+       * makes the three failure modes impossible instead of merely unlikely:
+       * one dispatch means no frame renders the new history beside the old
+       * turns, a failed fetch dispatches `FETCH_DETAIL_ERROR` and so drops
+       * nothing, and a response that lands late still only removes what the
+       * fork actually invalidated.
        */
       dropLiveTurnIds?: string[]
-    }
-  | {
-      type: "LOAD_OLDER_HISTORY_START"
-      conversationId: number
-    }
-  | {
-      type: "LOAD_OLDER_HISTORY_SUCCESS"
-      conversationId: number
-      page: DbConversationDetail
-    }
-  | {
-      type: "LOAD_OLDER_HISTORY_ERROR"
-      conversationId: number
-    }
-  | {
-      type: "SET_DELEGATE_SYNC_ERROR"
-      conversationId: number
-      error: string | null
     }
   | {
       type: "MARK_OUT_OF_TURN_CONTENT"
@@ -648,7 +469,6 @@ type Action =
       conversationId: number
       turns: MessageTurn[]
       watermark: number
-      transcriptReset: boolean
     }
   | {
       // An async sub-agent settled: flip its launch card in-memory by rewriting
@@ -683,7 +503,6 @@ type Action =
       conversationId: number
       turn: MessageTurn
       turnToken: string
-      queuePending?: boolean
     }
   | {
       // Roll back an optimistic user turn that never reached the backend
@@ -694,6 +513,10 @@ type Action =
       type: "REMOVE_OPTIMISTIC_TURN"
       conversationId: number
       id: string
+      /** Also out of `localTurns`: a prompt the backend did not take (an
+       *  extension refused or held it) whose copy a turn completing
+       *  meanwhile (another client's) already promoted. */
+      alsoPromoted?: boolean
     }
   | {
       type: "TRUNCATE_AT_TURN"
@@ -719,6 +542,24 @@ type Action =
       type: "APPEND_VIEWER_USER_TURN"
       conversationId: number
       turn: MessageTurn
+      /** Extension traces the echo carries; absent on every echo before
+       *  extensions, which the reducer handles exactly as it always did. */
+      marks?: ViewerUserTurnMarks
+    }
+  | {
+      // `acp_get_prompt_original`'s answer for a rewritten prompt.
+      type: "SET_PROMPT_ORIGINAL"
+      conversationId: number
+      sendId: string
+      original: PromptOriginal | null
+    }
+  | {
+      // A mid-turn note an extension rewrote, steered into the running turn:
+      // its mark, on the user turn the live message shows it as.
+      type: "SET_STEER_REWRITE"
+      conversationId: number
+      noteId: string
+      rewrite: FeedbackRewrite
     }
   | {
       type: "SET_LIVE_MESSAGE"
@@ -773,45 +614,6 @@ type Action =
       conversationId: number
       error: string | null
     }
-  | {
-      type: "RECORD_TURN_OUTCOME"
-      conversationId: number
-      connectionId: string
-      completionSeq: number
-      outcome: TurnOutcome
-    }
-  | {
-      type: "START_CANCEL_RECONCILE"
-      conversationId: number
-      key: CancelCompletionKey
-    }
-  | {
-      type: "RECONCILE_CANCELLED_TURN"
-      conversationId: number
-      detail: DbConversationDetail
-      key: CancelCompletionKey
-    }
-  | {
-      type: "CLEAR_CANCEL_RECONCILE"
-      conversationId: number
-    }
-  | {
-      type: "ARM_SOFT_FENCE"
-      conversationId: number
-    }
-  | {
-      type: "SOFT_FENCE_AGE_OUT"
-      conversationId: number
-    }
-  | {
-      type: "ENTER_OWNER_PRESERVE"
-      conversationId: number
-    }
-  | {
-      /** Clear softFence + ownerPreserve (pending cleared separately or via clearAll). */
-      type: "CLEAR_CANCEL_SUPPRESS_FLAGS"
-      conversationId: number
-    }
   | { type: "REMOVE_CONVERSATION"; conversationId: number }
   | { type: "RESET" }
 
@@ -825,14 +627,12 @@ function createEmptySession(
     detail: null,
     detailLoading: false,
     detailError: null,
-    detailHistoryLoadingOlder: false,
     acpLoadError: null,
     localTurns: [],
     backgroundTurns: [],
     pendingBackgroundSettlements: [],
     pendingCancelledTurnReports: null,
     optimisticTurns: [],
-    queuedOptimisticTurnIds: [],
     liveMessage: null,
     syncState: "idle",
     activeTurnToken: null,
@@ -840,7 +640,6 @@ function createEmptySession(
     liveOwnsActiveTurn: false,
     delegationKickoffText: null,
     sessionStats: null,
-    delegationActivities: EMPTY_DELEGATION_ACTIVITIES,
     historyAssistantBaseline: null,
     batchBoundaryIndex: null,
     batchBoundaryPrefixHash: null,
@@ -848,82 +647,7 @@ function createEmptySession(
     olderTurnsPrependEpoch: 0,
     pendingOutOfTurnContent: false,
     pendingCleanup: false,
-    delegateSyncError: null,
-    pendingCancel: null,
-    softFence: false,
-    ownerPreserve: false,
   }
-}
-
-function runtimeRefetchHistoryFetchOptions(
-  session: ConversationRuntimeSession | null | undefined
-) {
-  const additionalUserTurns =
-    countUserTurns(session?.localTurns) +
-    countUserTurns(session?.optimisticTurns)
-  return refetchHistoryFetchOptions(
-    session?.detail,
-    session?.detailHistoryLoadingOlder ?? false,
-    additionalUserTurns
-  )
-}
-
-/** Resolve session agent type from loaded detail (conversation summary). */
-function resolveSessionAgentType(
-  session: ConversationRuntimeSession | null | undefined
-): AgentType | null {
-  return session?.detail?.summary.agent_type ?? null
-}
-
-/**
- * Derive native activities from the last assistant turn's content blocks
- * (historical / promoted local turns). Uses tool_use + paired tool_result.
- */
-function deriveActivitiesFromAssistantTurns(
-  turns: ReadonlyArray<MessageTurn>,
-  agentType: AgentType | null
-): DelegationActivityView[] {
-  let lastAssistant: MessageTurn | null = null
-  for (let i = turns.length - 1; i >= 0; i -= 1) {
-    if (turns[i].role === "assistant") {
-      lastAssistant = turns[i]
-      break
-    }
-  }
-  if (!lastAssistant) return []
-
-  const resultById = new Map<
-    string,
-    { output: string | null; status: string | null }
-  >()
-  for (const block of lastAssistant.blocks) {
-    if (block.type === "tool_result" && block.tool_use_id) {
-      resultById.set(block.tool_use_id, {
-        output: block.output_preview ?? null,
-        status: block.is_error ? "failed" : "completed",
-      })
-    }
-  }
-
-  const tools: ToolFieldForActivity[] = []
-  const at = lastAssistant.timestamp
-  for (const block of lastAssistant.blocks) {
-    if (block.type !== "tool_use") continue
-    const id = block.tool_use_id ?? `anon-${tools.length}`
-    const result = block.tool_use_id
-      ? resultById.get(block.tool_use_id)
-      : undefined
-    tools.push({
-      toolCallId: id,
-      toolName: block.tool_name,
-      input: block.input_preview ?? null,
-      output: result?.output ?? null,
-      status: result?.status ?? "in_progress",
-      at,
-      meta: block.meta ?? null,
-    })
-  }
-  return deriveNativeActivitiesFromToolCalls(tools, agentType)
 }
 
 // Snapshot the batch's history boundary when its FIRST turn enters the buffers
@@ -1084,752 +808,22 @@ function captureAt(
       : extendPrefixFingerprint(seedHash, turns.slice(0, boundaryRel))
   return { baseline, boundaryIndex: offset + boundaryRel, boundaryHash }
 }
-/**
- * Persist proof for an overlay turn. Parsers never write `live-*` ids
- * (those are client-only promote keys), so id match alone never retires
- * a production overlay. Role + timestamp is the same-turn identity the
- * persist snapshot can prove; empty timestamps are not a proof.
- */
-function persistIdentityKey(turn: MessageTurn): string | null {
-  if (!turn.timestamp) return null
-  // User turns: timestamp + role alone collides across rounds that share a
-  // clock second. Content keeps an earlier local "continue" from replacing
-  // this round's persisted prompt. Assistant turns stay timestamp-only so a
-  // live launch ack can still align to the parser's folded background card.
-  if (turn.role === "user") {
-    return `${turn.role}\0${turn.timestamp}\0${userTurnContentKey(turn)}`
-  }
-  return `${turn.role}\0${turn.timestamp}`
-}
-
-function turnHasBackgroundTaskMarker(turn: MessageTurn | undefined): boolean {
-  return (
-    turn?.blocks.some(
-      (block) =>
-        block.type === "tool_result" &&
-        parseBackgroundTaskMarker(block.output_preview) != null
-    ) === true
-  )
-}
-
-interface TurnGroup {
-  start: number
-  end: number
-}
-
-/** One turn under construction inside a live message. Assistant groups are the
- *  reply's rounds; a `user` group is a message the user sent mid-turn. */
-interface StreamingGroup {
-  role: "assistant" | "user" | "system"
-  blocks: MessageTurn["blocks"]
-  /**
-   * Overrides the live message's start for this group. Only a `user` group sets
-   * it, to the instant the message was actually sent (the note's `created_at`)
-   * rather than the moment the reply it interrupted began. Display only —
-   * `suppressPersistedSteeredPrompts` reads that instant off the block itself,
-   * so an unreadable stamp falling back here can never widen its bound.
-   */
-  timestamp?: string
-}
-
-interface TurnGroupAlignment {
-  localGroups: TurnGroup[]
-  persistedRangeByLocalGroup: Map<number, TurnGroup>
-  verifiedBoundaryIndex: number | null
-}
-
-function splitTurnGroups(turns: readonly MessageTurn[]): TurnGroup[] {
-  const groups: TurnGroup[] = []
-  for (let start = 0; start < turns.length; ) {
-    let end = start + 1
-    if (turns[start]!.role === "user") {
-      while (
-        end < turns.length &&
-        turns[end]!.role === "assistant" &&
-        turns[end]!.autonomous_origin == null
-      ) {
-        end += 1
-      }
-    }
-    groups.push({ start, end })
-    start = end
-  }
-  return groups
-}
-
-/** A continuation may have several assistant fragments and no visible prompt. */
-function lastReplyGroup(turns: readonly MessageTurn[]): TurnGroup | undefined {
-  let start = turns.length
-  while (
-    start > 0 &&
-    turns[start - 1]!.role === "assistant" &&
-    turns[start - 1]!.autonomous_origin == null
-  ) {
-    start -= 1
-  }
-  if (start === turns.length) return undefined
-  if (start > 0 && turns[start - 1]!.role === "user") start -= 1
-  return { start, end: turns.length }
-}
-
-function contentValueEquivalent(left: unknown, right: unknown): boolean {
-  if (left === right) return true
-  if (left == null || right == null) return left == null && right == null
-  if (Array.isArray(left) || Array.isArray(right)) {
-    return (
-      Array.isArray(left) &&
-      Array.isArray(right) &&
-      left.length === right.length &&
-      left.every((value, index) => contentValueEquivalent(value, right[index]))
-    )
-  }
-  if (typeof left !== "object" || typeof right !== "object") return false
-  const leftRecord = left as Record<string, unknown>
-  const rightRecord = right as Record<string, unknown>
-  const leftKeys = Object.keys(leftRecord)
-    .filter((key) => leftRecord[key] !== undefined)
-    .sort()
-  const rightKeys = Object.keys(rightRecord)
-    .filter((key) => rightRecord[key] !== undefined)
-    .sort()
-  return (
-    leftKeys.length === rightKeys.length &&
-    leftKeys.every(
-      (key, index) =>
-        key === rightKeys[index] &&
-        contentValueEquivalent(leftRecord[key], rightRecord[key])
-    )
-  )
-}
-
-function contentBlockEquivalent(
-  left: ContentBlock,
-  right: ContentBlock
-): boolean {
-  if (left.type !== right.type) return false
-  switch (left.type) {
-    case "turn_error":
-      return left.message === (right as typeof left).message
-    case "text":
-    case "thinking":
-      return left.text === (right as typeof left).text
-    case "image": {
-      const other = right as typeof left
-      return (
-        left.data === other.data &&
-        left.mime_type === other.mime_type &&
-        (left.uri ?? null) === (other.uri ?? null)
-      )
-    }
-    case "image_generation": {
-      const other = right as typeof left
-      return (
-        (left.revised_prompt ?? null) === (other.revised_prompt ?? null) &&
-        contentValueEquivalent(left.image ?? null, other.image ?? null)
-      )
-    }
-    case "tool_use": {
-      const other = right as typeof left
-      return (
-        left.tool_use_id === other.tool_use_id &&
-        left.tool_name === other.tool_name &&
-        left.input_preview === other.input_preview &&
-        contentValueEquivalent(left.meta ?? null, other.meta ?? null)
-      )
-    }
-    case "tool_result": {
-      const other = right as typeof left
-      return (
-        left.tool_use_id === other.tool_use_id &&
-        left.output_preview === other.output_preview &&
-        left.is_error === other.is_error &&
-        contentValueEquivalent(
-          left.agent_stats ?? null,
-          other.agent_stats ?? null
-        ) &&
-        contentValueEquivalent(left.images ?? [], other.images ?? [])
-      )
-    }
-    case "plan":
-      return contentValueEquivalent(
-        left.entries,
-        (right as typeof left).entries
-      )
-  }
-}
-
-function contentBlocksEquivalent(
-  left: readonly ContentBlock[],
-  right: readonly ContentBlock[]
-): boolean {
-  return (
-    left.length === right.length &&
-    left.every((block, index) => contentBlockEquivalent(block, right[index]!))
-  )
-}
-
-function turnGroupsContentEquivalent(
-  localTurns: readonly MessageTurn[],
-  localGroup: TurnGroup,
-  persisted: readonly MessageTurn[],
-  persistedGroup: TurnGroup
-): boolean {
-  return (
-    localGroup.end - localGroup.start ===
-      persistedGroup.end - persistedGroup.start &&
-    localTurns.slice(localGroup.start, localGroup.end).every((turn, index) => {
-      const other = persisted[persistedGroup.start + index]!
-      return (
-        turn.role === other.role &&
-        contentBlocksEquivalent(turn.blocks, other.blocks) &&
-        contentValueEquivalent(turn.outcome ?? null, other.outcome ?? null)
-      )
-    })
-  )
-}
-
-function turnVisibleText(turn: MessageTurn): string {
-  return turn.blocks
-    .filter(
-      (block): block is Extract<ContentBlock, { type: "text" }> =>
-        block.type === "text"
-    )
-    .map((block) => block.text)
-    .join("")
-}
-
-function assistantToolUseIds(turns: readonly MessageTurn[]): Set<string> {
-  const ids = new Set<string>()
-  for (const turn of turns) {
-    if (turn.role !== "assistant") continue
-    for (const block of turn.blocks) {
-      if (block.type === "tool_use" && block.tool_use_id) {
-        ids.add(block.tool_use_id)
-      }
-    }
-  }
-  return ids
-}
 
 /**
- * Merge a richer same-round reply while retaining blocks the parser omitted.
- * Only a merge with no uncovered blocks permits retirement of the local copy.
+ * Re-anchor a batch whose local turns a load just dropped — see the note in
+ * `FETCH_DETAIL_SUCCESS`. What remains of the batch is the prompt still in
+ * flight, which opens it from here: it lands where the loaded transcript ends,
+ * or sits there already when the load caught it, which the backend says by
+ * stamping it as the turn in flight (`apply_in_flight_message_id`). Anything
+ * else left over names no position, so the start becomes unknown.
+ *
+ * Only the stamp can tell. Matching the transcript's last turn by content (the
+ * viewer echo's dedup) cannot: a load that caught the PREVIOUS prompt before
+ * its reply flushed ends on that prompt too, and with the same words ("continue"
+ * twice) it would anchor the batch a round early — while the stamp's recency
+ * gate tells the two apart. Anchored at the end instead, the earlier reply that
+ * lands there later falls in the batch's empty leading round and is dropped.
  */
-function mergeRicherPersistedReply(
-  localTurns: readonly MessageTurn[],
-  localGroup: TurnGroup,
-  persisted: readonly MessageTurn[],
-  persistedGroup: TurnGroup,
-  detail: DbConversationDetail,
-  alignment: TurnGroupAlignment
-): { turns: MessageTurn[]; coversLocal: boolean } | null {
-  if (
-    alignment.verifiedBoundaryIndex != null &&
-    turnsOffsetOf(detail) + persistedGroup.end <=
-      alignment.verifiedBoundaryIndex
-  )
-    return null
-  const localSlice = localTurns.slice(localGroup.start, localGroup.end)
-  const persistedSlice = persisted.slice(
-    persistedGroup.start,
-    persistedGroup.end
-  )
-  if (localSlice.length === 0 || persistedSlice.length === 0) return null
-  const localAssistants = localSlice.filter((turn) => turn.role === "assistant")
-  const persistedAssistants = persistedSlice.filter(
-    (turn) => turn.role === "assistant"
-  )
-  if (localAssistants.length === 0 || persistedAssistants.length === 0) {
-    return null
-  }
-  const localUser = localSlice.find((turn) => turn.role === "user")
-  const persistedUser = persistedSlice.find((turn) => turn.role === "user")
-  const localGroupIndex = alignment.localGroups.findIndex(
-    (group) => group.start === localGroup.start
-  )
-  for (const [ownerIndex, range] of alignment.persistedRangeByLocalGroup) {
-    const owner = alignment.localGroups[ownerIndex]!
-    if (
-      (owner.start < localGroup.start || owner.end > localGroup.end) &&
-      range.start < persistedGroup.end &&
-      persistedGroup.start < range.end
-    )
-      return null
-  }
-  const alignedRange = alignment.persistedRangeByLocalGroup.get(localGroupIndex)
-  const boundaryAligned =
-    alignment.verifiedBoundaryIndex != null &&
-    alignedRange?.start === persistedGroup.start &&
-    alignedRange.end === persistedGroup.end
-  const usersMatch =
-    localUser != null &&
-    persistedUser != null &&
-    contentBlocksEquivalent(localUser.blocks, persistedUser.blocks) &&
-    (boundaryAligned ||
-      localUser.id === persistedUser.id ||
-      (persistIdentityKey(localUser) != null &&
-        persistIdentityKey(localUser) === persistIdentityKey(persistedUser)))
-  if (localUser && persistedUser && !usersMatch) {
-    return null
-  }
-  const localToolIds = assistantToolUseIds(localAssistants)
-  const persistedToolIds = assistantToolUseIds(persistedAssistants)
-  const toolsMatch =
-    localToolIds.size > 0 &&
-    [...localToolIds].every((id) => persistedToolIds.has(id))
-  const matchedAssistants = localAssistants.flatMap((local) => {
-    const matches = persistedAssistants.filter(
-      (turn) =>
-        local.id === turn.id ||
-        (persistIdentityKey(local) != null &&
-          persistIdentityKey(local) === persistIdentityKey(turn))
-    )
-    return matches.length === 1 ? matches : []
-  })
-  // A shared text prefix is content, not turn identity. In particular an
-  // assistant-only continuation must not match a later unrelated answer.
-  if (!usersMatch && !toolsMatch) {
-    if (matchedAssistants.length === 0 || localToolIds.size > 0) return null
-    if (
-      !localUser &&
-      persistedUser &&
-      Date.parse(persistedUser.timestamp) >=
-        Date.parse(localAssistants[0]!.timestamp)
-    )
-      return null
-  }
-  const localText = localAssistants.map(turnVisibleText).join("")
-  const persistedText = persistedAssistants.map(turnVisibleText).join("")
-  if (persistedText.length <= localText.length) return null
-  // Empty local text is a prefix of every persist string; that would retire
-  // a fresh tool-only replay against a previous turn with the same prompt.
-  let textCovered = localText.length > 0 && persistedText.startsWith(localText)
-  if (localText.length === 0) {
-    const thoughts = localAssistants.flatMap((turn) =>
-      turn.blocks.filter((block) => block.type === "thinking" && block.text)
-    )
-    if (localToolIds.size === 0) {
-      if (
-        !(
-          thoughts.length > 0 &&
-          thoughts.every((thought) =>
-            (usersMatch ? persistedAssistants : matchedAssistants).some(
-              (turn) =>
-                turn.blocks.some((block) =>
-                  contentBlockEquivalent(thought, block)
-                )
-            )
-          )
-        )
-      )
-        return null
-    }
-    for (const id of localToolIds) {
-      if (!persistedToolIds.has(id)) return null
-    }
-    // Older replies can share the persisted user group with a continuation.
-    // Their text is not its final: wait for text after this reply's reasoning
-    // or tool evidence instead of stopping on the first partial disk write.
-    const blocksWithTurn = persistedAssistants.flatMap((turn) =>
-      turn.blocks.map((block) => ({ turn, block }))
-    )
-    const lastEvidence = blocksWithTurn.reduce(
-      (last, { turn, block }, index) =>
-        (block.type === "tool_use" &&
-          block.tool_use_id != null &&
-          localToolIds.has(block.tool_use_id)) ||
-        (block.type === "thinking" &&
-          (usersMatch || matchedAssistants.includes(turn)) &&
-          thoughts.some((thought) => contentBlockEquivalent(thought, block)))
-          ? index
-          : last,
-      -1
-    )
-    if (
-      lastEvidence < 0 ||
-      !blocksWithTurn
-        .slice(lastEvidence + 1)
-        .some(({ block }) => block.type === "text" && block.text.length > 0)
-    )
-      return null
-    textCovered = true
-  }
-  // Hidden continuation prompts leave the older reply in this same persisted
-  // group. Match the continuation by its tool ids and text, and require NEW
-  // trailing text rather than counting that older reply as growth.
-  if (!localUser && localToolIds.size > 0) {
-    const offset = persistedText.lastIndexOf(localText)
-    if (offset >= 0 && offset + localText.length < persistedText.length) {
-      textCovered = toolsMatch
-    }
-  }
-  // Distinct trailing summary on the same user turn (Grok chat_history after
-  // extension turn_completed). Without a matching user, a longer unrelated
-  // last assistant must not retire an overlay.
-  if (!textCovered && !usersMatch) return null
-  const persistedBlocks = persistedAssistants.flatMap((turn) => turn.blocks)
-  let coveredTextEnd = 0
-  const uncovered = localAssistants
-    .flatMap((turn) => turn.blocks)
-    .filter((block) => {
-      if (block.type === "text") {
-        const offset = persistedText.indexOf(block.text, coveredTextEnd)
-        if (offset < 0) return true
-        coveredTextEnd = offset + block.text.length
-        return false
-      }
-      return !persistedBlocks.some((other) =>
-        contentBlockEquivalent(block, other)
-      )
-    })
-  if (uncovered.length === 0)
-    return { turns: persistedSlice, coversLocal: true }
-  const firstAssistant = persistedSlice.findIndex(
-    (turn) => turn.role === "assistant"
-  )
-  return {
-    turns: persistedSlice.map((turn, index) =>
-      index === firstAssistant
-        ? { ...turn, blocks: [...uncovered, ...turn.blocks] }
-        : turn
-    ),
-    coversLocal: false,
-  }
-}
-
-function uniqueTurnIndexes(
-  turns: readonly MessageTurn[],
-  keyForTurn: (turn: MessageTurn) => string | null
-): Map<string, number> {
-  const indexes = new Map<string, number>()
-  const duplicates = new Set<string>()
-  turns.forEach((turn, index) => {
-    const key = keyForTurn(turn)
-    if (key == null || duplicates.has(key)) return
-    if (indexes.has(key)) {
-      indexes.delete(key)
-      duplicates.add(key)
-    } else {
-      indexes.set(key, index)
-    }
-  })
-  return indexes
-}
-
-function verifiedAlignmentBoundaryIndex(
-  detail: DbConversationDetail | null,
-  boundaryIndex: number | null,
-  boundaryPrefixHash: string | null | undefined
-): number | null {
-  if (detail == null || boundaryIndex == null) return null
-  if (boundaryPrefixHash === undefined) return boundaryIndex
-  if (!isWindowedDetail(detail)) {
-    return boundaryPrefixHash === null ? boundaryIndex : null
-  }
-  if (boundaryPrefixHash === null) return null
-  const relativeIndex = boundaryIndex - detail.turns_offset
-  if (relativeIndex < 0 || relativeIndex > detail.turns.length) return null
-  return extendPrefixFingerprint(
-    detail.prefix_hash,
-    detail.turns.slice(0, relativeIndex)
-  ) === boundaryPrefixHash
-    ? boundaryIndex
-    : null
-}
-
-function alignTurnGroups(
-  localTurns: readonly MessageTurn[],
-  detail: DbConversationDetail | null,
-  batchBoundaryIndex: number | null,
-  batchBoundaryPrefixHash: string | null | undefined
-): TurnGroupAlignment {
-  const persisted = detail?.turns ?? []
-  const localGroups = splitTurnGroups(localTurns)
-  const persistedGroups = splitTurnGroups(persisted)
-  const persistedRangeByLocalGroup = new Map<number, TurnGroup>()
-  const verifiedBoundaryIndex = verifiedAlignmentBoundaryIndex(
-    detail,
-    batchBoundaryIndex,
-    batchBoundaryPrefixHash
-  )
-  if (localGroups.length === 0 || persistedGroups.length === 0) {
-    return { localGroups, persistedRangeByLocalGroup, verifiedBoundaryIndex }
-  }
-
-  const localGroupByTurn = new Array<number>(localTurns.length)
-  const persistedGroupByTurn = new Array<number>(persisted.length)
-  localGroups.forEach((group, groupIndex) => {
-    for (let index = group.start; index < group.end; index += 1) {
-      localGroupByTurn[index] = groupIndex
-    }
-  })
-  persistedGroups.forEach((group, groupIndex) => {
-    for (let index = group.start; index < group.end; index += 1) {
-      persistedGroupByTurn[index] = groupIndex
-    }
-  })
-  const usedPersistedTurns = new Set<number>()
-  const rangeIsFree = (range: TurnGroup) => {
-    for (let index = range.start; index < range.end; index += 1) {
-      if (usedPersistedTurns.has(index)) return false
-    }
-    return true
-  }
-  const occupyRange = (range: TurnGroup) => {
-    for (let index = range.start; index < range.end; index += 1) {
-      usedPersistedTurns.add(index)
-    }
-  }
-  const persistedRangeForMatch = (
-    localGroup: number,
-    persistedIndex: number
-  ): TurnGroup =>
-    localTurns[localGroups[localGroup]!.start]!.role === "user"
-      ? persistedGroups[persistedGroupByTurn[persistedIndex]!]!
-      : { start: persistedIndex, end: persistedIndex + 1 }
-
-  const matchByUniqueTurnKey = (
-    keyForTurn: (turn: MessageTurn) => string | null
-  ) => {
-    const localIndexes = uniqueTurnIndexes(localTurns, keyForTurn)
-    const persistedIndexes = uniqueTurnIndexes(persisted, keyForTurn)
-    const candidates = new Map<number, Map<string, TurnGroup>>()
-    for (const [key, localIndex] of localIndexes) {
-      const persistedIndex = persistedIndexes.get(key)
-      if (persistedIndex === undefined) continue
-      const localGroup = localGroupByTurn[localIndex]!
-      const range = persistedRangeForMatch(localGroup, persistedIndex)
-      if (
-        verifiedBoundaryIndex != null &&
-        turnsOffsetOf(detail) + range.end <= verifiedBoundaryIndex
-      )
-        continue
-      const groupCandidates =
-        candidates.get(localGroup) ?? new Map<string, TurnGroup>()
-      groupCandidates.set(`${range.start}:${range.end}`, range)
-      candidates.set(localGroup, groupCandidates)
-    }
-    const targetCounts = new Map<string, number>()
-    for (const groupCandidates of candidates.values()) {
-      if (groupCandidates.size !== 1) continue
-      const target = groupCandidates.keys().next().value as string
-      targetCounts.set(target, (targetCounts.get(target) ?? 0) + 1)
-    }
-    for (const [localGroup, groupCandidates] of candidates) {
-      if (
-        persistedRangeByLocalGroup.has(localGroup) ||
-        groupCandidates.size !== 1
-      ) {
-        continue
-      }
-      const target = groupCandidates.keys().next().value as string
-      const range = groupCandidates.values().next().value as TurnGroup
-      if (targetCounts.get(target) === 1 && rangeIsFree(range)) {
-        persistedRangeByLocalGroup.set(localGroup, range)
-        occupyRange(range)
-      }
-    }
-  }
-
-  if (
-    detail?.in_flight_user_turn_id == null &&
-    verifiedBoundaryIndex != null &&
-    !persisted.some((turn) => turn.role === "user")
-  ) {
-    let localGroup = -1
-    for (let index = localGroups.length - 1; index >= 0; index -= 1) {
-      const group = localGroups[index]!
-      if (
-        localTurns[group.start]!.role === "user" &&
-        group.end > group.start + 1
-      ) {
-        localGroup = index
-        break
-      }
-    }
-    let persistedGroup = -1
-    for (let index = persistedGroups.length - 1; index >= 0; index -= 1) {
-      const group = persistedGroups[index]!
-      if (
-        persisted[group.start]!.role === "assistant" &&
-        turnsOffsetOf(detail) + group.start >= verifiedBoundaryIndex
-      ) {
-        persistedGroup = index
-        break
-      }
-    }
-    if (localGroup >= 0 && persistedGroup >= 0) {
-      let firstPersistedGroup = persistedGroup
-      if (
-        !turnHasBackgroundTaskMarker(
-          persisted[persistedGroups[persistedGroup]!.start]
-        )
-      ) {
-        while (firstPersistedGroup > 0) {
-          const previous = persistedGroups[firstPersistedGroup - 1]!
-          if (
-            turnsOffsetOf(detail) + previous.start < verifiedBoundaryIndex ||
-            turnHasBackgroundTaskMarker(persisted[previous.start])
-          ) {
-            break
-          }
-          firstPersistedGroup -= 1
-        }
-      }
-      const range = {
-        start: persistedGroups[firstPersistedGroup]!.start,
-        end: persistedGroups[persistedGroup]!.end,
-      }
-      persistedRangeByLocalGroup.set(localGroup, range)
-      occupyRange(range)
-    }
-  }
-
-  matchByUniqueTurnKey((turn) => `${turn.role}\0${turn.id}`)
-  matchByUniqueTurnKey(persistIdentityKey)
-
-  const boundaryIndex =
-    detail == null || verifiedBoundaryIndex == null
-      ? -1
-      : verifiedBoundaryIndex - turnsOffsetOf(detail)
-  if (boundaryIndex >= 0 && boundaryIndex < persisted.length) {
-    const localGroup = 0
-    const persistedGroup = persistedGroupByTurn[boundaryIndex]!
-    const localFirst = localTurns[localGroups[localGroup]!.start]!
-    const persistedFirst = persisted[persistedGroups[persistedGroup]!.start]!
-    if (
-      !persistedRangeByLocalGroup.has(localGroup) &&
-      rangeIsFree(persistedGroups[persistedGroup]!) &&
-      localFirst.role === "user" &&
-      localGroups[localGroup]!.end > localGroups[localGroup]!.start + 1 &&
-      persistedFirst.role === "user" &&
-      contentBlocksEquivalent(localFirst.blocks, persistedFirst.blocks)
-    ) {
-      const range = persistedGroups[persistedGroup]!
-      persistedRangeByLocalGroup.set(localGroup, range)
-      occupyRange(range)
-    }
-  }
-
-  let previousPersistedEnd = -1
-  for (const localGroup of [...persistedRangeByLocalGroup.keys()].sort(
-    (left, right) => left - right
-  )) {
-    const range = persistedRangeByLocalGroup.get(localGroup)!
-    if (range.start < previousPersistedEnd) {
-      persistedRangeByLocalGroup.clear()
-      break
-    }
-    previousPersistedEnd = range.end
-  }
-
-  return { localGroups, persistedRangeByLocalGroup, verifiedBoundaryIndex }
-}
-
-function foldedBackgroundGroupCovers(
-  localTurns: readonly MessageTurn[],
-  localGroup: TurnGroup,
-  detail: DbConversationDetail,
-  persistedRange: TurnGroup,
-  batchBoundaryIndex: number | null
-): boolean {
-  if (
-    detail.in_flight_user_turn_id != null ||
-    localTurns[localGroup.start]!.role !== "user" ||
-    detail.turns.some((turn) => turn.role === "user") ||
-    (batchBoundaryIndex != null && turnsTotalOf(detail) <= batchBoundaryIndex)
-  ) {
-    return false
-  }
-  const lastPersistedAssistant = [...detail.turns]
-    .reverse()
-    .find((turn) => turn.role === "assistant")
-  return (
-    lastPersistedAssistant != null &&
-    persistedRange.end - 1 === detail.turns.indexOf(lastPersistedAssistant) &&
-    turnHasBackgroundTaskMarker(lastPersistedAssistant)
-  )
-}
-
-/**
- * Drop local groups only after the aligned persisted group has equivalent
- * content. IDs and timestamps align records; neither proves a parser snapshot
- * is complete. Unpersisted or partial groups remain the authoritative overlay.
- */
-function retireCoveredLocalTurns(
-  localTurns: MessageTurn[],
-  detail: DbConversationDetail | null,
-  batchBoundaryIndex: number | null,
-  batchBoundaryPrefixHash: string | null | undefined,
-  options?: { allowRicherCover?: boolean }
-): MessageTurn[] {
-  if (localTurns.length === 0) return localTurns
-  const persisted = detail?.turns ?? []
-  if (persisted.length === 0 || detail == null) return localTurns
-  const alignment = alignTurnGroups(
-    localTurns,
-    detail,
-    batchBoundaryIndex,
-    batchBoundaryPrefixHash
-  )
-  let retiredGroupCount = 0
-  for (
-    let localGroupIndex = 0;
-    localGroupIndex < alignment.localGroups.length;
-    localGroupIndex += 1
-  ) {
-    const persistedRange =
-      alignment.persistedRangeByLocalGroup.get(localGroupIndex)
-    if (!persistedRange) break
-    const localGroup = alignment.localGroups[localGroupIndex]!
-    if (
-      turnGroupsContentEquivalent(
-        localTurns,
-        localGroup,
-        persisted,
-        persistedRange
-      ) ||
-      foldedBackgroundGroupCovers(
-        localTurns,
-        localGroup,
-        detail,
-        persistedRange,
-        alignment.verifiedBoundaryIndex
-      )
-    ) {
-      retiredGroupCount += 1
-    } else {
-      break
-    }
-  }
-  const lastLocal = lastReplyGroup(localTurns)
-  const lastPersisted = lastReplyGroup(persisted)
-  // Richer coverage requires same-turn evidence, not growth since the last
-  // read: the complete transcript may already have arrived before promotion.
-  const dropLastCovered =
-    options?.allowRicherCover === true &&
-    lastLocal != null &&
-    lastPersisted != null &&
-    mergeRicherPersistedReply(
-      localTurns,
-      lastLocal,
-      persisted,
-      lastPersisted,
-      detail,
-      alignment
-    )?.coversLocal === true
-  const firstRetained =
-    retiredGroupCount === 0
-      ? 0
-      : (alignment.localGroups[retiredGroupCount]?.start ?? localTurns.length)
-  const lastRetainedEnd = dropLastCovered ? lastLocal.start : localTurns.length
-  if (firstRetained >= lastRetainedEnd) return []
-  if (firstRetained === 0 && lastRetainedEnd === localTurns.length) {
-    return localTurns
-  }
-  return localTurns.slice(firstRetained, lastRetainedEnd)
-}
-
 function recaptureBatchStart(
   session: ConversationRuntimeSession
 ): BatchStartCapture {
@@ -1849,11 +843,24 @@ function recaptureBatchStart(
 interface BuiltStreamingTurns {
   turns: MessageTurn[]
   inProgressToolCallIds: Set<string>
+}
+
+/** One turn under construction inside a live message. Assistant groups are the
+ *  reply's rounds; a `user` group is a message the user sent mid-turn. */
+interface StreamingGroup {
+  role: "assistant" | "user" | "system"
+  blocks: MessageTurn["blocks"]
+  /** Overrides the positional id: a mid-turn steered message is the turn
+   *  `steeredTurnId` names, so its extension mark can find it. */
+  id?: string
   /**
-   * Read-only native/Codeg activity projection derived alongside tool blocks.
-   * Never replaces or filters the original `tool_call` content.
+   * Overrides the live message's start for this group. Only a `user` group sets
+   * it, to the instant the message was actually sent (the note's `created_at`)
+   * rather than the moment the reply it interrupted began. Display only —
+   * `suppressPersistedSteeredPrompts` reads that instant off the block itself,
+   * so an unreadable stamp falling back here can never widen its bound.
    */
-  delegationActivities: DelegationActivityView[]
+  timestamp?: string
 }
 
 // Cache joined chunk output keyed by chunks-array identity. The ACP reducer
@@ -1974,61 +981,6 @@ function isImageGenerationToolCall(info: {
  * values, but the type system doesn't see that. Anything else falls back
  * to `null` and the renderer treats it as in-flight.
  */
-function stampGenerationOnAssistantTurns(
-  turns: MessageTurn[],
-  snap: { generationMs: number; outputTokens: number }
-): MessageTurn[] {
-  let lastAssistant = -1
-  for (let i = turns.length - 1; i >= 0; i--) {
-    if (turns[i].role === "assistant") {
-      lastAssistant = i
-      break
-    }
-  }
-  if (lastAssistant < 0) return turns
-  const next = turns.slice()
-  next[lastAssistant] = {
-    ...next[lastAssistant],
-    generation_ms: snap.generationMs,
-    generation_tokens: snap.outputTokens,
-  }
-  return next
-}
-
-function persistTurnGenerationFromSession(
-  conversationId: number,
-  session: ConversationRuntimeSession | undefined
-): void {
-  const snap = getPublishedRequestUsage(conversationId)
-  if (
-    snap.sampleCount <= 0 ||
-    snap.outputTokens <= 0 ||
-    snap.generationMs <= 0 ||
-    snap.estimatedSampleCount > 0
-  ) {
-    return
-  }
-  const dbId = session?.dbConversationId ?? conversationId
-  if (dbId <= 0) return
-  const loadedUser = countUserTurns(session?.detail?.turns)
-  const hidden = hiddenUserTurnsFromDetail(session?.detail)
-  const ordinal = userOrdinalForCurrentTurn({
-    totalUserTurnCount: hidden + loadedUser,
-    returnedUserTurnCount: loadedUser,
-    loadedTurns: session?.detail?.turns ?? [],
-    localTurns: [
-      ...(session?.localTurns ?? []),
-      ...(session?.optimisticTurns ?? []),
-    ],
-  })
-  void saveTurnGenerationStat({
-    conversationId: dbId,
-    userOrdinal: ordinal,
-    generationMs: snap.generationMs,
-    generationTokens: snap.outputTokens,
-  }).catch(() => {})
-}
-
 function narrowToolCallStatus(status: string): ToolCallStatus | null {
   switch (status) {
     case "pending":
@@ -2091,7 +1043,7 @@ function resolveLiveToolInput(
   // rawInput so the card can render an op-aware title. Live-only path; falls
   // through to the raw input when there's no op or it isn't a JSON object.
   if (toolName === COLLAB_AGENT_TOOL_NAME && info.raw_input) {
-    const merged = mergeCollabOp(info.raw_input, info.title, info)
+    const merged = mergeCollabOp(info.raw_input, info.title)
     if (merged) return merged
   }
 
@@ -2264,6 +1216,12 @@ function mainProseContinuations(
 /** Prefix of every turn id minted from a live message below. */
 const LIVE_TURN_ID_PREFIX = "live-"
 
+/** The id of the user turn a live message shows mid-turn note `noteId` as
+ *  (a native steer), in runtime session `conversationId`. */
+export function steeredTurnId(conversationId: number, noteId: string): string {
+  return `${LIVE_TURN_ID_PREFIX}${conversationId}-steer-${noteId}`
+}
+
 /**
  * True for a turn this client streamed itself, which therefore has no name in
  * the agent's transcript yet. The backend cannot resolve such an id against its
@@ -2294,7 +1252,7 @@ const kimiTodosByInfo = new WeakMap<ToolCallInfo, PlanEntryInfo[] | null>()
 function kimiTodosOf(info: ToolCallInfo): PlanEntryInfo[] | null {
   let entries = kimiTodosByInfo.get(info)
   if (entries === undefined) {
-    entries = kimiTodoWriteEntries(info.raw_input, info)
+    entries = kimiTodoWriteEntries(info.raw_input)
     kimiTodosByInfo.set(info, entries)
   }
   return entries
@@ -2302,19 +1260,8 @@ function kimiTodosOf(info: ToolCallInfo): PlanEntryInfo[] | null {
 
 export function buildStreamingTurnsFromLiveMessage(
   conversationId: number,
-  liveMessage: LiveMessage,
-  options?: {
-    agentType?: AgentType | null
-    /**
-     * When false, parented subagent text/thinking is still routed out of the
-     * main thread but no `agent_transcript` is attached. COMPLETE_TURN
-     * promotion passes true: the settled card keeps the interleaved order it
-     * showed live until history reload supplies `agent_stats.timeline`.
-     */
-    attachAgentTranscripts?: boolean
-  }
+  liveMessage: LiveMessage
 ): BuiltStreamingTurns {
-  const attachAgentTranscripts = options?.attachAgentTranscripts !== false
   // Consolidate codex collab capsules first (spawn execution + per-wait result,
   // close folded in) so live matches the history reconstruction. No-op when the
   // message has no collab tool calls. See collab-collapse.ts.
@@ -2366,7 +1313,6 @@ export function buildStreamingTurnsFromLiveMessage(
       kind: info.kind,
       rawInput: info.raw_input,
       meta: info.meta,
-      owner: info,
     })
     inferredToolNames.set(info, name)
     return name
@@ -2394,8 +1340,17 @@ export function buildStreamingTurnsFromLiveMessage(
       if (toolName === "agent") {
         const isFinal =
           block.info.status === "completed" || block.info.status === "failed"
-        // Only capture children while the agent is still running
-        positionalAgentId = isFinal ? null : block.info.tool_call_id
+        // Only capture children while the agent is still running — and never
+        // for a Google Antigravity launch (marked with `antigravitySubagent`
+        // from its first frame): agy runs it alongside the rest of its batch,
+        // so the parent's own calls arrive while it runs, and the child's
+        // calls all name it (`codeg.parentToolCallId`) anyway.
+        const explicitChildrenOnly =
+          !!block.info.meta &&
+          typeof block.info.meta === "object" &&
+          "antigravitySubagent" in block.info.meta
+        positionalAgentId =
+          isFinal || explicitChildrenOnly ? null : block.info.tool_call_id
       } else {
         // Extract the parent tool-call id from ACP meta. Claude Code, CodeBuddy
         // and OpenCode all link a native sub-agent's child tool calls to the
@@ -2434,13 +1389,9 @@ export function buildStreamingTurnsFromLiveMessage(
         }
 
         // Use explicit parent id when available, positional fallback only for
-        // in-progress agents. Antigravity's own checklist is the parent's
-        // plan, not a call the launch made — leave it on the main timeline.
-        const resolvedParent = antigravityStepsOfCall(block.info)
-          ? null
-          : parentId && agentIds.has(parentId)
-            ? parentId
-            : positionalAgentId
+        // in-progress agents.
+        const resolvedParent =
+          parentId && agentIds.has(parentId) ? parentId : positionalAgentId
 
         if (resolvedParent) {
           childToolCallIds.add(block.info.tool_call_id)
@@ -2553,6 +1504,7 @@ export function buildStreamingTurnsFromLiveMessage(
     if (block.type === "steering") {
       groups.push({
         role: "user",
+        id: steeredTurnId(conversationId, block.id),
         // `blocks` is what the user actually sent and wins whenever it is
         // there; `text` is the composer's display form, which collapses
         // attachments into words, so falling back to it for a draft that had
@@ -2703,6 +1655,16 @@ export function buildStreamingTurnsFromLiveMessage(
           break
         }
 
+        // Google Antigravity's `update_steps` is a checklist write with no
+        // ACP `plan` update behind it: the call IS the plan, so it renders as
+        // one, in place — each write where it was made, as the history adapter
+        // shows the persisted calls.
+        const antigravitySteps = antigravityStepsOfCall(block.info)
+        if (antigravitySteps) {
+          currentBlocks.push({ type: "plan", entries: antigravitySteps })
+          break
+        }
+
         // Kimi Code emits BOTH a `TodoList` tool_call AND a canonical `plan`
         // update for the same write (claude-code-acp instead replaces the
         // tool_call with the plan). Render exactly one plan with no
@@ -2714,13 +1676,7 @@ export function buildStreamingTurnsFromLiveMessage(
         // continues seamlessly (identical entries) when the synthetic block takes
         // over. Fail-safe: if Kimi never emitted the plan, the converted plan
         // still shows (no data loss). Identity is the exact Kimi todo-write input
-        //         shape because the real tool name "TodoList" is never on the live wire.
-        const agySteps = antigravityStepsOfCall(block.info)
-        if (agySteps) {
-          currentBlocks.push({ type: "plan", entries: agySteps })
-          break
-        }
-
+        // shape because the real tool name "TodoList" is never on the live wire.
         const kimiTodos = kimiTodosOf(block.info)
         if (kimiTodos) {
           if (!hasLivePlan) {
@@ -2770,10 +1726,9 @@ export function buildStreamingTurnsFromLiveMessage(
         // card keeps the interleaved order it showed live; once history
         // reloads from disk the parsed `agent_stats.timeline` takes over as
         // the card's timeline source.
-        const transcript =
-          isAgent && attachAgentTranscripts
-            ? agentTranscripts.get(block.info.tool_call_id)
-            : undefined
+        const transcript = isAgent
+          ? agentTranscripts.get(block.info.tool_call_id)
+          : undefined
 
         const agentStats: AgentExecutionStats | undefined =
           isAgent && children.length > 0
@@ -2844,81 +1799,19 @@ export function buildStreamingTurnsFromLiveMessage(
     .filter((group) => group.blocks.length > 0)
     .map((group, i) => ({
       id:
-        i === 0
+        group.id ??
+        (i === 0
           ? `${LIVE_TURN_ID_PREFIX}${conversationId}-${liveMessage.id}`
-          : `${LIVE_TURN_ID_PREFIX}${conversationId}-${liveMessage.id}-${i}`,
+          : `${LIVE_TURN_ID_PREFIX}${conversationId}-${liveMessage.id}-${i}`),
       role: group.role,
       blocks: group.blocks,
       timestamp: group.timestamp ?? timestamp,
     }))
 
-  // Derive native activity alongside tool blocks — never filter/replace them.
-  // Use the pre-collapse tool stream so Codex collab ops keep their native
-  // names (`spawn_agent` / `wait_agent` / …) rather than the collapsed
-  // collab capsule title. Source tool blocks in `turns` remain unchanged.
-  const activityToolInputs: Array<{
-    toolCallId: string
-    toolName: string
-    input?: string | null
-    output?: string | null
-    status?: string | null
-    at?: string
-  }> = []
-  for (const block of liveMessage.content) {
-    if (block.type !== "tool_call") continue
-    const resolvedOutput =
-      block.info.raw_output_chunks.length > 0
-        ? getJoinedChunks(block.info.raw_output_chunks)
-        : (block.info.content ?? null)
-    // Prefer ACP title (spawn_agent / TaskOutput / …) so native mapping
-    // sees the platform tool identity before freeform name collapse.
-    const title = block.info.title?.trim() || ""
-    // Same per-info cache as the turn blocks. A title already names the call,
-    // so the activity row does not parse the input again.
-    const inferred = title ? "" : getToolName(block.info)
-    activityToolInputs.push({
-      toolCallId: block.info.tool_call_id,
-      toolName: title || inferred,
-      input: block.info.raw_input ?? null,
-      output: resolvedOutput,
-      status: block.info.status ?? null,
-      at: timestamp,
-    })
-  }
-  const delegationActivities = deriveNativeActivitiesFromToolCalls(
-    activityToolInputs,
-    options?.agentType ?? null
-  )
-
   return keepUnchangedStreamingTurns(`${conversationId}:${liveMessage.id}`, {
     turns,
     inProgressToolCallIds,
-    delegationActivities,
   })
-}
-
-/**
- * Build streaming turns with session agentType resolved from detail when the
- * caller does not pass an explicit hint.
- */
-function buildStreamingTurnsForSession(
-  session: ConversationRuntimeSession,
-  liveMessage: LiveMessage,
-  agentTypeOverride?: AgentType | null,
-  attachAgentTranscripts = true
-): BuiltStreamingTurns {
-  const agentType =
-    agentTypeOverride !== undefined
-      ? agentTypeOverride
-      : resolveSessionAgentType(session)
-  return buildStreamingTurnsFromLiveMessage(
-    session.conversationId,
-    liveMessage,
-    {
-      agentType,
-      attachAgentTranscripts,
-    }
-  )
 }
 
 /**
@@ -3018,7 +1911,6 @@ function keepUnchangedStreamingTurns(
       }
     }
     kept = {
-      ...built,
       turns: unchanged ? previous.turns : turns,
       inProgressToolCallIds: sameIds ? before : now,
     }
@@ -3031,25 +1923,23 @@ function keepUnchangedStreamingTurns(
   return kept
 }
 
-/** Metadata backfilled onto a local assistant turn by the post-turn reparse. */
+/** Metadata backfilled onto a local turn by the post-turn reparse: stats and
+ *  the parser's name onto assistant turns, the parser's name and the agent's
+ *  own id onto user turns. */
 export interface TurnMetadataPatch {
   index: number
   usage?: TurnUsage | null
   duration_ms?: number | null
   model?: string | null
-  reasoning_effort?: string | null
   completed_at?: string | null
-  tool_meta?: Array<{
-    tool_use_id: string
-    meta: Record<string, unknown> | null
-  }>
   /** The id the PARSER gave this turn (`turn-3`). A turn produced in this
    *  session is named `live-<conversationId>-<liveMessageId>` and the backend
    *  has never heard of that id, so anything asking the backend to act on "this
    *  turn" — "fork from here" is the one today — has to send the parser's name
    *  instead. See `MessageTurn.source_turn_id`. */
   source_turn_id?: string | null
-  /** Provider message identity copied from the same safely matched parse turn. */
+  /** A USER turn's rewind point as the agent names it (the parser's
+   *  `agent_message_id`): what "edit and resend" sends (`PromptRewindTarget`). */
   agent_message_id?: string | null
 }
 
@@ -3133,12 +2023,7 @@ function positionPastAssistantTurns(
 
 type TurnStatsPatch = Pick<
   TurnMetadataPatch,
-  | "usage"
-  | "duration_ms"
-  | "model"
-  | "completed_at"
-  | "reasoning_effort"
-  | "agent_message_id"
+  "usage" | "duration_ms" | "model" | "completed_at"
 >
 
 /**
@@ -3168,7 +2053,6 @@ function alignRoundStats(
     let usage = matched.usage
     let duration = matched.duration_ms
     let model = matched.model
-    let reasoning = matched.reasoning_effort
     // Roll the leading surplus into the round's first local turn. Only usage,
     // duration and model aggregate: the rolled-in sub-turns all precede the
     // matched one, so its completion time is already the latest.
@@ -3192,20 +2076,12 @@ function alignRoundStats(
         duration = (duration ?? 0) + extra.duration_ms
       }
       if (!model && extra.model) model = extra.model
-      // Same first-hit fallback as model: the aligned sub-turn often carries
-      // the reply's model with no effort of its own, and the effort was
-      // recorded on an earlier folded sub-turn.
-      if (!reasoning && extra.reasoning_effort) {
-        reasoning = extra.reasoning_effort
-      }
     }
     out.set(localRound[i], {
       usage,
       duration_ms: duration,
       model,
       completed_at: matched.completed_at,
-      reasoning_effort: reasoning,
-      agent_message_id: matched.agent_message_id,
     })
   }
 }
@@ -3239,7 +2115,9 @@ function alignRoundStats(
  * does: a parse that has not caught up with the newest round leaves that round
  * unpatched for the caller's retry rather than handing it an earlier reply's
  * stats, which first-write-wins would lock in, and rounds the parse holds
- * beyond the tab's are simply not this batch's yet. From the END when the
+ * beyond the tab's are simply not this batch's yet; a round of the tab's the
+ * agent never wrote down pairs with nothing (`pairRoundsFromStart`). From the
+ * END when the
  * parse may hold more at its front and holds more rounds than the tab: the
  * sub-agent adopt path's reply has no prompt on this side while the parse is
  * the child's whole transcript, so the parse's leading rounds fold into local
@@ -3275,8 +2153,8 @@ export function computeTurnMetadataPatches(params: {
    * the reply that just completed has reached disk — or the line closing the
    * failed round that just ended (see `parseHoldsTheLatestRound`). Agents
    * append the user prompt before the reply, so a trailing USER turn is the
-   * transcript telling us it is still behind. Only `source_turn_id` consults
-   * this; a stats round the parse does not hold yet simply stays unpatched.
+   * transcript telling us it is still behind. Only the names consult this; a
+   * stats round the parse does not hold yet simply stays unpatched.
    */
   parseEndsWithAssistant: boolean
 }): TurnMetadataPatch[] {
@@ -3288,89 +2166,118 @@ export function computeTurnMetadataPatches(params: {
     )
   )
 
-  const stats = new Map<number, TurnStatsPatch>()
   const localRounds = assistantTurnRounds(localTurns)
-  const parsedRounds = assistantTurnRounds(sessionTurns).map((round) =>
+  const parsedRoundIndices = assistantTurnRounds(sessionTurns)
+  const parsedRounds = parsedRoundIndices.map((round) =>
     round.map((index) => sessionTurns[index])
   )
   const surplus = parsedRounds.length - localRounds.length
   const fromEnd = !params.parseOpensAtBatch && surplus > 0
-  // Whether every round holds as many parsed sub-turns as local ones — the
-  // naming gate below needs it on top of the flat count.
-  let everyRoundLinesUp = true
+  const pairing = fromEnd
+    ? null
+    : pairRoundsFromStart(localTurns, sessionTurns, params.parseOpensAtBatch)
+
+  const stats = new Map<number, TurnStatsPatch>()
   localRounds.forEach((localRound, r) => {
-    const parsedRound = fromEnd
-      ? r === 0
-        ? parsedRounds.slice(0, surplus + 1).flat()
-        : parsedRounds[r + surplus]
-      : (parsedRounds[r] ?? [])
-    if (parsedRound.length !== localRound.length) everyRoundLinesUp = false
+    let parsedRound: readonly MessageTurn[]
+    if (pairing === null) {
+      parsedRound =
+        r === 0
+          ? parsedRounds.slice(0, surplus + 1).flat()
+          : parsedRounds[r + surplus]
+    } else {
+      const p = pairing.parsedRoundOf[r]
+      parsedRound = p < 0 ? [] : (parsedRounds[p] ?? [])
+    }
     alignRoundStats(localRound, parsedRound, stats)
   })
 
-  // The parser's name for each turn. Naming a turn is a POSITION claim, and
-  // counts alone can never establish one: a parser sub-turn split (surplus)
-  // and a transcript that hasn't flushed the newest reply yet (deficit) can
-  // cancel to any value including zero. Get identity from the transcript's
-  // shape instead, in two steps.
+  // The parser's name for each turn. Naming a turn is a POSITION claim — a
+  // fork from it keeps everything up to and including that record — so a name
+  // is placed only where the pairing says which reply it is AND the record
+  // says the reply is whole:
   //
-  // 1. `parseEndsWithAssistant` says the reply that just completed is on
-  //    disk. Agents write the user prompt before the reply, so a trailing
-  //    USER turn means the parse is behind and NOTHING here can be placed —
-  //    locals [A,B] against parsed [A1,A2,A3] (A split three ways, B not
-  //    flushed) would otherwise call B the tail and name it "A3", forking at
-  //    A. The sync retries, so refusing costs a round, not the feature.
-  // 2. The parse holding exactly as many assistant turns as this session
-  //    streamed — in EVERY round, not just in total — is then the only shape
-  //    where each position is provably the same reply. A surplus is NOT
-  //    necessarily a sub-turn split the roll-in can attribute: it is equally
-  //    a turn this client never streamed (a Claude async sub-agent's
-  //    out-of-turn reply, a co-controlling client's prompt), and nothing here
-  //    can tell the two apart. Allowing the tail through on a surplus looked
-  //    safe and is not — locals [B] against parsed [B,C] names B with C's id.
-  //    Nor is the total enough on its own: a reply the parser split finer and
-  //    one the live stream split finer cancel out, and the straight-across
-  //    mapping then names the first reply's last turn after a sub-turn of the
-  //    second.
+  // 1. The rounds pair up for certain (`pairing.proven`, see
+  //    `pairRoundsFromStart`). A pairing that had to guess (from the end, or
+  //    around a repeated prompt) names nothing.
+  // 2. The parsed round is CLOSED: a later prompt follows it in the
+  //    transcript (agents write a round's records before the next prompt).
+  //    Names are first-write-wins, so nothing weaker will do: a transcript
+  //    that merely ends on a reply may hold only part of it. The round the
+  //    tab ended on is the thread's tail, where an unnamed reply forks at the
+  //    right place anyway; the next round's sync names it. So is a reply
+  //    followed only by rounds the agent never wrote down (a command it
+  //    answered itself): it is named once a prompt the agent records follows.
   //
-  // The name is the matched sub-turn's, never the first of a rolled-in group:
-  // the stats are summed across the group, but a fork point is a position,
-  // and "keep everything up to and including this reply" means its last
-  // sub-turn. Unnamed simply means "fork from here" on that turn degrades to a
-  // tail fork, the feature's documented fallback. Turns are normally named by
-  // the sync that runs right after they complete, when the parse is 1:1; they
-  // go unnamed when that sync was cancelled by the next reply landing inside
-  // its 1.5s delay, or when a split/out-of-turn record leaves a surplus
-  // standing for the rest of the session. That is the accepted price: a fork
-  // one message off is worse than a fork at the tail, because only one of
-  // them is visible to the person who clicked.
-  const localAssistantIndices: number[] = []
-  localTurns.forEach((turn, index) => {
-    if (turn.role === "assistant") localAssistantIndices.push(index)
-  })
-  const sessionAssistantTurns = sessionTurns.filter(
-    (turn) => turn.role === "assistant"
-  )
-  const idIsPlaceable =
-    params.parseEndsWithAssistant &&
-    everyRoundLinesUp &&
-    sessionAssistantTurns.length === localAssistantIndices.length
-
+  // The live stream and the parser split a reply into sub-turns by different
+  // rules, so their counts rarely agree, and requiring them to (as this once
+  // did) left a tab's replies unnamed for good: "fork from here" greyed out
+  // and "edit" missing until the conversation was reopened. A name is needed
+  // only where the thread offers a fork: the last turn of each run of a
+  // reply's turns (the thread merges a run into one message), not counting a
+  // compaction record that ends it (drawn as a divider of its own). It takes
+  // the last such record of the same run on disk — where a reopened
+  // conversation forks from that message. Runs are what a failed attempt's
+  // line splits a round into; where the two sides hold different numbers of
+  // runs, only the round's last run is named.
   const patches: TurnMetadataPatch[] = []
-  localAssistantIndices.forEach((index, i) => {
+  const names = new Map<number, string>()
+  const userNames: { index: number; parsed: MessageTurn }[] = []
+  if (pairing?.proven) {
+    const localUsers = turnsOfRole(localTurns, "user")
+    const parsedUsers = turnsOfRole(sessionTurns, "user")
+    const localRuns = replyRunsPerRound(localTurns)
+    const parsedRuns = replyRunsPerRound(sessionTurns)
+    const lastParsedRound = parsedRounds.length - 1
+    localRounds.forEach((_, r) => {
+      const p = pairing.parsedRoundOf[r]
+      if (p < 0) return
+      // Agents write a round's records before the next prompt, so a parsed
+      // prompt after this round is what proves the round whole on disk.
+      const closed = p < lastParsedRound
+      if (closed) {
+        const ours = localRuns[r] ?? []
+        const theirs = parsedRuns[p] ?? []
+        const pairs: [number[], number[]][] =
+          ours.length === theirs.length
+            ? ours.map((run, i) => [run, theirs[i]])
+            : ours.length > 0 && theirs.length > 0
+              ? [[ours[ours.length - 1], theirs[theirs.length - 1]]]
+              : []
+        for (const [localRun, parsedRun] of pairs) {
+          const at = lastForkablePosition(localTurns, localRun)
+          const to = lastForkablePosition(sessionTurns, parsedRun)
+          if (at !== null && to !== null) names.set(at, sessionTurns[to].id)
+        }
+      }
+      // A user turn's agent id is what "edit and resend" cuts the agent's
+      // session at, so a wrong one cuts the conversation somewhere the user
+      // did not point: placed only on a parse cut at the batch, on a prompt
+      // that paired by its very text, once its reply is on disk.
+      if (r === 0 || !params.parseOpensAtBatch || !pairing.byText[r]) return
+      const replyOnDisk =
+        closed || (p === lastParsedRound && params.parseEndsWithAssistant)
+      const localUser = localUsers[r - 1]
+      const parsedUser = parsedUsers[p - 1]
+      if (replyOnDisk && localUser !== undefined && parsedUser !== undefined) {
+        userNames.push({ index: localUser, parsed: sessionTurns[parsedUser] })
+      }
+    })
+  }
+
+  localTurns.forEach((turn, index) => {
+    if (turn.role !== "assistant") return
     const turnStats = stats.get(index)
-    const sourceTurnId = idIsPlaceable ? sessionAssistantTurns[i].id : undefined
+    const sourceTurnId = names.get(index)
     // `source_turn_id` counts as something worth emitting on its own: a turn
     // the parser recorded with no stats at all (a plain codex reply carries no
-    // per-turn usage) still needs its name, or "fork from here" on it silently
-    // degrades to a tail fork.
+    // per-turn usage) still needs its name, or "fork from here" on it stays
+    // greyed out.
     if (
       !turnStats?.usage &&
       !turnStats?.duration_ms &&
       !turnStats?.model &&
       !turnStats?.completed_at &&
-      !turnStats?.reasoning_effort &&
-      !turnStats?.agent_message_id &&
       !sourceTurnId
     ) {
       return
@@ -3380,95 +2287,239 @@ export function computeTurnMetadataPatches(params: {
       usage: turnStats?.usage,
       duration_ms: turnStats?.duration_ms,
       model: turnStats?.model,
-      reasoning_effort: turnStats?.reasoning_effort,
       completed_at: turnStats?.completed_at,
       source_turn_id: sourceTurnId,
-      agent_message_id: turnStats?.agent_message_id,
     })
   })
 
-  // A user prompt's rewind point is the parser's turn for the same words,
-  // and only when this batch is the parse: the same roles in the same order,
-  // and every prompt's text (whitespace collapsed). A missing reply, an error
-  // line the tab does not hold, or a rewritten prompt names none of them.
-  if (idIsPlaceable && params.parseOpensAtBatch) {
-    const sameShape =
-      localTurns.length === sessionTurns.length &&
-      localTurns.every((turn, index) => turn.role === sessionTurns[index]?.role)
-    const promptText = (turn: MessageTurn) =>
-      turn.blocks
-        .map((block) => (block.type === "text" ? block.text : ""))
-        .join("\n")
-        .replace(/\s+/g, " ")
-        .trim()
-    const localUsers: number[] = []
-    localTurns.forEach((turn, index) => {
-      if (turn.role === "user") localUsers.push(index)
+  for (const { index, parsed } of userNames) {
+    if (!parsed.agent_message_id) continue
+    patches.push({
+      index,
+      source_turn_id: parsed.id,
+      agent_message_id: parsed.agent_message_id,
     })
-    const parsedUsers = sessionTurns.filter((turn) => turn.role === "user")
-    if (
-      sameShape &&
-      localUsers.length === parsedUsers.length &&
-      localUsers.length > 0 &&
-      localUsers.every(
-        (index, i) =>
-          promptText(localTurns[index]!) === promptText(parsedUsers[i]!)
-      )
-    ) {
-      localUsers.forEach((index, i) => {
-        const parsed = parsedUsers[i]!
-        if (!parsed.agent_message_id) return
-        patches.push({
-          index,
-          source_turn_id: parsed.id,
-          agent_message_id: parsed.agent_message_id,
-        })
-      })
-    }
   }
 
   return patches
 }
 
-function rebuildExternalIdIndex(
-  sessions: Map<number, ConversationRuntimeSession>,
-  previous: Map<string, number>
-): Map<string, number> {
-  const candidates = new Map<string, ConversationRuntimeSession[]>()
-  for (const session of sessions.values()) {
-    if (!session.externalId) continue
-    const entries = candidates.get(session.externalId) ?? []
-    entries.push(session)
-    candidates.set(session.externalId, entries)
-  }
+/** Positions of `turns` with this role, in order. */
+function turnsOfRole(
+  turns: readonly MessageTurn[],
+  role: MessageTurn["role"]
+): number[] {
+  const out: number[] = []
+  turns.forEach((turn, index) => {
+    if (turn.role === role) out.push(index)
+  })
+  return out
+}
 
-  const rank = (session: ConversationRuntimeSession): number => {
-    const persistedId = session.dbConversationId ?? session.conversationId
-    if (session.conversationId > 0 && session.conversationId === persistedId) {
-      return 0
+/**
+ * Each round's runs of reply turns, as positions into `turns`: rounds as
+ * `assistantTurnRounds` cuts them, each split again where a failed attempt's
+ * line (a `system` turn) sits between its replies. Empty runs are left out.
+ */
+function replyRunsPerRound(turns: readonly MessageTurn[]): number[][][] {
+  const rounds: number[][][] = [[[]]]
+  turns.forEach((turn, index) => {
+    const round = rounds[rounds.length - 1]
+    if (turn.role === "user") rounds.push([[]])
+    else if (turn.role === "system") round.push([])
+    else if (turn.role === "assistant") round[round.length - 1].push(index)
+  })
+  return rounds.map((round) => round.filter((run) => run.length > 0))
+}
+
+/** A reply turn that is nothing but a context compaction, which the thread
+ *  draws as a divider of its own when it ends a run (`hoistedCompaction`). */
+function isCompactionOnlyTurn(turn: MessageTurn): boolean {
+  let compaction = false
+  for (const block of turn.blocks) {
+    if (block.type === "text" && block.text.trim().length === 0) continue
+    if (block.type === "tool_result") continue
+    if (
+      block.type !== "tool_use" ||
+      compaction ||
+      !isContextCompactionMeta(block.meta)
+    ) {
+      return false
     }
-    if (session.conversationId > 0) return 1
-    return persistedId > 0 ? 2 : 3
+    compaction = true
+  }
+  return compaction
+}
+
+/** The run's last turn the thread offers a fork from: its last turn, passing
+ *  over compaction-only turns that end it. `null` when it is only those. */
+function lastForkablePosition(
+  turns: readonly MessageTurn[],
+  run: readonly number[]
+): number | null {
+  for (let i = run.length - 1; i >= 0; i--) {
+    if (!isCompactionOnlyTurn(turns[run[i]])) return run[i]
+  }
+  return null
+}
+
+/** How many failed-round lines each round of `turns` holds, round by round
+ *  as `assistantTurnRounds` counts them. */
+function systemTurnsPerRound(turns: readonly MessageTurn[]): number[] {
+  const counts = [0]
+  for (const turn of turns) {
+    if (turn.role === "user") counts.push(0)
+    else if (turn.role === "system") counts[counts.length - 1] += 1
+  }
+  return counts
+}
+
+/**
+ * Which parsed round each local round is, pairing from the START, for a
+ * parse that holds no extra rounds at its front.
+ *
+ * Prompts of the same text anchor the pairing, as many as can pair in order
+ * (a longest common subsequence). The prompts left over between anchors are
+ * ones the parser records in other words (an image-only prompt, say), or ones
+ * one side has no record of: a command the agent answered itself and never
+ * wrote down (Antigravity's `/usage`, Kiro's text commands), a prompt the
+ * transcript has not reached yet, another client's. They pair by position
+ * only where position can tell: between two anchors when both sides hold as
+ * many; before the first anchor or after the last only one to one (more on
+ * each side, and an unwritten command beside another client's prompt reads
+ * the same as two reworded prompts); and, with no anchor at all, when both
+ * sides hold as many — every prompt reworded, as rounds always paired before
+ * there was text to go by. Leftovers before the first anchor pair only when
+ * the parse is known to open at the batch (`opensAtBatch`): otherwise history
+ * it still holds could stand in for them. A round that pairs with nothing
+ * takes no reply's stats.
+ *
+ * A repeated text with a copy that is not an anchor, on either side, makes the
+ * whole pairing a guess — codex drops a prompt repeated within two minutes,
+ * so which copy is on disk no text says — and then only the anchors pair, and
+ * nothing is `proven`.
+ *
+ * `proven`: the pairing says which reply is which for certain — no such
+ * repeat, and each pair holds as many failed-attempt lines on both sides.
+ * Names need it; stats do not. `byText`: per local round, whether it paired
+ * on its prompt's very text, which a user turn's rewind point needs on top.
+ */
+function pairRoundsFromStart(
+  localTurns: readonly MessageTurn[],
+  sessionTurns: readonly MessageTurn[],
+  opensAtBatch: boolean
+): { parsedRoundOf: number[]; byText: boolean[]; proven: boolean } {
+  const local = turnsOfRole(localTurns, "user").map((index) =>
+    userTurnText(localTurns[index])
+  )
+  const parsed = turnsOfRole(sessionTurns, "user").map((index) =>
+    userTurnText(sessionTurns[index])
+  )
+  const n = local.length
+  const m = parsed.length
+  // lcs[i][j]: how many prompts of local[i..] and parsed[j..] pair by text.
+  const lcs: number[][] = Array.from({ length: n + 1 }, () =>
+    new Array<number>(m + 1).fill(0)
+  )
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      lcs[i][j] =
+        local[i] === parsed[j]
+          ? lcs[i + 1][j + 1] + 1
+          : Math.max(lcs[i + 1][j], lcs[i][j + 1])
+    }
+  }
+  const anchors: [number, number][] = []
+  for (let i = 0, j = 0; i < n && j < m; ) {
+    if (local[i] === parsed[j] && lcs[i][j] === lcs[i + 1][j + 1] + 1) {
+      anchors.push([i, j])
+      i += 1
+      j += 1
+    } else if (lcs[i + 1][j] >= lcs[i][j + 1]) {
+      i += 1
+    } else {
+      j += 1
+    }
   }
 
-  const next = new Map<string, number>()
-  for (const [externalId, entries] of candidates) {
-    const previousId = previous.get(externalId)
-    let selected = entries.find(
-      (session) => session.conversationId === previousId
+  // A repeated text pairs for certain only when every copy of it, on both
+  // sides, is an anchor.
+  const anchoredLocal = new Set(anchors.map(([i]) => i))
+  const anchoredParsed = new Set(anchors.map(([, j]) => j))
+  const repeated = (texts: readonly string[], text: string) =>
+    texts.indexOf(text) !== texts.lastIndexOf(text)
+  const unanchoredRepeat = (
+    texts: readonly string[],
+    anchored: ReadonlySet<number>
+  ) =>
+    texts.some(
+      (text, k) =>
+        !anchored.has(k) && (repeated(local, text) || repeated(parsed, text))
     )
-    for (const candidate of entries) {
-      if (
-        !selected ||
-        rank(candidate) < rank(selected) ||
-        (rank(candidate) === rank(selected) &&
-          previousId == null &&
-          candidate.conversationId < selected.conversationId)
-      ) {
-        selected = candidate
+  const repeatsDisagree =
+    unanchoredRepeat(local, anchoredLocal) ||
+    unanchoredRepeat(parsed, anchoredParsed)
+
+  // Prompt k of the tab is local round k + 1; the same for the parse.
+  const parsedRoundOf = new Array<number>(n + 1).fill(-1)
+  const byText = new Array<boolean>(n + 1).fill(false)
+  parsedRoundOf[0] = 0
+  let prevI = -1
+  let prevJ = -1
+  for (const [ai, aj] of [...anchors, [n, m] as [number, number]]) {
+    const gap = ai - prevI - 1
+    const leading = prevI < 0 && prevJ < 0
+    const trailing = ai === n && aj === m
+    const fills =
+      !repeatsDisagree &&
+      gap > 0 &&
+      gap === aj - prevJ - 1 &&
+      (!leading || opensAtBatch) &&
+      (anchors.length === 0 || (!leading && !trailing) || gap === 1)
+    if (fills) {
+      for (let k = 1; k <= gap; k++) {
+        parsedRoundOf[prevI + k + 1] = prevJ + k + 1
       }
     }
-    if (selected) next.set(externalId, selected.conversationId)
+    if (ai < n) {
+      parsedRoundOf[ai + 1] = aj + 1
+      byText[ai + 1] = true
+    }
+    prevI = ai
+    prevJ = aj
+  }
+
+  const localSystems = systemTurnsPerRound(localTurns)
+  const parsedSystems = systemTurnsPerRound(sessionTurns)
+  const proven =
+    !repeatsDisagree &&
+    parsedRoundOf.every((p, r) => p < 0 || localSystems[r] === parsedSystems[p])
+  return { parsedRoundOf, byText, proven }
+}
+
+/** A user turn's text as the rewind compares it (`user_turn_text` in
+ *  `crate::acp::rewind`): its text blocks joined, whitespace runs collapsed. */
+export function userTurnText(turn: MessageTurn): string {
+  return turn.blocks
+    .flatMap((block) => (block.type === "text" ? [block.text] : []))
+    .join("\n")
+    .split(/\s+/)
+    .filter(Boolean)
+    .join(" ")
+}
+
+function upsertExternalIdIndex(
+  index: Map<string, number>,
+  previousExternalId: string | null,
+  nextExternalId: string | null,
+  conversationId: number
+): Map<string, number> {
+  const next = new Map(index)
+  if (previousExternalId) {
+    next.delete(previousExternalId)
+  }
+  if (nextExternalId) {
+    next.set(nextExternalId, conversationId)
   }
   return next
 }
@@ -3517,54 +2568,153 @@ function userTurnContentKey(turn: MessageTurn): string {
   )
 }
 
-function sameJsonValue(a: unknown, b: unknown): boolean {
-  if (a === b) return true
-  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+function sameInstanceIds(
+  a: readonly InstanceId[],
+  b: readonly InstanceId[]
+): boolean {
+  return a.length === b.length && a.every((id, i) => id === b[i])
 }
 
-function collectToolMetaPatches(
-  localTurn: MessageTurn,
-  parsedTurns: MessageTurn[]
-): Array<{ tool_use_id: string; meta: Record<string, unknown> | null }> {
-  const localToolUseIds = new Set<string>()
-  for (const block of localTurn.blocks) {
-    if (block.type === "tool_use" && block.tool_use_id) {
-      localToolUseIds.add(block.tool_use_id)
+/**
+ * `session` with the extension traces of prompt `messageId` recorded; the
+ * very same object when they add nothing (so an echo repeated changes
+ * nothing).
+ */
+function withPromptMarks(
+  session: ConversationRuntimeSession,
+  messageId: string,
+  marks: ViewerUserTurnMarks | undefined
+): ConversationRuntimeSession {
+  if (!marks) return session
+  let next = session
+  const sentBy = marks.sentBy
+  if (sentBy && session.promptSenders?.get(messageId) !== sentBy) {
+    const senders = new Map<string, InstanceId>(session.promptSenders ?? [])
+    senders.set(messageId, sentBy)
+    next = { ...next, promptSenders: senders }
+  }
+  const rewrite = marks.rewrite
+  if (rewrite) {
+    if (session.promptSendIds?.get(messageId) !== rewrite.sendId) {
+      const sendIds = new Map<string, string>(session.promptSendIds ?? [])
+      sendIds.set(messageId, rewrite.sendId)
+      next = { ...next, promptSendIds: sendIds }
+    }
+    const known = session.promptRewrites?.get(rewrite.sendId)
+    if (!known || !sameInstanceIds(known.extensions, rewrite.extensions)) {
+      const rewrites = new Map<string, PromptRewriteRecord>(
+        session.promptRewrites ?? []
+      )
+      rewrites.set(rewrite.sendId, {
+        ...known,
+        extensions: rewrite.extensions,
+      })
+      next = { ...next, promptRewrites: rewrites }
     }
   }
-  if (localToolUseIds.size === 0) return []
+  return next
+}
 
-  const byId = new Map<string, Record<string, unknown> | null>()
-  for (const turn of parsedTurns) {
-    for (const block of turn.blocks) {
-      if (
-        block.type === "tool_use" &&
-        block.tool_use_id &&
-        localToolUseIds.has(block.tool_use_id) &&
-        block.meta !== undefined
-      ) {
-        byId.set(block.tool_use_id, block.meta ?? null)
-      }
-    }
+/**
+ * Show `blocks` (a rewritten prompt's approved display copy) in place of the
+ * live copy of user turn `id` (plan deltas D46). Only the turns this client
+ * holds in memory: a persisted turn already is what the agent got. The very
+ * same object when nothing differs.
+ */
+function withRewrittenUserTurn(
+  session: ConversationRuntimeSession,
+  id: string,
+  blocks: ContentBlock[]
+): ConversationRuntimeSession {
+  const key = userTurnContentKey({ id, role: "user", blocks, timestamp: "" })
+  const swap = (turns: MessageTurn[]): MessageTurn[] => {
+    let changed = false
+    const next = turns.map((turn) => {
+      if (turn.id !== id || turn.role !== "user") return turn
+      if (userTurnContentKey(turn) === key) return turn
+      changed = true
+      return { ...turn, blocks }
+    })
+    return changed ? next : turns
   }
+  const optimisticTurns = swap(session.optimisticTurns)
+  const localTurns = swap(session.localTurns)
+  if (
+    optimisticTurns === session.optimisticTurns &&
+    localTurns === session.localTurns
+  ) {
+    return session
+  }
+  return { ...session, optimisticTurns, localTurns }
+}
 
-  const patches: Array<{
-    tool_use_id: string
-    meta: Record<string, unknown> | null
-  }> = []
-  for (const block of localTurn.blocks) {
-    if (
-      block.type === "tool_use" &&
-      block.tool_use_id &&
-      byId.has(block.tool_use_id)
-    ) {
-      const parsedMeta = byId.get(block.tool_use_id) ?? null
-      if (!sameJsonValue(block.meta ?? null, parsedMeta)) {
-        patches.push({ tool_use_id: block.tool_use_id, meta: parsedMeta })
-      }
+/** What the copies of the user turn `turnId` held by a runtime session say
+ *  about extensions. The same turn can be held twice — the persisted copy
+ *  the timeline shows and a same-id optimistic one — and only the persisted
+ *  copy carries what the history kept (its send id, appended text), so each
+ *  field comes from the first copy that has it, persisted first. */
+export function userTurnExtensionFieldsOf(
+  session:
+    | Pick<
+        ConversationRuntimeSession,
+        "detail" | "localTurns" | "optimisticTurns"
+      >
+    | null
+    | undefined,
+  turnId: string
+): {
+  sendId: string | null
+  appended: MessageTurn["extension_appended"]
+} {
+  if (!session) return { sendId: null, appended: undefined }
+  const isIt = (turn: MessageTurn) => turn.id === turnId && turn.role === "user"
+  const copies = [
+    session.detail?.turns.find(isIt),
+    session.localTurns.find(isIt),
+    session.optimisticTurns.find(isIt),
+  ]
+  let sendId: string | null = null
+  let appended: MessageTurn["extension_appended"] = undefined
+  for (const turn of copies) {
+    if (!turn) continue
+    sendId ??= turn.send_id ?? null
+    if (!appended?.length && turn.extension_appended?.length) {
+      appended = turn.extension_appended
     }
   }
-  return patches
+  return { sendId, appended }
+}
+
+/**
+ * The extension traces of a user turn: the extension that sent it (live
+ * only), and the extensions that rewrote it — by the send id the reloaded
+ * turn carries, else by the one its live echo named. A rewrite whose
+ * extensions are not known (an original Codeg cannot find) shows no mark.
+ * `null` when there is nothing to show.
+ */
+export function promptExtensionMarkOf(
+  session:
+    | Pick<
+        ConversationRuntimeSession,
+        "promptSenders" | "promptSendIds" | "promptRewrites"
+      >
+    | null
+    | undefined,
+  turn: Pick<MessageTurn, "id" | "send_id">
+): PromptExtensionMark | null {
+  if (!session) return null
+  const sentBy = session.promptSenders?.get(turn.id) ?? null
+  const sendId = turn.send_id ?? session.promptSendIds?.get(turn.id) ?? null
+  const record = sendId ? session.promptRewrites?.get(sendId) : undefined
+  const rewrittenBy =
+    record && record.extensions.length > 0 ? record.extensions : null
+  if (!sentBy && !rewrittenBy) return null
+  return {
+    sentBy,
+    rewrittenBy,
+    sendId: rewrittenBy ? sendId : null,
+    original: rewrittenBy ? record?.original : undefined,
+  }
 }
 
 /**
@@ -3652,36 +2802,6 @@ function applyBackgroundSettlementToTurns(
     return turnChanged ? { ...turn, blocks: nextBlocks } : turn
   })
   return { turns: changed ? nextTurns : turns, matched, changed }
-}
-
-function applyBackgroundSettlementToOverlay(
-  entries: readonly BackgroundOverlayEntry[],
-  settlement: PendingBackgroundSettlement
-): {
-  entries: BackgroundOverlayEntry[]
-  matched: boolean
-  changed: boolean
-} {
-  const settled = applyBackgroundSettlementToTurns(
-    entries.map((entry) => entry.turn),
-    settlement
-  )
-  if (!settled.changed) {
-    return {
-      entries: entries.slice(),
-      matched: settled.matched,
-      changed: false,
-    }
-  }
-  return {
-    entries: entries.map((entry, index) =>
-      entry.turn === settled.turns[index]
-        ? entry
-        : { ...entry, turn: settled.turns[index]! }
-    ),
-    matched: settled.matched,
-    changed: true,
-  }
 }
 
 /**
@@ -3801,125 +2921,74 @@ function reducer(
         ...current,
         detailLoading: true,
         detailError: null,
-        detailHistoryLoadingOlder: action.authoritative
-          ? false
-          : current.detailHistoryLoadingOlder,
-        loadingOlderTurns: action.authoritative
-          ? false
-          : current.loadingOlderTurns,
       }))
 
     case "FETCH_DETAIL_SUCCESS": {
       const current =
         state.byConversationId.get(action.conversationId) ??
         createEmptySession(action.conversationId)
-      const readSnapshot = action.readSnapshot
-      // Read generations order reads, not wire activity. Even Manual Reload
-      // only owns buffers present when it started, never a newer completed turn.
-      const contentAdvanced =
-        readSnapshot !== undefined &&
-        (readSnapshot === null
-          ? current.liveMessage != null ||
-            current.localTurns.length > 0 ||
-            current.optimisticTurns.length > 0 ||
-            current.backgroundTurns.length > 0
-          : current.liveMessage !== readSnapshot.liveMessage ||
-            current.localTurns !== readSnapshot.localTurns ||
-            current.optimisticTurns !== readSnapshot.optimisticTurns ||
-            current.queuedOptimisticTurnIds !==
-              readSnapshot.queuedOptimisticTurnIds ||
-            current.activeTurnToken !== readSnapshot.activeTurnToken ||
-            current.backgroundTurns !== readSnapshot.backgroundTurns)
-      const authoritative = action.authoritative === true && !contentAdvanced
-      const detail = authoritative
-        ? action.detail
-        : preserveLoadedHistoryOnRefetch(current.detail, action.detail)
-      const nextExternalId = detail.summary.external_id ?? null
+      const nextExternalId = action.detail.summary.external_id ?? null
 
       // DB data is authoritative for completed turns. Normally clear all the
       // in-flight buffers (localTurns/optimisticTurns/liveMessage). Preserve
-      // liveMessage / optimisticTurns when the user actively sent a message
-      // and is awaiting the agent response (awaiting_persist), OR the caller
-      // asked to keep the live state via `preserveLive` (the sub-agent dialog,
-      // folding the persisted user kickoff in while the child still
-      // streams/just-finished its reply — the bridged/promoted reply must
-      // outlive the fetch so a late partial can't momentarily replace it).
+      // them when the user actively sent a message and is awaiting the agent
+      // response (awaiting_persist), OR the caller asked to keep the live state
+      // via `preserveLive` (the sub-agent dialog, folding the persisted user
+      // kickoff in while the child still streams/just-finished its reply — the
+      // bridged/promoted reply must outlive the fetch so a late partial can't
+      // momentarily replace it).
       //
       // A detail that carries `in_flight_user_turn_id` is itself a MID-TURN
       // snapshot (the backend only stamps it while a turn is running). Such a
-      // response must not clobber a more-complete live/promoted reply: a stale
-      // one landing just after `completeTurn` promoted the reply would
-      // otherwise clear `localTurns`, and the next live turn's in-flight
-      // suppression (keyed off the stale id) could then hide that completed
-      // reply. So skip overlay retirement while in-flight; a settled
-      // (non-in-flight) load still retires overlays the persist snapshot
-      // proves — even when `preserveLive` keeps liveMessage.
-      const detailIsInFlight = detail.in_flight_user_turn_id != null
+      // response must not clobber a more-complete live/promoted reply: a stale one
+      // landing just after `completeTurn` promoted the reply would otherwise clear
+      // `localTurns`, and the next live turn's in-flight suppression (keyed off the
+      // stale id) could then hide that completed reply. So treat it like
+      // `preserveLive` and keep every live buffer; a settled (non-in-flight) load
+      // replaces them authoritatively.
+      const detailIsInFlight = action.detail.in_flight_user_turn_id != null
       const isActivelyInteracting =
-        !authoritative &&
-        (current.syncState === "awaiting_persist" ||
-          contentAdvanced ||
-          action.preserveLive === true ||
-          detailIsInFlight)
+        current.syncState === "awaiting_persist" ||
+        action.preserveLive === true ||
+        detailIsInFlight
       const keepAllLiveBuffers =
-        !authoritative &&
-        (contentAdvanced || action.preserveLive === true || detailIsInFlight)
-      const dropIds =
-        !authoritative && action.dropLiveTurnIds?.length
-          ? new Set(action.dropLiveTurnIds)
-          : null
+        action.preserveLive === true || detailIsInFlight
+      // A missed edit cut's stale turns ride on whichever load lands first.
+      const dropList = [
+        ...(action.dropLiveTurnIds ?? []),
+        ...(current.pendingDropLiveTurnIds ?? []),
+      ]
+      const dropIds = dropList.length ? new Set(dropList) : null
 
       // Retire overlay turns the refetched detail now covers: both sides
       // measure byte offsets of the SAME transcript, so `entry.watermark <=
-      // detail.transcript_watermark` means this detail literally contains
-      // those bytes. Entries beyond the detail's watermark stay (they were
-      // parsed from bytes appended after this fetch read the file). A detail
-      // without a watermark (non-Claude parser) retires nothing — its overlay
-      // is never populated anyway.
-      const nextBackgroundTurns = authoritative
-        ? []
-        : retireCoveredBackgroundTurns(
-            current.backgroundTurns,
-            detail.transcript_watermark ?? null,
-            detail.uncovered_prefix_max_ts ?? null
-          )
-      // Mid-turn snapshots can carry a partial persist of the same reply.
-      // Do not retire the more-complete overlay against that partial.
-      // Settled refetches — including idle `preserveLive` detail_refetch —
-      // still drop overlays whose aligned persisted content is complete.
-      const nextLocalTurns = authoritative
-        ? []
-        : detailIsInFlight || contentAdvanced
-          ? current.localTurns
-          : // A send is in flight and this load is settled. The finished
-            // rounds it now holds leave `localTurns`; what remains of the
-            // batch is the prompt still in `optimisticTurns`, which
-            // `recaptureBatchStart` re-anchors. Content equality cannot see
-            // that move: the live ids are not the persisted ids.
-            current.syncState === "awaiting_persist" && !keepAllLiveBuffers
-            ? []
-            : retireCoveredLocalTurns(
-                current.localTurns,
-                detail,
-                action.localAlignmentBoundaryIndex ??
-                  current.batchBoundaryIndex,
-                action.localAlignmentBoundaryIndex !== undefined
-                  ? undefined
-                  : current.batchBoundaryPrefixHash,
-                {
-                  allowRicherCover: true,
-                }
-              )
-      const retiredLocalPrefix =
-        nextLocalTurns.length < current.localTurns.length
+      // detail.transcript_watermark` means those bytes were parsed by this
+      // fetch. Entries beyond the detail's watermark stay (they were parsed
+      // from bytes appended after this fetch read the file). A detail without
+      // a watermark (non-Claude parser) retires nothing — its overlay is
+      // never populated anyway.
+      //
+      // WINDOWED responses add a second condition: the watermark says the
+      // bytes were parsed, but only the requested window was RETURNED — an
+      // overlay whose persisted twin fell before the window start would be
+      // retired without its content being anywhere in `detail.turns`, i.e.
+      // the message would vanish from the timeline. Retire only when the
+      // overlay turn's timestamp is STRICTLY greater than the max timestamp
+      // of the uncovered prefix (its twin is then provably inside the
+      // window). Equal / unparseable timestamps keep the overlay: the failure
+      // direction is a recoverable transient duplicate, never a vanished
+      // message.
+      const nextBackgroundTurns = retireCoveredBackgroundTurns(
+        current.backgroundTurns,
+        action.detail.transcript_watermark ?? null,
+        action.detail.uncovered_prefix_max_ts ?? null
+      )
 
-      const nextSessionBase: ConversationRuntimeSession = {
+      const nextSession: ConversationRuntimeSession = {
         ...current,
-        detail,
+        detail: action.detail,
         detailLoading: false,
         detailError: null,
-        detailHistoryLoadingOlder: false,
-        delegateSyncError: null,
         // This response re-parsed the transcript, so any out-of-turn content
         // the wire dropped is either in `detail.turns` now or never persisted.
         // Either way the pill has nothing left to offer. Deliberately NOT
@@ -3927,68 +2996,27 @@ function reducer(
         // the pill is the only way back to that content.
         pendingOutOfTurnContent: false,
         externalId: nextExternalId ?? current.externalId,
-        sessionStats: detail.session_stats ?? current.sessionStats,
+        sessionStats: action.detail.session_stats ?? current.sessionStats,
         backgroundTurns: nextBackgroundTurns,
-        syncState: authoritative ? "idle" : current.syncState,
-        activeTurnToken: authoritative ? null : current.activeTurnToken,
-        lastTurnOwned: authoritative ? false : current.lastTurnOwned,
-        liveOwnsActiveTurn: authoritative ? false : current.liveOwnsActiveTurn,
-        historyAssistantBaseline: authoritative
-          ? null
-          : current.historyAssistantBaseline,
-        batchBoundaryIndex:
-          authoritative || retiredLocalPrefix
-            ? null
-            : current.batchBoundaryIndex,
-        batchBoundaryPrefixHash:
-          authoritative || retiredLocalPrefix
-            ? null
-            : current.batchBoundaryPrefixHash,
         ...(isActivelyInteracting
-          ? { localTurns: nextLocalTurns }
-          : {
-              localTurns: nextLocalTurns,
-              optimisticTurns: (current.optimisticTurns ?? []).filter((turn) =>
-                (current.queuedOptimisticTurnIds ?? []).includes(turn.id)
-              ),
-              queuedOptimisticTurnIds: current.queuedOptimisticTurnIds ?? [],
-              liveMessage: null,
-            }),
-        ...(dropIds
-          ? {
-              localTurns: nextLocalTurns.filter(
-                (turn) => !dropIds.has(turn.id)
-              ),
-              optimisticTurns: current.optimisticTurns.filter(
-                (turn) => !dropIds.has(turn.id)
-              ),
-            }
-          : {}),
+          ? keepAllLiveBuffers
+            ? {}
+            : { localTurns: [] }
+          : { localTurns: [], optimisticTurns: [], liveMessage: null }),
       }
-      // When live buffers are cleared, re-derive activities from the last
-      // assistant turn in detail (+ any remaining localTurns). While live is
-      // preserved, keep existing store activities (live path owns them).
-      const agentType = detail.summary.agent_type
-      let delegationActivities = nextSessionBase.delegationActivities
-      if (dropIds || !isActivelyInteracting || !keepAllLiveBuffers) {
-        const sourceTurns = [...detail.turns, ...nextSessionBase.localTurns]
-        delegationActivities = deriveActivitiesFromAssistantTurns(
-          sourceTurns,
-          agentType
+      // Applied AFTER the blanket rules above so a fork's targeted removal
+      // survives `preserveLive` (which is what a fork asks for: keep
+      // everything except the turns it just invalidated) — and filtering what
+      // those rules KEPT, so a settled load that cleared the buffers is not
+      // handed them back by a removal list (a missed edit cut's, which rides
+      // on whichever load lands first).
+      if (dropIds) {
+        nextSession.localTurns = nextSession.localTurns.filter(
+          (t) => !dropIds.has(t.id)
         )
-      } else if (
-        nextSessionBase.liveMessage &&
-        nextSessionBase.delegationActivities.length === 0
-      ) {
-        delegationActivities = buildStreamingTurnsForSession(
-          nextSessionBase,
-          nextSessionBase.liveMessage,
-          agentType
-        ).delegationActivities
-      }
-      const nextSession: ConversationRuntimeSession = {
-        ...nextSessionBase,
-        delegationActivities,
+        nextSession.optimisticTurns = nextSession.optimisticTurns.filter(
+          (t) => !dropIds.has(t.id)
+        )
       }
       // A load that drops replies the batch already held leaves the batch's
       // anchor pointing at where THEY began, while what remains of the batch
@@ -4000,13 +3028,12 @@ function reducer(
       // next reply some other round's stats, so the batch is re-anchored on
       // the transcript just loaded (`recaptureBatchStart`). A batch left with
       // nothing at all is captured afresh by its next send anyway.
-      // Authoritative Manual Reload already cleared the batch anchor. Recapture
-      // is for a settled refetch that folded finished rounds into detail while
-      // a prompt is still in flight — not for a reload that dropped ownership.
       if (
-        !authoritative &&
-        nextSession.localTurns.length < current.localTurns.length
+        nextSession.localTurns.length < current.localTurns.length ||
+        current.rebaseBatchOnNextLoad
       ) {
+        nextSession.rebaseBatchOnNextLoad = false
+        nextSession.pendingDropLiveTurnIds = undefined
         const capture = recaptureBatchStart(nextSession)
         nextSession.historyAssistantBaseline = capture.baseline
         nextSession.batchBoundaryIndex = capture.boundaryIndex
@@ -4015,9 +3042,11 @@ function reducer(
 
       const nextByConversationId = new Map(state.byConversationId)
       nextByConversationId.set(action.conversationId, nextSession)
-      const nextExternalIndex = rebuildExternalIdIndex(
-        nextByConversationId,
-        state.conversationIdByExternalId
+      const nextExternalIndex = upsertExternalIdIndex(
+        state.conversationIdByExternalId,
+        current.externalId,
+        nextExternalId ?? current.externalId,
+        action.conversationId
       )
 
       return {
@@ -4026,45 +3055,11 @@ function reducer(
       }
     }
 
-    case "LOAD_OLDER_HISTORY_START":
-      return updateSessionInState(state, action.conversationId, (current) => ({
-        ...current,
-        detailHistoryLoadingOlder: true,
-      }))
-
-    case "LOAD_OLDER_HISTORY_SUCCESS": {
-      return updateSessionInState(state, action.conversationId, (current) => {
-        if (!current.detail) {
-          return {
-            ...current,
-            detailHistoryLoadingOlder: false,
-          }
-        }
-        return {
-          ...current,
-          detail: prependHistoryPage(current.detail, action.page),
-          detailHistoryLoadingOlder: false,
-        }
-      })
-    }
-
-    case "LOAD_OLDER_HISTORY_ERROR":
-      return updateSessionInState(state, action.conversationId, (current) => ({
-        ...current,
-        detailHistoryLoadingOlder: false,
-      }))
-
     case "FETCH_DETAIL_ERROR":
       return updateSessionInState(state, action.conversationId, (current) => ({
         ...current,
         detailLoading: false,
         detailError: action.error,
-      }))
-
-    case "SET_DELEGATE_SYNC_ERROR":
-      return updateSessionInState(state, action.conversationId, (current) => ({
-        ...current,
-        delegateSyncError: action.error,
       }))
 
     // Session-existence guarded for the same reason as the LOAD_OLDER cases
@@ -4089,6 +3084,7 @@ function reducer(
         loadingOlderTurns: true,
       }))
     }
+
     case "LOAD_OLDER_TURNS_DONE": {
       if (!state.byConversationId.has(action.conversationId)) return state
       return updateSessionInState(state, action.conversationId, (current) => ({
@@ -4096,6 +3092,7 @@ function reducer(
         loadingOlderTurns: false,
       }))
     }
+
     case "PREPEND_OLDER_TURNS": {
       const current = state.byConversationId.get(action.conversationId)
       if (!current) return state
@@ -4124,8 +3121,8 @@ function reducer(
       // an in-flight id stamp only ever touches the tail, never a page).
       const existingIds = new Set(detail.turns.map((t) => t.id))
       const prependTurns = page.turns.filter((t) => !existingIds.has(t.id))
-      // A NEW detail object on purpose: the historical timeline cache compares
-      // detail by identity, so an in-place turns mutation would render stale.
+      // A NEW detail object on purpose: `timelinePrefixCache` is keyed by
+      // detail identity, so an in-place turns mutation would render stale.
       const nextDetail: DbConversationDetail = {
         ...detail,
         turns: [...prependTurns, ...detail.turns],
@@ -4146,45 +3143,41 @@ function reducer(
         detail.transcript_watermark ?? null,
         page.uncovered_prefix_max_ts ?? null
       )
-      const nextLocalTurns = retireCoveredLocalTurns(
-        current.localTurns,
-        nextDetail,
-        current.batchBoundaryIndex,
-        current.batchBoundaryPrefixHash
-      )
-      const retiredLocalPrefix =
-        nextLocalTurns.length < current.localTurns.length
       return updateSessionInState(state, action.conversationId, (s) => ({
         ...s,
         detail: nextDetail,
         backgroundTurns: nextBackgroundTurns,
-        localTurns: nextLocalTurns,
-        batchBoundaryIndex: retiredLocalPrefix ? null : s.batchBoundaryIndex,
-        batchBoundaryPrefixHash: retiredLocalPrefix
-          ? null
-          : s.batchBoundaryPrefixHash,
         loadingOlderTurns: false,
         // Explicit prepend signal for the virtualized thread's `shift`
         // derivation — see the field doc.
         olderTurnsPrependEpoch: s.olderTurnsPrependEpoch + 1,
       }))
     }
+
     case "COMPLETE_TURN": {
       const current = state.byConversationId.get(action.conversationId)
       if (!current) return state
 
-      // Idempotency guard — callers may retry a completion after the provider
-      // already drained liveMessage + optimisticTurns into localTurns. A second
-      // pass with a caller-provided action.liveMessage would otherwise rebuild
-      // streamingTurns and duplicate the assistant message. If the session is
-      // already drained, the turn is a no-op regardless of action.liveMessage.
+      // Idempotency guard — a single turn can be promoted twice when the
+      // panel's connStatus-edge effect and ConversationDetailPanel's
+      // background turn_complete listener both fire (e.g. when the bg
+      // listener's tab-membership check misses the new-conversation race
+      // and proceeds). The first call drains liveMessage + optimisticTurns
+      // into localTurns and lands syncState=idle; a second pass with a
+      // caller-provided action.liveMessage would otherwise rebuild
+      // streamingTurns from action.liveMessage and append them on top of
+      // the already-promoted turns, producing a duplicated assistant
+      // message in the timeline. If the session is already drained, the
+      // turn is a no-op regardless of action.liveMessage.
       if (
         current.liveMessage === null &&
         current.optimisticTurns.length === 0 &&
         current.syncState === "idle"
       ) {
-        // Surface unexpected duplicate completion so regressions are noticed
-        // in the console rather than silently swallowed.
+        // Surface the unexpected double-invocation so future regressions
+        // are noticed in the console rather than silently swallowed.
+        // Reaching this branch means an upstream guard (e.g. the bg
+        // listener's tab-membership check) failed to dedupe.
         console.warn(
           "[conversation-runtime] COMPLETE_TURN dispatched on an already-drained session; ignoring",
           { conversationId: action.conversationId }
@@ -4196,62 +3189,42 @@ function reducer(
       // is kept in sync by the connection dispatch's liveMessage sink (see
       // `registerLiveMessageSink` in the connections context), which writes
       // synchronously as each batch is applied — so by turn-end it already holds
-      // the final chunk. Callers can still omit it and rely on this sink-synced
-      // fallback.
+      // the final chunk. The conversation panel omits it (it no longer subscribes
+      // to conn.liveMessage) and relies on this sink-synced fallback; the
+      // background turn_complete listener likewise passes nothing. The sub-agent
+      // dialog's child bridge still passes its liveMessage explicitly.
       const sourceLiveMessage =
         action.liveMessage !== undefined
           ? action.liveMessage
           : current.liveMessage
 
       // Convert liveMessage to completed MessageTurns (split into rounds).
-      // Promotion keeps the subagent transcript on the settled card. History
-      // reload later replaces that live order with `agent_stats.timeline`.
-      const built = sourceLiveMessage
-        ? buildStreamingTurnsForSession(
-            current,
-            sourceLiveMessage,
-            undefined,
-            true
-          )
-        : null
-      const streamingTurns = built?.turns ?? []
-      const delegationActivities =
-        built && built.delegationActivities.length > 0
-          ? built.delegationActivities
-          : EMPTY_DELEGATION_ACTIVITIES
+      // Agent transcripts ride along on promotion: the settled card keeps the
+      // interleaved order it showed live, and the authoritative detail reload
+      // that later replaces `localTurns` supplies `agent_stats.timeline`
+      // parsed from the child's own transcript (Claude Code, Qoder). The only
+      // live prose comes from Claude Code; elsewhere the transcript is tool
+      // markers alone, which the card renders like stats, so a reload from
+      // an agent without a parsed timeline does not change the card's shape.
+      const streamingTurns = sourceLiveMessage
+        ? buildStreamingTurnsFromLiveMessage(
+            current.conversationId,
+            sourceLiveMessage
+          ).turns
+        : []
 
       // Promote: optimisticTurns + streamingTurns → localTurns. Dedup by turn
       // id (keep the latest copy) so a re-promotion of an already-promoted turn
-      // doesn't leave two same-id turns in `localTurns`. Identical ids mean the
+      // doesn't leave two same-id turns in `localTurns`. This happens when the
+      // background `turn_complete` listener races the panel's own promotion
+      // after the same liveMessage was re-bridged: the first COMPLETE_TURN puts
+      // a snapshot into localTurns, the live turn re-streams under the same id,
+      // and a second COMPLETE_TURN would append it again. Identical ids mean the
       // same underlying turn, so the later (most complete) copy supersedes.
-      const usageSnap = getPublishedRequestUsage(action.conversationId)
-      const stampedStreaming =
-        usageSnap.sampleCount > 0 && usageSnap.estimatedSampleCount === 0
-          ? stampGenerationOnAssistantTurns(streamingTurns, usageSnap)
-          : streamingTurns
-
-      const queuedIds = new Set(current.queuedOptimisticTurnIds ?? [])
-      const inFlightOptimistic = current.optimisticTurns.filter(
-        (turn) => !queuedIds.has(turn.id)
-      )
-      const queuedOptimistic = current.optimisticTurns.filter((turn) =>
-        queuedIds.has(turn.id)
-      )
-      const wasAwaitingPersist = current.syncState === "awaiting_persist"
-      const previousLocalTurns = wasAwaitingPersist
-        ? retireCoveredLocalTurns(
-            current.localTurns,
-            current.detail,
-            current.batchBoundaryIndex,
-            current.batchBoundaryPrefixHash
-          )
-        : current.localTurns
-      const retiredBeforePromotion =
-        previousLocalTurns.length < current.localTurns.length
       const promotedRaw = [
-        ...previousLocalTurns,
-        ...inFlightOptimistic,
-        ...stampedStreaming,
+        ...current.localTurns,
+        ...current.optimisticTurns,
+        ...streamingTurns,
       ]
       const promotedLastIndexById = new Map<string, number>()
       promotedRaw.forEach((turn, i) => promotedLastIndexById.set(turn.id, i))
@@ -4303,58 +3276,54 @@ function reducer(
           heldReports
         )
       }
-      const completedLocalTurns = wasAwaitingPersist
-        ? promoted
-        : retireCoveredLocalTurns(
-            promoted,
-            current.detail,
-            current.batchBoundaryIndex,
-            current.batchBoundaryPrefixHash
-          )
-      const retiredLocalPrefix =
-        retiredBeforePromotion || completedLocalTurns.length < promoted.length
 
       return updateSessionInState(state, action.conversationId, () => ({
         ...current,
-        localTurns: completedLocalTurns,
-        optimisticTurns: queuedOptimistic,
-        queuedOptimisticTurnIds: queuedOptimistic.map((turn) => turn.id),
+        localTurns: promoted,
+        optimisticTurns: [],
         liveMessage: null,
         syncState: "idle",
         activeTurnToken: null,
-        batchBoundaryIndex: retiredLocalPrefix
-          ? null
-          : current.batchBoundaryIndex,
-        batchBoundaryPrefixHash: retiredLocalPrefix
-          ? null
-          : current.batchBoundaryPrefixHash,
-        // Persist projected activities for overlay consumers (I3).
-        delegationActivities,
         // Capture WHO drove this turn before `syncState` collapses to `idle`:
         // an owner send is `awaiting_persist`, a viewer's watched turn is not.
         // `isPureViewerSession` uses this to keep an owner's possibly-unflushed
         // reply out of viewer-sync while still admitting a viewer whose promoted
         // reply is already persisted.
-        lastTurnOwned: wasAwaitingPersist,
+        lastTurnOwned: current.syncState === "awaiting_persist",
         pendingBackgroundSettlements: remainingSettlements,
         pendingCancelledTurnReports: null,
       }))
     }
 
     case "APPLY_BACKGROUND_ACTIVITY": {
-      if (action.turns.length === 0 && !action.transcriptReset) return state
+      if (action.turns.length === 0) return state
       // `updateSessionInState` materializes an empty session when the
       // conversation isn't loaded here yet — the overlay survives until the
       // tab opens and the cold detail fetch reconciles it away (its watermark
       // rule), so a completion landing on a closed tab isn't lost.
       return updateSessionInState(state, action.conversationId, (current) => {
         const indexById = new Map<string, number>()
-        const currentEntries = action.transcriptReset
-          ? []
-          : current.backgroundTurns
-        currentEntries.forEach((entry, i) => indexById.set(entry.turn.id, i))
-        const next = currentEntries.slice()
-        for (const turn of action.turns) {
+        current.backgroundTurns.forEach((entry, i) =>
+          indexById.set(entry.turn.id, i)
+        )
+        // A settlement can land before the reply holding its launch card does
+        // (Google Antigravity: a sub-agent launched in a reply the agent runs
+        // on its own reports while that reply is still being written, and the
+        // reply reaches the overlay only once it ends). It was queued for want
+        // of a card; this reply may hold that card. Applied, not consumed: the
+        // same call may yet promote from the live reply, a still-growing reply
+        // re-arrives under its id without it, and the hard cap below can drop
+        // this copy — each needs the entry still queued (a later settle that
+        // finds the card replaces it; see RESOLVE_BACKGROUND_TASK).
+        let incoming = action.turns
+        for (const settlement of current.pendingBackgroundSettlements) {
+          incoming = applyBackgroundSettlementToTurns(
+            incoming,
+            settlement
+          ).turns
+        }
+        const next = current.backgroundTurns.slice()
+        for (const turn of incoming) {
           const entry: BackgroundOverlayEntry = {
             turn,
             watermark: action.watermark,
@@ -4371,24 +3340,7 @@ function reducer(
           next.length > BACKGROUND_OVERLAY_HARD_CAP
             ? next.slice(next.length - BACKGROUND_OVERLAY_HARD_CAP)
             : next
-        // A settle that arrived before this overlay reply stays queued (the
-        // reply can be re-delivered with the pending marker) and is folded
-        // into the card now.
-        let overlay = bounded
-        let overlayChanged = false
-        for (const settlement of current.pendingBackgroundSettlements) {
-          const settled = applyBackgroundSettlementToOverlay(
-            overlay,
-            settlement
-          )
-          if (!settled.changed) continue
-          overlay = settled.entries
-          overlayChanged = true
-        }
-        return {
-          ...current,
-          backgroundTurns: overlayChanged ? overlay : bounded,
-        }
+        return { ...current, backgroundTurns: bounded }
       })
     }
 
@@ -4419,16 +3371,19 @@ function reducer(
       const detailRes = detailTurns
         ? applyBackgroundSettlementToTurns(detailTurns, action.settlement)
         : null
-      const overlay = applyBackgroundSettlementToOverlay(
-        current.backgroundTurns,
+      //  - …or a reply the agent ran on its own, still an overlay turn (Google
+      //    Antigravity: a sub-agent's report wakes the parent, which launches
+      //    another sub-agent whose card is only in that reply).
+      const overlay = applyBackgroundSettlementToTurns(
+        current.backgroundTurns.map((entry) => entry.turn),
         action.settlement
       )
 
       const matched =
         opt.matched ||
         local.matched ||
-        overlay.matched ||
-        (detailRes?.matched ?? false)
+        (detailRes?.matched ?? false) ||
+        overlay.matched
 
       if (matched) {
         // Found the card — flip it (if not already showing this result) and
@@ -4438,8 +3393,8 @@ function reducer(
         const changed =
           opt.changed ||
           local.changed ||
-          overlay.changed ||
-          (detailRes?.changed ?? false)
+          (detailRes?.changed ?? false) ||
+          overlay.changed
         const withoutDup = current.pendingBackgroundSettlements.filter(
           (p) => p.toolUseId !== action.settlement.toolUseId
         )
@@ -4450,13 +3405,17 @@ function reducer(
           ...s,
           optimisticTurns: opt.turns,
           localTurns: local.turns,
-          backgroundTurns: overlay.changed
-            ? overlay.entries
-            : s.backgroundTurns,
           detail:
             detailRes && detailRes.changed && s.detail
               ? { ...s.detail, turns: detailRes.turns }
               : s.detail,
+          backgroundTurns: overlay.changed
+            ? s.backgroundTurns.map((entry, i) =>
+                overlay.turns[i] === entry.turn
+                  ? entry
+                  : { ...entry, turn: overlay.turns[i] }
+              )
+            : s.backgroundTurns,
           pendingBackgroundSettlements: pendingChanged
             ? withoutDup
             : current.pendingBackgroundSettlements,
@@ -4542,795 +3501,18 @@ function reducer(
     }
 
     case "APPEND_OPTIMISTIC_TURN":
-      // New prompt replaces activeTurnToken and cancels any pending cancel
-      // reconciliation (coordinator timers are stopped by the action layer).
-      // Explicit exit: clear soft fence + owner_preserve + pending.
       return updateSessionInState(state, action.conversationId, (current) => {
-        const existingIds = new Set(current.optimisticTurns.map((t) => t.id))
-        const alreadyPresent = existingIds.has(action.turn.id)
-        const queuedIds = new Set(current.queuedOptimisticTurnIds ?? [])
-        if (action.queuePending) {
-          queuedIds.add(action.turn.id)
-          const optimisticTurns = alreadyPresent
-            ? current.optimisticTurns
-            : [...current.optimisticTurns, action.turn]
-          const inFlightId =
-            current.activeTurnToken === action.turn.id
-              ? null
-              : current.activeTurnToken
-          const hasInFlight =
-            inFlightId != null &&
-            optimisticTurns.some(
-              (turn) => turn.id === inFlightId && !queuedIds.has(turn.id)
-            )
-          return {
-            ...current,
-            optimisticTurns,
-            queuedOptimisticTurnIds: [...queuedIds],
-            activeTurnToken: hasInFlight ? inFlightId : null,
-            syncState: hasInFlight ? current.syncState : "idle",
-          }
-        }
-        queuedIds.delete(action.turn.id)
         const capture = batchStartCapture(current, action.turn.id)
         return {
           ...current,
-          optimisticTurns: alreadyPresent
-            ? current.optimisticTurns
-            : [...current.optimisticTurns, action.turn],
-          queuedOptimisticTurnIds: [...queuedIds],
+          optimisticTurns: [...current.optimisticTurns, action.turn],
           syncState: "awaiting_persist",
           activeTurnToken: action.turnToken,
           historyAssistantBaseline: capture.baseline,
           batchBoundaryIndex: capture.boundaryIndex,
           batchBoundaryPrefixHash: capture.boundaryHash,
-          pendingCancel: null,
-          softFence: false,
-          ownerPreserve: false,
         }
       })
-
-    case "REMOVE_OPTIMISTIC_TURN": {
-      const current = state.byConversationId.get(action.conversationId)
-      if (!current) return state
-      const remaining = current.optimisticTurns.filter(
-        (t) => t.id !== action.id
-      )
-      const remainingQueued = (current.queuedOptimisticTurnIds ?? []).filter(
-        (id) => id !== action.id
-      )
-      const remainingUnsent = (current.unsentOptimisticIds ?? []).filter(
-        (id) => id !== action.id
-      )
-      // Not found → no-op (avoid a needless re-render / identity change).
-      if (
-        remaining.length === current.optimisticTurns.length &&
-        remainingQueued.length ===
-          (current.queuedOptimisticTurnIds ?? []).length &&
-        remainingUnsent.length === (current.unsentOptimisticIds ?? []).length
-      ) {
-        return state
-      }
-      const inFlightRemaining = remaining.some(
-        (turn) =>
-          turn.id === current.activeTurnToken &&
-          !remainingQueued.includes(turn.id)
-      )
-      return updateSessionInState(state, action.conversationId, (s) => ({
-        ...s,
-        optimisticTurns: remaining,
-        queuedOptimisticTurnIds: remainingQueued,
-        unsentOptimisticIds: remainingUnsent,
-        activeTurnToken: inFlightRemaining ? s.activeTurnToken : null,
-        // Drop back to idle once the last in-flight optimistic turn is rolled
-        // back, so the `awaiting_persist` set on append doesn't linger and
-        // suppress the next detail reconciliation. Concurrent optimistic turns
-        // (if any) keep us awaiting_persist.
-        syncState: inFlightRemaining ? s.syncState : "idle",
-      }))
-    }
-
-    case "APPEND_VIEWER_USER_TURN": {
-      const current =
-        state.byConversationId.get(action.conversationId) ??
-        createEmptySession(action.conversationId)
-      const id = action.turn.id
-      // The history boundary must be captured for this disjoint viewer batch
-      // even when the prompt is DEDUPED below — a viewer attaching mid-stream
-      // sees the prompt already in `detail`, so both dedup guards fire, yet the
-      // reply still promotes (COMPLETE_TURN) and syncs. Without capturing here
-      // the boundary stays `null`/stale and `syncTurnMetadata` folds history in.
-      // `batchStartCapture` is a no-op once the batch has turns, so a dup echo
-      // mid-batch doesn't move it.
-      const capture = batchStartCapture(current, id)
-      const captureOnly = (): ConversationRuntimeState =>
-        capture.baseline === current.historyAssistantBaseline &&
-        capture.boundaryIndex === current.batchBoundaryIndex &&
-        capture.boundaryHash === current.batchBoundaryPrefixHash
-          ? state
-          : updateSessionInState(state, action.conversationId, (s) => ({
-              ...s,
-              historyAssistantBaseline: capture.baseline,
-              batchBoundaryIndex: capture.boundaryIndex,
-              batchBoundaryPrefixHash: capture.boundaryHash,
-            }))
-      // Cancel invalidation:
-      // - Exact-id dedup (sender echo / re-delivery): keep pending cancel.
-      // - Content-dedup of a *new* id (same text, distinct message id): clear
-      //   pending cancel — display suppresses the optimistic copy, but this is
-      //   still a new user_message that must not leave the old fence authorized.
-      // - Real append: clear pending cancel.
-      // Action layer always stops timers + bumps cancelGeneration for non-echo
-      // paths (even when pendingCancel was already null — e.g. Stop before the
-      // typed user_stop envelope), so noteUserStopTurnOwnership snapshots go
-      // stale for co-controller prompts.
-      // EXACT-id dedup (not a heuristic): the sender's OWN optimistic turn
-      // shares this id — the UI threaded its optimistic turn id to the backend,
-      // which echoed it as the `user_message` message_id — so the sender drops
-      // its own echo here. Also covers an already-promoted turn (localTurns) and
-      // a snapshot re-deliver. Keyed on exact id so an UNRELATED optimistic turn
-      // on a co-controlling client never suppresses a DIFFERENT sender's prompt.
-      //
-      // `detail.turns` is checked too: while a turn is in flight the detail
-      // endpoint stamps the persisted in-flight user turn with this same
-      // broadcast id (see `apply_in_flight_message_id` in the backend), so the
-      // synthesized copy defers to the persisted turn in its correct position.
-      // This covers OpenCode and Gemini, whose transcript tail mid-stream is
-      // `[.., user X, partial assistant Y]` rather than ending at the user turn —
-      // the content guard below (which only matches a trailing user turn) can't
-      // see X, but the backend stamp (matched by content + turn-start recency)
-      // makes this id match X directly.
-      //
-      // Role-scoped to USER turns: every legitimate match (the sender's optimistic
-      // turn, a promoted local turn, the stamped persisted prompt) is a user turn.
-      // Requiring the role guards against an id collision — an unrelated ASSISTANT
-      // turn that happens to share this id (only reachable via a client id that
-      // slipped into another namespace) must never suppress the new prompt.
-      if (isExactIdViewerUserEcho(current, id)) {
-        return captureOnly()
-      }
-      // CONTENT dedup against persisted history. The exact-id guard above is
-      // blind to the prompt once the agent has written it to its JSONL
-      // transcript and it has been reloaded into `detail.turns`: the parser
-      // assigns it an unrelated id there, so the synthesized turn (keyed by the
-      // broadcast message_id) and the persisted turn never share an id. Without
-      // this, a viewer that attaches mid-stream after the prompt was persisted
-      // renders the user message twice.
-      //
-      // Suppress ONLY when the synthesized prompt equals the LAST persisted turn
-      // AND that turn is a user turn — i.e. the transcript currently ends exactly
-      // at the in-flight prompt, its reply still streaming in `liveMessage` and
-      // not yet written (the normal mid-stream shape for Claude/Codex, whose
-      // assistant turn is appended to the JSONL only on completion). We must NOT
-      // look past a trailing assistant turn: a PREVIOUS, already-answered user
-      // turn with identical text (e.g. a repeated "continue") ends with its
-      // completed assistant reply, so doing so would wrongly suppress a genuinely
-      // new prompt the transcript hasn't captured yet. When in doubt we keep the
-      // synthesized turn visible — a transient duplicate is recoverable, a hidden
-      // prompt is not. (Agents that persist a PARTIAL assistant turn mid-stream —
-      // OpenCode and Gemini — end with that partial rather than the user turn, so
-      // they fall through this content guard; the backend instead stamps their
-      // persisted user turn with this broadcast id, handled by the exact-id guard
-      // above.)
-      //
-      // Invariant: a trailing persisted user turn is the in-flight prompt. If a
-      // prior run instead left a bare trailing user turn (crash/cancel before any
-      // reply) and the user re-sends identical text, this self-corrects — the new
-      // prompt is written to the transcript near-instantly, becoming the trailing
-      // turn, at which point suppression of the (now redundant) synthesized copy
-      // is correct. The only-suppress-on-exact-trailing-match keeps the worst case
-      // a sub-second transient, never a stuck hidden prompt.
-      const persistedTurns = current.detail?.turns
-      const lastPersisted = persistedTurns?.[persistedTurns.length - 1]
-      if (
-        lastPersisted?.role === "user" &&
-        userTurnContentKey(lastPersisted) === userTurnContentKey(action.turn)
-      ) {
-        // Same-text content dedup of a distinct message id: do not append a
-        // visible optimistic copy, but still invalidate a pending cancel fence
-        // so a late RECONCILE cannot clear the new prompt's live turn.
-        if (
-          capture.baseline === current.historyAssistantBaseline &&
-          capture.boundaryIndex === current.batchBoundaryIndex &&
-          capture.boundaryHash === current.batchBoundaryPrefixHash &&
-          current.pendingCancel == null &&
-          !current.softFence &&
-          !current.ownerPreserve
-        ) {
-          return state
-        }
-        return updateSessionInState(state, action.conversationId, (s) => ({
-          ...s,
-          historyAssistantBaseline: capture.baseline,
-          batchBoundaryIndex: capture.boundaryIndex,
-          batchBoundaryPrefixHash: capture.boundaryHash,
-          pendingCancel: null,
-          softFence: false,
-          ownerPreserve: false,
-        }))
-      }
-      // Append as an optimistic turn so it flows through the EXISTING promotion
-      // (COMPLETE_TURN → localTurns) and reset-on-fetch machinery, identical to
-      // the owner's own user turn. Deliberately does NOT set
-      // `syncState: "awaiting_persist"` — the viewer didn't send, so a later
-      // detail fetch should cleanly replace the synthesized turn with persisted
-      // truth (awaiting_persist would preserve it and risk a duplicate).
-      //
-      // New prompt from another client: clear pending cancel fence so a late
-      // RECONCILE_CANCELLED_TURN cannot wipe this prompt (timers/generation are
-      // always stopped in the action layer for non-exact-id paths). Explicit
-      // exit also clears soft fence + owner_preserve.
-      return updateSessionInState(state, action.conversationId, (s) => ({
-        ...s,
-        optimisticTurns: [...s.optimisticTurns, action.turn],
-        historyAssistantBaseline: capture.baseline,
-        batchBoundaryIndex: capture.boundaryIndex,
-        batchBoundaryPrefixHash: capture.boundaryHash,
-        pendingCancel: null,
-        softFence: false,
-        ownerPreserve: false,
-      }))
-    }
-
-    case "SET_LIVE_MESSAGE": {
-      const current = state.byConversationId.get(action.conversationId)
-
-      // Avoid creating a ghost session when clearing liveMessage on a deleted session
-      if (!current && action.liveMessage === null) return state
-
-      const session = current ?? createEmptySession(action.conversationId)
-
-      // Guard: prevent stale liveMessage from ACP reconnects overriding
-      // persisted data. When a session has no active liveMessage and no
-      // pending interaction (idle without a live turn), a SET_LIVE_MESSAGE
-      // from a reconnected ACP connection carries the completed response
-      // that is already in localTurns/detail.turns.
-      // Accepting it would cause duplicate assistant text in the timeline.
-      // Also block during cold loading (detailLoading) — the reconnect
-      // liveMessage arrives before DB data, causing overlap after fetch.
-      const hasExistingTurns =
-        (session.detail?.turns.length ?? 0) > 0 || session.localTurns.length > 0
-      const queuedIds = new Set(session.queuedOptimisticTurnIds ?? [])
-      const hasInFlightOptimistic = session.optimisticTurns.some(
-        (turn) => !queuedIds.has(turn.id)
-      )
-      if (
-        !action.isLive &&
-        action.liveMessage !== null &&
-        session.liveMessage === null &&
-        session.syncState !== "awaiting_persist" &&
-        !hasInFlightOptimistic &&
-        (hasExistingTurns || session.detailLoading)
-      ) {
-        return state
-      }
-
-      // Materialize live native activities with session agentType so Agent/Task
-      // disambiguates during streaming; original tool blocks stay on liveMessage.
-      let delegationActivities = session.delegationActivities
-      if (action.liveMessage) {
-        const next = buildStreamingTurnsForSession(
-          session,
-          action.liveMessage
-        ).delegationActivities
-        delegationActivities =
-          next.length > 0 ? next : EMPTY_DELEGATION_ACTIVITIES
-      } else if (!action.liveMessage && session.liveMessage) {
-        // Live cleared without COMPLETE_TURN: keep last materialization.
-        delegationActivities = session.delegationActivities
-      }
-
-      return updateSessionInState(state, action.conversationId, () => ({
-        ...session,
-        liveMessage: action.liveMessage,
-        delegationActivities,
-      }))
-    }
-
-    case "SET_EXTERNAL_ID": {
-      const current =
-        state.byConversationId.get(action.conversationId) ??
-        createEmptySession(action.conversationId)
-      // Rebind (external session identity change) clears cancel suppress.
-      const rebind =
-        current.externalId != null && current.externalId !== action.externalId
-      const nextSession: ConversationRuntimeSession = {
-        ...current,
-        externalId: action.externalId,
-        backgroundTurns: rebind ? [] : current.backgroundTurns,
-        pendingCancel: rebind ? null : current.pendingCancel,
-        softFence: rebind ? false : current.softFence,
-        ownerPreserve: rebind ? false : current.ownerPreserve,
-      }
-      const nextByConversationId = new Map(state.byConversationId)
-      nextByConversationId.set(action.conversationId, nextSession)
-      const nextExternalIndex = rebuildExternalIdIndex(
-        nextByConversationId,
-        state.conversationIdByExternalId
-      )
-      return {
-        byConversationId: nextByConversationId,
-        conversationIdByExternalId: nextExternalIndex,
-      }
-    }
-
-    case "SET_DB_CONVERSATION_ID": {
-      const current = state.byConversationId.get(action.conversationId)
-      if (current && current.dbConversationId === action.dbConversationId) {
-        return state
-      }
-      // Materialize like SET_EXTERNAL_ID: the binding can arrive before any
-      // other action touches this session (creation resolves asynchronously).
-      const base = current ?? createEmptySession(action.conversationId)
-      // Replacing an existing DB binding is a backend-identity change.
-      const identityReset =
-        base.dbConversationId != null &&
-        base.dbConversationId !== action.dbConversationId
-      const nextByConversationId = new Map(state.byConversationId)
-      nextByConversationId.set(action.conversationId, {
-        ...base,
-        dbConversationId: action.dbConversationId,
-        pendingCancel: identityReset ? null : base.pendingCancel,
-        softFence: identityReset ? false : base.softFence,
-        ownerPreserve: identityReset ? false : base.ownerPreserve,
-      })
-      return {
-        ...state,
-        byConversationId: nextByConversationId,
-        conversationIdByExternalId: rebuildExternalIdIndex(
-          nextByConversationId,
-          state.conversationIdByExternalId
-        ),
-      }
-    }
-
-    case "SET_SYNC_STATE":
-      return updateSessionInState(state, action.conversationId, (current) => ({
-        ...current,
-        syncState: action.syncState,
-      }))
-
-    case "MIGRATE_CONVERSATION": {
-      if (action.fromConversationId === action.toConversationId) return state
-      const from = state.byConversationId.get(action.fromConversationId)
-      if (!from) return state
-      const to =
-        state.byConversationId.get(action.toConversationId) ??
-        createEmptySession(action.toConversationId)
-
-      const mergedLiveMessage = to.liveMessage ?? from.liveMessage
-
-      const merged: ConversationRuntimeSession = {
-        ...to,
-        ...from,
-        conversationId: action.toConversationId,
-        detail: to.detail ?? from.detail,
-        detailLoading: to.detailLoading || from.detailLoading,
-        detailError: to.detailError ?? from.detailError,
-        detailHistoryLoadingOlder: false,
-        localTurns: [...from.localTurns, ...to.localTurns],
-        optimisticTurns: [...from.optimisticTurns, ...to.optimisticTurns],
-        queuedOptimisticTurnIds: [
-          ...(from.queuedOptimisticTurnIds ?? []),
-          ...(to.queuedOptimisticTurnIds ?? []),
-        ],
-        liveMessage: mergedLiveMessage,
-        syncState: to.syncState !== "idle" ? to.syncState : from.syncState,
-        activeTurnToken: to.activeTurnToken ?? from.activeTurnToken,
-        // `from` (the draft) leads `localTurns`; treat the merged buffer as
-        // owner-driven if EITHER side drove its turn, so an owner's unflushed
-        // reply stays protected from viewer-sync after a draft→real migration.
-        lastTurnOwned: from.lastTurnOwned || to.lastTurnOwned,
-        liveOwnsActiveTurn: to.liveOwnsActiveTurn || from.liveOwnsActiveTurn,
-        delegationKickoffText:
-          to.delegationKickoffText ?? from.delegationKickoffText,
-        // `from` (the draft) leads `localTurns`, so keep its send-time
-        // baseline; fall back to the target's if the draft never captured one.
-        historyAssistantBaseline:
-          from.historyAssistantBaseline ?? to.historyAssistantBaseline,
-        // Runtime-key migration (same logical session): migrate suppress +
-        // pending coordinator key (rewrite runtime conversation id). Do not
-        // clear — identity replacement / rebind is the clear path.
-        pendingCancel: (() => {
-          const pending = from.pendingCancel ?? to.pendingCancel
-          if (!pending) return null
-          return {
-            ...pending,
-            conversationId: action.toConversationId,
-          }
-        })(),
-        softFence: from.softFence || to.softFence,
-        ownerPreserve: from.ownerPreserve || to.ownerPreserve,
-        batchBoundaryIndex: from.batchBoundaryIndex ?? to.batchBoundaryIndex,
-        batchBoundaryPrefixHash:
-          from.batchBoundaryPrefixHash ?? to.batchBoundaryPrefixHash,
-        // OR, like the other "something is still outstanding" flags above: the
-        // draft key is the one the panel arms, but neither side's unrendered
-        // content stops being unrendered because the row got a real id, and
-        // the plain spread would silently drop the target's.
-        pendingOutOfTurnContent:
-          from.pendingOutOfTurnContent || to.pendingOutOfTurnContent,
-        pendingCancelledTurnReports:
-          from.pendingCancelledTurnReports ?? to.pendingCancelledTurnReports,
-      }
-
-      const nextByConversationId = new Map(state.byConversationId)
-      nextByConversationId.delete(action.fromConversationId)
-      nextByConversationId.set(action.toConversationId, merged)
-
-      const nextExternalIndex = rebuildExternalIdIndex(
-        nextByConversationId,
-        state.conversationIdByExternalId
-      )
-
-      // Drop both ids so the next select recomputes under the new conversation
-      // id (keys rewrite with the new id). Never copy cache entries across.
-      historicalTimelineCache.delete(action.fromConversationId)
-      historicalTimelineCache.delete(action.toConversationId)
-
-      return {
-        byConversationId: nextByConversationId,
-        conversationIdByExternalId: nextExternalIndex,
-      }
-    }
-
-    case "PATCH_TURN_METADATA": {
-      const current = state.byConversationId.get(action.conversationId)
-      if (!current || current.localTurns.length === 0) return state
-
-      const patchedTurns = [...current.localTurns]
-      let changed = false
-      for (const patch of action.turnPatches) {
-        const turn = patchedTurns[patch.index]
-        if (!turn) continue
-        const newUsage =
-          patch.usage === undefined ? turn.usage : (turn.usage ?? patch.usage)
-        const newDuration =
-          patch.duration_ms === undefined
-            ? turn.duration_ms
-            : (turn.duration_ms ?? patch.duration_ms)
-        const newModel =
-          patch.model === undefined ? turn.model : (turn.model ?? patch.model)
-        const newReasoningEffort =
-          patch.reasoning_effort === undefined
-            ? turn.reasoning_effort
-            : (turn.reasoning_effort ?? patch.reasoning_effort)
-        const newCompletedAt =
-          patch.completed_at === undefined
-            ? turn.completed_at
-            : (turn.completed_at ?? patch.completed_at)
-        const newSourceTurnId =
-          patch.source_turn_id === undefined
-            ? turn.source_turn_id
-            : (turn.source_turn_id ?? patch.source_turn_id)
-        const newAgentMessageId =
-          patch.agent_message_id === undefined
-            ? turn.agent_message_id
-            : (turn.agent_message_id ?? patch.agent_message_id)
-        const toolMetaById =
-          patch.tool_meta && patch.tool_meta.length > 0
-            ? new Map(
-                patch.tool_meta.map((item) => [item.tool_use_id, item.meta])
-              )
-            : null
-        let nextBlocks = turn.blocks
-        if (toolMetaById) {
-          let blocksChanged = false
-          nextBlocks = turn.blocks.map((block) => {
-            if (
-              block.type === "tool_use" &&
-              block.tool_use_id &&
-              toolMetaById.has(block.tool_use_id)
-            ) {
-              const nextMeta = toolMetaById.get(block.tool_use_id) ?? null
-              if (!sameJsonValue(block.meta ?? null, nextMeta)) {
-                blocksChanged = true
-                return { ...block, meta: nextMeta }
-              }
-            }
-            return block
-          })
-          if (!blocksChanged) nextBlocks = turn.blocks
-        }
-        if (
-          newUsage !== turn.usage ||
-          newDuration !== turn.duration_ms ||
-          newModel !== turn.model ||
-          newReasoningEffort !== turn.reasoning_effort ||
-          newCompletedAt !== turn.completed_at ||
-          nextBlocks !== turn.blocks ||
-          newSourceTurnId !== turn.source_turn_id ||
-          newAgentMessageId !== turn.agent_message_id
-        ) {
-          patchedTurns[patch.index] = {
-            ...turn,
-            blocks: nextBlocks,
-            usage: newUsage,
-            duration_ms: newDuration,
-            model: newModel,
-            reasoning_effort: newReasoningEffort,
-            completed_at: newCompletedAt,
-            source_turn_id: newSourceTurnId,
-            agent_message_id: newAgentMessageId,
-          }
-          changed = true
-        }
-      }
-
-      if (!changed && !action.sessionStats) return state
-
-      const patchedDetail =
-        current.detail && action.sessionStats
-          ? { ...current.detail, session_stats: action.sessionStats }
-          : current.detail
-
-      return updateSessionInState(state, action.conversationId, () => ({
-        ...current,
-        localTurns: changed ? patchedTurns : current.localTurns,
-        detail: patchedDetail,
-        sessionStats: action.sessionStats ?? current.sessionStats,
-      }))
-    }
-
-    case "SET_PENDING_CLEANUP":
-      return updateSessionInState(state, action.conversationId, (current) => ({
-        ...current,
-        pendingCleanup: action.pendingCleanup,
-      }))
-
-    case "SET_LIVE_OWNS_ACTIVE_TURN": {
-      const current = state.byConversationId.get(action.conversationId)
-      // No-op (don't materialize a session) when clearing an absent one with
-      // no kickoff text to record.
-      if (!current && !action.value && action.kickoffText == null) return state
-      // `undefined` kickoffText leaves the stored value untouched.
-      const nextKickoff =
-        action.kickoffText !== undefined
-          ? action.kickoffText
-          : (current?.delegationKickoffText ?? null)
-      if (
-        current &&
-        current.liveOwnsActiveTurn === action.value &&
-        current.delegationKickoffText === nextKickoff
-      ) {
-        return state
-      }
-      return updateSessionInState(state, action.conversationId, (s) => ({
-        ...s,
-        liveOwnsActiveTurn: action.value,
-        delegationKickoffText: nextKickoff,
-      }))
-    }
-
-    case "SET_ACP_LOAD_ERROR":
-      return updateSessionInState(state, action.conversationId, (current) => ({
-        ...current,
-        acpLoadError: action.error,
-      }))
-
-    case "RECORD_TURN_OUTCOME": {
-      const current = state.byConversationId.get(action.conversationId)
-      if (!current) return state
-      // Idempotency by (connectionId, completionSeq) is enforced in the action
-      // layer via `recordedTurnOutcomeKeys` before dispatch.
-      const turns = current.localTurns
-      const last = turns[turns.length - 1]
-      let nextLocal: MessageTurn[]
-      if (last?.role === "assistant") {
-        // Attach to current-turn trailing assistant (may be empty shell).
-        nextLocal = [
-          ...turns.slice(0, -1),
-          { ...last, outcome: action.outcome },
-        ]
-      } else {
-        // Trailing user (or empty) → outcome-only assistant; never stamp a
-        // prior non-trailing assistant (design FE case 13).
-        const outcomeOnly: MessageTurn = {
-          id: `cancel-outcome:${action.connectionId}:${action.completionSeq}`,
-          role: "assistant",
-          blocks: [],
-          timestamp: new Date().toISOString(),
-          outcome: action.outcome,
-        }
-        nextLocal = [...turns, outcomeOnly]
-      }
-      return updateSessionInState(state, action.conversationId, (s) => ({
-        ...s,
-        localTurns: nextLocal,
-      }))
-    }
-
-    case "START_CANCEL_RECONCILE": {
-      const current = state.byConversationId.get(action.conversationId)
-      if (!current) return state
-      const existing = current.pendingCancel
-      if (
-        existing &&
-        existing.connectionId === action.key.connectionId &&
-        existing.completionSeq === action.key.completionSeq &&
-        existing.providerTurnId === action.key.providerTurnId
-      ) {
-        return state
-      }
-      return updateSessionInState(state, action.conversationId, (s) => ({
-        ...s,
-        pendingCancel: action.key,
-        softFence: false,
-      }))
-    }
-
-    case "RECONCILE_CANCELLED_TURN": {
-      const current = state.byConversationId.get(action.conversationId)
-      if (!current) return state
-      const pending = current.pendingCancel
-      if (
-        !pending ||
-        pending.connectionId !== action.key.connectionId ||
-        pending.completionSeq !== action.key.completionSeq ||
-        pending.cancelGeneration !== action.key.cancelGeneration ||
-        pending.providerTurnId !== action.key.providerTurnId
-      ) {
-        return state
-      }
-
-      // Branch A/B merge (design Round 4e): empty = no non-empty text/thinking/tool.
-      const detailSliceEmpty = !cancelledTurnDetailSliceHasContent(
-        action.detail,
-        action.key.providerTurnId
-      )
-      const localSliceEmpty = !cancelledTurnLocalSliceHasContent(current)
-      // Branch B: fence matched + detail empty + local non-empty → retain overlays.
-      const takeBranchB = detailSliceEmpty && !localSliceEmpty
-
-      if (takeBranchB) {
-        // Skip detail install; keep existing detail + overlays; clear pending;
-        // enter/keep ownerPreserve so auto-destructive cannot wipe retained local.
-        const nextSession: ConversationRuntimeSession = {
-          ...current,
-          detailLoading: false,
-          detailError: null,
-          pendingCancel: null,
-          softFence: false,
-          ownerPreserve: true,
-        }
-        const nextByConversationId = new Map(state.byConversationId)
-        nextByConversationId.set(action.conversationId, nextSession)
-        historicalTimelineCache.delete(action.conversationId)
-        return {
-          byConversationId: nextByConversationId,
-          conversationIdByExternalId: state.conversationIdByExternalId,
-        }
-      }
-
-      // Branch A — Authoritative replace when detail non-empty OR both empty.
-      const stampedIncoming = stampUserStopSourceOnFence(
-        action.detail,
-        action.key.providerTurnId
-      )
-      const stamped = preserveLoadedHistoryOnRefetch(
-        current.detail,
-        stampedIncoming
-      )
-      const detailWatermark = stamped.transcript_watermark ?? null
-      const retainedBackground =
-        detailWatermark === null
-          ? current.backgroundTurns
-          : current.backgroundTurns.filter((e) => e.watermark > detailWatermark)
-      const agentType = stamped.summary.agent_type
-      const delegationActivities = deriveActivitiesFromAssistantTurns(
-        stamped.turns,
-        agentType
-      )
-      const nextExternalId = stamped.summary.external_id ?? current.externalId
-      const queuedIds = new Set(current.queuedOptimisticTurnIds ?? [])
-      const queuedOptimistic = current.optimisticTurns.filter((turn) =>
-        queuedIds.has(turn.id)
-      )
-      const nextSession: ConversationRuntimeSession = {
-        ...current,
-        detail: stamped,
-        detailLoading: false,
-        detailError: null,
-        delegateSyncError: null,
-        externalId: nextExternalId,
-        sessionStats: stamped.session_stats ?? current.sessionStats,
-        localTurns: [],
-        optimisticTurns: queuedOptimistic,
-        queuedOptimisticTurnIds: queuedOptimistic.map((turn) => turn.id),
-        liveMessage: null,
-        backgroundTurns: retainedBackground,
-        pendingBackgroundSettlements: current.pendingBackgroundSettlements,
-        pendingCleanup: current.pendingCleanup,
-        acpLoadError: current.acpLoadError,
-        pendingCancel: null,
-        softFence: false,
-        ownerPreserve: false,
-        delegationActivities,
-      }
-      const nextByConversationId = new Map(state.byConversationId)
-      nextByConversationId.set(action.conversationId, nextSession)
-      const nextExternalIndex = rebuildExternalIdIndex(
-        nextByConversationId,
-        state.conversationIdByExternalId
-      )
-      historicalTimelineCache.delete(action.conversationId)
-      return {
-        byConversationId: nextByConversationId,
-        conversationIdByExternalId: nextExternalIndex,
-      }
-    }
-
-    case "CLEAR_CANCEL_RECONCILE":
-      return updateSessionInState(state, action.conversationId, (current) => {
-        if (current.pendingCancel == null) return current
-        return { ...current, pendingCancel: null }
-      })
-
-    case "ARM_SOFT_FENCE":
-      return updateSessionInState(state, action.conversationId, (current) => {
-        if (current.softFence) return current
-        return { ...current, softFence: true }
-      })
-
-    case "SOFT_FENCE_AGE_OUT":
-      return updateSessionInState(state, action.conversationId, (current) => {
-        // Only transition if soft fence is still active (not already pending /
-        // explicitly cleared). Age-out never re-enables auto-destructive.
-        if (!current.softFence) return current
-        return {
-          ...current,
-          softFence: false,
-          ownerPreserve: true,
-        }
-      })
-
-    case "ENTER_OWNER_PRESERVE":
-      return updateSessionInState(state, action.conversationId, (current) => {
-        if (
-          current.ownerPreserve &&
-          !current.softFence &&
-          current.pendingCancel == null
-        ) {
-          return current
-        }
-        return {
-          ...current,
-          softFence: false,
-          ownerPreserve: true,
-        }
-      })
-
-    case "CLEAR_CANCEL_SUPPRESS_FLAGS":
-      return updateSessionInState(state, action.conversationId, (current) => {
-        if (!current.softFence && !current.ownerPreserve) return current
-        return {
-          ...current,
-          softFence: false,
-          ownerPreserve: false,
-        }
-      })
-
-    case "REMOVE_CONVERSATION": {
-      const current = state.byConversationId.get(action.conversationId)
-      if (!current) return state
-      const nextByConversationId = new Map(state.byConversationId)
-      nextByConversationId.delete(action.conversationId)
-      const nextExternalIndex = rebuildExternalIdIndex(
-        nextByConversationId,
-        state.conversationIdByExternalId
-      )
-      // Drop the historical cache entry so session transcript isn't retained
-      // after the conversation is removed from the store map.
-      historicalTimelineCache.delete(action.conversationId)
-      return {
-        byConversationId: nextByConversationId,
-        conversationIdByExternalId: nextExternalIndex,
-      }
-    }
-
-    case "RESET":
-      historicalTimelineCache.clear()
-      return initialState
 
     case "TRUNCATE_AT_TURN": {
       // The agent's session was cut back to before the edited message and the
@@ -5434,6 +3616,481 @@ function reducer(
           ...action.dropLiveTurnIds,
         ],
       }))
+
+    case "REMOVE_OPTIMISTIC_TURN": {
+      const current = state.byConversationId.get(action.conversationId)
+      if (!current) return state
+      const remaining = current.optimisticTurns.filter(
+        (t) => t.id !== action.id
+      )
+      const promoted = action.alsoPromoted
+        ? current.localTurns.filter(
+            (t) => !(t.id === action.id && t.role === "user")
+          )
+        : current.localTurns
+      const removedOptimistic =
+        remaining.length !== current.optimisticTurns.length
+      // Not found → no-op (avoid a needless re-render / identity change).
+      if (!removedOptimistic && promoted.length === current.localTurns.length)
+        return state
+      if (!removedOptimistic) {
+        return updateSessionInState(state, action.conversationId, (s) => ({
+          ...s,
+          localTurns: promoted,
+        }))
+      }
+      return updateSessionInState(state, action.conversationId, (s) => ({
+        ...s,
+        ...(promoted.length !== current.localTurns.length
+          ? { localTurns: promoted }
+          : {}),
+        optimisticTurns: remaining,
+        unsentOptimisticIds: s.unsentOptimisticIds?.filter(
+          (id) => id !== action.id
+        ),
+        // Drop back to idle once the last in-flight optimistic turn is rolled
+        // back, so the `awaiting_persist` set on append doesn't linger and
+        // suppress the next detail reconciliation. Concurrent optimistic turns
+        // (if any) keep us awaiting_persist.
+        syncState: remaining.length === 0 ? "idle" : s.syncState,
+      }))
+    }
+
+    case "APPEND_VIEWER_USER_TURN": {
+      const current =
+        state.byConversationId.get(action.conversationId) ??
+        createEmptySession(action.conversationId)
+      const id = action.turn.id
+      // The history boundary must be captured for this disjoint viewer batch
+      // even when the prompt is DEDUPED below — a viewer attaching mid-stream
+      // sees the prompt already in `detail`, so both dedup guards fire, yet the
+      // reply still promotes (COMPLETE_TURN) and syncs. Without capturing here
+      // the boundary stays `null`/stale and `syncTurnMetadata` folds history in.
+      // `batchStartCapture` is a no-op once the batch has turns, so a dup echo
+      // mid-batch doesn't move it.
+      const capture = batchStartCapture(current, id)
+      const captureOnly = (): ConversationRuntimeState =>
+        capture.baseline === current.historyAssistantBaseline &&
+        capture.boundaryIndex === current.batchBoundaryIndex &&
+        capture.boundaryHash === current.batchBoundaryPrefixHash
+          ? state
+          : updateSessionInState(state, action.conversationId, (s) => ({
+              ...s,
+              historyAssistantBaseline: capture.baseline,
+              batchBoundaryIndex: capture.boundaryIndex,
+              batchBoundaryPrefixHash: capture.boundaryHash,
+            }))
+      // An echo that carries extension traces (plan deltas D4, D46) records
+      // them, and a rewrite's display copy takes the place of the copy on
+      // screen. Every other echo goes exactly the way it always did, and a
+      // trace already recorded changes nothing (`captureOnly` again).
+      const marks = action.marks
+      const captureMarked = (
+        marked: ConversationRuntimeSession
+      ): ConversationRuntimeState =>
+        marked === current
+          ? captureOnly()
+          : updateSessionInState(state, action.conversationId, () => ({
+              ...marked,
+              historyAssistantBaseline: capture.baseline,
+              batchBoundaryIndex: capture.boundaryIndex,
+              batchBoundaryPrefixHash: capture.boundaryHash,
+            }))
+      // EXACT-id dedup (not a heuristic): the sender's OWN optimistic turn
+      // shares this id — the UI threaded its optimistic turn id to the backend,
+      // which echoed it as the `user_message` message_id — so the sender drops
+      // its own echo here. Also covers an already-promoted turn (localTurns) and
+      // a snapshot re-deliver. Keyed on exact id so an UNRELATED optimistic turn
+      // on a co-controlling client never suppresses a DIFFERENT sender's prompt.
+      //
+      // `detail.turns` is checked too: while a turn is in flight the detail
+      // endpoint stamps the persisted in-flight user turn with this same
+      // broadcast id (see `apply_in_flight_message_id` in the backend), so the
+      // synthesized copy defers to the persisted turn in its correct position.
+      // This covers OpenCode and Gemini, whose transcript tail mid-stream is
+      // `[.., user X, partial assistant Y]` rather than ending at the user turn —
+      // the content guard below (which only matches a trailing user turn) can't
+      // see X, but the backend stamp (matched by content + turn-start recency)
+      // makes this id match X directly.
+      //
+      // Role-scoped to USER turns: every legitimate match (the sender's optimistic
+      // turn, a promoted local turn, the stamped persisted prompt) is a user turn.
+      // Requiring the role guards against an id collision — an unrelated ASSISTANT
+      // turn that happens to share this id (only reachable via a client id that
+      // slipped into another namespace) must never suppress the new prompt.
+      if (
+        current.optimisticTurns.some((t) => t.id === id && t.role === "user") ||
+        current.localTurns.some((t) => t.id === id && t.role === "user") ||
+        (current.detail?.turns.some((t) => t.id === id && t.role === "user") ??
+          false)
+      ) {
+        if (!marks) return captureOnly()
+        const marked = withPromptMarks(current, id, marks)
+        return captureMarked(
+          marks.rewrite || marks.replacesCopy
+            ? withRewrittenUserTurn(marked, id, action.turn.blocks)
+            : marked
+        )
+      }
+      // CONTENT dedup against persisted history. The exact-id guard above is
+      // blind to the prompt once the agent has written it to its JSONL
+      // transcript and it has been reloaded into `detail.turns`: the parser
+      // assigns it an unrelated id there, so the synthesized turn (keyed by the
+      // broadcast message_id) and the persisted turn never share an id. Without
+      // this, a viewer that attaches mid-stream after the prompt was persisted
+      // renders the user message twice.
+      //
+      // Suppress ONLY when the synthesized prompt equals the LAST persisted turn
+      // AND that turn is a user turn — i.e. the transcript currently ends exactly
+      // at the in-flight prompt, its reply still streaming in `liveMessage` and
+      // not yet written (the normal mid-stream shape for Claude/Codex, whose
+      // assistant turn is appended to the JSONL only on completion). We must NOT
+      // look past a trailing assistant turn: a PREVIOUS, already-answered user
+      // turn with identical text (e.g. a repeated "continue") ends with its
+      // completed assistant reply, so doing so would wrongly suppress a genuinely
+      // new prompt the transcript hasn't captured yet. When in doubt we keep the
+      // synthesized turn visible — a transient duplicate is recoverable, a hidden
+      // prompt is not. (Agents that persist a PARTIAL assistant turn mid-stream —
+      // OpenCode and Gemini — end with that partial rather than the user turn, so
+      // they fall through this content guard; the backend instead stamps their
+      // persisted user turn with this broadcast id, handled by the exact-id guard
+      // above.)
+      //
+      // Invariant: a trailing persisted user turn is the in-flight prompt. If a
+      // prior run instead left a bare trailing user turn (crash/cancel before any
+      // reply) and the user re-sends identical text, this self-corrects — the new
+      // prompt is written to the transcript near-instantly, becoming the trailing
+      // turn, at which point suppression of the (now redundant) synthesized copy
+      // is correct. The only-suppress-on-exact-trailing-match keeps the worst case
+      // a sub-second transient, never a stuck hidden prompt.
+      const persistedTurns = current.detail?.turns
+      const lastPersisted = persistedTurns?.[persistedTurns.length - 1]
+      if (
+        lastPersisted?.role === "user" &&
+        userTurnContentKey(lastPersisted) === userTurnContentKey(action.turn)
+      ) {
+        return captureMarked(withPromptMarks(current, id, marks))
+      }
+      // Append as an optimistic turn so it flows through the EXISTING promotion
+      // (COMPLETE_TURN → localTurns) and reset-on-fetch machinery, identical to
+      // the owner's own user turn. Deliberately does NOT set
+      // `syncState: "awaiting_persist"` — the viewer didn't send, so a later
+      // detail fetch should cleanly replace the synthesized turn with persisted
+      // truth (awaiting_persist would preserve it and risk a duplicate).
+      return updateSessionInState(state, action.conversationId, (s) => ({
+        ...withPromptMarks(s, id, marks),
+        optimisticTurns: [...s.optimisticTurns, action.turn],
+        historyAssistantBaseline: capture.baseline,
+        batchBoundaryIndex: capture.boundaryIndex,
+        batchBoundaryPrefixHash: capture.boundaryHash,
+      }))
+    }
+
+    case "SET_PROMPT_ORIGINAL": {
+      const current = state.byConversationId.get(action.conversationId)
+      if (!current) return state
+      const known = current.promptRewrites?.get(action.sendId)
+      const answer = action.original
+      // The live echo's extensions stand if the answer names none; with no
+      // answer, a reloaded turn stays without extensions — and without a mark.
+      const extensions =
+        answer && answer.extensions.length > 0
+          ? answer.extensions
+          : (known?.extensions ?? [])
+      const original = answer ? answer.original : null
+      if (
+        known &&
+        known.original === original &&
+        sameInstanceIds(known.extensions, extensions)
+      ) {
+        return state
+      }
+      const rewrites = new Map<string, PromptRewriteRecord>(
+        current.promptRewrites ?? []
+      )
+      rewrites.set(action.sendId, { extensions, original })
+      return updateSessionInState(state, action.conversationId, (s) => ({
+        ...s,
+        promptRewrites: rewrites,
+      }))
+    }
+
+    case "SET_STEER_REWRITE": {
+      const current = state.byConversationId.get(action.conversationId)
+      if (!current) return state
+      const turnId = steeredTurnId(action.conversationId, action.noteId)
+      const { send_id: sendId, extensions, original } = action.rewrite
+      const known = current.promptRewrites?.get(sendId)
+      if (
+        current.promptSendIds?.get(turnId) === sendId &&
+        known &&
+        known.original === original &&
+        sameInstanceIds(known.extensions, extensions)
+      ) {
+        return state
+      }
+      const sendIds = new Map<string, string>(current.promptSendIds ?? [])
+      sendIds.set(turnId, sendId)
+      const rewrites = new Map<string, PromptRewriteRecord>(
+        current.promptRewrites ?? []
+      )
+      rewrites.set(sendId, { extensions, original })
+      return updateSessionInState(state, action.conversationId, (s) => ({
+        ...s,
+        promptSendIds: sendIds,
+        promptRewrites: rewrites,
+      }))
+    }
+
+    case "SET_LIVE_MESSAGE": {
+      const current = state.byConversationId.get(action.conversationId)
+
+      // Avoid creating a ghost session when clearing liveMessage on a deleted session
+      if (!current && action.liveMessage === null) return state
+
+      const session = current ?? createEmptySession(action.conversationId)
+
+      // Guard: prevent stale liveMessage from ACP reconnects overriding
+      // persisted data. When a session has no active liveMessage and no
+      // pending interaction (idle without a live turn), a SET_LIVE_MESSAGE
+      // from a reconnected ACP connection carries the completed response
+      // that is already in localTurns/detail.turns.
+      // Accepting it would cause duplicate assistant text in the timeline.
+      // Also block during cold loading (detailLoading) — the reconnect
+      // liveMessage arrives before DB data, causing overlap after fetch.
+      const hasExistingTurns =
+        (session.detail?.turns.length ?? 0) > 0 || session.localTurns.length > 0
+      if (
+        !action.isLive &&
+        action.liveMessage !== null &&
+        session.liveMessage === null &&
+        session.syncState !== "awaiting_persist" &&
+        (hasExistingTurns || session.detailLoading)
+      ) {
+        return state
+      }
+
+      return updateSessionInState(state, action.conversationId, () => ({
+        ...session,
+        liveMessage: action.liveMessage,
+      }))
+    }
+
+    case "SET_EXTERNAL_ID": {
+      const current =
+        state.byConversationId.get(action.conversationId) ??
+        createEmptySession(action.conversationId)
+      const nextSession: ConversationRuntimeSession = {
+        ...current,
+        externalId: action.externalId,
+      }
+      const nextByConversationId = new Map(state.byConversationId)
+      nextByConversationId.set(action.conversationId, nextSession)
+      const nextExternalIndex = upsertExternalIdIndex(
+        state.conversationIdByExternalId,
+        current.externalId,
+        action.externalId,
+        action.conversationId
+      )
+      return {
+        byConversationId: nextByConversationId,
+        conversationIdByExternalId: nextExternalIndex,
+      }
+    }
+
+    case "SET_DB_CONVERSATION_ID": {
+      const current = state.byConversationId.get(action.conversationId)
+      if (current && current.dbConversationId === action.dbConversationId) {
+        return state
+      }
+      // Materialize like SET_EXTERNAL_ID: the binding can arrive before any
+      // other action touches this session (creation resolves asynchronously).
+      const base = current ?? createEmptySession(action.conversationId)
+      const nextByConversationId = new Map(state.byConversationId)
+      nextByConversationId.set(action.conversationId, {
+        ...base,
+        dbConversationId: action.dbConversationId,
+      })
+      return { ...state, byConversationId: nextByConversationId }
+    }
+
+    case "SET_SYNC_STATE":
+      return updateSessionInState(state, action.conversationId, (current) => ({
+        ...current,
+        syncState: action.syncState,
+      }))
+
+    case "MIGRATE_CONVERSATION": {
+      if (action.fromConversationId === action.toConversationId) return state
+      const from = state.byConversationId.get(action.fromConversationId)
+      if (!from) return state
+      const to =
+        state.byConversationId.get(action.toConversationId) ??
+        createEmptySession(action.toConversationId)
+
+      const mergedLiveMessage = to.liveMessage ?? from.liveMessage
+
+      const merged: ConversationRuntimeSession = {
+        ...to,
+        ...from,
+        conversationId: action.toConversationId,
+        detail: to.detail ?? from.detail,
+        detailLoading: to.detailLoading || from.detailLoading,
+        detailError: to.detailError ?? from.detailError,
+        localTurns: [...from.localTurns, ...to.localTurns],
+        optimisticTurns: [...from.optimisticTurns, ...to.optimisticTurns],
+        liveMessage: mergedLiveMessage,
+        syncState: to.syncState !== "idle" ? to.syncState : from.syncState,
+        activeTurnToken: to.activeTurnToken ?? from.activeTurnToken,
+        // `from` (the draft) leads `localTurns`; treat the merged buffer as
+        // owner-driven if EITHER side drove its turn, so an owner's unflushed
+        // reply stays protected from viewer-sync after a draft→real migration.
+        lastTurnOwned: from.lastTurnOwned || to.lastTurnOwned,
+        liveOwnsActiveTurn: to.liveOwnsActiveTurn || from.liveOwnsActiveTurn,
+        delegationKickoffText:
+          to.delegationKickoffText ?? from.delegationKickoffText,
+        // `from` (the draft) leads `localTurns`, so keep its send-time
+        // baseline; fall back to the target's if the draft never captured one.
+        historyAssistantBaseline:
+          from.historyAssistantBaseline ?? to.historyAssistantBaseline,
+        batchBoundaryIndex: from.batchBoundaryIndex ?? to.batchBoundaryIndex,
+        batchBoundaryPrefixHash:
+          from.batchBoundaryPrefixHash ?? to.batchBoundaryPrefixHash,
+        // OR, like the other "something is still outstanding" flags above: the
+        // draft key is the one the panel arms, but neither side's unrendered
+        // content stops being unrendered because the row got a real id, and
+        // the plain spread would silently drop the target's.
+        pendingOutOfTurnContent:
+          from.pendingOutOfTurnContent || to.pendingOutOfTurnContent,
+        pendingCancelledTurnReports:
+          from.pendingCancelledTurnReports ?? to.pendingCancelledTurnReports,
+      }
+
+      const nextByConversationId = new Map(state.byConversationId)
+      nextByConversationId.delete(action.fromConversationId)
+      nextByConversationId.set(action.toConversationId, merged)
+
+      const nextExternalIndex = new Map(state.conversationIdByExternalId)
+      for (const [externalId, conversationId] of nextExternalIndex.entries()) {
+        if (conversationId === action.fromConversationId) {
+          nextExternalIndex.set(externalId, action.toConversationId)
+        }
+      }
+      if (merged.externalId) {
+        nextExternalIndex.set(merged.externalId, action.toConversationId)
+      }
+
+      return {
+        byConversationId: nextByConversationId,
+        conversationIdByExternalId: nextExternalIndex,
+      }
+    }
+
+    case "PATCH_TURN_METADATA": {
+      const current = state.byConversationId.get(action.conversationId)
+      if (!current || current.localTurns.length === 0) return state
+
+      const patchedTurns = [...current.localTurns]
+      let changed = false
+      for (const patch of action.turnPatches) {
+        const turn = patchedTurns[patch.index]
+        if (!turn) continue
+        const newUsage = turn.usage ?? patch.usage
+        const newDuration = turn.duration_ms ?? patch.duration_ms
+        const newModel = turn.model ?? patch.model
+        const newCompletedAt = turn.completed_at ?? patch.completed_at
+        const newSourceTurnId = turn.source_turn_id ?? patch.source_turn_id
+        const newAgentMessageId =
+          turn.agent_message_id ?? patch.agent_message_id
+        if (
+          newUsage !== turn.usage ||
+          newDuration !== turn.duration_ms ||
+          newModel !== turn.model ||
+          newCompletedAt !== turn.completed_at ||
+          newSourceTurnId !== turn.source_turn_id ||
+          newAgentMessageId !== turn.agent_message_id
+        ) {
+          patchedTurns[patch.index] = {
+            ...turn,
+            usage: newUsage,
+            duration_ms: newDuration,
+            model: newModel,
+            completed_at: newCompletedAt,
+            source_turn_id: newSourceTurnId,
+            agent_message_id: newAgentMessageId,
+          }
+          changed = true
+        }
+      }
+
+      if (!changed && !action.sessionStats) return state
+
+      const patchedDetail =
+        current.detail && action.sessionStats
+          ? { ...current.detail, session_stats: action.sessionStats }
+          : current.detail
+
+      return updateSessionInState(state, action.conversationId, () => ({
+        ...current,
+        localTurns: changed ? patchedTurns : current.localTurns,
+        detail: patchedDetail,
+        sessionStats: action.sessionStats ?? current.sessionStats,
+      }))
+    }
+
+    case "SET_PENDING_CLEANUP":
+      return updateSessionInState(state, action.conversationId, (current) => ({
+        ...current,
+        pendingCleanup: action.pendingCleanup,
+      }))
+
+    case "SET_LIVE_OWNS_ACTIVE_TURN": {
+      const current = state.byConversationId.get(action.conversationId)
+      // No-op (don't materialize a session) when clearing an absent one with
+      // no kickoff text to record.
+      if (!current && !action.value && action.kickoffText == null) return state
+      // `undefined` kickoffText leaves the stored value untouched.
+      const nextKickoff =
+        action.kickoffText !== undefined
+          ? action.kickoffText
+          : (current?.delegationKickoffText ?? null)
+      if (
+        current &&
+        current.liveOwnsActiveTurn === action.value &&
+        current.delegationKickoffText === nextKickoff
+      ) {
+        return state
+      }
+      return updateSessionInState(state, action.conversationId, (s) => ({
+        ...s,
+        liveOwnsActiveTurn: action.value,
+        delegationKickoffText: nextKickoff,
+      }))
+    }
+
+    case "SET_ACP_LOAD_ERROR":
+      return updateSessionInState(state, action.conversationId, (current) => ({
+        ...current,
+        acpLoadError: action.error,
+      }))
+
+    case "REMOVE_CONVERSATION": {
+      const current = state.byConversationId.get(action.conversationId)
+      if (!current) return state
+      const nextByConversationId = new Map(state.byConversationId)
+      nextByConversationId.delete(action.conversationId)
+      const nextExternalIndex = new Map(state.conversationIdByExternalId)
+      if (current.externalId) {
+        nextExternalIndex.delete(current.externalId)
+      }
+      return {
+        byConversationId: nextByConversationId,
+        conversationIdByExternalId: nextExternalIndex,
+      }
+    }
+
+    case "RESET":
+      return initialState
   }
 }
 
@@ -5443,56 +4100,13 @@ function reducer(
 
 export interface RuntimeActions {
   fetchDetail: (conversationId: number) => void
+  /** Resolves once the fetch has landed (or failed, or been superseded) —
+   *  for a caller that must not act on the history before the fresh one is in
+   *  place, such as the send after an edited message's rewind. */
   refetchDetail: (
     conversationId: number,
-    options?: {
-      preserveLive?: boolean
-      dropLiveTurnIds?: string[]
-      supersedeAuthoritative?: boolean
-    }
-  ) => void
-  /**
-   * Manual Reload: clear any pending cancel fence, then perform an
-   * authoritative detail load (may resolve negative runtime ids via
-   * `dbConversationId`).
-   */
-  reloadDetail: (
-    conversationId: number,
-    options: { reason: "manual_reload" }
-  ) => void
-  /**
-   * Fetch the previous user-turn page and prepend it to `detail.turns`.
-   * No-op when `history_window.has_more_before` is false or a page is already
-   * loading.
-   */
-  loadOlderHistory: (conversationId: number) => void
-  /**
-   * Attach interrupted `TurnOutcome` to the current-turn assistant or an
-   * outcome-only turn. Idempotent by `(connectionId, completionSeq)`.
-   * Returns whether this call newly recorded the outcome (`recorded`) or the
-   * same completion was already accepted (`duplicate` / missing session).
-   */
-  recordTurnOutcome: (params: {
-    conversationId: number
-    connectionId: string
-    completionSeq: number
-    outcome: TurnOutcome
-  }) => "recorded" | "duplicate" | "skipped"
-  /**
-   * Start the abort-fenced cancel reconciliation coordinator (raw detail
-   * reads only; applies solely via `RECONCILE_CANCELLED_TURN`).
-   */
-  startCancelReconcile: (params: {
-    conversationId: number
-    connectionId: string
-    completionSeq: number
-    providerTurnId: string
-    activeTurnToken?: string | null
-    sessionId?: string | null
-    followerConversationIds?: readonly number[]
-  }) => void
-  /** Clear pending cancel key + stop coordinator timers (lifecycle table). */
-  clearCancelReconcile: (conversationId: number) => void
+    options?: { preserveLive?: boolean; dropLiveTurnIds?: string[] }
+  ) => Promise<void>
   /**
    * Load one page of older history above the current window and prepend it
    * (reverse infinite scroll). No-op unless the loaded detail is windowed
@@ -5520,17 +4134,6 @@ export interface RuntimeActions {
    * client is a pure viewer of it (never touches an owner's in-memory reply).
    */
   syncViewerDetail: (conversationId: number) => void
-  /**
-   * After ACP `end_turn`, recover missing final text from a settled transcript
-   * whose last reply is strictly richer than the promoted live fragments.
-   * Empty / still-stub reads are not committed over `localTurns`.
-   */
-  hydrateSettledTurnFromTranscript: (conversationId: number) => void
-  /**
-   * Bounded poll that converges a delegated child's terminal transcript into
-   * persisted detail without dropping live/local content mid-window.
-   */
-  syncDelegateTerminalDetail: (conversationId: number) => void
   syncTurnMetadata: (
     dbConversationId: number,
     runtimeConversationId?: number
@@ -5550,16 +4153,20 @@ export interface RuntimeActions {
   appendOptimisticTurn: (
     conversationId: number,
     turn: MessageTurn,
-    turnToken: string,
-    options?: { queuePending?: boolean }
+    turnToken: string
   ) => void
-  removeOptimisticTurn: (conversationId: number, id: string) => void
-  /** Note that an optimistic turn's send never went out (see
-   *  `unsentOptimisticIds`). */
-  markOptimisticUnsent: (conversationId: number, id: string) => void
+  /** `opts.alsoPromoted`: see `REMOVE_OPTIMISTIC_TURN`. */
+  removeOptimisticTurn: (
+    conversationId: number,
+    id: string,
+    opts?: { alsoPromoted?: boolean }
+  ) => void
   /** Drop the edited message and every turn after it from the view
    *  (`TRUNCATE_AT_TURN`): what its rewind cut from the agent's session.
    *  Returns whether the message was found to cut at. */
+  /** Note that an optimistic turn's send never went out (see
+   *  `unsentOptimisticIds`). */
+  markOptimisticUnsent: (conversationId: number, id: string) => void
   truncateAtTurn: (
     conversationId: number,
     cut: {
@@ -5571,17 +4178,32 @@ export interface RuntimeActions {
       staleLiveTurnIds: string[]
     }
   ) => boolean
+  /** A `user_message` / `prompt_rewritten` echo of a prompt; `marks` are
+   *  its extension traces (see `ViewerUserTurnMarks`). */
   appendViewerUserTurn: (
     conversationId: number,
     turn: MessageTurn,
-    options?: { preserveCancelOwnership?: boolean }
+    marks?: ViewerUserTurnMarks
+  ) => void
+  /**
+   * Ask the backend for the original of rewritten prompt `sendId` ("view
+   * original"; on a reload, also what tells which extensions rewrote it).
+   * Once per send id; a failure leaves it unknown, to ask again later.
+   */
+  loadPromptOriginal: (conversationId: number, sendId: string) => Promise<void>
+  /** A mid-turn note an extension rewrote (`feedback_submitted` with a
+   *  `rewrite`), steered into the running turn: marks the user turn it shows
+   *  as, with the original the note carries (it has no stored one). */
+  noteSteerRewrite: (
+    conversationId: number,
+    noteId: string,
+    rewrite: FeedbackRewrite
   ) => void
   applyBackgroundActivity: (
     conversationId: number,
     turns: MessageTurn[],
-    watermark: number,
-    transcriptReset?: boolean
-  ) => boolean
+    watermark: number
+  ) => void
   resolveBackgroundTask: (
     conversationId: number,
     settlement: PendingBackgroundSettlement
@@ -5600,9 +4222,7 @@ export interface RuntimeActions {
   setLiveMessage: (
     conversationId: number,
     liveMessage: LiveMessage | null,
-    isLive?: boolean,
-    /** Optional ACP delivery IDs for streaming-perf attribution (P0). */
-    deliveryIds?: readonly number[]
+    isLive?: boolean
   ) => void
   setExternalId: (conversationId: number, externalId: string | null) => void
   setDbConversationId: (
@@ -5639,6 +4259,66 @@ export interface ConversationRuntimeContextValue extends RuntimeActions {
   getTimelineTurns: (conversationId: number) => ConversationTimelineTurn[]
 }
 
+// Timeline cache keyed by the session OBJECT (not the id). Each reducer step
+// allocates a fresh session object only for the conversation it touches and
+// preserves the reference for every other conversation, so an unrelated
+// dispatch (another tab's streaming token) leaves this conversation's session
+// ref — and therefore its cached timeline array — untouched. A WeakMap lets an
+// entry be collected once its session object is dropped from state (replaced on
+// update, or removed on REMOVE_CONVERSATION / RESET / migration), so the
+// transitively-retained transcript (detail.turns, live message, images, diffs)
+// never leaks in a long-lived desktop session. Keying by session is sound
+// because each session object belongs to exactly one conversation id.
+let timelineCache = new WeakMap<
+  ConversationRuntimeSession,
+  ConversationTimelineTurn[]
+>()
+
+// Timeline PREFIX cache (Phases 1–3: persisted + kickoff + local/background +
+// optimistic, already deduped), keyed on the DETAIL object — the one prefix
+// input that is both large and stable across streaming batches. Every
+// SET_LIVE_MESSAGE batch (16ms) replaces the session object, so the per-session
+// cache above misses for the streaming conversation on every batch; without
+// this cache the whole O(conversation length) prefix was rebuilt each time,
+// the only per-frame cost that grows with transcript length. The deps snapshot
+// is validated field by field (`===`): any reducer that changes a prefix input
+// (detail refetch, turn promotion, optimistic append, a migration's
+// conversationId change on the same detail object) misses and rebuilds.
+// Sessions without a detail yet (first prompt of a chat) skip the cache — their
+// prefix is a handful of optimistic/local turns. WeakMap: dropping a detail
+// (refetch / remove / reset) frees the entry with it.
+interface TimelinePrefixDeps {
+  conversationId: number
+  detailTurns: MessageTurn[] | null
+  inFlightUserTurnId: string | null
+  detailCreatedAt: string | null
+  localTurns: MessageTurn[]
+  backgroundTurns: BackgroundOverlayEntry[]
+  optimisticTurns: MessageTurn[]
+  liveOwnsActiveTurn: boolean
+  delegationKickoffText: string | null
+  liveShowsReply: boolean
+  liveStartedAt: number | null
+  /** The steered-copy set, flattened for the `===` comparison below. `""` in
+   *  an ordinary turn — see `computeTimelinePrefix`. */
+  steeredCopyKey: string
+  liveStreamedRoundStart: boolean
+}
+interface TimelinePrefixEntry {
+  deps: TimelinePrefixDeps
+  // Deduped Phase 1–3 entries. Never mutated — the streaming tail is appended
+  // via concat, so this array is safely shared across batches and with the
+  // per-session cache when there is no tail.
+  prefix: ConversationTimelineTurn[]
+  // retainKey set of `prefix`; the streaming fast path falls back to a full
+  // dedup pass when a tail key collides with one of these.
+  prefixKeys: Set<string>
+}
+let timelinePrefixCache = new WeakMap<
+  DbConversationDetail,
+  TimelinePrefixEntry
+>()
+
 // Per-conversation fetch-generation counter. Each fetchDetail / refetchDetail /
 // removeConversation bumps the counter for that conversationId; an outstanding
 // fetch captures the value it was issued with and refuses to dispatch its
@@ -5646,18 +4326,11 @@ export interface ConversationRuntimeContextValue extends RuntimeActions {
 // and resurrection-after-remove races. Cells are kept indefinitely (small int
 // per conversation); a cleanup sweep isn't needed for the expected cardinality.
 const fetchGeneration = new Map<number, number>()
-const historyPageGeneration = new Map<number, number>()
-const authoritativeFetchGeneration = new Map<number, number>()
-
-// Monotonic across resets. Clearing the map must not let a fetch that started
-// before the reset reuse the next test's (or the next session's) generation 1
-// and commit a stale detail over it.
-let fetchGenerationEpoch = 0
 
 function bumpFetchGeneration(conversationId: number): number {
-  fetchGenerationEpoch += 1
-  fetchGeneration.set(conversationId, fetchGenerationEpoch)
-  return fetchGenerationEpoch
+  const next = (fetchGeneration.get(conversationId) ?? 0) + 1
+  fetchGeneration.set(conversationId, next)
+  return next
 }
 
 function isLatestGeneration(
@@ -5667,932 +4340,6 @@ function isLatestGeneration(
   return fetchGeneration.get(conversationId) === generation
 }
 
-let historyPageGenerationEpoch = 0
-
-function bumpHistoryPageGeneration(conversationId: number): number {
-  historyPageGenerationEpoch += 1
-  historyPageGeneration.set(conversationId, historyPageGenerationEpoch)
-  return historyPageGenerationEpoch
-}
-
-function isLatestHistoryPageGeneration(
-  conversationId: number,
-  generation: number
-): boolean {
-  return historyPageGeneration.get(conversationId) === generation
-}
-
-function invalidateOutstandingDetailRequests(): void {
-  for (const conversationId of fetchGeneration.keys()) {
-    bumpFetchGeneration(conversationId)
-  }
-  for (const conversationId of historyPageGeneration.keys()) {
-    bumpHistoryPageGeneration(conversationId)
-  }
-}
-
-// Dedicated generation (not fetchGeneration): bumps on new prompt, remove,
-// rebind, backend identity reset, Manual Reload start, coordinator success,
-// and coordinator terminal failure (retry exhaustion).
-const cancelGenerationById = new Map<number, number>()
-// Active coordinator cancel fns (stop timers + in-flight attempt).
-const cancelReconcileCancels = new Map<number, () => void>()
-/**
- * Live cancel-reconcile coordinator runtime (attempt budget + delay deadline).
- * Rekeyed on runtime-key migration so the attempt index is preserved.
- */
-interface CancelReconcileRuntime {
-  conversationId: number
-  key: CancelCompletionKey
-  /** Next attempt index to run (0..CANCEL_RECONCILE_DELAYS_MS.length-1). */
-  nextAttemptIndex: number
-  timer: ReturnType<typeof setTimeout> | null
-  /** Absolute ms deadline for the pending delay timer (null if none). */
-  timerDueAt: number | null
-  cancelled: boolean
-}
-const cancelReconcileRuntimes = new Map<number, CancelReconcileRuntime>()
-// Soft-fence age-out timers (Stop → 30s → ownerPreserve when no envelope).
-const softFenceTimers = new Map<number, ReturnType<typeof setTimeout>>()
-/** Absolute ms deadline for soft-fence age-out (preserved across migrate). */
-const softFenceDeadlineById = new Map<number, number>()
-// Idempotency for RECORD_TURN_OUTCOME: conversationId → `connectionId\0seq`.
-const recordedTurnOutcomeKeys = new Map<number, string>()
-/**
- * Completions accepted as outcome-only / ownerPreserve (missing provider or
- * unbound detail id). Terminal for coordinator start — redelivery after
- * migrate/bind must not start cancel reconcile.
- * Keyed by `connectionId\0completionSeq` (not runtime conversation id).
- */
-const userStopNoCoordinatorCompletions = new Set<string>()
-
-interface UserStopCompletionFollowerFence {
-  runtimeConversationId: number
-  externalId: string | null
-  activeTurnToken: string | null
-  cancelGeneration: number
-}
-
-interface UserStopCompletionRegistry {
-  ownerRuntimeConversationId: number
-  connectionId: string
-  completionSeq: number
-  providerTurnId: string
-  sessionId: string | null
-  followers: Map<number, UserStopCompletionFollowerFence>
-}
-
-const userStopCompletionRegistries = new Map<
-  string,
-  UserStopCompletionRegistry
->()
-
-function detachRuntimeFromUserStopCompletionRegistries(
-  runtimeConversationId: number,
-  transferOwner = true
-): void {
-  const transfers: Array<{
-    owner: UserStopCompletionFollowerFence
-    registry: UserStopCompletionRegistry
-    followers: number[]
-  }> = []
-  for (const [completionKey, registry] of userStopCompletionRegistries) {
-    if (registry.ownerRuntimeConversationId === runtimeConversationId) {
-      userStopCompletionRegistries.delete(completionKey)
-      if (!transferOwner) continue
-      const candidates = [...registry.followers.values()].filter((fence) => {
-        const session = useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(fence.runtimeConversationId)
-        if (!session || session.externalId !== fence.externalId) return false
-        if (
-          registry.sessionId != null &&
-          session.externalId != null &&
-          session.externalId !== registry.sessionId
-        ) {
-          return false
-        }
-        if (
-          recordedTurnOutcomeKeys.get(fence.runtimeConversationId) !==
-            completionKey ||
-          getCancelGeneration(fence.runtimeConversationId) !==
-            fence.cancelGeneration
-        ) {
-          return false
-        }
-        if (
-          fence.activeTurnToken != null &&
-          session.activeTurnToken != null &&
-          session.activeTurnToken !== fence.activeTurnToken
-        ) {
-          return false
-        }
-        return (
-          resolvePersistedConversationId(session, fence.runtimeConversationId) >
-          0
-        )
-      })
-      candidates.sort((a, b) => {
-        const rank = (fence: UserStopCompletionFollowerFence) => {
-          const session = useConversationRuntimeStore
-            .getState()
-            .byConversationId.get(fence.runtimeConversationId)
-          const persistedId = resolvePersistedConversationId(
-            session,
-            fence.runtimeConversationId
-          )
-          return fence.runtimeConversationId > 0 &&
-            fence.runtimeConversationId === persistedId
-            ? 0
-            : fence.runtimeConversationId > 0
-              ? 1
-              : 2
-        }
-        return (
-          rank(a) - rank(b) || a.runtimeConversationId - b.runtimeConversationId
-        )
-      })
-      const owner = candidates[0]
-      if (owner) {
-        transfers.push({
-          owner,
-          registry,
-          followers: candidates
-            .slice(1)
-            .map((fence) => fence.runtimeConversationId),
-        })
-      }
-    } else {
-      registry.followers.delete(runtimeConversationId)
-    }
-  }
-  for (const { owner, registry, followers } of transfers) {
-    useConversationRuntimeStore.getState().actions.startCancelReconcile({
-      conversationId: owner.runtimeConversationId,
-      connectionId: registry.connectionId,
-      completionSeq: registry.completionSeq,
-      providerTurnId: registry.providerTurnId,
-      activeTurnToken: owner.activeTurnToken,
-      sessionId: registry.sessionId,
-      followerConversationIds: followers,
-    })
-  }
-}
-
-function migrateUserStopCompletionRegistries(
-  fromConversationId: number,
-  toConversationId: number
-): void {
-  for (const registry of userStopCompletionRegistries.values()) {
-    if (registry.ownerRuntimeConversationId === fromConversationId) {
-      registry.ownerRuntimeConversationId = toConversationId
-    }
-    const follower = registry.followers.get(fromConversationId)
-    registry.followers.delete(fromConversationId)
-    if (registry.ownerRuntimeConversationId === toConversationId) {
-      registry.followers.delete(toConversationId)
-      continue
-    }
-    if (!follower) continue
-    registry.followers.set(toConversationId, {
-      ...follower,
-      runtimeConversationId: toConversationId,
-      cancelGeneration: getCancelGeneration(toConversationId),
-    })
-  }
-}
-
-function userStopCompletionIdentityKey(
-  connectionId: string,
-  completionSeq: number
-): string {
-  return `${connectionId}\0${completionSeq}`
-}
-
-/** Mark a user_stop completion as terminal no-coordinator (unbound / no provider). */
-export function markUserStopNoCoordinatorCompletion(
-  connectionId: string,
-  completionSeq: number
-): void {
-  userStopNoCoordinatorCompletions.add(
-    userStopCompletionIdentityKey(connectionId, completionSeq)
-  )
-}
-
-/** Whether this completion was already accepted without starting a coordinator. */
-export function isUserStopNoCoordinatorCompletion(
-  connectionId: string,
-  completionSeq: number
-): boolean {
-  return userStopNoCoordinatorCompletions.has(
-    userStopCompletionIdentityKey(connectionId, completionSeq)
-  )
-}
-/**
- * Ownership fence for dual-path cancel envelopes, snapshotted when the user
- * invokes Cancel (before `turn_complete` may arrive late).
- *
- * Uses **monotonic `cancelGeneration`** (not only nullable `activeTurnToken`):
- * a next prompt bumps generation, so a late envelope after that prompt — even
- * after the next turn has completed and cleared `activeTurnToken` — is still
- * rejected and cannot stamp or reconcile under the newer transcript.
- */
-interface UserStopOwnership {
-  activeTurnToken: string | null
-  cancelGeneration: number
-}
-
-const userStopOwnershipById = new Map<number, UserStopOwnership>()
-
-function getCancelGeneration(conversationId: number): number {
-  return cancelGenerationById.get(conversationId) ?? 0
-}
-
-function bumpCancelGeneration(conversationId: number): number {
-  const next = getCancelGeneration(conversationId) + 1
-  cancelGenerationById.set(conversationId, next)
-  return next
-}
-
-/**
- * Unified exclusive-path predicate for automatic destructive detail commits:
- * soft fence OR pending cancel coordinator OR durable owner_preserve.
- */
-export function cancelDestructiveSuppress(
-  session: ConversationRuntimeSession | undefined | null
-): boolean {
-  if (!session) return false
-  return (
-    session.softFence === true ||
-    session.pendingCancel != null ||
-    session.ownerPreserve === true
-  )
-}
-
-/**
- * Whether Stop targets an in-flight prompt (idle Cancel must not arm soft fence).
- *
- * Uses real current-prompt signals only. Do **not** treat `liveOwnsActiveTurn`
- * alone as active: that flag is a read-only delegation-child timeline/dedup
- * marker retained through `COMPLETE_TURN` and can remain true after the turn
- * is already idle/promoted.
- */
-function sessionHasActivePrompt(session: ConversationRuntimeSession): boolean {
-  return (
-    session.activeTurnToken != null ||
-    session.liveMessage != null ||
-    session.syncState === "awaiting_persist" ||
-    session.optimisticTurns.length > 0
-  )
-}
-
-function stopSoftFenceTimer(conversationId: number): void {
-  const timer = softFenceTimers.get(conversationId)
-  if (timer != null) {
-    clearTimeout(timer)
-    softFenceTimers.delete(conversationId)
-  }
-  softFenceDeadlineById.delete(conversationId)
-}
-
-function clearSoftFenceTimersAll(): void {
-  for (const timer of softFenceTimers.values()) {
-    clearTimeout(timer)
-  }
-  softFenceTimers.clear()
-  softFenceDeadlineById.clear()
-}
-
-/**
- * Arm soft-fence age-out. Pass `deadlineAt` (epoch ms) to preserve remaining
- * time across runtime-key migration; otherwise schedules a fresh 30s window.
- */
-function scheduleSoftFenceAgeOut(runtimeId: number, deadlineAt?: number): void {
-  // Clear timer only (keep deadline if we are about to rewrite it).
-  const existingTimer = softFenceTimers.get(runtimeId)
-  if (existingTimer != null) {
-    clearTimeout(existingTimer)
-    softFenceTimers.delete(runtimeId)
-  }
-  const due = deadlineAt ?? Date.now() + SOFT_FENCE_AGE_OUT_MS
-  softFenceDeadlineById.set(runtimeId, due)
-  const delay = Math.max(0, due - Date.now())
-  const timer = setTimeout(() => {
-    if (softFenceTimers.get(runtimeId) !== timer) return
-    softFenceTimers.delete(runtimeId)
-    softFenceDeadlineById.delete(runtimeId)
-    const cur = useConversationRuntimeStore
-      .getState()
-      .byConversationId.get(runtimeId)
-    if (!cur?.softFence) return
-    useConversationRuntimeStore.setState((state) =>
-      reducer(state, { type: "SOFT_FENCE_AGE_OUT", conversationId: runtimeId })
-    )
-  }, delay)
-  softFenceTimers.set(runtimeId, timer)
-}
-
-/**
- * Resolve the runtime session map key for cancel ownership.
- * Draft-originated sessions stay under a negative `effectiveConversationId`
- * even after a positive `dbConversationId` is bound; prefer an existing map
- * entry, then a session whose `dbConversationId` matches a positive id.
- */
-export function resolveRuntimeConversationIdForOwnership(
-  conversationId: number
-): number | null {
-  const state = useConversationRuntimeStore.getState()
-  if (state.byConversationId.has(conversationId)) return conversationId
-  for (const [id, session] of state.byConversationId) {
-    if (session.dbConversationId === conversationId) return id
-  }
-  return null
-}
-
-/**
- * Snapshot cancel-time ownership (token + cancelGeneration) for the runtime
- * session. Accepts either the runtime map key or a positive DB id that is only
- * bound as `dbConversationId` on a virtual/negative session.
- * Called from the ACP cancel path before the backend emits `turn_complete`.
- *
- * When Cancel targets an **active prompt**, also arms the soft cancel fence
- * (pre-envelope suppress). Idle Cancel only snapshots ownership and does **not**
- * arm soft fence.
- */
-export function noteUserStopTurnOwnership(conversationId: number): void {
-  const runtimeId = resolveRuntimeConversationIdForOwnership(conversationId)
-  if (runtimeId == null) return
-  const store = useConversationRuntimeStore.getState()
-  const session = store.byConversationId.get(runtimeId)
-  if (!session) return
-  userStopOwnershipById.set(runtimeId, {
-    activeTurnToken: session.activeTurnToken,
-    cancelGeneration: getCancelGeneration(runtimeId),
-  })
-
-  if (!sessionHasActivePrompt(session)) return
-
-  // Soft fence: suppress automatic destructive commits before envelope.
-  // Cancel competing automatic detail owners (same as coordinator start).
-  cancelViewerDetailSync(runtimeId)
-  delegateTerminalSyncCancels.get(runtimeId)?.()
-
-  useConversationRuntimeStore.setState((state) =>
-    reducer(state, { type: "ARM_SOFT_FENCE", conversationId: runtimeId })
-  )
-  scheduleSoftFenceAgeOut(runtimeId)
-}
-
-/**
- * Enter durable `ownerPreserve` (and clear soft fence). Used when accepted
- * `user_stop` cannot start a coordinator (missing provider id / unbound detail
- * id) and by coordinator retry exhaustion. Does not clear `pendingCancel` —
- * callers that need that must clear the key first.
- */
-export function enterOwnerPreserve(conversationId: number): void {
-  const runtimeId =
-    resolveRuntimeConversationIdForOwnership(conversationId) ?? conversationId
-  stopSoftFenceTimer(runtimeId)
-  if (!useConversationRuntimeStore.getState().byConversationId.has(runtimeId)) {
-    return
-  }
-  useConversationRuntimeStore.setState((state) =>
-    reducer(state, {
-      type: "ENTER_OWNER_PRESERVE",
-      conversationId: runtimeId,
-    })
-  )
-}
-
-/** @internal Test helper — ownership record for a conversation (runtime key). */
-export function __getUserStopOwnershipForTests(
-  conversationId: number
-): UserStopOwnership | undefined {
-  if (process.env.NODE_ENV !== "test") return undefined
-  const runtimeId =
-    resolveRuntimeConversationIdForOwnership(conversationId) ?? conversationId
-  return userStopOwnershipById.get(runtimeId)
-}
-
-/** @internal Test helper — current cancelGeneration for a conversation. */
-export function __getCancelGenerationForTests(conversationId: number): number {
-  if (process.env.NODE_ENV !== "test") return 0
-  const runtimeId =
-    resolveRuntimeConversationIdForOwnership(conversationId) ?? conversationId
-  return getCancelGeneration(runtimeId)
-}
-
-/**
- * Whether a late user_stop envelope is stale: cancelGeneration has advanced
- * past the value snapshotted at Stop (next prompt / lifecycle invalidation).
- */
-export function isStaleUserStopEnvelope(conversationId: number): boolean {
-  const runtimeId =
-    resolveRuntimeConversationIdForOwnership(conversationId) ?? conversationId
-  const owned = userStopOwnershipById.get(runtimeId)
-  if (!owned) return false
-  if (!useConversationRuntimeStore.getState().byConversationId.has(runtimeId)) {
-    return true
-  }
-  return getCancelGeneration(runtimeId) !== owned.cancelGeneration
-}
-
-/** Whether this runtime still owns the exact turn snapshotted at Cancel. */
-export function hasCurrentUserStopTurnOwnership(
-  conversationId: number,
-  activeTurnToken: string | null
-): boolean {
-  const runtimeId =
-    resolveRuntimeConversationIdForOwnership(conversationId) ?? conversationId
-  const owned = userStopOwnershipById.get(runtimeId)
-  return (
-    owned != null &&
-    activeTurnToken != null &&
-    owned.activeTurnToken === activeTurnToken &&
-    useConversationRuntimeStore.getState().byConversationId.has(runtimeId) &&
-    getCancelGeneration(runtimeId) === owned.cancelGeneration
-  )
-}
-
-/** Token to fence cancel reconcile / outcome for the cancelled completion. */
-export function getUserStopFenceToken(
-  conversationId: number
-): string | null | undefined {
-  const runtimeId =
-    resolveRuntimeConversationIdForOwnership(conversationId) ?? conversationId
-  const owned = userStopOwnershipById.get(runtimeId)
-  if (owned) return owned.activeTurnToken
-  const session = useConversationRuntimeStore
-    .getState()
-    .byConversationId.get(runtimeId)
-  return session?.activeTurnToken
-}
-
-function stopCancelReconcileTimers(conversationId: number): void {
-  const cancel = cancelReconcileCancels.get(conversationId)
-  if (cancel) cancel()
-}
-
-/**
- * Rekey an active cancel-reconcile runtime to a new conversation id without
- * resetting the attempt budget or discarding the remaining delay.
- * Returns true if a runtime was moved.
- */
-function rekeyCancelReconcileRuntime(
-  fromConversationId: number,
-  toConversationId: number
-): boolean {
-  if (fromConversationId === toConversationId) return false
-  const runtime = cancelReconcileRuntimes.get(fromConversationId)
-  if (!runtime || runtime.cancelled) return false
-
-  // Drop any destination coordinator (should be idle on draft→real migrate).
-  stopCancelReconcileTimers(toConversationId)
-
-  cancelReconcileRuntimes.delete(fromConversationId)
-  cancelReconcileCancels.delete(fromConversationId)
-
-  runtime.conversationId = toConversationId
-  runtime.key = {
-    ...runtime.key,
-    conversationId: toConversationId,
-  }
-  cancelReconcileRuntimes.set(toConversationId, runtime)
-
-  const cancel = (): void => {
-    runtime.cancelled = true
-    if (runtime.timer) {
-      clearTimeout(runtime.timer)
-      runtime.timer = null
-      runtime.timerDueAt = null
-    }
-    if (cancelReconcileCancels.get(toConversationId) === cancel) {
-      cancelReconcileCancels.delete(toConversationId)
-    }
-    if (cancelReconcileRuntimes.get(toConversationId) === runtime) {
-      cancelReconcileRuntimes.delete(toConversationId)
-    }
-  }
-  cancelReconcileCancels.set(toConversationId, cancel)
-
-  // Reschedule pending delay with remaining time (same nextAttemptIndex).
-  if (runtime.timer != null && runtime.timerDueAt != null) {
-    clearTimeout(runtime.timer)
-    runtime.timer = null
-    const remaining = Math.max(0, runtime.timerDueAt - Date.now())
-    const attemptIndex = runtime.nextAttemptIndex
-    runtime.timerDueAt = Date.now() + remaining
-    runtime.timer = setTimeout(() => {
-      runtime.timer = null
-      runtime.timerDueAt = null
-      if (runtime.cancelled) return
-      // Resume the attempt that was waiting (do not advance index).
-      runCancelReconcileAttempt(runtime, attemptIndex)
-    }, remaining)
-  }
-  return true
-}
-
-/**
- * Execute one coordinator attempt (raw detail read). Uses `runtime` as the
- * mutable identity so mid-flight rekey still applies under the post-migration
- * conversation id. `attemptIndex` is the delay slot being spent.
- */
-function reconcileCancelledTurnWithFollowers(
-  runtime: CancelReconcileRuntime,
-  detail: DbConversationDetail
-): number[] {
-  const completionKey = userStopCompletionIdentityKey(
-    runtime.key.connectionId,
-    runtime.key.completionSeq
-  )
-  const registry = userStopCompletionRegistries.get(completionKey)
-  const appliedFollowers: number[] = []
-
-  useConversationRuntimeStore.setState((state) => {
-    let next = reducer(state, {
-      type: "RECONCILE_CANCELLED_TURN",
-      conversationId: runtime.conversationId,
-      detail,
-      key: runtime.key,
-    })
-    if (
-      !registry ||
-      registry.ownerRuntimeConversationId !== runtime.conversationId
-    ) {
-      return next
-    }
-
-    for (const fence of registry.followers.values()) {
-      const current = next.byConversationId.get(fence.runtimeConversationId)
-      if (!current) continue
-      if (current.externalId !== fence.externalId) continue
-      if (
-        registry.sessionId != null &&
-        current.externalId != null &&
-        current.externalId !== registry.sessionId
-      ) {
-        continue
-      }
-      if (
-        recordedTurnOutcomeKeys.get(fence.runtimeConversationId) !==
-        completionKey
-      ) {
-        continue
-      }
-      if (
-        getCancelGeneration(fence.runtimeConversationId) !==
-        fence.cancelGeneration
-      ) {
-        continue
-      }
-      if (
-        fence.activeTurnToken != null &&
-        current.activeTurnToken != null &&
-        current.activeTurnToken !== fence.activeTurnToken
-      ) {
-        continue
-      }
-
-      const followerKey: CancelCompletionKey = {
-        ...runtime.key,
-        conversationId: fence.runtimeConversationId,
-        activeTurnToken: fence.activeTurnToken,
-        cancelGeneration: fence.cancelGeneration,
-      }
-      next = reducer(next, {
-        type: "START_CANCEL_RECONCILE",
-        conversationId: fence.runtimeConversationId,
-        key: followerKey,
-      })
-      next = reducer(next, {
-        type: "RECONCILE_CANCELLED_TURN",
-        conversationId: fence.runtimeConversationId,
-        detail,
-        key: followerKey,
-      })
-      appliedFollowers.push(fence.runtimeConversationId)
-    }
-    return next
-  })
-
-  if (registry?.ownerRuntimeConversationId === runtime.conversationId) {
-    userStopCompletionRegistries.delete(completionKey)
-  }
-  return appliedFollowers
-}
-
-function runCancelReconcileAttempt(
-  runtime: CancelReconcileRuntime,
-  attemptIndex: number
-): void {
-  if (runtime.cancelled) return
-  if (!cancelReconcileGatesStillHold(runtime)) return
-
-  const conversationId = runtime.conversationId
-  const key = runtime.key
-  const session = useConversationRuntimeStore
-    .getState()
-    .byConversationId.get(conversationId)
-  // Resolve persisted fetch id at attempt start (survives runtime-key migrate).
-  const fetchId = resolvePersistedConversationId(session, conversationId)
-  const pageGeneration = historyPageGeneration.get(conversationId) ?? 0
-
-  // The fence is on the just-aborted tail, but Branch A installs this detail
-  // authoritatively. Preserve any older pages the user already loaded.
-  getFolderConversation(fetchId, runtimeRefetchHistoryFetchOptions(session))
-    .then((detail) => {
-      if (runtime.cancelled) return
-      if (!cancelReconcileGatesStillHold(runtime)) return
-      if (
-        runtime.conversationId !== conversationId ||
-        (historyPageGeneration.get(conversationId) ?? 0) !== pageGeneration
-      ) {
-        // Pagination changed the retained prefix while this read was in
-        // flight. Retry with the current expanded window before reconciling.
-        runCancelReconcileAttempt(runtime, attemptIndex)
-        return
-      }
-      if (!detailHasMatchingCancelFence(detail, key.providerTurnId)) {
-        const next = attemptIndex + 1
-        if (next < CANCEL_RECONCILE_DELAYS_MS.length) {
-          runtime.nextAttemptIndex = next
-          scheduleCancelReconcileAttempt(runtime, next)
-        } else {
-          finishCancelReconcileExhausted(runtime)
-        }
-        return
-      }
-      // Fence matched — apply once to the owner and every unchanged follower.
-      const appliedFollowers = reconcileCancelledTurnWithFollowers(
-        runtime,
-        detail
-      )
-      stopCancelReconcileTimers(runtime.conversationId)
-      bumpCancelGeneration(runtime.conversationId)
-      for (const followerConversationId of appliedFollowers) {
-        bumpCancelGeneration(followerConversationId)
-      }
-    })
-    .catch(() => {
-      if (runtime.cancelled) return
-      if (!cancelReconcileGatesStillHold(runtime)) return
-      const next = attemptIndex + 1
-      if (next < CANCEL_RECONCILE_DELAYS_MS.length) {
-        runtime.nextAttemptIndex = next
-        scheduleCancelReconcileAttempt(runtime, next)
-      } else {
-        finishCancelReconcileExhausted(runtime)
-      }
-    })
-}
-
-function cancelReconcileGatesStillHold(
-  runtime: CancelReconcileRuntime
-): boolean {
-  if (runtime.cancelled) return false
-  const conversationId = runtime.conversationId
-  const key = runtime.key
-  const cur = useConversationRuntimeStore
-    .getState()
-    .byConversationId.get(conversationId)
-  if (!cur?.pendingCancel) return false
-  const p = cur.pendingCancel
-  if (
-    p.connectionId !== key.connectionId ||
-    p.completionSeq !== key.completionSeq ||
-    p.cancelGeneration !== key.cancelGeneration ||
-    p.providerTurnId !== key.providerTurnId ||
-    p.conversationId !== conversationId
-  ) {
-    return false
-  }
-  if (getCancelGeneration(conversationId) !== key.cancelGeneration) {
-    return false
-  }
-  if (
-    key.activeTurnToken != null &&
-    cur.activeTurnToken != null &&
-    cur.activeTurnToken !== key.activeTurnToken
-  ) {
-    return false
-  }
-  return true
-}
-
-function scheduleCancelReconcileAttempt(
-  runtime: CancelReconcileRuntime,
-  attemptIndex: number
-): void {
-  if (runtime.cancelled) return
-  if (runtime.timer) {
-    clearTimeout(runtime.timer)
-    runtime.timer = null
-  }
-  const delay = CANCEL_RECONCILE_DELAYS_MS[attemptIndex]
-  runtime.nextAttemptIndex = attemptIndex
-  runtime.timerDueAt = Date.now() + delay
-  runtime.timer = setTimeout(() => {
-    runtime.timer = null
-    runtime.timerDueAt = null
-    if (runtime.cancelled) return
-    runCancelReconcileAttempt(runtime, attemptIndex)
-  }, delay)
-}
-
-function finishCancelReconcileExhausted(runtime: CancelReconcileRuntime): void {
-  if (runtime.cancelled) return
-  const conversationId = runtime.conversationId
-  userStopCompletionRegistries.delete(
-    userStopCompletionIdentityKey(
-      runtime.key.connectionId,
-      runtime.key.completionSeq
-    )
-  )
-  stopCancelReconcileTimers(conversationId)
-  stopSoftFenceTimer(conversationId)
-  bumpCancelGeneration(conversationId)
-  useConversationRuntimeStore.setState((state) => {
-    let next = reducer(state, {
-      type: "CLEAR_CANCEL_RECONCILE",
-      conversationId,
-    })
-    next = reducer(next, {
-      type: "ENTER_OWNER_PRESERVE",
-      conversationId,
-    })
-    return next
-  })
-}
-
-function detailHasMatchingCancelFence(
-  detail: DbConversationDetail,
-  providerTurnId: string
-): boolean {
-  return detail.turns.some(
-    (t) =>
-      t.outcome?.status === "interrupted" &&
-      t.outcome.stop_reason === "cancelled" &&
-      t.outcome.provider_turn_id != null &&
-      t.outcome.provider_turn_id === providerTurnId
-  )
-}
-
-/**
- * Empty-content definition for Branch A/B (design Round 4e):
- * a content block is non-empty iff it has non-empty text/thinking/tool content.
- * Outcome-only metadata does **not** count. Whitespace-only text/thinking is empty.
- */
-function contentBlockHasNonEmptyContent(block: ContentBlock): boolean {
-  switch (block.type) {
-    case "text":
-    case "thinking":
-      return block.text.trim().length > 0
-    case "tool_use":
-    case "tool_result":
-      return true
-    default:
-      // image / image_generation / plan are outside the design's empty contract.
-      return false
-  }
-}
-
-function turnsHaveNonEmptyContent(turns: readonly MessageTurn[]): boolean {
-  return turns.some((t) => t.blocks.some(contentBlockHasNonEmptyContent))
-}
-
-/**
- * Cancelled-turn **detail** slice: turns from after the last user before the
- * matching fence through the **next user boundary** (exclusive), so
- * parser-associated post-abort assistant/tool turns after an outcome-only
- * fence are included. Empty iff no non-empty text/thinking/tool blocks.
- */
-function cancelledTurnDetailSliceHasContent(
-  detail: DbConversationDetail,
-  providerTurnId: string
-): boolean {
-  let fenceIdx = -1
-  for (let i = 0; i < detail.turns.length; i++) {
-    const o = detail.turns[i].outcome
-    if (
-      o?.status === "interrupted" &&
-      o.stop_reason === "cancelled" &&
-      o.provider_turn_id === providerTurnId
-    ) {
-      fenceIdx = i
-      break
-    }
-  }
-  if (fenceIdx < 0) return false
-  let start = 0
-  for (let i = fenceIdx; i >= 0; i--) {
-    if (detail.turns[i].role === "user") {
-      start = i + 1
-      break
-    }
-  }
-  // Include content after the fence until the next user (or end of transcript).
-  let end = detail.turns.length
-  for (let i = fenceIdx + 1; i < detail.turns.length; i++) {
-    if (detail.turns[i].role === "user") {
-      end = i
-      break
-    }
-  }
-  return turnsHaveNonEmptyContent(detail.turns.slice(start, end))
-}
-
-/**
- * Cancelled-turn **local** slice: concatenate localTurns + optimisticTurns in
- * promotion order, apply **one** last current-user boundary, then include
- * liveMessage. Empty iff no non-empty text/thinking/tool content
- * (outcome-only ≠ content). Do **not** evaluate local and optimistic trailing
- * slices independently — an old assistant + newer optimistic user is empty.
- */
-function cancelledTurnLocalSliceHasContent(
-  session: ConversationRuntimeSession
-): boolean {
-  const combined = [...session.localTurns, ...session.optimisticTurns]
-  let lastUser = -1
-  for (let i = 0; i < combined.length; i++) {
-    if (combined[i].role === "user") lastUser = i
-  }
-  const afterCurrentUser = combined.slice(lastUser + 1)
-  if (turnsHaveNonEmptyContent(afterCurrentUser)) return true
-  return liveMessageHasNonEmptyContent(session.liveMessage)
-}
-
-function liveMessageHasNonEmptyContent(
-  live: LiveMessage | null | undefined
-): boolean {
-  if (!live) return false
-  return live.content.some((block) => {
-    if (block.type === "text" || block.type === "thinking") {
-      return block.text.trim().length > 0
-    }
-    if (block.type === "tool_call") return true
-    return false
-  })
-}
-
-/** Carry live `source = "user_stop"` onto the matched interrupted outcome. */
-function stampUserStopSourceOnFence(
-  detail: DbConversationDetail,
-  providerTurnId: string
-): DbConversationDetail {
-  let changed = false
-  const turns = detail.turns.map((t) => {
-    if (
-      t.outcome?.status === "interrupted" &&
-      t.outcome.provider_turn_id === providerTurnId
-    ) {
-      if (t.outcome.source === "user_stop") return t
-      changed = true
-      return {
-        ...t,
-        outcome: {
-          ...t.outcome,
-          source: "user_stop" as const,
-        },
-      }
-    }
-    return t
-  })
-  return changed ? { ...detail, turns } : detail
-}
-
-function resolvePersistedConversationId(
-  session: ConversationRuntimeSession | undefined,
-  runtimeConversationId: number
-): number {
-  return session?.dbConversationId ?? runtimeConversationId
-}
-
-/** @deprecated Prefer `cancelDestructiveSuppress` — pending alone is incomplete. */
-function sessionHasPendingCancel(
-  session: ConversationRuntimeSession | undefined | null
-): boolean {
-  return cancelDestructiveSuppress(session)
-}
-
-/**
- * Exact-id sender-echo for APPEND_VIEWER_USER_TURN: the sender's optimistic
- * turn, a promoted local user turn, or a detail turn stamped with the same
- * broadcast id. These are re-deliveries of an already-known prompt — not a
- * new co-controller message — and must keep cancel timers/ownership.
- */
-function isExactIdViewerUserEcho(
-  session: ConversationRuntimeSession | undefined,
-  turnId: string
-): boolean {
-  if (!session) return false
-  return (
-    session.optimisticTurns.some((t) => t.id === turnId && t.role === "user") ||
-    session.localTurns.some((t) => t.id === turnId && t.role === "user") ||
-    (session.detail?.turns.some((t) => t.id === turnId && t.role === "user") ??
-      false)
-  )
-}
 // The older-history page in flight per conversation (at most one: paging is
 // single-flight), resolving to whether it was prepended. Lets a jump that has
 // to page through several windows wait out a page the near-top trigger issued
@@ -6617,11 +4364,6 @@ const olderPageRequests = new Map<number, Promise<boolean>>()
 // trailing USER turn (Claude/Codex append the assistant reply to the JSONL only
 // on completion, so a trailing user turn means the reply is still mid-flush).
 const VIEWER_DETAIL_SYNC_DELAYS_MS = [0, 300, 700, 1500, 2500] as const
-// Owner hydrate after end_turn when the adapter may omit final text. Delayed so
-// completeTurn's in-memory promote is the first paint (no empty-history
-// wipe), and so SessionStarted/ConversationLinked bind can land.
-const SETTLED_TURN_HYDRATE_DELAYS_MS = [80, 300, 700, 1500, 2500] as const
-
 // A poll that finds a detail load the view started still in flight waits for
 // it in steps of this length, up to the cap, before it reads (see
 // `syncViewerDetail`).
@@ -6649,117 +4391,11 @@ const TURN_METADATA_SYNC_DELAYS_MS = [1500, 3000, 5000, 8000, 13000] as const
 // an in-flight poll (never stacks) and `removeConversation` / store reset can
 // cancel a poll whose tab has closed.
 const viewerDetailSyncCancels = new Map<number, () => void>()
-const settledTurnHydrateCancels = new Map<number, () => void>()
-
-// Separate cancel map so viewer and delegate terminal policies cannot cancel
-// each other's ownership accidentally.
-const delegateTerminalSyncCancels = new Map<number, () => void>()
-
-// Terminal triggers can fire before the first detail fetch lands (prompting→
-// connected edge, access leave task_running, reconnect). While detail is null,
-// mark the conversation so any in-flight / seed FETCH_DETAIL_SUCCESS preserves
-// live buffers and re-enters terminal convergence after seed.
-const pendingDelegateTerminalSync = new Set<number>()
-
-// Assigned once the runtime actions close over `syncDelegateTerminalDetail`.
-// Used by detail-fetch success paths that resolve before that function's
-// declaration (and by the seed path re-entry).
-let resumeDelegateTerminalSync: ((conversationId: number) => void) | null = null
-
-/** Terminal child task statuses that own transcript convergence. */
-const TERMINAL_DELEGATE_TASK_STATES = new Set([
-  "completed",
-  "failed",
-  "canceled",
-])
-
-function isTerminalDelegateTaskStatus(
-  status: string | null | undefined
-): boolean {
-  return status != null && TERMINAL_DELEGATE_TASK_STATES.has(status)
-}
 
 function cancelViewerDetailSync(conversationId: number): void {
   const cancel = viewerDetailSyncCancels.get(conversationId)
   if (cancel) cancel()
 }
-
-function cancelSettledTurnHydrate(conversationId: number): void {
-  const cancel = settledTurnHydrateCancels.get(conversationId)
-  if (cancel) cancel()
-}
-
-function cancelAllDetailSyncs(): void {
-  for (const cancel of viewerDetailSyncCancels.values()) cancel()
-  viewerDetailSyncCancels.clear()
-  for (const cancel of settledTurnHydrateCancels.values()) cancel()
-  settledTurnHydrateCancels.clear()
-  for (const cancel of delegateTerminalSyncCancels.values()) cancel()
-  delegateTerminalSyncCancels.clear()
-  pendingDelegateTerminalSync.clear()
-  for (const cancel of cancelReconcileCancels.values()) cancel()
-  cancelReconcileCancels.clear()
-}
-
-function schedulePendingDelegateTerminalSync(conversationId: number): void {
-  if (!pendingDelegateTerminalSync.has(conversationId)) return
-  queueMicrotask(() => {
-    if (!pendingDelegateTerminalSync.has(conversationId)) return
-    resumeDelegateTerminalSync?.(conversationId)
-  })
-}
-
-/**
- * After a successful plain detail fetch: resume a pending terminal sync, or
- * auto-start one when the loaded detail is already a terminal delegate.
- *
- * Workspace upserts can call `syncDelegateTerminalDetail` before any runtime
- * session exists — that signal is dropped. Opening the child later must still
- * converge, so first detail success for kind=delegate + terminal task status
- * starts the poll when nothing is already in flight.
- */
-function installWorkflowGraphFromDetail(
-  conversationId: number,
-  detail: DbConversationDetail
-): void {
-  const session = useConversationRuntimeStore
-    .getState()
-    .byConversationId.get(conversationId)
-  const durableConversationId = resolvePersistedConversationId(
-    session,
-    conversationId
-  )
-  // Soft-attach: null/undefined clears only when revision gate allows.
-  useWorkflowGraphStore
-    .getState()
-    .applyFromDetail(durableConversationId, detail.workflow_graph)
-}
-
-function afterDetailFetchSuccess(
-  conversationId: number,
-  detail: DbConversationDetail
-): void {
-  installWorkflowGraphFromDetail(conversationId, detail)
-  if (pendingDelegateTerminalSync.has(conversationId)) {
-    schedulePendingDelegateTerminalSync(conversationId)
-    return
-  }
-  if (
-    detail.summary.kind !== "delegate" ||
-    !isTerminalDelegateTaskStatus(detail.summary.delegation_task_status)
-  ) {
-    return
-  }
-  // Do not restart an active terminal poll (reconnect / explicit trigger).
-  if (delegateTerminalSyncCancels.has(conversationId)) return
-  queueMicrotask(() => {
-    if (delegateTerminalSyncCancels.has(conversationId)) return
-    resumeDelegateTerminalSync?.(conversationId)
-  })
-}
-
-const DELEGATE_TERMINAL_SYNC_FAILED =
-  "Delegated transcript did not converge before the retry window ended"
 
 // ─── A turn that ended while this client was away ────────────────────────
 // `completeTurn` promotes the live copy of a reply and never reads the
@@ -6878,9 +4514,9 @@ function resolveViewerRuntimeId(
 // write race) must be protected, i.e. `localTurns.length > 0` AND either:
 //   - `lastTurnOwned` — this client DROVE the promoted turn (an owner send); its
 //     reply lives only in `localTurns` until the transcript catches up; or
-//   - `liveOwnsActiveTurn` — a delegation child conversation tab adopted its
-//     reply from the wire ahead of persistence (and deliberately does NOT
-//     refetch) and owns its promotion/dedup path.
+//   - `liveOwnsActiveTurn` — a delegation-child dialog adopted its reply from the
+//     wire ahead of persistence (see `sub-agent-session-dialog.tsx`, which then
+//     deliberately does NOT refetch) and owns its promotion/dedup path.
 // Both are gated on `localTurns.length > 0`: the pre-promotion streaming phase is
 // already covered by `liveMessage`, and a MARKER-ONLY delegation child (the no-
 // child-connection fallback that never streams or promotes) has nothing to guard,
@@ -6908,103 +4544,30 @@ function isPureViewerSession(session: ConversationRuntimeSession): boolean {
   )
 }
 
-interface DelegateTerminalSyncAnchor {
-  userId: string
-  persistedUserId: string | null
-  contentKey: string
-  minPersistedIndex: number
-  alignmentPersistedIndex: number | null
-}
-
-function captureDelegateTerminalSyncAnchor(
-  state: ConversationRuntimeState,
-  conversationId: number
-): DelegateTerminalSyncAnchor | null {
-  const session = state.byConversationId.get(conversationId)
-  if (!session) return null
-  const timeline = computeTimeline(state, conversationId)
-  let visibleUser: MessageTurn | null = null
-  for (let index = timeline.length - 1; index >= 0; index -= 1) {
-    if (timeline[index].turn.role === "user") {
-      visibleUser = timeline[index].turn
-      break
-    }
-  }
-  if (!visibleUser) return null
-
-  const persisted = session.detail?.turns ?? []
-  const contentKey = userTurnContentKey(visibleUser)
-  let persistedIndex = persisted.findIndex(
-    (turn) => turn.role === "user" && turn.id === visibleUser.id
-  )
-  if (persistedIndex < 0 && session.detail?.in_flight_user_turn_id != null) {
-    const inFlightIndex = persisted.findIndex(
-      (turn) =>
-        turn.role === "user" &&
-        turn.id === session.detail?.in_flight_user_turn_id
-    )
-    if (
-      inFlightIndex >= 0 &&
-      userTurnContentKey(persisted[inFlightIndex]) === contentKey
-    ) {
-      persistedIndex = inFlightIndex
-    }
-  }
-  const alignmentPersistedIndex = persistedIndex >= 0 ? persistedIndex : null
-  if (persistedIndex < 0) {
-    let trailingUserIndex = -1
-    for (let index = persisted.length - 1; index >= 0; index -= 1) {
-      if (persisted[index].role === "user") {
-        trailingUserIndex = index
-        break
-      }
-    }
-    const hasAssistantAfter = persisted
-      .slice(trailingUserIndex + 1)
-      .some((turn) => turn.role === "assistant")
-    if (
-      trailingUserIndex >= 0 &&
-      !hasAssistantAfter &&
-      userTurnContentKey(persisted[trailingUserIndex]) === contentKey
-    ) {
-      persistedIndex = trailingUserIndex
-    }
-  }
-  return {
-    userId: visibleUser.id,
-    persistedUserId: persistedIndex >= 0 ? persisted[persistedIndex].id : null,
-    contentKey,
-    minPersistedIndex: persistedIndex >= 0 ? persistedIndex : persisted.length,
-    alignmentPersistedIndex,
-  }
-}
-
-function delegateTerminalDetailConverged(
-  detail: DbConversationDetail,
-  anchor: DelegateTerminalSyncAnchor | null
+/**
+ * Whether a session already holds turns of an ongoing conversation (an
+ * optimistic prompt, a live stream, or promoted local turns). `fetchDetail`
+ * skips such a session, and `useConversationDetail` asks the same question to
+ * tell whether its auto-fetch is about to run — one predicate, so the hook can
+ * never report a fetch as pending that `fetchDetail` would then decline.
+ */
+export function sessionHoldsActiveTurns(
+  session: ConversationRuntimeSession
 ): boolean {
-  if (!anchor || detail.in_flight_user_turn_id != null) return false
-  const start = Math.min(anchor.minPersistedIndex, detail.turns.length)
-  let userIndex = detail.turns.findIndex(
-    (turn, index) =>
-      index >= start &&
-      turn.role === "user" &&
-      (turn.id === anchor.userId || turn.id === anchor.persistedUserId)
-  )
-  if (userIndex < 0) {
-    userIndex = detail.turns.findIndex(
-      (turn, index) =>
-        index >= start &&
-        turn.role === "user" &&
-        userTurnContentKey(turn) === anchor.contentKey
-    )
-  }
   return (
-    userIndex >= 0 &&
-    detail.turns.slice(userIndex + 1).some((turn) => turn.role === "assistant")
+    session.optimisticTurns.length > 0 ||
+    session.liveMessage !== null ||
+    session.localTurns.length > 0
   )
 }
 
+/**
+ * Build the render timeline for a conversation from its runtime session,
+ * memoized per session object via `timelineCache`. Verbatim port of the former
+ * `getTimelineTurns` context callback; reads `state` explicitly so it can be
+ * used both as a `useConversationRuntimeStore` selector body
+ * (`selectTimelineTurns`) and via `getState()` in callbacks (`getTimelineTurns`).
+ */
 /**
  * Stable two-list merge by turn timestamp (both inputs are already in
  * chronological order within themselves). Ties keep the LEFT list's entry
@@ -7103,6 +4666,27 @@ function dedupeTimeline(
       )
 }
 
+function timelinePrefixDepsEqual(
+  a: TimelinePrefixDeps,
+  b: TimelinePrefixDeps
+): boolean {
+  return (
+    a.conversationId === b.conversationId &&
+    a.detailTurns === b.detailTurns &&
+    a.inFlightUserTurnId === b.inFlightUserTurnId &&
+    a.detailCreatedAt === b.detailCreatedAt &&
+    a.localTurns === b.localTurns &&
+    a.backgroundTurns === b.backgroundTurns &&
+    a.optimisticTurns === b.optimisticTurns &&
+    a.liveOwnsActiveTurn === b.liveOwnsActiveTurn &&
+    a.delegationKickoffText === b.delegationKickoffText &&
+    a.liveShowsReply === b.liveShowsReply &&
+    a.liveStartedAt === b.liveStartedAt &&
+    a.steeredCopyKey === b.steeredCopyKey &&
+    a.liveStreamedRoundStart === b.liveStreamedRoundStart
+  )
+}
+
 /**
  * Per-turn-index sets of tool_call ids that are STILL RUNNING inside a
  * persisted transcript: every `tool_use` that follows the backend's in-flight
@@ -7148,23 +4732,62 @@ function collectInFlightPersistedToolCalls(
 }
 
 /**
- * Historical (non-streaming) timeline: phases 1–3 only. Cached per conversation
- * with a key that excludes ordinary live token text so streaming appends keep
- * the same historical array and entry references. `liveShowsReply` and the
- * steering-content signature are part of the key because this scan reads them.
+ * @param liveShowsReply whether the live message this session holds actually
+ * produced an assistant turn — see [`computeTimeline`], which derives it from
+ * the same build the streaming tail is made of. Both suppressions below hide a
+ * persisted assistant turn *because the live stream is showing that reply*, so
+ * they must key off what the live message RENDERS, never off the existence of a
+ * live message object. Those two differ: a live message with nothing renderable
+ * in it is an ordinary state (`STATUS_CHANGED` → `prompting` installs
+ * `content: []` at the start of every turn, and the runtime mirror never writes
+ * a null back over it), and keying off the object hid a reply with nothing put
+ * in its place — a blank agent turn.
+ * @param steeredCopyIds the detail's own copies of this turn's mid-turn
+ * messages (see `collectSteeredPersistedCopyIds`). A steered message is a USER
+ * turn that the agent writes into the MIDDLE of a round, so both round anchors
+ * below — the viewer's persisted-tail strip and the in-flight partial
+ * suppression — have to look straight through it. Anchored on it instead, they
+ * read the round as having ended at the interruption and leave the reply's
+ * already-persisted first half beside the live copy of the same text, which
+ * `mergeConsecutiveAssistantTurns` then glues into one run-on bubble.
+ * @param liveStreamedRoundStart whether this session's live message carries the
+ * reply from BEFORE the first mid-turn message, i.e. it holds the whole round
+ * and can stand in for every persisted turn of it. Both anchor adjustments are
+ * gated on it: they hide persisted assistant turns, so they may only run where
+ * the live stream is provably re-showing them. False for a session that first
+ * saw this turn from a snapshot (which carries no steering block at all, so no
+ * copies are identified either) and for one whose live message opens on the
+ * interruption itself.
  */
-function computeHistoricalTimeline(
-  state: ConversationRuntimeState,
+function computeTimelinePrefix(
+  session: ConversationRuntimeSession,
   conversationId: number,
-  liveShowsReply: boolean
-): ConversationTimelineTurn[] {
-  const session = state.byConversationId.get(conversationId)
-  if (!session) return EMPTY_TIMELINE
-
-  const key = buildHistoricalKey(session, liveShowsReply)
-  const cached = historicalTimelineCache.get(conversationId)
-  if (cached && sameHistoricalKey(cached.key, key)) {
-    return cached.value
+  liveShowsReply: boolean,
+  steeredCopyIds: ReadonlySet<string> | null,
+  liveStreamedRoundStart: boolean
+): TimelinePrefixEntry {
+  const detail = session.detail
+  // Everything Phases 1–3 read, snapshotted for the `===` validity check.
+  const deps: TimelinePrefixDeps = {
+    conversationId,
+    detailTurns: detail?.turns ?? null,
+    inFlightUserTurnId: detail?.in_flight_user_turn_id ?? null,
+    detailCreatedAt: detail?.summary.created_at ?? null,
+    localTurns: session.localTurns,
+    backgroundTurns: session.backgroundTurns,
+    optimisticTurns: session.optimisticTurns,
+    liveOwnsActiveTurn: session.liveOwnsActiveTurn,
+    delegationKickoffText: session.delegationKickoffText,
+    liveShowsReply,
+    liveStartedAt: session.liveMessage?.startedAt ?? null,
+    // Content, not identity: the set is rebuilt on every streaming batch, and
+    // an ordinary turn's `""` keeps the cache hitting exactly as before.
+    steeredCopyKey: steeredCopyIds ? [...steeredCopyIds].join("\x00") : "",
+    liveStreamedRoundStart,
+  }
+  if (detail) {
+    const cached = timelinePrefixCache.get(detail)
+    if (cached && timelinePrefixDepsEqual(cached.deps, deps)) return cached
   }
 
   // Phase 1: DB historical turns.
@@ -7174,132 +4797,41 @@ function computeHistoricalTimeline(
   // for all timing scenarios, including a connection-id-null open where we
   // can't read the live store during fetch.
   //
-  // Delegation children are SINGLE-REPLY (one-shot): stripping from the
-  // first assistant turn onward removes exactly the persisted copy of that
-  // one reply. (A hypothetical multi-turn child would have earlier replies
-  // hidden during the live/grace window — not a case the viewer supports.)
-  //
-  // Ordinary token text stays out of the key, so a text delta does not
-  // recompute this path. `liveShowsReply` and the steering signature do,
-  // because the suppressions below read those rather than the message object.
-  const liveStartedAt = key.liveStartedAt
+  // Scoped to the active round: strip only what follows the LAST persisted
+  // user turn. For a one-shot delegation child ([user, assistant]) that is
+  // exactly the old "from the first assistant turn" rule. For a MULTI-ROUND
+  // session — a work task runs work → rework → retry → merge in one
+  // conversation — the old rule erased every earlier round from the viewer the
+  // whole time it was streaming, leaving only the kickoff and the live reply.
+  // With no persisted user turn at all (transcript still cold) there is no
+  // anchor, so fall back to the first assistant turn: the only assistant
+  // content that can exist is the reply being streamed.
   const rawPersistedTurns = session.detail?.turns ?? []
-  const alignment = session.liveOwnsActiveTurn
-    ? null
-    : alignTurnGroups(
-        session.localTurns,
-        session.detail,
-        session.batchBoundaryIndex,
-        session.batchBoundaryPrefixHash
-      )
-  const localGroupByPersistedStart = new Map<
-    number,
-    { localGroup: number; persistedEnd: number; replacement?: MessageTurn[] }
-  >()
-  const consumedLocalGroups = new Set<number>()
-  alignment?.persistedRangeByLocalGroup.forEach(
-    (persistedRange, localGroup) => {
-      const group = alignment.localGroups[localGroup]!
-      if (
-        session.localTurns[group.start]!.role === "user" &&
-        group.end === group.start + 1
-      ) {
-        consumedLocalGroups.add(localGroup)
-        return
-      }
-      const merged =
-        session.detail == null
-          ? null
-          : mergeRicherPersistedReply(
-              session.localTurns,
-              group,
-              rawPersistedTurns,
-              persistedRange,
-              session.detail,
-              alignment
-            )
-      if (merged?.coversLocal) {
-        consumedLocalGroups.add(localGroup)
-        return
-      }
-      localGroupByPersistedStart.set(persistedRange.start, {
-        localGroup,
-        persistedEnd: persistedRange.end,
-        replacement: merged?.turns,
-      })
-    }
-  )
-  const replacementLocalKeys = new Set<string>()
-  const persistedWithLocalReplacement: MessageTurn[] = []
-  if (alignment) {
-    let nextLocalGroup = 0
-    for (let persistedIndex = 0; persistedIndex < rawPersistedTurns.length; ) {
-      const matched = localGroupByPersistedStart.get(persistedIndex)
-      if (!matched) {
-        persistedWithLocalReplacement.push(rawPersistedTurns[persistedIndex]!)
-        persistedIndex += 1
-        continue
-      }
-      for (; nextLocalGroup <= matched.localGroup; nextLocalGroup += 1) {
-        if (consumedLocalGroups.has(nextLocalGroup)) continue
-        const localGroup = alignment.localGroups[nextLocalGroup]!
-        const replacement =
-          (nextLocalGroup === matched.localGroup && matched.replacement) ||
-          session.localTurns.slice(localGroup.start, localGroup.end)
-        persistedWithLocalReplacement.push(...replacement)
-        replacement.forEach((turn) =>
-          replacementLocalKeys.add(`${turn.role}\0${turn.id}`)
-        )
-        consumedLocalGroups.add(nextLocalGroup)
-      }
-      persistedIndex = matched.persistedEnd
-    }
-  } else {
-    persistedWithLocalReplacement.push(...rawPersistedTurns)
-  }
-  const remainingLocalTurns = alignment
-    ? alignment.localGroups.flatMap((group, groupIndex) =>
-        consumedLocalGroups.has(groupIndex)
-          ? []
-          : session.localTurns.slice(group.start, group.end)
-      )
-    : session.localTurns
-  // A persisted copy of a message the user sent mid-turn is not a round
-  // boundary. Skip it only when this round has proved the copy is steering
-  // (content + time, and the live message holds the round from before the
-  // interruption). Do not skip every user turn with the same text.
-  const steeredCopyIds = collectSteeredPersistedCopyIds(session)
-  const liveStreamedRoundStart = steeredCopyIds
-    ? liveMessageOpensBeforeFirstSteer(session.liveMessage)
-    : false
+  // A persisted copy of a message the user sent mid-turn is NOT a round
+  // boundary: it sits inside the round it interrupted, so the anchors below
+  // step over it. Only while the live stream provably holds the round from
+  // before that interruption — stepping over one hides the persisted turns
+  // between it and the real prompt, which is only sound where the live copy is
+  // showing them.
   const roundAnchorSkipIds =
     liveStreamedRoundStart && steeredCopyIds ? steeredCopyIds : null
   const isRoundBoundaryUserTurn = (turn: MessageTurn): boolean =>
     turn.role === "user" && !roundAnchorSkipIds?.has(turn.id)
   const hasLiveOrLocalReply =
     session.liveOwnsActiveTurn &&
-    (liveShowsReply ||
-      session.localTurns.some((turn) => turn.role === "assistant"))
-  // A truncated attach snapshot still carries tool_call refs the projection
-  // dropped. The saved transcript is what fills those cards, so a child
-  // viewer must not strip that persisted reply while the gap is open.
-  const liveOmitsReferencedTools =
-    (session.liveMessage?.snapshotOmittedLiveToolRefs ?? 0) > 0
-  // Scoped to the active round: strip only what follows the last real round
-  // boundary. For a one-shot delegation child that is the first-assistant
-  // rule. Earlier rounds stay.
+    (liveShowsReply || session.localTurns.length > 0)
   let stripFrom = -1
-  if (hasLiveOrLocalReply && !liveOmitsReferencedTools) {
+  if (hasLiveOrLocalReply) {
     let lastUserIdx = -1
-    for (let i = persistedWithLocalReplacement.length - 1; i >= 0; i--) {
-      if (isRoundBoundaryUserTurn(persistedWithLocalReplacement[i]!)) {
+    for (let i = rawPersistedTurns.length - 1; i >= 0; i--) {
+      if (isRoundBoundaryUserTurn(rawPersistedTurns[i]!)) {
         lastUserIdx = i
         break
       }
     }
     stripFrom =
       lastUserIdx === -1
-        ? persistedWithLocalReplacement.findIndex((t) => t.role === "assistant")
+        ? rawPersistedTurns.findIndex((t) => t.role === "assistant")
         : lastUserIdx + 1
   }
   // System turns survive the strip. What the strip removes is the persisted
@@ -7310,10 +4842,8 @@ function computeHistoricalTimeline(
   // rest of the turn and then made it appear out of nowhere on reopen.
   const persistedTurns =
     stripFrom !== -1
-      ? persistedWithLocalReplacement.filter(
-          (t, i) => i < stripFrom || t.role === "system"
-        )
-      : persistedWithLocalReplacement
+      ? rawPersistedTurns.filter((t, i) => i < stripFrom || t.role === "system")
+      : rawPersistedTurns
 
   // Suppress the persisted PARTIAL in-flight reply for a non-delegation
   // cross-client viewer. While a reply is streaming, some agents (OpenCode,
@@ -7321,14 +4851,12 @@ function computeHistoricalTimeline(
   // into `detail` it sits beside the live reply (a separate assistant turn
   // under a `live-…` id), and `mergeConsecutiveAssistantTurns` concatenates
   // the two — so the already-persisted head (e.g. the first reasoning block)
-  // renders twice. Hide that persisted partial, but ONLY while the live
-  // message is actually SHOWING a reply (`liveShowsReply`) and every tool
-  // ref resolved. A truncated attach snapshot is not the full reply:
-  // `snapshotOmittedLiveToolRefs > 0` means cards the live message still
-  // names are missing, and the saved turn is what fills them. The moment the
-  // turn ends, `liveMessage` clears and the persisted copy (now complete)
-  // renders normally; the brief promote→refetch grace window can show a
-  // transient visible duplicate, never a hidden turn.
+  // renders twice. Hide that persisted partial, but ONLY while the live message
+  // is actually SHOWING a reply (`liveShowsReply`): that is what makes this a
+  // choice between two renderings of one reply rather than a deletion. The
+  // moment the turn ends, `liveMessage` clears and the persisted copy (now
+  // complete) renders normally; the brief promote→refetch grace window can show
+  // a transient visible duplicate, never a hidden turn.
   //
   // The in-flight prompt is identified authoritatively by the backend, which
   // reports the id of the persisted user turn it stamped as the in-flight one
@@ -7338,23 +4866,34 @@ function computeHistoricalTimeline(
   // client clock on the streaming path — neither can locate the prompt across
   // machines. When the new prompt isn't persisted yet the backend reports no
   // id, so an earlier completed round's reply is never mistaken for a partial.
-  const stampedPromptId = session.detail?.in_flight_user_turn_id ?? null
-  // Detail can retain the previous round's marker across completion and the
-  // next send. A promoted prompt or a different active prompt proves it stale;
-  // queued prompts do not supersede the reply that is still streaming.
-  const staleInFlightPrompt =
-    stampedPromptId !== null &&
-    (session.localTurns.some(
-      (turn) => turn.role === "user" && turn.id === stampedPromptId
-    ) ||
-      session.optimisticTurns.some(
-        (turn) =>
-          turn.id !== stampedPromptId &&
-          !(session.queuedOptimisticTurnIds ?? []).includes(turn.id)
-      ))
-  const inFlightPromptId = staleInFlightPrompt ? null : stampedPromptId
-  const canSuppressInFlightPartial =
-    !hasLiveOrLocalReply && liveShowsReply && !liveOmitsReferencedTools
+  //
+  // A mid-turn message used to take that id away, and the fallback below is
+  // what is left of that. `apply_in_flight_message_id` matched the transcript
+  // TAIL, so once the agent had written a steered message the tail was that
+  // message, whose content is not the prompt's, and nothing was stamped — in
+  // the middle of the round the suppression exists for. That is fixed at the
+  // source now: the backend walks back over the turns of the running turn and
+  // stamps the earliest copy of the prompt, which is the only reading that also
+  // repairs `detailIsInFlight` (a mid-turn refetch clearing the live buffers)
+  // and `collectInFlightPersistedToolCalls` (unfinished tool calls painting as
+  // completed) — neither of which this file can reach.
+  //
+  // Kept as a BACKSTOP, and for grok as the only thing there is: `grok.rs`
+  // parses its per-line `timestamp` as whole UNIX SECONDS, so a prompt the
+  // agent persisted a few hundred milliseconds into the turn floors to an
+  // instant BEFORE the (millisecond-precision) turn start and the backend's
+  // recency gate refuses it. The stamp is therefore unreachable there however
+  // the backend locates the prompt, and this is grok's round anchor. Fall back
+  // to the
+  // last persisted turn this client can still prove opened the round: the
+  // newest user turn that is not one of those copies. Reachable only once a
+  // copy is actually in `detail.turns`, and only while the live stream holds
+  // the round from before the interruption.
+  const inFlightPromptId = session.detail?.in_flight_user_turn_id ?? null
+  // `liveShowsReply`, not `liveMessage !== null`: this hides a persisted
+  // assistant turn because the live stream is showing that reply, so a live
+  // message rendering nothing may not stand in for it.
+  const canSuppressInFlightPartial = !hasLiveOrLocalReply && liveShowsReply
   let inFlightPromptIdx = -1
   if (canSuppressInFlightPartial && inFlightPromptId !== null) {
     inFlightPromptIdx = persistedTurns.findIndex(
@@ -7411,9 +4950,7 @@ function computeHistoricalTimeline(
   // collision-free here.
   const persisted: ConversationTimelineTurn[] = visiblePersistedTurns.map(
     (turn, i) => ({
-      key: replacementLocalKeys.has(`${turn.role}\0${turn.id}`)
-        ? `local-${conversationId}-${turn.id}`
-        : `persisted-${conversationId}-${turn.id}`,
+      key: `persisted-${conversationId}-${turn.id}`,
       turn,
       phase: "persisted" as const,
       inProgressToolCallIds: inFlightToolCallIdsByIndex.get(i),
@@ -7448,14 +4985,16 @@ function computeHistoricalTimeline(
         // common case.
         timestamp:
           session.detail?.summary.created_at ??
-          (liveStartedAt !== null ? new Date(liveStartedAt).toISOString() : ""),
+          (session.liveMessage
+            ? new Date(session.liveMessage.startedAt).toISOString()
+            : ""),
       },
       phase: "persisted",
     })
   }
 
   // Phase 2: Locally completed turns (promoted optimistic + completed streaming)
-  const local: ConversationTimelineTurn[] = remainingLocalTurns.map((turn) => ({
+  const local: ConversationTimelineTurn[] = session.localTurns.map((turn) => ({
     key: `local-${conversationId}-${turn.id}`,
     turn,
     phase: "persisted",
@@ -7465,10 +5004,8 @@ function computeHistoricalTimeline(
   // completions, the agent's continued work after them, cron//loop turns)
   // parsed from the agent's own transcript by the backend watcher. They are
   // already-persisted facts shown ahead of the next detail refetch, which
-  // retires them via the watermark rule (see FETCH_DETAIL_SUCCESS). Until
-  // `detail.transcript_watermark >= entry.watermark`, a same-id overlay and
-  // persisted copy are deduped to one row (keep-last assistant), so the
-  // newer overlay — and its autonomous origin — wins. Interleaved with
+  // retires them via the watermark rule (see FETCH_DETAIL_SUCCESS) — so a
+  // persisted copy and an overlay copy never coexist here. Interleaved with
   // localTurns by timestamp so a foreground exchange completed BETWEEN
   // background turns keeps wall-clock order.
   const background: ConversationTimelineTurn[] = session.backgroundTurns.map(
@@ -7492,43 +5029,21 @@ function computeHistoricalTimeline(
     })
   )
 
-  // Invariant: the historical timeline never contains two turns with the same
-  // id+role. Streaming-phase dedup against historical runs in
-  // `appendCanonicalStreamingTurns` so this cache stays free of live content.
-  const result = [...persisted, ...localAndBackground, ...optimistic]
-  const deduped = dedupeTimeline(result)
-
-  historicalTimelineCache.set(conversationId, { key, value: deduped })
-  return deduped
-}
-
-/**
- * Append canonical live streaming turns onto a historical timeline without
- * mutating the cached historical array. Dedup is role-aware so a promoted
- * local snapshot yields to the still-streaming copy of the same live id.
- */
-function appendCanonicalStreamingTurns(
-  historical: ConversationTimelineTurn[],
-  conversationId: number,
-  liveMessage: LiveMessage,
-  agentType?: AgentType | null,
-  built?: BuiltStreamingTurns
-): ConversationTimelineTurn[] {
-  const streaming =
-    built ??
-    buildStreamingTurnsFromLiveMessage(conversationId, liveMessage, {
-      agentType: agentType ?? null,
-    })
-  const result = historical.slice()
-  for (const [index, turn] of streaming.turns.entries()) {
-    result.push({
-      key: `streaming-${conversationId}-${liveMessage.id}-${index}`,
-      turn,
-      phase: "streaming",
-      inProgressToolCallIds: streaming.inProgressToolCallIds,
-    })
+  // Dedupe the prefix on its own — prefix-internal collisions (promoted
+  // local vs persisted copies, optimistic vs stamped persisted prompts)
+  // resolve identically with or without a streaming tail, so the result is
+  // reusable across batches.
+  const rawPrefix = [...persisted, ...localAndBackground, ...optimistic]
+  const prefix = dedupeTimeline(rawPrefix)
+  const prefixKeys = new Set<string>()
+  for (const item of prefix) {
+    prefixKeys.add(retainKey(item.turn))
   }
-  return dedupeTimeline(result)
+  const entry: TimelinePrefixEntry = { deps, prefix, prefixKeys }
+  if (detail) {
+    timelinePrefixCache.set(detail, entry)
+  }
+  return entry
 }
 
 /**
@@ -7542,7 +5057,7 @@ function appendCanonicalStreamingTurns(
  * under a parser id, which no id-keyed dedup can match to the live copy. Three
  * separate rules need to know which persisted turns those are:
  * `suppressPersistedSteeredPrompts` hides them, and the two round anchors in
- * `computeHistoricalTimeline` must not mistake one for the start of a new round.
+ * `computeTimelinePrefix` must not mistake one for the start of a new round.
  *
  * Matched on CONTENT, the same way `APPEND_VIEWER_USER_TURN` reconciles the two
  * id namespaces of one prompt — but content ALONE cannot say which message it
@@ -7666,118 +5181,6 @@ function suppressPersistedSteeredPrompts(
   return filtered.length === prefix.length ? prefix : filtered
 }
 
-/**
- * Full render timeline: stable historical rows + (when live) canonical
- * streaming turns. Streaming appends produce a new array each call; historical
- * entries remain reference-stable across content-only live updates.
- */
-function concatPersistedProse(
-  turns: MessageTurn[],
-  kind: "text" | "thinking"
-): string {
-  let out = ""
-  for (const turn of turns) {
-    for (const block of turn.blocks) {
-      if (block.type === kind) out += block.text
-    }
-  }
-  return out
-}
-
-function concatLiveProse(
-  content: LiveContentBlock[],
-  kind: "text" | "thinking"
-): string {
-  let out = ""
-  for (const block of content) {
-    if (block.type !== kind || block.parentToolUseId) continue
-    out += block.text
-  }
-  return out
-}
-
-/**
- * `""` drops the live prose (the saved turn already has it). A non-empty
- * string is the live tail past that saved prefix. `null` means the two
- * copies don't share a prefix, so the live prose stays.
- */
-function proseBeyondPersisted(live: string, persisted: string): string | null {
-  if (persisted.length === 0) return null
-  if (live === persisted || persisted.startsWith(live)) return ""
-  if (live.startsWith(persisted)) return live.slice(persisted.length)
-  return null
-}
-
-/**
- * When the attach snapshot omitted live tool refs, the saved turn is shown
- * beside the live message. Drop tool cards the saved turn already has, and
- * drop prose that is a prefix of that turn, so the two copies don't paint
- * the same delegation card twice.
- */
-function reconcileLiveMessageWithPersistedTools(
-  live: LiveMessage,
-  historical: ConversationTimelineTurn[]
-): LiveMessage {
-  const liveToolIds = new Set<string>()
-  for (const block of live.content) {
-    if (block.type === "tool_call") liveToolIds.add(block.info.tool_call_id)
-  }
-  if (liveToolIds.size === 0) return live
-
-  const overlapping: MessageTurn[] = []
-  const persistedIds = new Set<string>()
-  for (const item of historical) {
-    if (item.turn.role !== "assistant") continue
-    let overlaps = false
-    for (const block of item.turn.blocks) {
-      if (
-        block.type === "tool_use" &&
-        block.tool_use_id &&
-        liveToolIds.has(block.tool_use_id)
-      ) {
-        overlaps = true
-        persistedIds.add(block.tool_use_id)
-      }
-    }
-    if (overlaps) overlapping.push(item.turn)
-  }
-  if (persistedIds.size === 0) return live
-
-  const textBeyond = proseBeyondPersisted(
-    concatLiveProse(live.content, "text"),
-    concatPersistedProse(overlapping, "text")
-  )
-  const thinkingBeyond = proseBeyondPersisted(
-    concatLiveProse(live.content, "thinking"),
-    concatPersistedProse(overlapping, "thinking")
-  )
-  const content: LiveContentBlock[] = []
-  for (const block of live.content) {
-    if (block.type === "tool_call") {
-      if (!persistedIds.has(block.info.tool_call_id)) content.push(block)
-      continue
-    }
-    if (block.type === "text" && !block.parentToolUseId) {
-      if (textBeyond === null) content.push(block)
-      continue
-    }
-    if (block.type === "thinking" && !block.parentToolUseId) {
-      if (thinkingBeyond === null) content.push(block)
-      continue
-    }
-    content.push(block)
-  }
-  if (textBeyond) content.push({ type: "text", text: textBeyond })
-  if (thinkingBeyond) content.push({ type: "thinking", text: thinkingBeyond })
-  if (
-    content.length === live.content.length &&
-    content.every((block, index) => block === live.content[index])
-  ) {
-    return live
-  }
-  return { ...live, content }
-}
-
 function computeTimeline(
   state: ConversationRuntimeState,
   conversationId: number
@@ -7785,41 +5188,79 @@ function computeTimeline(
   const session = state.byConversationId.get(conversationId)
   if (!session) return EMPTY_TIMELINE
 
-  const agentType = resolveSessionAgentType(session)
-  const rawLiveMessage = session.liveMessage
-  const built = rawLiveMessage
-    ? buildStreamingTurnsFromLiveMessage(conversationId, rawLiveMessage, {
-        agentType: agentType ?? null,
-      })
-    : undefined
-  // A user turn here is a mid-turn steer, not a reply. Do not guess from
-  // `content.length > 0`: an empty live message, or one whose blocks this
-  // build drops, shows no assistant and must suppress nothing.
+  const cached = timelineCache.get(session)
+  if (cached) return cached
+
+  // Phase 4 first: Phases 1–3 hide the persisted copy of the reply this build
+  // is showing, so they need its verdict, and deriving that from the same build
+  // is what keeps the two from disagreeing. A live message can hold nothing
+  // renderable — `content: []` from the turn's own `prompting` transition, or
+  // only blocks this build drops — and a check for the message OBJECT then hid
+  // a persisted reply that nothing replaced.
+  const streamingMessage = session.liveMessage
+  const built = streamingMessage
+    ? buildStreamingTurnsFromLiveMessage(conversationId, streamingMessage)
+    : null
+  // A `user` turn here is a message the user sent mid-turn (native steering),
+  // not a rendering of the reply — a live message that produced only those is
+  // showing no reply and must suppress nothing.
   const liveShowsReply =
     built?.turns.some((turn) => turn.role === "assistant") ?? false
 
-  const historical = computeHistoricalTimeline(
-    state,
+  // The detail's own copies of this turn's mid-turn messages, and whether the
+  // live stream can stand in for the round they interrupted. Derived once and
+  // shared: the prefix's two round anchors and the suppression below must
+  // agree on which persisted user turns are steered copies, or one of them
+  // hides a turn another is still anchoring on.
+  const steeredCopyIds = collectSteeredPersistedCopyIds(session)
+  const liveStreamedRoundStart = steeredCopyIds
+    ? liveMessageOpensBeforeFirstSteer(session.liveMessage)
+    : false
+
+  // Phases 1–3 (already deduped), reused across streaming batches.
+  const { prefix, prefixKeys } = computeTimelinePrefix(
+    session,
     conversationId,
-    liveShowsReply
+    liveShowsReply,
+    steeredCopyIds,
+    liveStreamedRoundStart
   )
-  const head = suppressPersistedSteeredPrompts(
-    historical,
-    collectSteeredPersistedCopyIds(session)
-  )
-  if (!rawLiveMessage || !built) return head
-  const liveMessage =
-    (rawLiveMessage.snapshotOmittedLiveToolRefs ?? 0) > 0
-      ? reconcileLiveMessageWithPersistedTools(rawLiveMessage, head)
-      : rawLiveMessage
-  if (liveMessage.content.length === 0) return head
-  return appendCanonicalStreamingTurns(
-    head,
-    conversationId,
-    liveMessage,
-    agentType,
-    liveMessage === rawLiveMessage ? built : undefined
-  )
+
+  let deduped: ConversationTimelineTurn[]
+  if (!built || built.turns.length === 0) {
+    deduped = prefix
+  } else {
+    const tail: ConversationTimelineTurn[] = built.turns.map((turn, i) => ({
+      key: `streaming-${conversationId}-${streamingMessage?.id ?? "unknown"}-${i}`,
+      turn,
+      phase: "streaming" as const,
+      inProgressToolCallIds: built.inProgressToolCallIds,
+    }))
+    // Fast path: when no tail key collides with the deduped prefix (or
+    // repeats within the tail), appending preserves the dedup invariant
+    // without re-scanning the whole timeline. On collision — e.g. a
+    // just-promoted local copy of the still-streaming turn, which keep-LAST
+    // must resolve in the tail's favor — fall back to the full pass.
+    // Running that pass over the deduped prefix is equivalent to running it
+    // over the raw phase lists: per key, USER keeps the first prefix
+    // survivor either way, and non-user keeps the tail copy (or, absent
+    // one, the last prefix survivor the prefix dedup already picked).
+    let collides = false
+    const seenTailKeys = tail.length > 1 ? new Set<string>() : null
+    for (const item of tail) {
+      const key = retainKey(item.turn)
+      if (prefixKeys.has(key) || seenTailKeys?.has(key)) {
+        collides = true
+        break
+      }
+      seenTailKeys?.add(key)
+    }
+    const head = suppressPersistedSteeredPrompts(prefix, steeredCopyIds)
+    deduped = collides ? dedupeTimeline(head.concat(tail)) : head.concat(tail)
+  }
+
+  timelineCache.set(session, deduped)
+  return deduped
 }
 
 export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
@@ -7890,88 +5331,69 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
     return getFolderConversation(fetchId, { tailTurns: TAIL_TURNS_DEFAULT })
   }
 
+  /** `${row id}:${send id}` of each original being asked for. */
+  const promptOriginalRequests = new Set<string>()
+  const loadPromptOriginal = async (
+    conversationId: number,
+    sendId: string
+  ): Promise<void> => {
+    const session = get().byConversationId.get(conversationId)
+    if (!session) return
+    if (session.promptRewrites?.get(sendId)?.original !== undefined) return
+    // The row the original is kept under: a draft's session is keyed by its
+    // virtual id until the row exists.
+    const rowId =
+      session.dbConversationId ?? (conversationId > 0 ? conversationId : null)
+    if (rowId == null) return
+    const key = `${rowId}:${sendId}`
+    if (promptOriginalRequests.has(key)) return
+    promptOriginalRequests.add(key)
+    try {
+      const original = await acpGetPromptOriginal(rowId, sendId)
+      dispatch({
+        type: "SET_PROMPT_ORIGINAL",
+        conversationId,
+        sendId,
+        original: original ?? null,
+      })
+    } catch (error) {
+      console.error(
+        "[ConversationRuntime] load prompt original:",
+        toErrorMessage(error)
+      )
+    } finally {
+      promptOriginalRequests.delete(key)
+    }
+  }
+
   const fetchDetail = (conversationId: number): void => {
-    if (authoritativeFetchGeneration.has(conversationId)) return
     const session = get().byConversationId.get(conversationId)
     if (session?.detail || session?.detailLoading) return
-    if (sessionHasPendingCancel(session)) return
 
-    // Skip fetch if session has active data (ongoing conversation). See
-    // `sessionHoldsActiveTurns` for the truncated-snapshot exception.
+    // Skip fetch if session has active data (ongoing conversation)
     if (session && sessionHoldsActiveTurns(session)) return
-    // A truncated snapshot fetch keeps live buffers: disk fills the gaps.
-    const snapshotToolGap =
-      (session?.liveMessage?.snapshotOmittedToolCalls ?? 0) > 0 ||
-      (session?.liveMessage?.snapshotOmittedLiveToolRefs ?? 0) > 0
 
     const generation = bumpFetchGeneration(conversationId)
     dispatch({ type: "FETCH_DETAIL_START", conversationId })
     getFolderConversation(conversationId, { tailTurns: TAIL_TURNS_DEFAULT })
       .then((detail) => {
         if (!isLatestGeneration(conversationId, generation)) return
-        // Exclusive path: a cancel fence may start while this cold fetch is
-        // in flight — never commit unfenced detail over pending cancel.
-        if (
-          sessionHasPendingCancel(get().byConversationId.get(conversationId))
-        ) {
-          endDetailLoadingWithoutCommit(conversationId)
-          return
-        }
-        // Terminal sync may have been requested while detail was still empty:
-        // force preserveLive so the first commit cannot wipe live buffers.
-        // A truncated snapshot fetch is the same shape: disk fills the gaps,
-        // and wiping the live message would drop the streaming tail.
-        const preserveLive =
-          pendingDelegateTerminalSync.has(conversationId) || snapshotToolGap
-        dispatch({
-          type: "FETCH_DETAIL_SUCCESS",
-          conversationId,
-          detail,
-          preserveLive,
-          readSnapshot: session ?? null,
-        })
-        afterDetailFetchSuccess(conversationId, detail)
+        dispatch({ type: "FETCH_DETAIL_SUCCESS", conversationId, detail })
       })
       .catch((error: unknown) => {
         if (!isLatestGeneration(conversationId, generation)) return
-        if (
-          sessionHasPendingCancel(get().byConversationId.get(conversationId))
-        ) {
-          endDetailLoadingWithoutCommit(conversationId)
-          return
-        }
-        const message = toErrorMessage(error)
-        // Pending terminal sync was waiting on this seed commit — clear the
-        // stranded flag, surface a visible failure, and leave recovery free
-        // to re-queue (explicit trigger / reopen / later detail load).
-        if (pendingDelegateTerminalSync.has(conversationId)) {
-          pendingDelegateTerminalSync.delete(conversationId)
-          dispatch({
-            type: "SET_DELEGATE_SYNC_ERROR",
-            conversationId,
-            error: message,
-          })
-        }
         dispatch({
           type: "FETCH_DETAIL_ERROR",
           conversationId,
-          error: message,
+          error: toErrorMessage(error),
         })
       })
   }
 
   const refetchDetail = (
     conversationId: number,
-    options?: {
-      preserveLive?: boolean
-      dropLiveTurnIds?: string[]
-      supersedeAuthoritative?: boolean
-    }
+    options?: { preserveLive?: boolean; dropLiveTurnIds?: string[] }
   ): Promise<void> => {
-    if (authoritativeFetchGeneration.has(conversationId)) {
-      if (!options?.supersedeAuthoritative) return Promise.resolve()
-      authoritativeFetchGeneration.delete(conversationId)
-    }
     // The session key is not always a fetchable DB id: a conversation started
     // as a new-chat draft keeps its virtual (negative) key for the tab's whole
     // life. Fetch with the bound DB row id (see `dbConversationId`) and store
@@ -7981,336 +5403,27 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
     // live buffers — e.g. an async sub-agent card frozen on its launch ack —
     // never flip to their persisted terminal state.
     const session = get().byConversationId.get(conversationId)
-    // Exclusive destructive path: while a cancel fence is pending, automatic
-    // refetch must not commit (Manual Reload uses `reloadDetail` which clears
-    // the key first). preserveLive-only callers still must not install
-    // unfenced detail over a pending cancel.
-    if (sessionHasPendingCancel(session)) {
-      return Promise.resolve()
-    }
     const fetchId = session?.dbConversationId ?? conversationId
     const generation = bumpFetchGeneration(conversationId)
     dispatch({ type: "FETCH_DETAIL_START", conversationId })
-    const current = session?.detail ?? null
-    // Windowed (turns_offset / prefix_hash) details refresh in place.
-    // Fork history_window paging and unwindowed details keep the user-turn
-    // refetch so a pending older page is not collapsed to a 120-turn tail,
-    // and so tests that flush two microtasks still see the commit.
-    const request = isWindowedDetail(current)
-      ? fetchDetailWindowed(fetchId, current)
-      : getFolderConversation(
-          fetchId,
-          runtimeRefetchHistoryFetchOptions(session)
-        )
-    return request
+    return fetchDetailWindowed(fetchId, session?.detail ?? null)
       .then((detail) => {
         if (!isLatestGeneration(conversationId, generation)) return
-        // Re-check fence: a cancel may have started while the fetch was in flight.
-        if (
-          sessionHasPendingCancel(get().byConversationId.get(conversationId))
-        ) {
-          endDetailLoadingWithoutCommit(conversationId)
-          return
-        }
-        const preserveLive =
-          options?.preserveLive === true ||
-          pendingDelegateTerminalSync.has(conversationId)
         dispatch({
           type: "FETCH_DETAIL_SUCCESS",
           conversationId,
           detail,
-          preserveLive,
+          preserveLive: options?.preserveLive ?? false,
           dropLiveTurnIds: options?.dropLiveTurnIds,
-          readSnapshot: session ?? null,
         })
-        afterDetailFetchSuccess(conversationId, detail)
       })
       .catch((error: unknown) => {
         if (!isLatestGeneration(conversationId, generation)) return
-        if (
-          sessionHasPendingCancel(get().byConversationId.get(conversationId))
-        ) {
-          endDetailLoadingWithoutCommit(conversationId)
-          return
-        }
-        const message = toErrorMessage(error)
-        if (pendingDelegateTerminalSync.has(conversationId)) {
-          pendingDelegateTerminalSync.delete(conversationId)
-          dispatch({
-            type: "SET_DELEGATE_SYNC_ERROR",
-            conversationId,
-            error: message,
-          })
-        }
-        dispatch({
-          type: "FETCH_DETAIL_ERROR",
-          conversationId,
-          error: message,
-        })
-      })
-  }
-
-  /** Drop the loading bit without installing detail (pending cancel fence). */
-  const endDetailLoadingWithoutCommit = (conversationId: number): void => {
-    set((state) => {
-      const current = state.byConversationId.get(conversationId)
-      if (!current || !current.detailLoading) return state
-      return updateSessionInState(state, conversationId, (s) => ({
-        ...s,
-        detailLoading: false,
-      }))
-    })
-  }
-
-  const clearCancelReconcile = (conversationId: number): void => {
-    stopCancelReconcileTimers(conversationId)
-    stopSoftFenceTimer(conversationId)
-    bumpCancelGeneration(conversationId)
-    detachRuntimeFromUserStopCompletionRegistries(conversationId, false)
-    dispatch({ type: "CLEAR_CANCEL_RECONCILE", conversationId })
-    dispatch({ type: "CLEAR_CANCEL_SUPPRESS_FLAGS", conversationId })
-  }
-
-  const recordTurnOutcome = (params: {
-    conversationId: number
-    connectionId: string
-    completionSeq: number
-    outcome: TurnOutcome
-  }): "recorded" | "duplicate" | "skipped" => {
-    const { conversationId, connectionId, completionSeq, outcome } = params
-    if (!get().byConversationId.has(conversationId)) return "skipped"
-    const outcomeKey = `${connectionId}\0${completionSeq}`
-    // Idempotent per runtime. Observer aliases each own a visible outcome.
-    if (recordedTurnOutcomeKeys.get(conversationId) === outcomeKey) {
-      return "duplicate"
-    }
-    recordedTurnOutcomeKeys.set(conversationId, outcomeKey)
-    dispatch({
-      type: "RECORD_TURN_OUTCOME",
-      conversationId,
-      connectionId,
-      completionSeq,
-      outcome,
-    })
-    return "recorded"
-  }
-
-  const startCancelReconcile = (params: {
-    conversationId: number
-    connectionId: string
-    completionSeq: number
-    providerTurnId: string
-    activeTurnToken?: string | null
-    sessionId?: string | null
-    followerConversationIds?: readonly number[]
-  }): void => {
-    const {
-      conversationId,
-      connectionId,
-      completionSeq,
-      providerTurnId,
-      activeTurnToken: activeTurnTokenOpt,
-      sessionId,
-      followerConversationIds = [],
-    } = params
-    const session = get().byConversationId.get(conversationId)
-    if (!session) return
-    // Terminal no-coordinator decision for this completion identity.
-    if (isUserStopNoCoordinatorCompletion(connectionId, completionSeq)) {
-      return
-    }
-    // Start gates: non-empty provider id + positive persisted conversation id.
-    if (!providerTurnId) return
-    const persistedId = resolvePersistedConversationId(session, conversationId)
-    if (!(persistedId > 0)) return
-
-    const completionKey = userStopCompletionIdentityKey(
-      connectionId,
-      completionSeq
-    )
-    const followers = new Map<number, UserStopCompletionFollowerFence>()
-    for (const followerConversationId of followerConversationIds) {
-      if (followerConversationId === conversationId) continue
-      const follower = get().byConversationId.get(followerConversationId)
-      if (!follower) continue
-      followers.set(followerConversationId, {
-        runtimeConversationId: followerConversationId,
-        externalId: follower.externalId,
-        activeTurnToken:
-          userStopOwnershipById.get(followerConversationId)?.activeTurnToken ??
-          follower.activeTurnToken,
-        cancelGeneration: getCancelGeneration(followerConversationId),
-      })
-    }
-    userStopCompletionRegistries.set(completionKey, {
-      ownerRuntimeConversationId: conversationId,
-      connectionId,
-      completionSeq,
-      providerTurnId,
-      sessionId: sessionId ?? session.externalId,
-      followers,
-    })
-
-    // Idempotent when the same completion is already coordinating.
-    const existing = session.pendingCancel
-    if (
-      existing &&
-      existing.connectionId === connectionId &&
-      existing.completionSeq === completionSeq &&
-      existing.providerTurnId === providerTurnId
-    ) {
-      return
-    }
-
-    // Replace any prior in-flight coordinator for a different completion.
-    stopCancelReconcileTimers(conversationId)
-    // soft_fence → pending_cancel: stop age-out timer (reducer clears softFence).
-    stopSoftFenceTimer(conversationId)
-    // Cancel competing automatic detail owners so their in-flight responses
-    // cannot commit after the fence is installed (commit-time rechecks remain).
-    cancelViewerDetailSync(conversationId)
-    delegateTerminalSyncCancels.get(conversationId)?.()
-
-    const key: CancelCompletionKey = {
-      conversationId,
-      connectionId,
-      completionSeq,
-      activeTurnToken:
-        activeTurnTokenOpt !== undefined
-          ? activeTurnTokenOpt
-          : session.activeTurnToken,
-      providerTurnId,
-      cancelGeneration: getCancelGeneration(conversationId),
-    }
-    dispatch({ type: "START_CANCEL_RECONCILE", conversationId, key })
-
-    const runtime: CancelReconcileRuntime = {
-      conversationId,
-      key,
-      nextAttemptIndex: 0,
-      timer: null,
-      timerDueAt: null,
-      cancelled: false,
-    }
-    cancelReconcileRuntimes.set(conversationId, runtime)
-
-    const cancel = (): void => {
-      runtime.cancelled = true
-      if (runtime.timer) {
-        clearTimeout(runtime.timer)
-        runtime.timer = null
-        runtime.timerDueAt = null
-      }
-      if (cancelReconcileCancels.get(conversationId) === cancel) {
-        cancelReconcileCancels.delete(conversationId)
-      }
-      if (cancelReconcileRuntimes.get(conversationId) === runtime) {
-        cancelReconcileRuntimes.delete(conversationId)
-      }
-    }
-    cancelReconcileCancels.set(conversationId, cancel)
-
-    // Fresh start: attempt budget from index 0 (migrate rekeys without this path).
-    scheduleCancelReconcileAttempt(runtime, 0)
-  }
-
-  const reloadDetail = (
-    conversationId: number,
-    options: { reason: "manual_reload" }
-  ): void => {
-    if (options.reason !== "manual_reload") return
-    // Manual Reload override: clear fence before authoritative load.
-    clearCancelReconcile(conversationId)
-    const session = get().byConversationId.get(conversationId)
-    if (!session) return
-    cancelViewerDetailSync(conversationId)
-    delegateTerminalSyncCancels.get(conversationId)?.()
-    pendingDelegateTerminalSync.delete(conversationId)
-    bumpHistoryPageGeneration(conversationId)
-    const fetchId = resolvePersistedConversationId(session, conversationId)
-    const generation = bumpFetchGeneration(conversationId)
-    authoritativeFetchGeneration.set(conversationId, generation)
-    dispatch({
-      type: "FETCH_DETAIL_START",
-      conversationId,
-      authoritative: true,
-    })
-    // Direct `.then`, not the async window helper: Manual Reload tests (and
-    // the panel) flush two microtasks and must already see the commit.
-    // History-window sessions keep the user-turn refetch so a stale loaded
-    // prefix is replaced instead of collapsed to a tail window.
-    void getFolderConversation(
-      fetchId,
-      runtimeRefetchHistoryFetchOptions(session)
-    )
-      .then((detail) => {
-        if (!isLatestGeneration(conversationId, generation)) return
-        dispatch({
-          type: "FETCH_DETAIL_SUCCESS",
-          conversationId,
-          detail,
-          preserveLive: false,
-          authoritative: true,
-          readSnapshot: session,
-        })
-        if (authoritativeFetchGeneration.get(conversationId) === generation) {
-          authoritativeFetchGeneration.delete(conversationId)
-        }
-        installWorkflowGraphFromDetail(conversationId, detail)
-      })
-      .catch((error: unknown) => {
-        if (!isLatestGeneration(conversationId, generation)) return
-        if (authoritativeFetchGeneration.get(conversationId) === generation) {
-          authoritativeFetchGeneration.delete(conversationId)
-        }
         dispatch({
           type: "FETCH_DETAIL_ERROR",
           conversationId,
           error: toErrorMessage(error),
         })
-      })
-  }
-
-  const loadOlderHistory = (conversationId: number): void => {
-    if (authoritativeFetchGeneration.has(conversationId)) return
-    const session = get().byConversationId.get(conversationId)
-    if (!session?.detail?.turns.length) return
-    if (session.detailHistoryLoadingOlder || session.detailLoading) return
-    if (!session.detail.history_window?.has_more_before) return
-    const oldestId = session.detail.turns[0]?.id
-    if (!oldestId) return
-    const fetchId = resolvePersistedConversationId(session, conversationId)
-    // A page fetch must supersede any earlier passive/destructive detail read;
-    // otherwise that stale tail can land later and erase the prepended page.
-    bumpFetchGeneration(conversationId)
-    const pageGeneration = bumpHistoryPageGeneration(conversationId)
-    dispatch({ type: "LOAD_OLDER_HISTORY_START", conversationId })
-    getFolderConversation(fetchId, loadOlderHistoryFetchOptions(oldestId))
-      .then((page) => {
-        if (!isLatestHistoryPageGeneration(conversationId, pageGeneration)) {
-          return
-        }
-        const cur = get().byConversationId.get(conversationId)
-        // Drop the page if the session was reloaded or removed mid-flight.
-        if (!cur) return
-        if (!cur.detail || cur.detail.turns[0]?.id !== oldestId) {
-          dispatch({ type: "LOAD_OLDER_HISTORY_ERROR", conversationId })
-          return
-        }
-        dispatch({
-          type: "LOAD_OLDER_HISTORY_SUCCESS",
-          conversationId,
-          page,
-        })
-      })
-      .catch(() => {
-        if (
-          !isLatestHistoryPageGeneration(conversationId, pageGeneration) ||
-          !get().byConversationId.has(conversationId)
-        ) {
-          return
-        }
-        dispatch({ type: "LOAD_OLDER_HISTORY_ERROR", conversationId })
       })
   }
 
@@ -8336,7 +5449,6 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
     conversationId: number,
     limit: number
   ): Promise<boolean> | null => {
-    if (authoritativeFetchGeneration.has(conversationId)) return null
     const session = get().byConversationId.get(conversationId)
     const detail = session?.detail ?? null
     if (!session || !detail || !isWindowedDetail(detail)) return null
@@ -8346,14 +5458,11 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
     const expectedSeamHash = detail.prefix_hash
     const fetchId = session.dbConversationId ?? conversationId
     const generation = bumpFetchGeneration(conversationId)
-    const pageGeneration = bumpHistoryPageGeneration(conversationId)
     dispatch({ type: "LOAD_OLDER_TURNS_START", conversationId })
     const request = getFolderConversationTurns(fetchId, beforeIndex, limit)
       .then((page) => {
         if (!isLatestGeneration(conversationId, generation)) {
-          if (isLatestHistoryPageGeneration(conversationId, pageGeneration)) {
-            dispatch({ type: "LOAD_OLDER_TURNS_DONE", conversationId })
-          }
+          dispatch({ type: "LOAD_OLDER_TURNS_DONE", conversationId })
           return false
         }
         // Seam broken by a prefix rewrite between requests: the loaded
@@ -8384,9 +5493,6 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
         // Transient (old server: the endpoint 501s — unreachable in practice
         // because a legacy detail never reports turns_offset > 0). Clear the
         // flag; the top sentinel retriggers on the next scroll.
-        if (!isLatestHistoryPageGeneration(conversationId, pageGeneration)) {
-          return false
-        }
         dispatch({ type: "LOAD_OLDER_TURNS_DONE", conversationId })
         return false
       })
@@ -8442,6 +5548,7 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
       if (!isWindowedDetail(after) || after.turns_offset >= offset) return false
     }
   }
+
   // Bring a passively-VIEWED conversation's detail up to date after its turn
   // completed on another client. See `viewerDetailSyncCancels` above for why the
   // panel's live promotion never fires for such a viewer and why this must poll
@@ -8459,17 +5566,13 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
       nudgedConversationId
     )
     if (conversationId == null) return
-    if (authoritativeFetchGeneration.has(conversationId)) return
     const session = get().byConversationId.get(conversationId)
     if (!session || !isPureViewerSession(session)) return
-    // Exclusive path: pending cancel fence blocks unfenced viewer destructive sync.
-    if (sessionHasPendingCancel(session)) return
 
     // Restart, don't stack: a fresh nudge supersedes any in-flight poll.
     cancelViewerDetailSync(conversationId)
 
     let cancelled = false
-    let loadWaitedMs = 0
     let timer: ReturnType<typeof setTimeout> | null = null
     const cancel = (): void => {
       cancelled = true
@@ -8480,6 +5583,7 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
     }
     viewerDetailSyncCancels.set(conversationId, cancel)
 
+    let loadWaitedMs = 0
     const attempt = (n: number): void => {
       if (cancelled) return
       const cur = get().byConversationId.get(conversationId)
@@ -8519,7 +5623,7 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
       // times and the attempt cap bounds each run — but it's why this is the one
       // detail fetcher that both triggers and can re-trigger itself.
       const generation = bumpFetchGeneration(conversationId)
-      getFolderConversation(fetchId, runtimeRefetchHistoryFetchOptions(cur))
+      fetchDetailWindowed(fetchId, cur.detail)
         .then((detail) => {
           if (cancelled) return
           const cur2 = get().byConversationId.get(conversationId)
@@ -8569,23 +5673,12 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
           // null watermark and turn count, so `changed` alone would suppress it
           // and the poll would then stop, freezing the viewer on the partial.
           if (isLatest && (changed || !replyPending)) {
-            // Re-check exclusive cancel fence before destructive commit.
-            if (
-              sessionHasPendingCancel(
-                get().byConversationId.get(conversationId)
-              )
-            ) {
-              cancel()
-              return
-            }
             dispatch({
               type: "FETCH_DETAIL_SUCCESS",
               conversationId,
               detail,
               preserveLive: false,
-              readSnapshot: cur,
             })
-            installWorkflowGraphFromDetail(conversationId, detail)
           }
           if (replyPending && n + 1 < VIEWER_DETAIL_SYNC_DELAYS_MS.length) {
             timer = setTimeout(
@@ -8722,354 +5815,6 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
     attempt(0)
   }
 
-  const hydrateSettledTurnFromTranscript = (conversationId: number): void => {
-    if (authoritativeFetchGeneration.has(conversationId)) return
-    const session = get().byConversationId.get(conversationId)
-    if (!session) return
-    if (sessionHasPendingCancel(session)) return
-    // Codex continuations have no optimistic user turn, so completion clears
-    // lastTurnOwned. Their promoted fragments still need the same coverage-
-    // checked hydration; ownership is only a guard for the viewer sync path.
-    if (
-      isPureViewerSession(session) &&
-      (session.detail?.summary.agent_type !== "codex" ||
-        session.localTurns.length === 0)
-    )
-      return
-
-    cancelSettledTurnHydrate(conversationId)
-    let cancelled = false
-    let timer: ReturnType<typeof setTimeout> | null = null
-    const cancel = (): void => {
-      cancelled = true
-      if (timer) clearTimeout(timer)
-      if (settledTurnHydrateCancels.get(conversationId) === cancel) {
-        settledTurnHydrateCancels.delete(conversationId)
-      }
-    }
-    settledTurnHydrateCancels.set(conversationId, cancel)
-
-    const attempt = (n: number): void => {
-      if (cancelled) return
-      const cur = get().byConversationId.get(conversationId)
-      if (!cur || cur.syncState === "awaiting_persist") {
-        cancel()
-        return
-      }
-      if (
-        (isPureViewerSession(cur) &&
-          (cur.detail?.summary.agent_type !== "codex" ||
-            cur.localTurns.length === 0)) ||
-        sessionHasPendingCancel(cur)
-      ) {
-        cancel()
-        return
-      }
-      const fetchId = cur.dbConversationId ?? conversationId
-      const generation = bumpFetchGeneration(conversationId)
-      getFolderConversation(fetchId, runtimeRefetchHistoryFetchOptions(cur))
-        .then((detail) => {
-          if (cancelled) return
-          const cur2 = get().byConversationId.get(conversationId)
-          if (!cur2 || cur2.syncState === "awaiting_persist") {
-            cancel()
-            return
-          }
-          if (!isLatestGeneration(conversationId, generation)) {
-            if (n + 1 < SETTLED_TURN_HYDRATE_DELAYS_MS.length) {
-              timer = setTimeout(
-                () => attempt(n + 1),
-                SETTLED_TURN_HYDRATE_DELAYS_MS[n + 1]
-              )
-              return
-            }
-            cancel()
-            return
-          }
-          const hasTurns = detail.turns.length > 0
-          const lastLocalAssistant = [...cur2.localTurns]
-            .reverse()
-            .find((turn) => turn.role === "assistant")
-          const lastLocalGroup = lastReplyGroup(cur2.localTurns)
-          const lastPersistedGroup = lastReplyGroup(detail.turns)
-          const alignment = alignTurnGroups(
-            cur2.localTurns,
-            detail,
-            cur2.batchBoundaryIndex,
-            cur2.batchBoundaryPrefixHash
-          )
-          const richer =
-            lastLocalGroup != null &&
-            lastPersistedGroup != null &&
-            mergeRicherPersistedReply(
-              cur2.localTurns,
-              lastLocalGroup,
-              detail.turns,
-              lastPersistedGroup,
-              detail,
-              alignment
-            )
-          if (
-            detail.in_flight_user_turn_id == null &&
-            hasTurns &&
-            (richer || lastLocalAssistant == null)
-          ) {
-            if (
-              sessionHasPendingCancel(
-                get().byConversationId.get(conversationId)
-              )
-            ) {
-              cancel()
-              return
-            }
-            dispatch({
-              type: "FETCH_DETAIL_SUCCESS",
-              conversationId,
-              detail,
-              preserveLive: true,
-              readSnapshot: cur,
-            })
-            installWorkflowGraphFromDetail(conversationId, detail)
-            if (richer || lastLocalAssistant == null) {
-              cancel()
-              return
-            }
-          }
-          if (n + 1 < SETTLED_TURN_HYDRATE_DELAYS_MS.length) {
-            timer = setTimeout(
-              () => attempt(n + 1),
-              SETTLED_TURN_HYDRATE_DELAYS_MS[n + 1]
-            )
-            return
-          }
-          cancel()
-        })
-        .catch(() => {
-          if (cancelled) return
-          if (n + 1 < SETTLED_TURN_HYDRATE_DELAYS_MS.length) {
-            timer = setTimeout(
-              () => attempt(n + 1),
-              SETTLED_TURN_HYDRATE_DELAYS_MS[n + 1]
-            )
-            return
-          }
-          cancel()
-        })
-    }
-
-    timer = setTimeout(() => attempt(0), SETTLED_TURN_HYDRATE_DELAYS_MS[0])
-  }
-
-  const syncDelegateTerminalDetail = (nudgedConversationId: number): void => {
-    const conversationId = resolveViewerRuntimeId(
-      get().byConversationId,
-      nudgedConversationId
-    )
-    if (conversationId == null) return
-    if (authoritativeFetchGeneration.has(conversationId)) return
-    const initial = get().byConversationId.get(conversationId)
-    if (!initial) return
-    // Exclusive path: do not unfenced-replace while cancel fence is pending.
-    if (sessionHasPendingCancel(initial)) return
-
-    // Loaded non-delegate: never terminal-converge.
-    if (initial.detail != null && initial.detail.summary.kind !== "delegate") {
-      pendingDelegateTerminalSync.delete(conversationId)
-      return
-    }
-
-    // Detail not seeded yet: queue terminal sync and ensure a preserveLive
-    // seed fetch. In-flight plain fetchDetail commits also honor the pending
-    // flag (see fetchDetail/refetchDetail). Without this, a terminal trigger
-    // before first detail returns early and a later non-preserve commit can
-    // permanently clear live/local buffers.
-    if (initial.detail == null) {
-      pendingDelegateTerminalSync.add(conversationId)
-      if (initial.detailLoading) {
-        // Wait for the in-flight fetch; success path re-enters this sync.
-        return
-      }
-      // Start a seed even when live buffers would make fetchDetail no-op.
-      cancelViewerDetailSync(conversationId)
-      delegateTerminalSyncCancels.get(conversationId)?.()
-      let cancelled = false
-      const cancel = (): void => {
-        cancelled = true
-        if (delegateTerminalSyncCancels.get(conversationId) === cancel) {
-          delegateTerminalSyncCancels.delete(conversationId)
-        }
-      }
-      delegateTerminalSyncCancels.set(conversationId, cancel)
-      const fetchId = initial.dbConversationId ?? conversationId
-      const generation = bumpFetchGeneration(conversationId)
-      getFolderConversation(fetchId, coldHistoryFetchOptions())
-        .then((detail) => {
-          if (cancelled) return
-          if (
-            sessionHasPendingCancel(get().byConversationId.get(conversationId))
-          ) {
-            cancel()
-            return
-          }
-          if (isLatestGeneration(conversationId, generation)) {
-            dispatch({
-              type: "FETCH_DETAIL_SUCCESS",
-              conversationId,
-              detail,
-              preserveLive: true,
-              readSnapshot: initial,
-            })
-            installWorkflowGraphFromDetail(conversationId, detail)
-          }
-          if (pendingDelegateTerminalSync.has(conversationId)) {
-            schedulePendingDelegateTerminalSync(conversationId)
-          }
-        })
-        .catch((error: unknown) => {
-          if (cancelled) return
-          if (
-            sessionHasPendingCancel(get().byConversationId.get(conversationId))
-          ) {
-            cancel()
-            return
-          }
-          // Surface as terminal-sync failure; keep live content. Drop the
-          // pending flag so a later explicit trigger can re-queue cleanly.
-          pendingDelegateTerminalSync.delete(conversationId)
-          dispatch({
-            type: "SET_DELEGATE_SYNC_ERROR",
-            conversationId,
-            error: toErrorMessage(error),
-          })
-          cancel()
-        })
-      return
-    }
-
-    // Detail is a delegate — leave the pending queue and run convergence.
-    pendingDelegateTerminalSync.delete(conversationId)
-
-    cancelViewerDetailSync(conversationId)
-    delegateTerminalSyncCancels.get(conversationId)?.()
-    dispatch({
-      type: "SET_DELEGATE_SYNC_ERROR",
-      conversationId,
-      error: null,
-    })
-
-    const anchor = captureDelegateTerminalSyncAnchor(get(), conversationId)
-    const localAlignmentBoundaryIndex =
-      anchor?.alignmentPersistedIndex != null
-        ? turnsOffsetOf(initial.detail) + anchor.alignmentPersistedIndex
-        : undefined
-    let cancelled = false
-    let timer: ReturnType<typeof setTimeout> | null = null
-    const cancel = (): void => {
-      cancelled = true
-      if (timer) clearTimeout(timer)
-      if (delegateTerminalSyncCancels.get(conversationId) === cancel) {
-        delegateTerminalSyncCancels.delete(conversationId)
-      }
-    }
-    delegateTerminalSyncCancels.set(conversationId, cancel)
-
-    const committedDetailHasConverged = (): boolean => {
-      const committed = get().byConversationId.get(conversationId)?.detail
-      return (
-        committed != null && delegateTerminalDetailConverged(committed, anchor)
-      )
-    }
-
-    const fail = (message = DELEGATE_TERMINAL_SYNC_FAILED): void => {
-      if (cancelled) return
-      dispatch({
-        type: "SET_DELEGATE_SYNC_ERROR",
-        conversationId,
-        error: message,
-      })
-      cancel()
-    }
-
-    const attempt = (index: number): void => {
-      if (cancelled) return
-      const current = get().byConversationId.get(conversationId)
-      if (!current || current.detail?.summary.kind !== "delegate") {
-        cancel()
-        return
-      }
-      // Exclusive path: stop while a cancel fence is pending.
-      if (sessionHasPendingCancel(current)) {
-        cancel()
-        return
-      }
-      const fetchId = current.dbConversationId ?? conversationId
-      const generation = bumpFetchGeneration(conversationId)
-      getFolderConversation(fetchId, runtimeRefetchHistoryFetchOptions(current))
-        .then((detail) => {
-          if (cancelled) return
-          const currentAfterRead = get().byConversationId.get(conversationId)
-          if (!currentAfterRead) {
-            cancel()
-            return
-          }
-          // Recheck fence at commit time (fence may start mid-flight).
-          if (sessionHasPendingCancel(currentAfterRead)) {
-            cancel()
-            return
-          }
-          const latest = isLatestGeneration(conversationId, generation)
-          const converged = delegateTerminalDetailConverged(detail, anchor)
-          if (latest) {
-            dispatch({
-              type: "FETCH_DETAIL_SUCCESS",
-              conversationId,
-              detail,
-              preserveLive: !converged,
-              localAlignmentBoundaryIndex,
-              readSnapshot: current,
-            })
-            installWorkflowGraphFromDetail(conversationId, detail)
-          }
-          if ((latest && converged) || committedDetailHasConverged()) {
-            cancel()
-            return
-          }
-          if (index + 1 >= VIEWER_DETAIL_SYNC_DELAYS_MS.length) {
-            fail()
-            return
-          }
-          timer = setTimeout(
-            () => attempt(index + 1),
-            VIEWER_DETAIL_SYNC_DELAYS_MS[index + 1]
-          )
-        })
-        .catch((error: unknown) => {
-          if (cancelled) return
-          if (
-            sessionHasPendingCancel(get().byConversationId.get(conversationId))
-          ) {
-            cancel()
-            return
-          }
-          if (committedDetailHasConverged()) {
-            cancel()
-            return
-          }
-          if (index + 1 >= VIEWER_DETAIL_SYNC_DELAYS_MS.length) {
-            fail(toErrorMessage(error))
-            return
-          }
-          timer = setTimeout(
-            () => attempt(index + 1),
-            VIEWER_DETAIL_SYNC_DELAYS_MS[index + 1]
-          )
-        })
-    }
-
-    attempt(0)
-  }
-  resumeDelegateTerminalSync = syncDelegateTerminalDetail
-
   const syncTurnMetadata = (
     dbConversationId: number,
     runtimeConversationId?: number
@@ -9119,7 +5864,9 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
 
         // Windowed fetch anchored at the batch boundary: the response then
         // holds exactly this batch's turns (plus anything appended after),
-        // never the history the baseline counted.
+        // never the history the baseline counted — so no per-fetch transfer
+        // of the whole transcript just to patch usage metadata. An old
+        // server ignores the selector and returns the legacy full parse.
         const boundaryIndex = session.batchBoundaryIndex
         getFolderConversation(
           dbConversationId,
@@ -9219,45 +5966,6 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
               !windowVerified &&
               !(boundaryIndex != null && parsed.turns_offset < boundaryIndex)
 
-            // Preserve broker-stamped tool metadata (including delegation
-            // task previews/runtime projection) using the same history-aware
-            // alignment as the scalar metadata helper above.
-            // An unverified window must not pin tool meta either: the same
-            // mis-alignment the scalar patches refuse applies to tool rows.
-            if (!(responseWindowed && !windowVerified)) {
-              const parsedAssistantTurns = parsedTurns.filter(
-                (turn) => turn.role === "assistant"
-              )
-              const historyBoundary = Math.min(
-                Math.max(persistedAssistantCount, 0),
-                parsedAssistantTurns.length
-              )
-              const sessionParsedTurns =
-                parsedAssistantTurns.slice(historyBoundary)
-              const offset =
-                sessionParsedTurns.length - localAssistantIndices.length
-              for (let i = 0; i < localAssistantIndices.length; i++) {
-                const parsedIdx = Math.max(offset, 0) + i
-                const matchedTurns =
-                  parsedIdx >= 0 && parsedIdx < sessionParsedTurns.length
-                    ? [sessionParsedTurns[parsedIdx]]
-                    : []
-                const toolMetaTurns =
-                  i === 0 && offset > 0
-                    ? [...sessionParsedTurns.slice(0, offset), ...matchedTurns]
-                    : matchedTurns
-                const index = localAssistantIndices[i]
-                const toolMeta = collectToolMetaPatches(
-                  cur.localTurns[index],
-                  toolMetaTurns
-                )
-                if (toolMeta.length === 0) continue
-                const existing = patches.find((patch) => patch.index === index)
-                if (existing) existing.tool_meta = toolMeta
-                else patches.push({ index, tool_meta: toolMeta })
-              }
-            }
-
             if (patches.length > 0 || parsed.session_stats) {
               dispatch({
                 type: "PATCH_TURN_METADATA",
@@ -9275,11 +5983,10 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
             // NOTHING at all (no usage, no completion time): the parse either
             // does not hold that reply yet, or holds it UNFINALIZED — deepseek
             // attaches both from the single `turn/end` record, which can land
-            // several frames after the reply's text. That is also the state
-            // that withholds `source_turn_id` from EVERY reply of the batch
-            // (see `idIsPlaceable`), i.e. what leaves the earlier replies'
-            // "fork from here" greyed out as "not ready yet" — so it gets the
-            // whole schedule.
+            // several frames after the reply's text. A transcript that has
+            // not reached the newest round may not hold its prompt either,
+            // and that prompt is what closes the round before it for naming
+            // (`computeTurnMetadataPatches`) — so it gets the whole schedule.
             //
             // Usage ALONE missing is a much shorter wait: the reply's own
             // record is on disk (it carried the completion time) and only a
@@ -9295,9 +6002,8 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
             // footer's time empty for good (first-write-wins never reopens it).
             //
             // A SURPLUS — the parser split the reply, or an out-of-turn record
-            // landed — is deliberately not a retry signal: it leaves turns
-            // unnamed for the rest of the session however long we poll, and it
-            // patches the newest reply, so it stops here.
+            // landed — is deliberately not a retry signal: it patches the
+            // newest reply, so it stops here.
             const after = get().byConversationId.get(runtimeId)
             const lastLocalAssistantIndex =
               localAssistantIndices[localAssistantIndices.length - 1]
@@ -9342,47 +6048,41 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
   const actions: RuntimeActions = {
     fetchDetail,
     refetchDetail,
-    reloadDetail,
-    loadOlderHistory,
-    recordTurnOutcome,
-    startCancelReconcile,
-    clearCancelReconcile,
     loadOlderTurns,
     loadOlderTurnsThrough,
     markOutOfTurnContent,
     syncViewerDetail,
-    hydrateSettledTurnFromTranscript,
-    syncDelegateTerminalDetail,
     syncTurnMetadata,
     completeTurn: (conversationId, liveMessage) => {
-      // Immediate refetchDetail stays forbidden (tried and reverted): a
-      // same-tick read races the transcript flush and `preserveLive: false`
-      // discarded an already-correct promote. The dispatch below promotes
-      // live buffers synchronously.
-      // Grok tool turns and Codex turns still hydrate later: final text can
-      // land only on disk when the adapter misses streaming deltas.
-      // `hydrateSettledTurnFromTranscript` commits only a strictly richer persist.
-      // A turn that ended while this client was away promotes only the head of
-      // the reply; `resyncUnseenTurnEnd` polls until the transcript holds it.
+      // Deliberately NO refetchDetail here (tried and reverted — see git
+      // history). It used to exist
+      // to fold a held-open turn's (claude-agent-acp v0.59.0's #870) content
+      // into the persisted view, since the backend transcript watcher had no
+      // visibility into what the wire already rendered. That's no longer
+      // needed: `background_watch.rs` suppresses the overlay turn for a held
+      // turn's own launched tasks, and the async sub-agent launch card is now
+      // flipped in-memory from the `settled` event (RESOLVE_BACKGROUND_TASK /
+      // the COMPLETE_TURN drain below) — so there's nothing left for a
+      // post-completion refetch to reconcile. Worse, the refetch actively lost
+      // content: it races the transcript file's own last write against this
+      // very `TurnComplete` event — real hardware evidence showed the final
+      // assistant record's timestamp only 8ms before turn_complete fired, well
+      // inside the file-flush's own margin — and `preserveLive: false`
+      // unconditionally discarded the already-correct `localTurns`/`liveMessage`
+      // in favor of whatever that (sometimes-incomplete) fresh read returned,
+      // visibly dropping the turn's trailing content. The dispatch below already
+      // promotes `liveMessage`/`optimisticTurns` into `localTurns`
+      // synchronously, with no read from disk and therefore no race — that IS
+      // the complete, correct render; a later cold detail fetch (opening the tab
+      // again, etc.) reconciles it against the DB whenever that naturally
+      // happens.
+      //
+      // Except for a turn that ended while this client was away: what it
+      // promotes then is only the head of the reply, so the reply is read from
+      // the transcript after all — polled until the read holds it, which is
+      // what the race above needs (see `unseenTurnEnds`).
       const unseen = unseenTurnEnds.delete(conversationId)
-      const sessionBefore = get().byConversationId.get(conversationId)
-      const sourceLiveMessage =
-        liveMessage !== undefined ? liveMessage : sessionBefore?.liveMessage
-      const hadToolActivity =
-        sourceLiveMessage?.content.some(
-          (block) => block.type === "tool_call"
-        ) ?? false
       dispatch({ type: "COMPLETE_TURN", conversationId, liveMessage })
-      persistTurnGenerationFromSession(conversationId, sessionBefore)
-      if (
-        hadToolActivity ||
-        (sessionBefore?.detail?.summary.agent_type === "codex" &&
-          sourceLiveMessage?.content.some(
-            (block) => block.type === "text" || block.type === "thinking"
-          ))
-      ) {
-        hydrateSettledTurnFromTranscript(conversationId)
-      }
       if (unseen) resyncUnseenTurnEnd(conversationId)
     },
     markTurnEndUnseen: (externalId) => {
@@ -9398,25 +6098,24 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
         unseenTurnEnds.add(conversationId)
       }
     },
-    appendOptimisticTurn: (conversationId, turn, turnToken, options) => {
-      // New prompt: cancel coordinator timers + soft fence + bump generation.
-      // Parking a queued/bounced turn is not a new prompt — keep cancel state.
-      if (!options?.queuePending) {
-        stopCancelReconcileTimers(conversationId)
-        stopSoftFenceTimer(conversationId)
-        bumpCancelGeneration(conversationId)
-        detachRuntimeFromUserStopCompletionRegistries(conversationId)
-      }
+    appendOptimisticTurn: (conversationId, turn, turnToken) =>
       dispatch({
         type: "APPEND_OPTIMISTIC_TURN",
         conversationId,
         turn,
         turnToken,
-        queuePending: options?.queuePending,
-      })
-    },
-    removeOptimisticTurn: (conversationId, id) =>
-      dispatch({ type: "REMOVE_OPTIMISTIC_TURN", conversationId, id }),
+      }),
+    removeOptimisticTurn: (conversationId, id, opts) =>
+      dispatch(
+        opts?.alsoPromoted
+          ? {
+              type: "REMOVE_OPTIMISTIC_TURN",
+              conversationId,
+              id,
+              alsoPromoted: true,
+            }
+          : { type: "REMOVE_OPTIMISTIC_TURN", conversationId, id }
+      ),
     markOptimisticUnsent: (conversationId, id) =>
       dispatch({ type: "MARK_OPTIMISTIC_UNSENT", conversationId, id }),
     truncateAtTurn: (conversationId, cut) => {
@@ -9444,44 +6143,27 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
       })
       return true
     },
-    appendViewerUserTurn: (conversationId, turn, options) => {
-      const sessionBefore = get().byConversationId.get(conversationId)
-      // Exact-id sender-echo must keep cancel timers + ownership. Every other
-      // path is a real co-controller/viewer prompt (visible append or
-      // same-text content-dedup under a new id) and must invalidate even when
-      // pendingCancel is still null (Stop before typed user_stop envelope).
-      // The provider's already-admitted coalesced user_stop projection is the
-      // exception: invalidating here would make that same terminal stale.
-      const exactIdEcho = isExactIdViewerUserEcho(sessionBefore, turn.id)
-      dispatch({ type: "APPEND_VIEWER_USER_TURN", conversationId, turn })
-      if (!exactIdEcho && !options?.preserveCancelOwnership) {
-        stopCancelReconcileTimers(conversationId)
-        stopSoftFenceTimer(conversationId)
-        bumpCancelGeneration(conversationId)
-        detachRuntimeFromUserStopCompletionRegistries(conversationId)
-      }
-    },
-    applyBackgroundActivity: (
-      conversationId,
-      turns,
-      watermark,
-      transcriptReset = false
-    ) => {
-      const currentEntries = transcriptReset
-        ? []
-        : (get().byConversationId.get(conversationId)?.backgroundTurns ?? [])
-      const ids = new Set(currentEntries.map((entry) => entry.turn.id))
-      for (const turn of turns) ids.add(turn.id)
-      const evicted = ids.size > BACKGROUND_OVERLAY_HARD_CAP
+    appendViewerUserTurn: (conversationId, turn, marks) =>
+      dispatch(
+        marks
+          ? { type: "APPEND_VIEWER_USER_TURN", conversationId, turn, marks }
+          : { type: "APPEND_VIEWER_USER_TURN", conversationId, turn }
+      ),
+    loadPromptOriginal,
+    noteSteerRewrite: (conversationId, noteId, rewrite) =>
+      dispatch({
+        type: "SET_STEER_REWRITE",
+        conversationId,
+        noteId,
+        rewrite,
+      }),
+    applyBackgroundActivity: (conversationId, turns, watermark) =>
       dispatch({
         type: "APPLY_BACKGROUND_ACTIVITY",
         conversationId,
         turns,
         watermark,
-        transcriptReset,
-      })
-      return evicted
-    },
+      }),
     resolveBackgroundTask: (conversationId, settlement) =>
       dispatch({
         type: "RESOLVE_BACKGROUND_TASK",
@@ -9501,168 +6183,36 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
         conversationId,
         reports,
       }),
-    setLiveMessage: (conversationId, liveMessage, isLive, deliveryIds) => {
+    setLiveMessage: (conversationId, liveMessage, isLive) =>
       dispatch({
         type: "SET_LIVE_MESSAGE",
         conversationId,
         liveMessage,
         isLive,
-      })
-      // Queue after the Zustand update; the desktop listener flushes after
-      // markTransactionComplete so stage order stays receipt→tx→live→paint.
-      // Prefer explicit IDs, else the process-local in-flight delivery binding.
-      // Skip entirely when inactive so the hot path stays a single boolean check.
-      if (!streamingPerfRecorder.isActive()) return
-      const ids =
-        deliveryIds && deliveryIds.length > 0
-          ? deliveryIds
-          : streamingPerfRecorder.getCurrentDeliveryIds()
-      if (ids && ids.length > 0) {
-        streamingPerfRecorder.queueLivePublication(ids)
-      }
-    },
-    setExternalId: (conversationId, externalId) => {
-      const prev = get().byConversationId.get(conversationId)?.externalId
-      if (prev != null && prev !== externalId) {
-        stopCancelReconcileTimers(conversationId)
-        stopSoftFenceTimer(conversationId)
-        bumpCancelGeneration(conversationId)
-        detachRuntimeFromUserStopCompletionRegistries(conversationId)
-      }
-      dispatch({ type: "SET_EXTERNAL_ID", conversationId, externalId })
-    },
-    setDbConversationId: (conversationId, dbConversationId) => {
-      const prev = get().byConversationId.get(conversationId)?.dbConversationId
-      if (prev != null && prev !== dbConversationId) {
-        stopCancelReconcileTimers(conversationId)
-        stopSoftFenceTimer(conversationId)
-        bumpCancelGeneration(conversationId)
-        detachRuntimeFromUserStopCompletionRegistries(conversationId)
-      }
-      if (dbConversationId != null && conversationId !== dbConversationId) {
-        aliasRequestUsageIds(conversationId, dbConversationId)
-      }
+      }),
+    setExternalId: (conversationId, externalId) =>
+      dispatch({ type: "SET_EXTERNAL_ID", conversationId, externalId }),
+    setDbConversationId: (conversationId, dbConversationId) =>
       dispatch({
         type: "SET_DB_CONVERSATION_ID",
         conversationId,
         dbConversationId,
-      })
-    },
+      }),
     setSyncState: (conversationId, syncState) =>
       dispatch({ type: "SET_SYNC_STATE", conversationId, syncState }),
     migrateConversation: (fromConversationId, toConversationId) => {
-      if (fromConversationId === toConversationId) return
-
       // The mark follows the session it was made for (see `unseenTurnEnds`).
-      if (unseenTurnEnds.delete(fromConversationId)) {
+      if (
+        fromConversationId !== toConversationId &&
+        unseenTurnEnds.delete(fromConversationId)
+      ) {
         unseenTurnEnds.add(toConversationId)
       }
-      cancelUnseenTurnResync(fromConversationId)
-      cancelUnseenTurnResync(toConversationId)
-
-      bumpHistoryPageGeneration(fromConversationId)
-      bumpHistoryPageGeneration(toConversationId)
-
-      const fromSession = get().byConversationId.get(fromConversationId)
-      const toSession = get().byConversationId.get(toConversationId)
-      // Snapshot cancel-path state before merging sessions.
-      const softFenceBefore =
-        fromSession?.softFence === true || toSession?.softFence === true
-      // Prefer source deadline; fall back to destination (destination-only soft fence).
-      const softFenceDeadline =
-        softFenceDeadlineById.get(fromConversationId) ??
-        softFenceDeadlineById.get(toConversationId)
-      const fromOutcomeKey = recordedTurnOutcomeKeys.get(fromConversationId)
-      const fromOwnership = userStopOwnershipById.get(fromConversationId)
-      // Runtime-key migration moves the generation counter value — no bump
-      // when the source is the cancel owner. Destination-only coordinator
-      // keeps its existing gen so gates still match pendingCancel.
-      const fromGen = getCancelGeneration(fromConversationId)
-
-      const fromHasRuntime = cancelReconcileRuntimes.has(fromConversationId)
-      const toHasRuntime = cancelReconcileRuntimes.has(toConversationId)
-
-      // Coordinator ownership across migrate:
-      // - Source runtime present → rekey to destination (replaces any dest worker).
-      // - Source absent, destination present → keep destination worker as surviving
-      //   owner (do NOT cancel it — that orphans pendingCancel from the reducer).
-      // - Neither → no runtime work.
-      if (fromHasRuntime) {
-        rekeyCancelReconcileRuntime(fromConversationId, toConversationId)
-        // Source is cancel owner: move its generation counter (no bump).
-        cancelGenerationById.set(toConversationId, fromGen)
-      } else if (toHasRuntime) {
-        // Destination-only coordinator: leave runtime + gen on `to` untouched.
-      } else {
-        // No live coordinator; still move gen for ownership no-bump semantics.
-        cancelGenerationById.set(toConversationId, fromGen)
-      }
-
-      // Soft-fence timers: capture deadlines above, then stop both ids and re-arm.
-      stopSoftFenceTimer(fromConversationId)
-      stopSoftFenceTimer(toConversationId)
-      cancelViewerDetailSync(fromConversationId)
-      cancelViewerDetailSync(toConversationId)
-      delegateTerminalSyncCancels.get(fromConversationId)?.()
-      delegateTerminalSyncCancels.get(toConversationId)?.()
-
-      // Carry user_stop ownership with the session. Keep the from-id entry as
-      // a tombstone so late envelopes still keyed on the old id see a record
-      // (session-map absence makes isStale true for FROM).
-      if (fromOwnership) {
-        userStopOwnershipById.set(toConversationId, fromOwnership)
-      }
-      migrateUserStopCompletionRegistries(fromConversationId, toConversationId)
-
-      // Migrate recorded outcome idempotency keys to both ids (duplicate
-      // envelope after migrate must not second footer on either key).
-      if (fromOutcomeKey) {
-        recordedTurnOutcomeKeys.set(toConversationId, fromOutcomeKey)
-      } else {
-        const toKey = recordedTurnOutcomeKeys.get(toConversationId)
-        if (toKey) {
-          recordedTurnOutcomeKeys.set(fromConversationId, toKey)
-        }
-      }
-
       dispatch({
         type: "MIGRATE_CONVERSATION",
         fromConversationId,
         toConversationId,
       })
-      liveTranscriptStore.migrate(fromConversationId, toConversationId)
-
-      const merged = get().byConversationId.get(toConversationId)
-
-      // Consistency: never leave pendingCancel without a live worker.
-      // (Destination-only path keeps runtime; source rekey keeps runtime; if
-      // pending somehow exists without a runtime, clear the orphan key.)
-      if (
-        merged?.pendingCancel != null &&
-        !cancelReconcileRuntimes.has(toConversationId)
-      ) {
-        dispatch({
-          type: "CLEAR_CANCEL_RECONCILE",
-          conversationId: toConversationId,
-        })
-      }
-
-      // Re-arm soft-fence age-out under the new runtime id, preserving deadline.
-      if (merged?.softFence || softFenceBefore) {
-        if (merged && !merged.softFence && softFenceBefore) {
-          dispatch({
-            type: "ARM_SOFT_FENCE",
-            conversationId: toConversationId,
-          })
-        }
-        const after = get().byConversationId.get(toConversationId)
-        if (after?.softFence) {
-          scheduleSoftFenceAgeOut(
-            toConversationId,
-            softFenceDeadline ?? Date.now() + SOFT_FENCE_AGE_OUT_MS
-          )
-        }
-      }
     },
     setPendingCleanup: (conversationId, pendingCleanup) =>
       dispatch({ type: "SET_PENDING_CLEANUP", conversationId, pendingCleanup }),
@@ -9680,40 +6230,18 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
       // late-arriving response can't resurrect the session with stale
       // detail. See `fetchGeneration` above.
       bumpFetchGeneration(conversationId)
-      bumpHistoryPageGeneration(conversationId)
-      authoritativeFetchGeneration.delete(conversationId)
-      stopCancelReconcileTimers(conversationId)
-      stopSoftFenceTimer(conversationId)
-      bumpCancelGeneration(conversationId)
-      recordedTurnOutcomeKeys.delete(conversationId)
-      userStopOwnershipById.delete(conversationId)
-      detachRuntimeFromUserStopCompletionRegistries(conversationId)
       // Stop a viewer-sync poll whose tab just closed (its own tick guard would
       // also stop it on the next fire, but cancelling now drops the pending
       // timer immediately).
       cancelViewerDetailSync(conversationId)
-      cancelSettledTurnHydrate(conversationId)
-      delegateTerminalSyncCancels.get(conversationId)?.()
-      pendingDelegateTerminalSync.delete(conversationId)
       unseenTurnEnds.delete(conversationId)
       cancelUnseenTurnResync(conversationId)
       dispatch({ type: "REMOVE_CONVERSATION", conversationId })
-      liveTranscriptStore.remove(conversationId)
     },
     reset: () => {
-      cancelAllDetailSyncs()
-      invalidateOutstandingDetailRequests()
-      cancelGenerationById.clear()
-      recordedTurnOutcomeKeys.clear()
-      userStopNoCoordinatorCompletions.clear()
-      userStopCompletionRegistries.clear()
-      cancelReconcileRuntimes.clear()
-      authoritativeFetchGeneration.clear()
       unseenTurnEnds.clear()
       for (const cancel of [...unseenTurnResyncCancels.values()]) cancel()
-      unseenTurnResyncCancels.clear()
       dispatch({ type: "RESET" })
-      liveTranscriptStore.reset()
     },
   }
 
@@ -9796,65 +6324,10 @@ export function getTimelineTurns(
 }
 
 /**
- * Historical timeline only (no streaming phase). Cached with a key that
- * excludes ordinary live token text so content-only live appends return the
- * exact same array and entry references. A change in `liveShowsReply` or the
- * steering-content signature still misses.
- */
-export function selectHistoricalTimelineTurns(
-  state: ConversationRuntimeState,
-  conversationId: number,
-  liveShowsReply?: boolean
-): ConversationTimelineTurn[] {
-  if (liveShowsReply !== undefined) {
-    return computeHistoricalTimeline(state, conversationId, liveShowsReply)
-  }
-  const session = state.byConversationId.get(conversationId)
-  // No live message renders no assistant. Do not use this false when a live
-  // message exists and the caller did not pass the boolean — that would hide
-  // a persisted reply the full timeline still shows, or the reverse.
-  if (!session?.liveMessage) {
-    return computeHistoricalTimeline(state, conversationId, false)
-  }
-  const showsReply = buildStreamingTurnsFromLiveMessage(
-    conversationId,
-    session.liveMessage,
-    { agentType: resolveSessionAgentType(session) }
-  ).turns.some((turn) => turn.role === "assistant")
-  return computeHistoricalTimeline(state, conversationId, showsReply)
-}
-
-/**
- * Whether a session already holds turns of an ongoing conversation (an
- * optimistic prompt, a live stream, or promoted local turns). `fetchDetail`
- * skips such a session, and `useConversationDetail` asks the same question to
- * tell whether its auto-fetch is about to run — one predicate, so the hook can
- * never report a fetch as pending that `fetchDetail` would then decline.
- *
- * A live message from a truncated attach snapshot is not that complete turn:
- * omitted tool calls, and especially omitted live refs, have to come from the
- * saved transcript, so such a session does not count (MyCodeBuddy).
- */
-export function sessionHoldsActiveTurns(
-  session: ConversationRuntimeSession
-): boolean {
-  const snapshotToolGap =
-    (session.liveMessage?.snapshotOmittedToolCalls ?? 0) > 0 ||
-    (session.liveMessage?.snapshotOmittedLiveToolRefs ?? 0) > 0
-  if (snapshotToolGap) return false
-  return (
-    session.optimisticTurns.length > 0 ||
-    session.liveMessage !== null ||
-    session.localTurns.length > 0
-  )
-}
-
-/**
- * State-taking timeline selector for `useConversationRuntimeStore(...)`.
- * Compatibility path: stable historical rows plus canonical live streaming
- * turns for consumers not yet migrated to the historical/live split.
- * Historical entries stay reference-stable across content-only live updates;
- * the returned outer array changes when streaming content is present.
+ * State-taking timeline selector for `useConversationRuntimeStore(...)`. Returns
+ * a reference-stable array across unrelated dispatches (memoized per session
+ * object), so a subscribing component re-renders only when its own conversation
+ * changes.
  */
 export function selectTimelineTurns(
   state: ConversationRuntimeState,
@@ -9863,102 +6336,10 @@ export function selectTimelineTurns(
   return computeTimeline(state, conversationId)
 }
 
-/**
- * Public selector for store-backed read-only delegation activities.
- * Updated on SET_LIVE_MESSAGE, COMPLETE_TURN, and settled FETCH_DETAIL_SUCCESS.
- * Always returns a stable empty reference when absent (avoids getSnapshot loops).
- */
-export function selectDelegationActivities(
-  state: { byConversationId: Map<number, ConversationRuntimeSession> },
-  conversationId: number
-): DelegationActivityView[] {
-  const activities =
-    state.byConversationId.get(conversationId)?.delegationActivities
-  if (!activities || activities.length === 0) {
-    return EMPTY_DELEGATION_ACTIVITIES
-  }
-  return activities
-}
-
 /** Stable action bundle — reference never changes (reducer merges only the
  *  state slices, never `actions`), so consumers re-render zero times. */
 export function useConversationRuntimeActions(): RuntimeActions {
   return useConversationRuntimeStore((s) => s.actions)
-}
-
-/**
- * One call-stack live→local handoff: mark live completing → promote the
- * canonical turn via `completeTurn` → drop the matching live projection.
- * React external-store notifications issued in this stack produce one
- * committed tree (no blank/duplicate assistant frame). Existing COMPLETE_TURN
- * idempotency guards are preserved.
- */
-export function completeLiveTranscriptTurn(
-  conversationId: number,
-  liveMessage?: LiveMessage | null
-): void {
-  const runtimeBefore = useConversationRuntimeStore
-    .getState()
-    .byConversationId.get(conversationId)
-  const sourceLiveMessage =
-    liveMessage !== undefined ? liveMessage : runtimeBefore?.liveMessage
-  const live = liveTranscriptStore.getConversation(conversationId)
-  const expectedOwnerTurnIds =
-    runtimeBefore?.syncState === "awaiting_persist" && sourceLiveMessage
-      ? buildStreamingTurnsForSession(
-          runtimeBefore,
-          sourceLiveMessage,
-          undefined,
-          false
-        ).turns.map((turn) => turn.id)
-      : null
-  if (runtimeBefore && live == null) {
-    const queuedIds = new Set(runtimeBefore.queuedOptimisticTurnIds ?? [])
-    const hasInFlightOptimistic = runtimeBefore.optimisticTurns.some(
-      (turn) => !queuedIds.has(turn.id)
-    )
-    if (
-      runtimeBefore.liveMessage === null &&
-      runtimeBefore.syncState === "idle" &&
-      !hasInFlightOptimistic
-    ) {
-      return
-    }
-  }
-  if (live) {
-    liveTranscriptStore.markCompleting(conversationId, live.messageId)
-    // Complete each text partition and cache by exact canonical text for
-    // one-shot historical TextPart handoff before the live projection is dropped.
-    for (const id of live.segmentIds) {
-      const segment = live.segments.get(id)
-      if (segment?.type !== "text") continue
-      const completed = completeStreamingMarkdown(segment.document)
-      if (!completed.valid) continue
-      const joined = joinStreamingMarkdown(completed)
-      if (joined !== segment.text) continue
-      cacheCompletedStreamingPartition(segment.text, completed)
-    }
-  }
-  useConversationRuntimeStore
-    .getState()
-    .actions.completeTurn(conversationId, liveMessage)
-  const runtimeAfter = useConversationRuntimeStore
-    .getState()
-    .byConversationId.get(conversationId)
-  const promoted =
-    sourceLiveMessage != null &&
-    sourceLiveMessage.id === live?.messageId &&
-    runtimeAfter !== runtimeBefore &&
-    runtimeAfter?.liveMessage === null &&
-    (expectedOwnerTurnIds === null ||
-      (expectedOwnerTurnIds.length > 0
-        ? expectedOwnerTurnIds.every((id) =>
-            runtimeAfter.localTurns.some((turn) => turn.id === id)
-          )
-        : live.segmentIds.length === 0))
-  if (live && promoted) {
-    liveTranscriptStore.removeIfMessage(conversationId, live.messageId)
-  }
 }
 
 /**
@@ -9974,21 +6355,8 @@ export function resetConversationRuntimeStore(): void {
   // the only production caller (the backend-identity guard) never fires and tests
   // have no concurrent fetches — but a real in-place backend switch would need a
   // backend epoch here. See `RemoteConnectionGate`.
-  invalidateOutstandingDetailRequests()
   fetchGeneration.clear()
   olderPageRequests.clear()
-  authoritativeFetchGeneration.clear()
-  cancelGenerationById.clear()
-  recordedTurnOutcomeKeys.clear()
-  userStopOwnershipById.clear()
-  userStopNoCoordinatorCompletions.clear()
-  userStopCompletionRegistries.clear()
-  clearSoftFenceTimersAll()
-  cancelAllDetailSyncs()
-  // cancelAllDetailSyncs cancels runtimes; ensure map is empty after.
-  cancelReconcileRuntimes.clear()
-  historicalTimelineCache.clear()
-  clearCompletedStreamingPartitions()
   for (const cancel of viewerDetailSyncCancels.values()) cancel()
   viewerDetailSyncCancels.clear()
   unseenTurnEnds.clear()
@@ -9996,6 +6364,8 @@ export function resetConversationRuntimeStore(): void {
   unseenTurnResyncCancels.clear()
   for (const pending of pendingSessionReleases.values()) clearTimeout(pending)
   pendingSessionReleases.clear()
+  timelineCache = new WeakMap()
+  timelinePrefixCache = new WeakMap()
   lastStreamingBuilds.clear()
   useConversationRuntimeStore.setState({
     byConversationId: new Map(),

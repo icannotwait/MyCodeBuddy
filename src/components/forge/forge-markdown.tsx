@@ -17,10 +17,6 @@ import {
   type MessageResponseProps,
 } from "@/components/ai-elements/message"
 import {
-  MarkdownImageSpan,
-  setForgeImageSpanRenderer,
-} from "@/components/ai-elements/markdown-local-image"
-import {
   useImageZoom,
   ZoomableMarkdownImage,
   ZoomButton,
@@ -171,16 +167,22 @@ function ForgeUploadImage({
   )
 }
 
-function ForgeImageSpan(
-  props: ComponentProps<typeof MarkdownImageSpan> & {
-    "data-codeg-forge-image"?: string
-    "data-codeg-image-width"?: string
-    "data-codeg-image-height"?: string
-    "data-codeg-image-linked"?: string
-  }
-) {
+/** Repository Markdown is not streamed, so every `<span>` being drawn by
+ *  this is fine here (unlike a reply's text; see `LOCAL_IMAGE_TAG`). */
+function ForgeImageSpan({
+  // The parser node is not a DOM attribute.
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  node: _node,
+  ...props
+}: ComponentProps<"span"> & {
+  node?: unknown
+  "data-codeg-forge-image"?: string
+  "data-codeg-image-width"?: string
+  "data-codeg-image-height"?: string
+  "data-codeg-image-linked"?: string
+}) {
   const path = props["data-codeg-forge-image"]
-  if (!path) return <MarkdownImageSpan {...props} />
+  if (!path) return <span {...props} />
   return (
     <ForgeUploadImage
       path={path}
@@ -191,8 +193,6 @@ function ForgeImageSpan(
     />
   )
 }
-
-setForgeImageSpanRenderer(ForgeImageSpan)
 
 const forgeImageComponents: Components = {
   span: ForgeImageSpan as Components["span"],

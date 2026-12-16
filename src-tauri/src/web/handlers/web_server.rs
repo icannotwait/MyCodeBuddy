@@ -53,7 +53,7 @@ pub async fn start_web_server(
     // In web mode, the server is already running (this handler itself is served by it).
     // This endpoint is mainly useful in Tauri mode. Return current status as a noop.
     let ws = &state.web_server_state;
-    if ws.inner.running.load(std::sync::atomic::Ordering::Relaxed) {
+    if ws.running.load(std::sync::atomic::Ordering::Relaxed) {
         if let Some(info) = do_get_web_server_status(ws) {
             return Ok(Json(info));
         }
@@ -109,18 +109,20 @@ pub struct AppUpdateInfo {
 pub struct AppUpdateCheckResult {
     pub current_version: String,
     pub update: Option<AppUpdateInfo>,
-    /// Whether *this* process can apply the update in place. Always false for
-    /// this fork's standalone server endpoint; desktop updates use Tauri IPC.
+    /// Whether *this* process can apply the update in place. True for the
+    /// standalone server build on a supported platform; false on desktop
+    /// (which updates via Tauri's own updater) and on unknown platforms.
+    /// When false the frontend falls back to a "view release" link.
     pub self_update_supported: bool,
-    /// Retained wire metadata for client compatibility. Ignored while
-    /// `self_update_supported` is false.
+    /// How a self-update would restart: `"supervised"` (our `--supervise`
+    /// parent relaunches) or `"reexec"` (the process re-execs itself).
     pub capability: crate::update::runtime::UpdateCapability,
     /// `"docker"` | `"standalone"` — drives the post-upgrade hint.
     pub runtime: String,
     /// Relaunch delay (ms) the frontend countdown should use after a
     /// supervised restart.
     pub restart_delay_ms: u64,
-    /// Always false because the public standalone rollback endpoint is gated.
+    /// A previous version is staged in `.bak` and can be rolled back to.
     pub rollback_available: bool,
     /// This server speaks the detached `app_update_state` protocol (background
     /// download + progress events + ready-to-restart snapshot). Always true on
@@ -130,15 +132,31 @@ pub struct AppUpdateCheckResult {
     pub live_progress: bool,
 }
 
+#[cfg(feature = "tauri-runtime")]
 fn server_self_update_supported() -> bool {
-    // This fork publishes no standalone Linux/macOS server assets, and Windows
-    // server self-update is unsupported. Desktop builds use the separate Tauri
-    // updater command path.
+    // Desktop builds self-update through `tauri-plugin-updater`; the embedded
+    // web server must never swap the desktop binary with a server tarball.
     false
 }
 
+#[cfg(not(feature = "tauri-runtime"))]
+fn server_self_update_supported() -> bool {
+    // Windows takes the spawn re-exec: the swap renames the running .exe
+    // aside (Windows permits renaming an in-use image), and the replacement
+    // process waits for this pid before rebinding the port, so neither the
+    // swap nor the rebind races. (The desktop Windows app is unaffected — it
+    // updates via tauri-plugin-updater.)
+    crate::update::install::asset_basename().is_some()
+}
+
+#[cfg(feature = "tauri-runtime")]
 fn server_rollback_available() -> bool {
     false
+}
+
+#[cfg(not(feature = "tauri-runtime"))]
+fn server_rollback_available() -> bool {
+    crate::update::install::rollback_available()
 }
 
 #[cfg(feature = "tauri-runtime")]
@@ -148,7 +166,12 @@ fn server_self_update_blocker() -> Option<AppCommandError> {
 
 #[cfg(not(feature = "tauri-runtime"))]
 fn server_self_update_blocker() -> Option<AppCommandError> {
-    None
+    // Only meaningful where an in-place update could run at all; elsewhere
+    // `self_update_supported` is already false and says it all.
+    if !server_self_update_supported() {
+        return None;
+    }
+    crate::update::install::self_update_blocker()
 }
 
 pub async fn check_app_update() -> Result<Json<AppUpdateCheckResult>, AppCommandError> {
@@ -186,16 +209,16 @@ pub struct ServerUpdateStatus {
     /// settings page can show the current version even when the release source
     /// is unreachable.
     pub current_version: String,
-    /// Whether this process can apply an in-place update. Always false for the
-    /// standalone server in this fork.
+    /// Whether this process can apply an in-place update (server build on a
+    /// supported platform). Local — no network.
     pub self_update_supported: bool,
-    /// Retained wire metadata for client compatibility.
+    /// How a self-update would restart: `"supervised"` or `"reexec"`.
     pub capability: crate::update::runtime::UpdateCapability,
     /// `"docker"` | `"standalone"` — drives the post-upgrade hint.
     pub runtime: String,
     /// Relaunch delay (ms) the frontend countdown should use.
     pub restart_delay_ms: u64,
-    /// Always false because the public standalone rollback endpoint is gated.
+    /// A previous version is staged in `.bak` and can be rolled back to.
     pub rollback_available: bool,
     /// This server speaks the detached `app_update_state` protocol. See
     /// [`AppUpdateCheckResult::live_progress`].
@@ -212,9 +235,12 @@ pub struct ServerUpdateStatus {
 }
 
 /// Local-only counterpart to [`check_app_update`]: reports what this process
-/// can do WITHOUT contacting the release source. The standalone update and
-/// rollback capabilities are intentionally false under this fork's release
-/// policy.
+/// can do (self-update capability, rollback availability, and whatever stands
+/// in the way of either) WITHOUT contacting the release source. The manual
+/// rollback affordance must stay reachable even when the update manifest is
+/// unreachable (proxy, outage, air-gap), since `rollback_app` is an entirely
+/// local operation — gating it behind the network-dependent update check would
+/// hide it exactly when recovery is most needed.
 pub async fn app_update_status() -> Json<ServerUpdateStatus> {
     use crate::update::runtime;
     Json(ServerUpdateStatus {
@@ -233,27 +259,21 @@ pub async fn app_update_status() -> Json<ServerUpdateStatus> {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn standalone_server_status_never_advertises_in_place_update_support() {
-        let Json(status) = app_update_status().await;
-        assert!(!status.self_update_supported);
-        assert!(!status.rollback_available);
-    }
-
     #[test]
     fn status_carries_the_blocker_in_the_shape_the_ui_reads() {
         // `selfUpdateBlocker` and the snake_case error fields inside it are what
         // `getServerUpdateStatus` consumers parse; a rename here would silently
         // bring back the doomed "Upgrade" button.
-        let blocker =
-            AppCommandError::permission_denied("Update target is not writable: /usr/local/bin")
-                .with_i18n(
-                    "SystemSettings.updateErrors.permissionDenied",
-                    std::collections::BTreeMap::from([(
-                        "path".to_string(),
-                        "/usr/local/bin".to_string(),
-                    )]),
-                );
+        let blocker = AppCommandError::permission_denied(
+            "Update target is not writable: /usr/local/bin",
+        )
+        .with_i18n(
+            "SystemSettings.updateErrors.permissionDenied",
+            std::collections::BTreeMap::from([(
+                "path".to_string(),
+                "/usr/local/bin".to_string(),
+            )]),
+        );
         let status = ServerUpdateStatus {
             current_version: "0.32.0".to_string(),
             self_update_supported: true,

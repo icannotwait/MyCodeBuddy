@@ -100,8 +100,8 @@ import {
   SIDEBAR_SECTION_KEYS,
   type SidebarSectionCollapsed,
   type SidebarSectionKey,
-  type SidebarSectionOrder,
   type SidebarSortMode,
+  type SidebarSectionOrder,
 } from "@/lib/sidebar-view-mode-storage"
 import {
   FOLDER_THEME_COLOR_INHERIT,
@@ -154,7 +154,6 @@ import {
   type SidebarLayout,
   type SidebarRow,
 } from "./sidebar-conversation-grouping"
-import { useSidebarReorderAnimation } from "./use-sidebar-reorder-animation"
 import { useRemoteWorkspaceConnections } from "@/hooks/use-remote-workspace-connections"
 import { useSubsessionSync } from "@/hooks/use-subsession-sync"
 import { useConversationAttentionIndex } from "@/hooks/use-conversation-attention"
@@ -213,6 +212,12 @@ import {
 import { cn } from "@/lib/utils"
 import { FolderAliasLabel } from "./folder-alias-label"
 import { toErrorMessage } from "@/lib/app-error"
+import {
+  ExtensionWorkspaceBadge,
+  ExtensionWorkspaceBadgesProvider,
+} from "@/components/extensions/mounts/workspace-badges"
+import { useActiveExtensionSidebarView } from "@/components/extensions/mounts/sidebar-views"
+import { useExtensionUiEnabled } from "@/components/extensions/use-extension-ui"
 
 // Layout effect on the client (so the sticky overlay is positioned before
 // paint) but a no-op-safe passive effect during the static-export prerender.
@@ -238,6 +243,14 @@ const RECENT_TIME_GROUP_ICONS: Record<RecentTimeGroupId, LucideIcon> = {
 // folded into the parent. A module constant so the reference is stable across
 // renders (the `byFolder` / `folderTotalCounts` memos depend on it).
 const EMPTY_CHILD_TO_PARENT: ReadonlyMap<number, number> = new Map()
+
+// The empty hint under an expanded but empty Folders / Chat / Recent section
+// (folderless, so no rail): one list row tall like every other row (virtua's
+// 32px item size), its text on the section label's inset, single-line. On a
+// first start these are all there is below the assistants, so they read as a
+// quiet, even column rather than a stack of differently-sized notes.
+const SECTION_EMPTY_HINT_CLASS =
+  "flex h-[2rem] items-center px-[0.5rem] text-[0.75rem] text-muted-foreground/60 select-none"
 
 // Shared empty container map used when "Show worktrees" is off: no repo is a
 // worktree container, so every folder renders flat. Stable reference so the
@@ -601,6 +614,12 @@ const FolderHeader = memo(function FolderHeader({
                       />
                     )}
                   </span>
+                  {/* Extension badges (plan §8.5); nothing while extensions
+                      are off. The container repo's "root" sub-group is the
+                      same folder as its repo header: badged there only. */}
+                  {variant !== "root" && (
+                    <ExtensionWorkspaceBadge folderId={folderId} />
+                  )}
                   {/* Live-activity badge: the number of RUNNING sessions in this
                       group, and nothing at all when none are. Amber (not the
                       primary tint the old total-count chip used) is the same
@@ -1032,7 +1051,7 @@ export function SidebarConversationList({
   ref,
   showCompleted = true,
   showAssistant = true,
-  sortMode = "updated",
+  sortMode = "created",
   sectionOrder = DEFAULT_SECTION_ORDER,
   showWorktrees = false,
   showRecent = false,
@@ -1045,25 +1064,18 @@ export function SidebarConversationList({
   const tTags = useTranslations("ConversationTags")
   const tFolderDropdown = useTranslations("Folder.folderNameDropdown")
   const tFileTree = useTranslations("Folder.fileTreeTab")
-  const tCard = useTranslations("Folder.conversationCard")
   const tRemote = useTranslations("RemoteWorkspace")
+  // Extensions (plan §8.5): the badges' width query is only on while they
+  // can show, and the list hides (staying mounted) while an extension's
+  // sidebar view takes its place. Both are fixed while extensions are off.
+  const extensionsOn = useExtensionUiEnabled()
+  const extensionViewShown = useActiveExtensionSidebarView() !== null
   const { themeColor: appThemeColor } = useThemeColor()
   const { createTerminalInDirectory } = useTerminalContext()
   const { zoomLevel } = useZoomLevel()
   const folders = useAppWorkspaceStore((s) => s.folders)
   const allFolders = useAppWorkspaceStore((s) => s.allFolders)
   const conversations = useAppWorkspaceStore((s) => s.conversations)
-  const optimisticActivityById = useAppWorkspaceStore(
-    (state) => state.optimisticActivityById
-  )
-  // Narrow activity signals for the reorder FLIP hook — sequence/id only so
-  // unrelated store churn does not resubscribe the animation path.
-  const conversationActivitySequence = useAppWorkspaceStore(
-    (state) => state.conversationActivitySequence
-  )
-  const lastConversationActivityId = useAppWorkspaceStore(
-    (state) => state.lastConversationActivityId
-  )
   // Live HEAD branch per folder, for the container repos' "root" sub-group
   // labels. Safe to subscribe to from a list this hot: `applyGitHead` is
   // equality-guarded, so the Map reference only changes when a branch actually
@@ -1099,9 +1111,6 @@ export function SidebarConversationList({
 
   const activeTabId = useTabStore((s) => s.activeTabId)
   const tabs = useTabStore((s) => s.tabs)
-  // Detached pop-out focus has no main tab; openTab stamps this so the card
-  // still shows selected chrome / suppresses the awaiting-reply red dot.
-  const sidebarSelection = useTabStore((s) => s.sidebarSelection)
   const {
     openTab,
     closeConversationTab,
@@ -1143,23 +1152,15 @@ export function SidebarConversationList({
   const selectedConvRef = useRef<{ id: number; agentType: string } | null>(null)
   /* eslint-disable react-hooks/refs -- render-time identity cache: reuses the previous value when equal so memoised children skip work */
   const selectedConversation = useMemo(() => {
-    // Prefer detached sidebar selection (no main-tab mirror) over the active
-    // main tab so a pop-out re-click highlights the focused conversation.
-    const next = sidebarSelection
-      ? {
-          id: sidebarSelection.id,
-          agentType: sidebarSelection.agentType,
-        }
-      : (() => {
-          const activeTab = tabs.find((tab) => tab.id === activeTabId)
-          return !activeTab || activeTab.conversationId == null
-            ? null
-            : { id: activeTab.conversationId, agentType: activeTab.agentType }
-        })()
+    const activeTab = tabs.find((tab) => tab.id === activeTabId)
+    const next =
+      !activeTab || activeTab.conversationId == null
+        ? null
+        : { id: activeTab.conversationId, agentType: activeTab.agentType }
     const reused = reuseSelected(selectedConvRef.current, next)
     selectedConvRef.current = reused
     return reused
-  }, [tabs, activeTabId, sidebarSelection])
+  }, [tabs, activeTabId])
   /* eslint-enable react-hooks/refs */
 
   const openTabKeysRef = useRef<Set<string>>(new Set())
@@ -1598,8 +1599,7 @@ export function SidebarConversationList({
     const next = selectChatConversationsWithReuse(
       listedConversations,
       showCompleted,
-      chatConvsRef.current,
-      optimisticActivityById
+      chatConvsRef.current
     )
     chatConvsRef.current = next
     return next
@@ -1607,9 +1607,8 @@ export function SidebarConversationList({
   /* eslint-enable react-hooks/refs */
 
   // Pinned bucket: the FULL conversation list (ignores "Show completed" — a
-  // pinned conversation stays visible regardless), sorted by effective activity,
-  // then pinned_at, then id, with reference reuse so an unrelated status event
-  // doesn't rebuild it.
+  // pinned conversation stays visible regardless), sorted most-recently-pinned
+  // first, with reference reuse so an unrelated status event doesn't rebuild it.
   const pinnedRef = useRef<DbConversationSummary[]>([])
   /* eslint-disable react-hooks/refs -- render-time identity cache: reuses the previous value when equal so memoised children skip work */
   const pinned = useMemo(() => {
@@ -1682,19 +1681,13 @@ export function SidebarConversationList({
   const byFolder = useMemo(() => {
     const grouped = groupByFolderWithReuse(
       folderConversations,
+      sortMode,
       byFolderRef.current,
-      displayChildToParent,
-      optimisticActivityById,
-      sortMode
+      displayChildToParent
     )
     byFolderRef.current = grouped
     return grouped
-  }, [
-    folderConversations,
-    displayChildToParent,
-    optimisticActivityById,
-    sortMode,
-  ])
+  }, [folderConversations, sortMode, displayChildToParent])
   /* eslint-enable react-hooks/refs */
 
   // Counts the unfiltered-but-non-pinned conversations per display group, so the
@@ -1902,16 +1895,6 @@ export function SidebarConversationList({
   // re-subscribed.
   const rowsRef = useRef<SidebarRow[]>(rows)
 
-  // WAAPI FLIP on stable inner wrappers only. Consumes the store activity
-  // sequence/id, the live rows snapshot, the real OverlayScrollbars viewport,
-  // and folder-drag state. Does not own sticky/scrollToActive.
-  const { handleUserScroll } = useSidebarReorderAnimation({
-    rows,
-    activitySequence: conversationActivitySequence,
-    activityConversationId: lastConversationActivityId,
-    viewportEl,
-    dragging: dragging !== null,
-  })
   // Drop-target rows for the in-flight drag, and the surface that renders them.
   // Rebuilt from the (reconciled) layout on every render so a folder that
   // appeared or vanished mid-drag is immediately a valid / invalid target — the
@@ -2305,17 +2288,15 @@ export function SidebarConversationList({
     setStickyFolderId((prev) => (prev === nextFolderId ? prev : nextFolderId))
   }, [])
 
-  // virtua fires onScroll synchronously per scroll event. Cancel/rebase any
-  // in-flight reorder wave first, then coalesce sticky recompute to one frame
-  // so the DOM write stays frame-aligned.
+  // virtua fires onScroll synchronously per scroll event; coalesce to one
+  // recompute per frame and keep the DOM write frame-aligned.
   const handleVirtuaScroll = useCallback(() => {
-    handleUserScroll()
     if (stickyRafRef.current != null) return
     stickyRafRef.current = requestAnimationFrame(() => {
       stickyRafRef.current = null
       recomputeSticky()
     })
-  }, [handleUserScroll, recomputeSticky])
+  }, [recomputeSticky])
 
   // Collapse from the overlay, then bring the now-collapsed header to the top so
   // the eye lands on the folder just folded (the in-list toggle leaves you mid
@@ -2421,32 +2402,18 @@ export function SidebarConversationList({
   // for the card `memo` actually bailing out (see Phase 1 of the perf plan).
   const handleSelect = useCallback(
     (id: number, agentType: string, folderId: number) => {
-      // Root (parent) sessions always open pinned — single-click must not use
-      // the preview slot, or opening a child/subagent can replace the parent.
-      // openTab awaits detached focus first; only force the conversation
-      // workspace when a main tab was actually opened/activated.
-      void openTab(
-        folderId,
-        id,
-        agentType as Parameters<typeof openTab>[2],
-        true
-      ).then((openedMain) => {
-        if (openedMain) openConversations()
-      })
+      // Selecting a conversation returns to the conversation workspace if a
+      // workbench route (e.g. Automations) was taking over the content region.
+      openConversations()
+      openTab(folderId, id, agentType as Parameters<typeof openTab>[2], false)
     },
     [openTab, openConversations]
   )
 
   const handleDoubleClick = useCallback(
     (id: number, agentType: string, folderId: number) => {
-      void openTab(
-        folderId,
-        id,
-        agentType as Parameters<typeof openTab>[2],
-        true
-      ).then((openedMain) => {
-        if (openedMain) openConversations()
-      })
+      openConversations()
+      openTab(folderId, id, agentType as Parameters<typeof openTab>[2], true)
     },
     [openTab, openConversations]
   )
@@ -2475,50 +2442,25 @@ export function SidebarConversationList({
 
   const handleStatusChange = useCallback(
     async (id: number, status: ConversationStatus) => {
-      const previousStatus = useAppWorkspaceStore
-        .getState()
-        .conversations.find((c) => c.id === id)?.status
       updateConversationLocal(id, { status })
-      try {
-        await updateConversationStatus(id, status)
-      } catch (err) {
-        console.error("[SidebarConversationList] status change:", err)
-        const current = useAppWorkspaceStore
-          .getState()
-          .conversations.find((c) => c.id === id)
-        if (previousStatus !== undefined && current?.status === status) {
-          updateConversationLocal(id, { status: previousStatus })
-        }
-        toast.error(tCard("statusChangeFailed"))
-      }
+      await updateConversationStatus(id, status)
     },
-    [updateConversationLocal, tCard]
+    [updateConversationLocal]
   )
 
   const handleTogglePin = useCallback(
     async (id: number, nextPinned: boolean) => {
-      const previousPinnedAt = useAppWorkspaceStore
-        .getState()
-        .conversations.find((c) => c.id === id)?.pinned_at
-      const optimisticPinnedAt = nextPinned ? new Date().toISOString() : null
-      updateConversationLocal(id, { pinned_at: optimisticPinnedAt })
-      try {
-        await updateConversationPinned(id, nextPinned)
-      } catch (err) {
-        console.error("[SidebarConversationList] toggle pin:", err)
-        const current = useAppWorkspaceStore
-          .getState()
-          .conversations.find((c) => c.id === id)
-        if (
-          previousPinnedAt !== undefined &&
-          current?.pinned_at === optimisticPinnedAt
-        ) {
-          updateConversationLocal(id, { pinned_at: previousPinnedAt })
-        }
-        toast.error(tCard("pinFailed"))
-      }
+      // Optimistic: instantly move the row into / out of the Pinned section. The
+      // upsert echo (emit_conversation_upsert) reconciles the exact server
+      // `pinned_at`; on failure the next refresh / WS reconnect corrects it
+      // (mirrors handleStatusChange's lenient pattern). Stable callback — only
+      // `updateConversationLocal` as a dep — so the card memo keeps bailing out.
+      updateConversationLocal(id, {
+        pinned_at: nextPinned ? new Date().toISOString() : null,
+      })
+      await updateConversationPinned(id, nextPinned)
     },
-    [updateConversationLocal, tCard]
+    [updateConversationLocal]
   )
 
   // "Move to folder" — the row's submenu picks the folder, this one dialog for
@@ -3090,71 +3032,6 @@ export function SidebarConversationList({
     })
   }, [])
 
-  const showEmptyWorkspaceActions =
-    folders.length === 0 && conversations.length === 0
-
-  // The fully empty workspace's way in: under the assistants (the primary's
-  // set-up row among them), a row of the list, so both scroll as one.
-  // Nothing in the workspace yet: the assistants, then the way in.
-  const shownRows = useMemo<SidebarRow[]>(
-    () =>
-      showEmptyWorkspaceActions
-        ? [
-            ...rows.filter(
-              (r) =>
-                r.kind === "assistants" ||
-                (r.kind === "section" && r.section === "assistants")
-            ),
-            { kind: "workspace-empty" },
-          ]
-        : rows,
-    [rows, showEmptyWorkspaceActions]
-  )
-
-  const workspaceEmptyActions = (
-    <div
-      className="flex flex-col items-center justify-center gap-2 px-3 pt-6 pb-3"
-      data-sidebar-workspace-empty
-    >
-      <Button
-        variant="outline"
-        size="sm"
-        className="w-full max-w-[14rem] justify-start"
-        onClick={handleOpenFolderAction}
-      >
-        <FolderOpenDot className="h-3.5 w-3.5 mr-1.5" />
-        {tFolderDropdown("openFolder")}
-      </Button>
-      <Button
-        variant="outline"
-        size="sm"
-        className="w-full max-w-[14rem] justify-start"
-        onClick={handleOpenCloneDialog}
-      >
-        <FolderGit2 className="h-3.5 w-3.5 mr-1.5" />
-        {tFolderDropdown("cloneRepository")}
-      </Button>
-      <Button
-        variant="outline"
-        size="sm"
-        className="w-full max-w-[14rem] justify-start"
-        onClick={handleProjectBoot}
-      >
-        <Rocket className="h-3.5 w-3.5 mr-1.5" />
-        {tFolderDropdown("projectBoot")}
-      </Button>
-      <Button
-        variant="outline"
-        size="sm"
-        className="w-full max-w-[14rem] justify-start"
-        onClick={handleOpenImportWindow}
-      >
-        <Download className="h-3.5 w-3.5 mr-1.5" />
-        {t("importLocalSessions")}
-      </Button>
-    </div>
-  )
-
   // A folder's chosen colour, for the header's colour picker and for the tint
   // its TITLE takes. It used to also drive a per-row `data-theme` wrapper, which
   // re-themed every conversation card under the folder (hover pill, selection,
@@ -3354,7 +3231,6 @@ export function SidebarConversationList({
     if (row.kind === "assistants") {
       return <SidebarAssistants dialogs={rosterDialogs.api} />
     }
-    if (row.kind === "workspace-empty") return workspaceEmptyActions
     if (row.kind === "section" && row.section === "assistants") {
       return (
         <SidebarSectionHeader
@@ -3496,20 +3372,18 @@ export function SidebarConversationList({
       })
     }
     if (row.kind === "empty") {
-      // A worktree / root sub-group's empty hint is indented one level so its
-      // text lines up under the (depth-1) sub-group's sessions, matching the
-      // header. A plain folder's hint stays at depth 0. Group membership adds
+      // The empty hint stands where the folder's sessions would: one level
+      // under its header, so its text lines up with theirs. A worktree / root
+      // sub-group's header is itself one level in, and group membership adds
       // another level on top, exactly as it does for the header.
       const nested =
         showWorktrees &&
         (childToParent.has(row.folderId) || containerRepoIds.has(row.folderId))
-      const depth = (nested ? 1 : 0) + groupDepth(row.folderId)
+      const depth = (nested ? 1 : 0) + groupDepth(row.folderId) + 1
       return (
-        // Full row height (h-[2rem], the fixed virtua item size) so the container
-        // connector spine stays continuous THROUGH an empty sub-group ("no
-        // conversations") instead of breaking at a shorter box. The ancestor rail
-        // spans this row; it renders nothing at depth 0 (a plain folder has no
-        // spine).
+        // Full row height (h-[2rem], the fixed virtua item size) so the folder's
+        // connector spine stays continuous THROUGH an empty folder / sub-group
+        // ("no conversations") instead of breaking at a shorter box.
         <div
           className="relative flex h-[2rem] items-center text-[0.75rem] text-muted-foreground/70"
           style={{
@@ -3529,8 +3403,10 @@ export function SidebarConversationList({
       // Folderless flat hint — no themeWrap, no conversation rail; align with the
       // section header's text inset (px-[0.5rem]) rather than the folder rail.
       return (
-        <div className="px-[0.5rem] py-[0.375rem] text-[0.75rem] text-muted-foreground/70">
-          {tagFilterActive ? tTags("filter.noMatches") : t("noChats")}
+        <div className={SECTION_EMPTY_HINT_CLASS}>
+          <span className="truncate">
+            {tagFilterActive ? tTags("filter.noMatches") : t("noChats")}
+          </span>
         </div>
       )
     }
@@ -3540,8 +3416,10 @@ export function SidebarConversationList({
       // actions (Open Folder / Clone / Import) are how you add the first folder.
       // Under a tag filter it means no folder has a match, which says so.
       return (
-        <div className="px-[0.5rem] py-[0.375rem] text-[0.75rem] text-muted-foreground/70">
-          {tagFilterActive ? tTags("filter.noMatches") : t("noFolders")}
+        <div className={SECTION_EMPTY_HINT_CLASS}>
+          <span className="truncate">
+            {tagFilterActive ? tTags("filter.noMatches") : t("noFolders")}
+          </span>
         </div>
       )
     }
@@ -3552,16 +3430,18 @@ export function SidebarConversationList({
       // the kind filter narrows the list to nothing — the hint names the
       // filter so the user knows what to undo.
       return (
-        <div className="px-[0.5rem] py-[0.375rem] text-[0.75rem] text-muted-foreground/70">
-          {tagFilterActive
-            ? tTags("filter.noMatches")
-            : recentFilter === "chats"
-              ? t("noRecentChats")
-              : recentFilter === "folders"
-                ? t("noRecentFolders")
-                : recentFilter === "cli"
-                  ? t("noRecentCli")
-                  : t("noRecent")}
+        <div className={SECTION_EMPTY_HINT_CLASS}>
+          <span className="truncate">
+            {tagFilterActive
+              ? tTags("filter.noMatches")
+              : recentFilter === "chats"
+                ? t("noRecentChats")
+                : recentFilter === "folders"
+                  ? t("noRecentFolders")
+                  : recentFilter === "cli"
+                    ? t("noRecentCli")
+                    : t("noRecent")}
+          </span>
         </div>
       )
     }
@@ -3721,7 +3601,9 @@ export function SidebarConversationList({
         >
           <SubsessionAncestorRails depth={row.depth} fullHeight />
           <span className="relative flex items-center gap-1.5">
-            <Loader2 className="h-3 w-3 shrink-0 animate-spin" aria-hidden />
+            <span className="inline-flex shrink-0 animate-spin" aria-hidden>
+              <Loader2 className="h-3 w-3" />
+            </span>
             {t("loadingSubsessions")}
           </span>
         </div>
@@ -3739,16 +3621,11 @@ export function SidebarConversationList({
           selectedConversation?.id === conv.id
         }
         isOpenInTab={openTabKeys.has(`${conv.agent_type}:${conv.id}`)}
-        mainTabCount={tabs.length}
         // The stamp the row is ordered by, so the label explains its position:
         // Recent's and Chat's own rows read their last activity even while the
         // rest of the sidebar is sorted by creation time, and sub-sessions
         // their creation time even while it is sorted by activity.
-        relativeTimeAt={conversationRowTimestamp(
-          row,
-          sortMode,
-          optimisticActivityById
-        )}
+        relativeTimeAt={conversationRowTimestamp(row, sortMode)}
         relativeTimeClock={relativeClock}
         onSelect={handleSelect}
         onDoubleClick={handleDoubleClick}
@@ -3775,7 +3652,6 @@ export function SidebarConversationList({
   const rowKey = (row: SidebarRow): string => {
     if (row.kind === "section") return `section-${row.section}`
     if (row.kind === "assistants") return "assistants"
-    if (row.kind === "workspace-empty") return "workspace-empty"
     if (row.kind === "folder-group") return `foldergroup-${row.groupId}`
     if (row.kind === "group-empty") return `groupempty-${row.groupId}`
     if (row.kind === "folder") return `folder-${row.folderId}`
@@ -3792,14 +3668,25 @@ export function SidebarConversationList({
     }
     return `${prefix}conv-${row.conversation.agent_type}-${row.conversation.id}`
   }
-  return (
-    <div className="relative flex flex-col flex-1 min-h-0">
+
+  // The badge batcher wraps the whole list (the sticky header and the drag
+  // surface draw folder rows too); it adds no element.
+  const listBody = (
+    <div
+      className={cn(
+        "relative flex flex-col flex-1 min-h-0",
+        extensionsOn && "@container/workspace-list",
+        extensionViewShown && "hidden"
+      )}
+    >
       {rosterDialogs.node}
       {(loading || refreshing) && (
         // z-20 keeps the refresh spinner above the sticky header overlay (z-10),
         // which lives in a later sibling and would otherwise paint over it.
         <div className="absolute top-0 left-0 right-0 flex items-center justify-center py-1 z-20 pointer-events-none">
-          <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />
+          <span className="inline-flex animate-spin" aria-hidden>
+            <Loader2 className="h-3.5 w-3.5 text-muted-foreground" />
+          </span>
         </div>
       )}
 
@@ -3930,36 +3817,14 @@ export function SidebarConversationList({
                   <Virtualizer
                     ref={virtualizerRef}
                     scrollRef={viewportRef}
-                    data={shownRows}
+                    data={rows}
                     itemSize={32}
                     bufferSize={400}
                     onScroll={handleVirtuaScroll}
                   >
-                    {(row: SidebarRow) => {
-                      // Metadata and keys live ONLY on this stable inner child.
-                      // Never style/pass ownership attrs to virtua's outer item
-                      // (no custom item/shift/transform/transition props).
-                      const ownedRow =
-                        row.kind === "conversation" ||
-                        row.kind === "subsession-loading"
-                          ? row
-                          : null
-                      return (
-                        <div
-                          key={rowKey(row)}
-                          data-sidebar-row-key={rowKey(row)}
-                          data-sidebar-root-id={ownedRow?.rootId}
-                          data-sidebar-bucket-key={ownedRow?.bucketKey}
-                          data-conversation-id={
-                            row.kind === "conversation"
-                              ? row.conversation.id
-                              : undefined
-                          }
-                        >
-                          {renderRow(row)}
-                        </div>
-                      )
-                    }}
+                    {(row: SidebarRow) => (
+                      <div key={rowKey(row)}>{renderRow(row)}</div>
+                    )}
                   </Virtualizer>
                 ) : (
                   <div className="flex flex-col gap-1.5 pt-1">
@@ -4224,5 +4089,11 @@ export function SidebarConversationList({
         />
       )}
     </div>
+  )
+
+  return (
+    <ExtensionWorkspaceBadgesProvider>
+      {listBody}
+    </ExtensionWorkspaceBadgesProvider>
   )
 }

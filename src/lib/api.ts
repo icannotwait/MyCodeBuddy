@@ -21,40 +21,25 @@ import {
   DEFAULT_FORGE_PAGE_SIZE,
 } from "./forge-list-prefs"
 import { TurnBusyError, isTurnInProgressRejection } from "./turn-busy"
-import {
-  continuationWaitingError,
-  isContinuationWaitingRejection,
-} from "./continuation-waiting"
 import { asRewindRefusedError } from "./rewind-refused"
 import { asConversationMovedError } from "./conversation-moved"
-import { filterSessionConfigOptions } from "./session-config-filter"
-import { DEFAULT_HISTORY_USER_TURN_LIMIT } from "./history-window"
+import {
+  admittedOrThrow,
+  feedbackItemOrThrow,
+  permissionAnswerOrThrow,
+  readFeedbackOutcome,
+  readPermissionSettlement,
+  readPromptOutcome,
+} from "./extensions/acp-compat"
 import type { FolderThemeColor } from "./theme-presets"
 import type { FollowUpIntent } from "./task-follow-up"
 import type {
   CardClick,
   MessageCheck,
   AgentType,
-  AcpConnectOrAttachRequest,
-  AcpConnectOrAttachResponse,
-  AcpPromptContext,
   CliAccessStatus,
   CliToolStatus,
   AgentDelegationDefaults,
-  CancelReferenceSearchRequest,
-  ApiKeyUpdate,
-  ConversationExperienceSettings,
-  MatchReferenceRegexRequest,
-  NextReferenceSearchPageRequest,
-  ReferenceCandidateValidation,
-  ReferenceRegexMatch,
-  ReferenceSearchPage,
-  StartReferenceSearchRequest,
-  ValidateReferenceCandidateRequest,
-  DelegationProfileCatalog,
-  DelegationProfileDocument,
-  DelegationRunSnapshot,
-  DelegationRoutePolicy,
   AgentOptionsSnapshot,
   AssistantInfo,
   AskAnswerOutcome,
@@ -140,6 +125,7 @@ import type {
   WorkTaskDraft,
   WorkTaskEvent,
   WorkTaskFolderSettings,
+  WorkTaskGuideDelivery,
   WorkTaskTemplate,
   WorkTaskUncommittedFile,
   ConversationSummary,
@@ -152,12 +138,14 @@ import type {
   SidebarData,
   ConnectionInfo,
   ConversationConnectionInfo,
-  DesktopDeliveryCapabilities,
-  EventBusMetricsSnapshot,
   LiveSessionSnapshot,
-  PerfReplayRequest,
-  PerfReplayResult,
   FeedbackItem,
+  FeedbackSubmitOutcome,
+  PermissionSettlement,
+  PromptHandle,
+  PromptOriginal,
+  PromptReroute,
+  PromptSendOutcome,
   QuestionAnswer,
   PlanApprovalAnswer,
   AcpAgentInfo,
@@ -212,8 +200,6 @@ import type {
   WorktreeResolution,
   GitWorktreeRemoval,
   DbConversationSummary,
-  DelegateAccessState,
-  ToolWatchdogSettings,
   MoveConversationsResult,
   ImportResult,
   ImportSelectedResult,
@@ -236,6 +222,8 @@ import type {
   GitCommitResult,
   CommitMessageSettings,
   GeneratedCommitMessage,
+  GeneratedPrText,
+  PrTextSettings,
   GitRemote,
   GitStashEntry,
   PreflightResult,
@@ -304,16 +292,8 @@ import type {
   TokenUsageReport,
   TokenUsageSyncResult,
   TokenUsageSyncStatus,
-  PromptEnqueueResult,
-  CompletionAttentionCas,
-  CompletionOutcome,
-  CompletionProjectionV2,
-  ConversationStatePatch,
-  WorkflowGraphSnapshot,
-  SharedMutationContext,
-  SharedPromptAdmission,
-  ResolveGrokSessionImageInput,
-  GrokSessionImageResolution,
+  UsageLimitsSettings,
+  UsageLimitsSnapshot,
 } from "./types"
 
 export async function listConversations(params?: {
@@ -349,13 +329,6 @@ export async function getSidebarData(): Promise<SidebarData> {
   return getTransport().call("get_sidebar_data")
 }
 
-/** Shared projection of whether a delegated child is interactive or viewer-only. */
-export function getDelegateAccess(
-  conversationId: number
-): Promise<DelegateAccessState> {
-  return getTransport().call("get_delegate_access", { conversationId })
-}
-
 // ACP commands
 
 export async function acpConnect(
@@ -367,9 +340,7 @@ export async function acpConnect(
   /** The existing conversation this connect opens (a real row id). Its own
    *  stored selection then wins over the preferences above, which are only
    *  the new-conversation default (codeg#1179). */
-  conversationId?: number | null,
-  delegationRouteOverride?: DelegationRoutePolicy | null,
-  ownerOperationId?: string | null
+  conversationId?: number | null
 ): Promise<string> {
   return getTransport().call("acp_connect", {
     agentType,
@@ -378,26 +349,6 @@ export async function acpConnect(
     preferredModeId: preferredModeId ?? null,
     preferredConfigValues: preferredConfigValues ?? null,
     conversationId: conversationId ?? null,
-    delegationRouteOverride: delegationRouteOverride ?? null,
-    ownerOperationId: ownerOperationId ?? null,
-  })
-}
-
-export async function acpConnectOrAttach(
-  request: AcpConnectOrAttachRequest
-): Promise<AcpConnectOrAttachResponse> {
-  return getTransport().call("acp_connect_or_attach", {
-    conversationId: request.conversationId ?? null,
-    agentType: request.agentType,
-    workingDir: request.workingDir ?? null,
-    externalSessionId: request.externalSessionId ?? null,
-    delegationRouteOverride: request.delegationRouteOverride ?? null,
-    preferredModeId: request.preferredModeId ?? null,
-    preferredConfigValues: request.preferredConfigValues ?? {},
-    deviceId: request.deviceId,
-    clientInstanceId: request.clientInstanceId,
-    requestId: request.requestId,
-    retryFailedGeneration: request.retryFailedGeneration ?? null,
   })
 }
 
@@ -475,115 +426,86 @@ export interface PromptRewindTarget {
   text: string
 }
 
+/**
+ * Send a prompt and read what the backend did with it (`PromptSendOutcome`):
+ * `admitted`, `rerouted` (admitted but not consumed — queue the handle) or
+ * `denied` (an extension refused; nothing changed). The rejections are the
+ * ones `acpPrompt` documents. `promptHandle` sends a queued admission instead
+ * of `blocks`; it cannot ride with `rewind`.
+ */
+export async function acpPromptOutcome(
+  connectionId: string,
+  blocks: PromptInputBlock[],
+  opts: {
+    folderId?: number | null
+    conversationId?: number | null
+    clientMessageId?: string | null
+    rewind?: PromptRewindTarget | null
+    promptHandle?: PromptHandle | null
+  } = {}
+): Promise<PromptSendOutcome> {
+  try {
+    const raw = await getTransport().call<unknown>("acp_prompt", {
+      connectionId,
+      // Strip in every mode where the prompt leaves through an HTTP body:
+      // pure web (`!isDesktop`) and desktop-attached-to-remote-workspace.
+      blocks: stripUploadedImagePayloads(
+        blocks,
+        !isDesktop() || getActiveRemoteConnectionId() !== null
+      ),
+      folderId: opts.folderId ?? null,
+      conversationId: opts.conversationId ?? null,
+      clientMessageId: opts.clientMessageId ?? null,
+      ...(opts.rewind ? { rewind: opts.rewind } : {}),
+      ...(opts.promptHandle ? { promptHandle: opts.promptHandle } : {}),
+    })
+    return readPromptOutcome(raw)
+  } catch (e) {
+    if (isTurnInProgressRejection(e)) throw new TurnBusyError()
+    throw asConversationMovedError(e) ?? asRewindRefusedError(e) ?? e
+  }
+}
+
+/**
+ * Send a prompt; resolves once it went out. Rejects with `TurnBusyError`
+ * (a turn is in flight: queue the draft), `ConversationMovedError`,
+ * `RewindRefusedError`, `PromptDeniedError` (an extension refused it), or the
+ * backend's error. A rerouted prompt rejects as `TurnBusyError` until the
+ * composer queues handles (see `admittedOrThrow`).
+ */
 export async function acpPrompt(
   connectionId: string,
   blocks: PromptInputBlock[],
   folderId: number | null = null,
   conversationId: number | null = null,
   clientMessageId: string | null = null,
-  context: AcpPromptContext = { visibleText: null, locale: null },
-  shared?: SharedPromptAdmission,
   rewind: PromptRewindTarget | null = null
-): Promise<PromptEnqueueResult | null> {
-  try {
-    const result = await getTransport().call<PromptEnqueueResult | null>(
-      "acp_prompt",
-      {
-        connectionId,
-        // Strip in every mode where the prompt leaves through an HTTP body:
-        // pure web (`!isDesktop`) and desktop-attached-to-remote-workspace.
-        blocks: stripUploadedImagePayloads(
-          blocks,
-          !isDesktop() || getActiveRemoteConnectionId() !== null
-        ),
-        folderId,
-        conversationId,
-        clientMessageId,
-        visibleText: context.visibleText,
-        locale: context.locale,
-        ...(rewind ? { rewind } : {}),
-        ...(shared
-          ? {
-              generation: shared.generation,
-              leaseId: shared.leaseId,
-              clientInstanceId: shared.clientInstanceId,
-              clientRequestId: shared.clientRequestId,
-            }
-          : {}),
-      }
-    )
-    return result ?? null
-  } catch (e) {
-    if (!shared) {
-      if (isContinuationWaitingRejection(e)) throw continuationWaitingError(e)
-      if (isTurnInProgressRejection(e)) throw new TurnBusyError()
-    }
-    throw asConversationMovedError(e) ?? asRewindRefusedError(e) ?? e
-  }
-}
-
-export async function acpReleaseLease(
-  connectionId: string,
-  generation: number,
-  leaseId: string
 ): Promise<void> {
-  return getTransport().call("acp_release_lease", {
-    connectionId,
-    generation,
-    leaseId,
+  const outcome = await acpPromptOutcome(connectionId, blocks, {
+    folderId,
+    conversationId,
+    clientMessageId,
+    rewind,
   })
-}
-
-export async function acpCancelQueuedPrompt(
-  connectionId: string,
-  queueItemId: string,
-  shared: SharedMutationContext
-): Promise<void> {
-  return getTransport().call("acp_cancel_queued_prompt", {
-    connectionId,
-    queueItemId,
-    generation: shared.generation,
-    leaseId: shared.leaseId,
-  })
-}
-
-export async function acpTerminateSharedSession(
-  connectionId: string,
-  generation: number
-): Promise<void> {
-  return getTransport().call("acp_terminate_shared_session", {
-    connectionId,
-    generation,
-  })
+  admittedOrThrow(outcome)
 }
 
 export async function acpSetMode(
   connectionId: string,
-  modeId: string,
-  shared?: SharedMutationContext
+  modeId: string
 ): Promise<void> {
-  return getTransport().call("acp_set_mode", {
-    connectionId,
-    modeId,
-    ...(shared
-      ? { generation: shared.generation, leaseId: shared.leaseId }
-      : {}),
-  })
+  return getTransport().call("acp_set_mode", { connectionId, modeId })
 }
 
 export async function acpSetConfigOption(
   connectionId: string,
   configId: string,
-  valueId: string,
-  shared?: SharedMutationContext
+  valueId: string
 ): Promise<void> {
   return getTransport().call("acp_set_config_option", {
     connectionId,
     configId,
     valueId,
-    ...(shared
-      ? { generation: shared.generation, leaseId: shared.leaseId }
-      : {}),
   })
 }
 
@@ -592,93 +514,13 @@ export async function acpSetConfigOption(
  *  are needed here. */
 export async function acpGoalControl(
   connectionId: string,
-  action: "pause" | "clear",
-  shared?: SharedMutationContext
+  action: "pause" | "clear"
 ): Promise<void> {
-  return getTransport().call("acp_goal_control", {
-    connectionId,
-    action,
-    ...(shared
-      ? { generation: shared.generation, leaseId: shared.leaseId }
-      : {}),
-  })
+  return getTransport().call("acp_goal_control", { connectionId, action })
 }
 
-export async function acpCancel(
-  connectionId: string,
-  shared?: SharedMutationContext & { turnId: string }
-): Promise<void> {
-  return getTransport().call("acp_cancel", {
-    connectionId,
-    ...(shared
-      ? {
-          generation: shared.generation,
-          leaseId: shared.leaseId,
-          turnId: shared.turnId,
-        }
-      : {}),
-  })
-}
-
-// ─── Tool-execution watchdog settings + lease controls ─────────────────
-
-export type { ToolWatchdogSettings }
-
-/**
- * Load durable tool-execution watchdog settings (enabled + durations).
- * Response fields are snake_case (`warning_after_seconds`, `grace_seconds`).
- */
-export async function getToolWatchdogSettings(): Promise<ToolWatchdogSettings> {
-  return getTransport().call("acp_get_tool_watchdog_settings")
-}
-
-/**
- * Persist tool-execution watchdog settings. Request wire uses camelCase
- * (`warningAfterSeconds`, `graceSeconds`) so Tauri arg renaming and the Axum
- * body stay aligned with other ACP commands.
- */
-export async function setToolWatchdogSettings(
-  settings: ToolWatchdogSettings
-): Promise<ToolWatchdogSettings> {
-  return getTransport().call("acp_set_tool_watchdog_settings", {
-    enabled: settings.enabled,
-    warningAfterSeconds: settings.warning_after_seconds,
-    graceSeconds: settings.grace_seconds,
-  })
-}
-
-/**
- * CAS extend ("Wait 10 minutes") for a Grace lease. Sends host `leaseId` +
- * current `version` only — never tool input. Stale version/phase rejects with
- * `stale_tool_watchdog_lease`.
- *
- * Wire keys are camelCase so Tauri's default command arg renaming and the
- * web/Axum body (`#[serde(rename_all = "camelCase")]`) stay in lockstep with
- * other ACP commands (`connectionId`, etc.).
- */
-export async function extendToolWatchdogLease(
-  leaseId: string,
-  version: number
-): Promise<void> {
-  await getTransport().call("acp_tool_watchdog_extend", {
-    leaseId,
-    version,
-  })
-}
-
-/**
- * CAS user stop for a Running/Warning/Grace lease. Sends host `leaseId` +
- * current `version` only. Stale version/phase rejects with
- * `stale_tool_watchdog_lease`.
- */
-export async function cancelToolWatchdogLease(
-  leaseId: string,
-  version: number
-): Promise<void> {
-  await getTransport().call("acp_tool_watchdog_cancel", {
-    leaseId,
-    version,
-  })
+export async function acpCancel(connectionId: string): Promise<void> {
+  return getTransport().call("acp_cancel", { connectionId })
 }
 
 export interface ForkResult {
@@ -697,9 +539,9 @@ export async function acpFork(
   // new-conversation-then-fork). See `ConnectionManager::fork_session`.
   conversationId?: number | null,
   folderId?: number | null,
-  // "Fork from here": the rendered turn to fork at. Omit to fork at the tail,
-  // which is what fork-send does. An explicit turn the agent cannot resolve is
-  // rejected rather than silently changing this into a tail fork.
+  // "Fork from here": the rendered turn to fork at. The UI always passes one;
+  // omitting it forks at the tail, which the backend also falls back to for a
+  // turn the agent cannot name — its call, see `resolve_fork_point`.
   forkFromTurnId?: string | null
 ): Promise<ForkResult> {
   try {
@@ -729,32 +571,43 @@ export async function acpFork(
  */
 export async function acpStopAsyncTask(
   connectionId: string,
-  taskId: string,
-  shared?: SharedMutationContext
+  taskId: string
 ): Promise<boolean> {
-  return getTransport().call("acp_stop_async_task", {
-    connectionId,
-    taskId,
-    ...(shared
-      ? { generation: shared.generation, leaseId: shared.leaseId }
-      : {}),
-  })
+  return getTransport().call("acp_stop_async_task", { connectionId, taskId })
 }
 
-export async function acpRespondPermission(
+/**
+ * Answer a permission request and read whether the answer took effect
+ * (`PermissionSettlement`): `settled`, `notFound` (the request is gone), or
+ * `invalidState` (refused; the request stays open).
+ */
+export async function acpRespondPermissionSettlement(
   connectionId: string,
   requestId: string,
-  optionId: string,
-  shared?: SharedMutationContext
-): Promise<void> {
-  return getTransport().call("acp_respond_permission", {
+  optionId: string
+): Promise<PermissionSettlement> {
+  const raw = await getTransport().call<unknown>("acp_respond_permission", {
     connectionId,
     requestId,
     optionId,
-    ...(shared
-      ? { generation: shared.generation, leaseId: shared.leaseId }
-      : {}),
   })
+  return readPermissionSettlement(raw)
+}
+
+/**
+ * Answer a permission request. Resolves when the card may go: the answer
+ * took effect, or the request is already gone. Rejects with
+ * `PermissionAnswerRefusedError` when the answer was refused and the request
+ * is still open (the card stays), or with the backend's error.
+ */
+export async function acpRespondPermission(
+  connectionId: string,
+  requestId: string,
+  optionId: string
+): Promise<void> {
+  return permissionAnswerOrThrow(
+    await acpRespondPermissionSettlement(connectionId, requestId, optionId)
+  )
 }
 
 /**
@@ -766,37 +619,13 @@ export async function acpRespondPermission(
 export async function acpAnswerQuestion(
   connectionId: string,
   questionId: string,
-  answer: QuestionAnswer,
-  shared?: SharedMutationContext
+  answer: QuestionAnswer
 ): Promise<void> {
   return getTransport().call("acp_answer_question", {
     connectionId,
     questionId,
     answer,
-    ...(shared
-      ? { generation: shared.generation, leaseId: shared.leaseId }
-      : {}),
   })
-}
-
-export type AcpDisconnectOrigin =
-  | "explicit_user"
-  | "provider_unmount"
-  | "disconnect_all"
-  | "application_shutdown"
-  | "connection_superseded"
-  | "idle_timeout"
-  | "config_reapply"
-  | "draft_retarget"
-  | "abandoned_connect"
-  | "internal_job_complete"
-  | "legacy_unspecified"
-
-export type AcpDisconnectLease = {
-  origin?: AcpDisconnectOrigin
-  expectedOwnerWindow?: string | null
-  expectedOperationId?: string | null
-  expectedOwnershipGeneration?: number | null
 }
 
 /**
@@ -809,16 +638,12 @@ export type AcpDisconnectLease = {
 export async function acpAnswerPlanApproval(
   connectionId: string,
   approvalId: string,
-  answer: PlanApprovalAnswer,
-  shared?: SharedMutationContext
+  answer: PlanApprovalAnswer
 ): Promise<void> {
   return getTransport().call("acp_answer_plan_approval", {
     connectionId,
     approvalId,
     answer,
-    ...(shared
-      ? { generation: shared.generation, leaseId: shared.leaseId }
-      : {}),
   })
 }
 
@@ -829,27 +654,12 @@ export function acpDisconnect(
 ): Promise<boolean>
 export function acpDisconnect(
   connectionId: string,
-  lease: AcpDisconnectLease
-): Promise<void>
-export function acpDisconnect(
-  connectionId: string,
-  leaseOrIdle?: true | AcpDisconnectLease | null
+  onlyIfIdle?: true
 ): Promise<void | boolean> {
-  if (leaseOrIdle === true) {
-    return getTransport().call("acp_disconnect", {
-      connectionId,
-      onlyIfIdle: true,
-    })
-  }
-  const lease =
-    leaseOrIdle && typeof leaseOrIdle === "object" ? leaseOrIdle : null
-  return getTransport().call("acp_disconnect", {
-    connectionId,
-    origin: lease?.origin ?? "legacy_unspecified",
-    expectedOwnerWindow: lease?.expectedOwnerWindow ?? null,
-    expectedOperationId: lease?.expectedOperationId ?? null,
-    expectedOwnershipGeneration: lease?.expectedOwnershipGeneration ?? null,
-  })
+  return getTransport().call(
+    "acp_disconnect",
+    onlyIfIdle ? { connectionId, onlyIfIdle } : { connectionId }
+  )
 }
 
 export async function acpTouchConnection(
@@ -860,30 +670,6 @@ export async function acpTouchConnection(
 
 export async function acpListConnections(): Promise<ConnectionInfo[]> {
   return getTransport().call("acp_list_connections")
-}
-
-export function acpGetEventMetrics(): Promise<EventBusMetricsSnapshot> {
-  return getTransport().call("acp_get_event_metrics")
-}
-
-/**
- * Startup-selected desktop ACP delivery mode and performance flags.
- * Mode is fixed for the process lifetime (never hot-switched).
- * Desktop/Tauri only — absent from pure server builds.
- */
-export function acpGetDesktopDeliveryCapabilities(): Promise<DesktopDeliveryCapabilities> {
-  return getTransport().call("acp_get_desktop_delivery_capabilities")
-}
-
-/** Test-utils builds only; absent from release desktop/server command surfaces. */
-export function acpReplayStreamingPerfFixture(
-  connectionId: string,
-  request: PerfReplayRequest
-): Promise<PerfReplayResult> {
-  return getTransport().call("acp_replay_streaming_perf_fixture", {
-    connectionId,
-    request,
-  })
 }
 
 export async function acpGetSessionSnapshot(
@@ -914,16 +700,6 @@ export async function acpFindConnectionForConversation(
 
 export async function acpListAgents(): Promise<AcpAgentInfo[]> {
   return getTransport().call("acp_list_agents")
-}
-
-export async function acpUpdateAgentDisplayPreferences(
-  agentType: AgentType,
-  showThinking: boolean
-): Promise<void> {
-  return getTransport().call("acp_update_agent_display_preferences", {
-    agentType,
-    showThinking,
-  })
 }
 
 export async function acpGetAgentStatus(
@@ -1102,8 +878,8 @@ export async function acpUpdateAgentConfig(
      * /compact) — ordinary turns carry the composer preset's policy instead. */
     codex_sandbox?: CodexSandboxStructuredConfig | null
     grok_config_toml?: string | null
-    /** Grok structured controls (mode, model, endpoints, and compaction);
-     * merged onto the on-disk config.toml server-side. */
+    /** Grok structured controls (mode / reasoning effort); merged onto the
+     * on-disk config.toml server-side. */
     grok_structured?: GrokStructuredConfig | null
     /** Raw ~/.cursor/cli-config.json text (advanced editor; whole file). */
     cursor_cli_config_json?: string | null
@@ -1563,6 +1339,18 @@ export async function acpPiAcknowledgeProjectTrust(
 /** Every decision in pi's `trust.json`, for review and revocation. */
 export async function acpPiListTrustEntries(): Promise<PiTrustEntry[]> {
   return getTransport().call("acp_pi_list_trust_entries", {})
+}
+
+/**
+ * Trust `path` for Cursor, which refuses to open a session in a folder it does
+ * not trust (`cursor_workspace_trust_required`): writes the marker Cursor's own
+ * interactive trust prompt writes. Pass the folder exactly as Cursor named it.
+ * Call it from an explicit user action only — trusting lets Cursor load the
+ * folder's own `.cursor` configuration, and the standalone `cursor-agent`
+ * honours it too. Resolves with the path now trusted.
+ */
+export async function acpCursorTrustWorkspace(path: string): Promise<string> {
+  return getTransport().call("acp_cursor_trust_workspace", { path })
 }
 
 /**
@@ -2686,15 +2474,6 @@ export async function listOpenedTabs(): Promise<OpenedTabsSnapshot> {
   return getTransport().call("list_opened_tabs")
 }
 
-export async function saveTurnGenerationStat(params: {
-  conversationId: number
-  userOrdinal: number
-  generationMs: number
-  generationTokens: number
-}): Promise<void> {
-  await getTransport().call("save_turn_generation_stat", params)
-}
-
 export async function saveOpenedTabs(
   items: OpenedTab[],
   expectedVersion: number,
@@ -2723,18 +2502,6 @@ export async function removeFolderFromWorkspace(
   folderId: number
 ): Promise<void> {
   return getTransport().call("remove_folder_from_workspace", { folderId })
-}
-
-/**
- * Visibility-only conditional close: flips `is_open` false only when the folder
- * is open, regular, not deleted, and has zero live conversations. Never cascades
- * tabs/watches (unlike `removeFolderFromWorkspace`). Returns whether the flip
- * happened; clients drop locally on `closed: true` or on `folder://changed` close.
- */
-export async function closeFolderIfEmpty(
-  folderId: number
-): Promise<{ closed: boolean }> {
-  return getTransport().call("close_folder_if_empty", { folderId })
 }
 
 export async function listFolderGroups(): Promise<FolderGroupDetail[]> {
@@ -3590,16 +3357,34 @@ export async function personalAgentAnswerPlan(
   })
 }
 
+/** The assistant page's mirror of a permission card: answer it and read the
+ *  settlement (see `acpRespondPermissionSettlement`). */
+export async function personalAgentRespondPermissionSettlement(
+  requestId: string,
+  optionId: string,
+  bot?: number | null
+): Promise<PermissionSettlement> {
+  const raw = await getTransport().call<unknown>(
+    "personal_agent_respond_permission",
+    {
+      requestId,
+      optionId,
+      botId: bot ?? null,
+    }
+  )
+  return readPermissionSettlement(raw)
+}
+
+/** Answer a mirrored permission card. Same contract as `acpRespondPermission`:
+ *  rejects with `PermissionAnswerRefusedError` while the request stays open. */
 export async function personalAgentRespondPermission(
   requestId: string,
   optionId: string,
   bot?: number | null
 ): Promise<void> {
-  return getTransport().call("personal_agent_respond_permission", {
-    requestId,
-    optionId,
-    botId: bot ?? null,
-  })
+  return permissionAnswerOrThrow(
+    await personalAgentRespondPermissionSettlement(requestId, optionId, bot)
+  )
 }
 
 export async function personalAgentItems(
@@ -3835,49 +3620,21 @@ export async function importSelectedSessions(
   return getTransport().call("import_selected_sessions", { selections })
 }
 
-export { DEFAULT_HISTORY_USER_TURN_LIMIT }
-
-export interface GetFolderConversationOptions {
-  /**
-   * Max user turns to return from the eligible range.
-   * - omit / `undefined` → frontend default window (20 user turns)
-   * - `0` → full history
-   * - `n > 0` → last n user turns (+ intervening assistant turns)
-   */
-  historyUserTurnLimit?: number
-  /** Exclusive upper-bound turn id for "load older" pages. */
-  historyBeforeTurnId?: string
-  /** Last N turns, start aligned to a user-round boundary. */
-  tailTurns?: number
-  /** Exact slice `turns[fromIndex..]` (window refresh). */
-  fromIndex?: number
-}
-
 /**
  * Fetch a conversation's detail, optionally windowed:
  * - `{ tailTurns }` — last N turns, start aligned to a user-round boundary
  * - `{ fromIndex }` — exact slice `turns[fromIndex..]` (window refresh)
- * - `{ historyUserTurnLimit }` / `{ historyBeforeTurnId }` — fork user-turn window
  * No window → legacy full response (also what an old server returns for any
  * request; the windowed fields are then absent).
  */
 export async function getFolderConversation(
   conversationId: number,
-  options?: GetFolderConversationOptions
+  window?: { tailTurns?: number; fromIndex?: number }
 ): Promise<DbConversationDetail> {
-  const windowedByIndex =
-    options?.tailTurns != null || options?.fromIndex != null
   return getTransport().call("get_folder_conversation", {
     conversationId,
-    ...(options?.tailTurns != null ? { tailTurns: options.tailTurns } : {}),
-    ...(options?.fromIndex != null ? { fromIndex: options.fromIndex } : {}),
-    ...(windowedByIndex
-      ? {}
-      : {
-          historyUserTurnLimit:
-            options?.historyUserTurnLimit ?? DEFAULT_HISTORY_USER_TURN_LIMIT,
-          historyBeforeTurnId: options?.historyBeforeTurnId,
-        }),
+    ...(window?.tailTurns != null ? { tailTurns: window.tailTurns } : {}),
+    ...(window?.fromIndex != null ? { fromIndex: window.fromIndex } : {}),
   })
 }
 
@@ -3903,103 +3660,6 @@ export async function getFolderConversationOutline(
     conversationId,
     beforeIndex,
   })
-}
-
-/** Read-only redacted workflow graph snapshot (same DTO as detail.workflow_graph). */
-export async function getWorkflowGraphSnapshot(
-  conversationId: number
-): Promise<WorkflowGraphSnapshot | null> {
-  return getTransport().call("get_workflow_graph_snapshot", { conversationId })
-}
-
-export interface CompletionMutationResult {
-  workflow_id: string
-  task_id: string
-  node_id: string
-  kind: CompletionAttentionCas["kind"]
-  outcome: CompletionOutcome
-  evidence_scope_digest: string
-  graph_revision: number
-  idempotent_replay: boolean
-  completion?: CompletionProjectionV2 | null
-}
-
-export async function resolveCompletionDecision(request: {
-  cas: CompletionAttentionCas
-  outcome: CompletionOutcome
-}): Promise<CompletionMutationResult> {
-  return getTransport().call("resolve_completion_decision", request)
-}
-
-export async function retryCompletionArtifact(request: {
-  cas: CompletionAttentionCas
-}): Promise<CompletionMutationResult> {
-  return getTransport().call("retry_completion_artifact", request)
-}
-
-export async function resolveDesignSelfReview(request: {
-  cas: CompletionAttentionCas
-  outcome: CompletionOutcome
-}): Promise<CompletionMutationResult> {
-  return getTransport().call("resolve_design_self_review", request)
-}
-
-/** Live clock after durable manifest / gate settlement commit. */
-export const WORKFLOW_GRAPH_CHANGED_EVENT = "workflow_graph://changed"
-
-/** Observed-only compatibility nudge (no durable graph clock). */
-export const WORKFLOW_GRAPH_COMPATIBILITY_NUDGE_EVENT =
-  "workflow_graph://compatibility_nudge"
-
-export const COMPLETION_DECISION_RESOLVED_EVENT = "completion_decision_resolved"
-
-export type WorkflowGraphChangedEventPayload = {
-  parent_conversation_id: number
-  workflow_id: string
-  graph_revision: number
-}
-
-export type WorkflowCompatibilityNudgeEventPayload = {
-  parent_conversation_id: number
-}
-
-export type CompletionDecisionResolvedEventPayload = {
-  version: 1
-  event_id: string
-  workflow_id: string
-  task_id: string
-  node_id: string
-  kind: CompletionAttentionCas["kind"]
-  outcome: CompletionOutcome
-  evidence_scope_digest: string
-  graph_revision: number
-}
-
-export async function subscribeWorkflowGraphChanged(
-  handler: (payload: WorkflowGraphChangedEventPayload) => void
-): Promise<() => void> {
-  return getTransport().subscribe<WorkflowGraphChangedEventPayload>(
-    WORKFLOW_GRAPH_CHANGED_EVENT,
-    handler
-  )
-}
-
-export async function subscribeWorkflowCompatibilityNudge(
-  handler: (payload: WorkflowCompatibilityNudgeEventPayload) => void
-): Promise<() => void> {
-  return getTransport().subscribe<WorkflowCompatibilityNudgeEventPayload>(
-    WORKFLOW_GRAPH_COMPATIBILITY_NUDGE_EVENT,
-    handler
-  )
-}
-
-export async function subscribeCompletionDecisionResolved(
-  handler: (payload: CompletionDecisionResolvedEventPayload) => void
-): Promise<() => void> {
-  return getTransport().subscribe<CompletionDecisionResolvedEventPayload>(
-    COMPLETION_DECISION_RESOLVED_EVENT,
-    handler
-  )
 }
 
 export async function removeFolderFromHistory(path: string): Promise<void> {
@@ -4131,12 +3791,18 @@ export async function gitNewBranch(
 export async function gitWorktreeAdd(
   path: string,
   branchName: string,
-  worktreePath: string
-): Promise<void> {
-  return getTransport().call("git_worktree_add", {
+  worktreePath: string,
+  base?: string | null
+): Promise<string | null> {
+  // The path the worktree was created at: an extension's
+  // `worktree.create.before` may choose another (extensions plan §7.6).
+  // `null` from a server older than that. `base`: what the branch starts
+  // from (a commit or ref); omitted = HEAD.
+  return getTransport().call<string | null>("git_worktree_add", {
     path,
     branchName,
     worktreePath,
+    ...(base ? { base } : {}),
   })
 }
 
@@ -5083,130 +4749,6 @@ export async function openProjectBootWindow(source?: string): Promise<void> {
   }
 }
 
-export type OpenConversationResult = "opened" | "focusedExisting"
-
-// MUST stay in lockstep with the Rust constant of the same name in
-// `src-tauri/src/app_error.rs`.
-export const CONVERSATION_POPOUT_RUNTIME_RESTART_REQUIRED_I18N_KEY =
-  "ConversationPopout.runtimeRestartRequired"
-
-export interface PopoutOpStatus {
-  phase: "opening" | "ready_pending" | "handoff_complete" | "aborted"
-  conversationId: number
-  operationId: string
-  ownershipGeneration?: number | null
-  abortOutcome?: unknown
-}
-
-export interface RebindResult {
-  reboundCount: number
-  ownershipGeneration: number
-  operationId: string
-}
-
-export async function openConversationWindow(args: {
-  conversationId: number
-  folderId: number
-  agentType: AgentType
-  operationId: string
-}): Promise<OpenConversationResult> {
-  const raw = await getShellTransport().call<
-    | "Opened"
-    | "FocusedExisting"
-    | { opened?: boolean; focusedExisting?: boolean }
-  >("open_conversation_window", {
-    conversationId: args.conversationId,
-    folderId: args.folderId,
-    agentType: args.agentType,
-    locale: getCurrentEffectiveAppLocale(),
-    operationId: args.operationId,
-  })
-  if (
-    raw === "FocusedExisting" ||
-    (typeof raw === "object" && raw && "FocusedExisting" in (raw as object))
-  ) {
-    return "focusedExisting"
-  }
-  // serde externally tagged enum may arrive as { Opened: null } or string
-  if (
-    typeof raw === "object" &&
-    raw &&
-    "FocusedExisting" in (raw as Record<string, unknown>)
-  ) {
-    return "focusedExisting"
-  }
-  const s = String(raw)
-  if (s.includes("FocusedExisting") || s.includes("focusedExisting")) {
-    return "focusedExisting"
-  }
-  return "opened"
-}
-
-export async function focusConversationWindow(
-  conversationId: number
-): Promise<boolean> {
-  return getShellTransport().call<boolean>("focus_conversation_window", {
-    conversationId,
-  })
-}
-
-export async function closeConversationWindow(
-  conversationId: number,
-  expectedOperationId: string
-): Promise<boolean> {
-  return getShellTransport().call<boolean>("close_conversation_window", {
-    conversationId,
-    expectedOperationId,
-  })
-}
-
-export async function completeConversationPopoutOperation(
-  operationId: string
-): Promise<PopoutOpStatus> {
-  return getShellTransport().call<PopoutOpStatus>(
-    "complete_conversation_popout_operation",
-    { operationId }
-  )
-}
-
-export async function getConversationPopoutOperation(
-  operationId: string
-): Promise<PopoutOpStatus> {
-  return getShellTransport().call<PopoutOpStatus>(
-    "get_conversation_popout_operation",
-    { operationId }
-  )
-}
-
-export async function abortConversationPopoutOperation(
-  operationId: string
-): Promise<unknown> {
-  return getShellTransport().call("abort_conversation_popout_operation", {
-    operationId,
-  })
-}
-
-export async function rebindConnectionOwnerWindow(args: {
-  conversationId: number
-  connectionId?: string | null
-  fromOwnerWindow: string
-  toOwnerWindow: string
-  operationId: string
-  expectedGeneration?: number | null
-}): Promise<RebindResult> {
-  return getShellTransport().call<RebindResult>(
-    "rebind_connection_owner_window",
-    {
-      conversationId: args.conversationId,
-      connectionId: args.connectionId ?? null,
-      fromOwnerWindow: args.fromOwnerWindow,
-      toOwnerWindow: args.toOwnerWindow,
-      operationId: args.operationId,
-      expectedGeneration: args.expectedGeneration ?? null,
-    }
-  )
-}
-
 // Cross-window handoff for the project launcher, which lives in its own
 // window/tab and can't reach the workspace's React state directly. The
 // backend upserts the folder and emits `folder://open-in-workspace` carrying
@@ -5299,14 +4841,12 @@ export async function createHyperframesProject(params: {
 export async function createConversation(
   folderId: number,
   agentType: AgentType,
-  title?: string,
-  delegationRouteOverride?: DelegationRoutePolicy | null
+  title?: string
 ): Promise<number> {
   return getTransport().call("create_conversation", {
     folderId,
     agentType,
     title: title ?? null,
-    delegationRouteOverride: delegationRouteOverride ?? null,
   })
 }
 
@@ -5378,39 +4918,12 @@ export async function createChatConversation(
   title?: string,
   // Reuse a scratch dir already minted by `createChatDir` (eager connect) so the
   // ACP cwd never moves across the first send; omit to let the backend mint one.
-  existingDir?: string,
-  delegationRouteOverride?: DelegationRoutePolicy | null
+  existingDir?: string
 ): Promise<CreateChatConversationResult> {
   return getTransport().call("create_chat_conversation", {
     agentType,
     title: title ?? null,
     existingDir: existingDir ?? null,
-    delegationRouteOverride: delegationRouteOverride ?? null,
-  })
-}
-
-/** Persist a root-only session route override (`null` = inherit global). */
-export async function setConversationDelegationRoute(
-  conversationId: number,
-  routeOverride: DelegationRoutePolicy | null
-): Promise<DbConversationSummary> {
-  return getTransport().call("set_conversation_delegation_route", {
-    conversationId,
-    routeOverride,
-  })
-}
-
-/**
- * Mark a row-less connected draft's observed route preference stale without
- * mutating the running process. The next explicit reconnect applies it.
- */
-export async function setDraftDelegationRoutePreference(
-  connectionId: string,
-  routeOverride: DelegationRoutePolicy | null
-): Promise<void> {
-  return getTransport().call("set_draft_delegation_route_preference", {
-    connectionId,
-    routeOverride,
   })
 }
 
@@ -5421,16 +4934,6 @@ export async function setDraftDelegationRoutePreference(
  */
 export async function createChatDir(): Promise<CreateChatDirResult> {
   return getTransport().call("create_chat_dir", {})
-}
-
-export async function clearAwaitingReply(
-  conversationId: number,
-  expectedToken: string
-): Promise<ConversationStatePatch> {
-  return getTransport().call("clear_awaiting_reply", {
-    conversationId,
-    expectedToken,
-  })
 }
 
 export async function updateConversationStatus(
@@ -5609,6 +5112,31 @@ export async function tokenUsageSync(
   mode: "incremental" | "full" = "incremental"
 ): Promise<TokenUsageSyncResult> {
   return getTransport().call("token_usage_sync", { mode })
+}
+
+// Usage limits
+
+/** What the limits page draws; reads no vendor. */
+export async function usageLimitsSnapshot(): Promise<UsageLimitsSnapshot> {
+  return getTransport().call("usage_limits_snapshot")
+}
+
+/** Read the due reports (or only `ids`) in the background; answers with the
+ *  state the reads start from, then `usage-limits://updated` as each ends.
+ *  `manual` skips only the schedule, never a wait. */
+export async function usageLimitsRefresh(
+  options: { ids?: string[]; manual?: boolean } = {}
+): Promise<UsageLimitsSnapshot> {
+  return getTransport().call("usage_limits_refresh", {
+    ids: options.ids ?? null,
+    manual: options.manual ?? false,
+  })
+}
+
+export async function usageLimitsSaveSettings(
+  settings: UsageLimitsSettings
+): Promise<UsageLimitsSnapshot> {
+  return getTransport().call("usage_limits_save_settings", { settings })
 }
 
 // Automations
@@ -5921,7 +5449,11 @@ export async function workTaskDeliverPr(
   commitMessage?: string,
   /** The run the asking dialog showed: a task run again since is refused.
    *  Omitted: the run in review now. */
-  expectRunSeq?: number
+  expectRunSeq?: number,
+  /** The description of a pull request this delivery opens, as the user
+   *  approved it; codeg's closing references and provenance follow it.
+   *  Omitted (or blank): only those, as every delivery always had. */
+  prBody?: string
 ): Promise<string> {
   return getTransport().call("work_task_deliver_pr", {
     id,
@@ -5932,13 +5464,121 @@ export async function workTaskDeliverPr(
     ...(closes === undefined ? {} : { closes }),
     ...(commitMessage === undefined ? {} : { commitMessage }),
     ...(expectRunSeq === undefined ? {} : { expectRunSeq }),
+    ...(prBody === undefined ? {} : { prBody }),
   })
+}
+
+/**
+ * Have an agent write the title and description of the pull request a task's
+ * delivery opens, from the task, the issues it came from, its rounds and its
+ * diff. Runs as long as the agent takes, like `gitGenerateCommitMessage`;
+ * stop it with `workTaskGeneratePrTextCancel(requestId)`. Nothing is stored:
+ * the answer is the dialog's to show and the user's to deliver.
+ */
+export async function workTaskGeneratePrText(params: {
+  requestId: string
+  taskId: number
+  expectRunSeq: number | null
+  /** The issues ticked in the dialog, while the task's closing list is not
+   *  fixed yet. */
+  closes: number[] | null
+  /** The delivery will commit the worktree's leftovers too. */
+  includeUncommitted: boolean
+  draft: boolean
+  titleHint: string | null
+  bodyHint: string | null
+}): Promise<GeneratedPrText> {
+  return getTransport().call(
+    "work_task_generate_pr_text",
+    {
+      requestId: params.requestId,
+      taskId: params.taskId,
+      expectRunSeq: params.expectRunSeq,
+      closes: params.closes,
+      includeUncommitted: params.includeUncommitted,
+      draft: params.draft,
+      titleHint: params.titleHint,
+      bodyHint: params.bodyHint,
+    },
+    { timeoutMs: 30 * 60_000 }
+  )
+}
+
+/** Stop the generation started under `requestId` (a no-op once it ended). */
+export async function workTaskGeneratePrTextCancel(
+  requestId: string
+): Promise<void> {
+  return getTransport().call("work_task_generate_pr_text_cancel", {
+    requestId,
+  })
+}
+
+/** A project folder's own pull request text settings — `null` while it
+ *  follows the global ones — or with `folderId` null the global settings. */
+export async function getPrTextSettings(
+  folderId: number | null
+): Promise<PrTextSettings | null> {
+  return getTransport().call("get_pr_text_settings", { folderId })
+}
+
+/** Save a project folder's own settings, or with `folderId` null the global
+ *  ones. */
+export async function setPrTextSettings(
+  folderId: number | null,
+  settings: PrTextSettings
+): Promise<PrTextSettings> {
+  return getTransport().call("set_pr_text_settings", { folderId, settings })
+}
+
+/** Drop a project folder's own settings: it follows the global ones again. */
+export async function deletePrTextSettings(folderId: number): Promise<void> {
+  return getTransport().call("delete_pr_text_settings", { folderId })
 }
 
 /** Stop waiting for the background work a running task's agent left going
  *  and settle the task now; whatever is still running is stopped with it. */
 export async function workTaskStopBackgroundWait(id: number): Promise<void> {
   return getTransport().call("work_task_stop_background_wait", { id })
+}
+
+/**
+ * Send guidance ("引导") to a running task's agent, into the task's own live
+ * session, at once — no cancel and re-queue. The agent gets it in its current
+ * turn when it can take it there, otherwise the turn is stopped and it goes
+ * out as a new one; the task keeps running either way. Resolves once it went
+ * out, to how. `blocks` are the composer's out-of-band attachments (images,
+ * pasted bytes).
+ */
+export async function workTaskGuide(
+  id: number,
+  text: string,
+  blocks?: PromptInputBlock[] | null,
+  /** The run it was written for: a task run again since is refused. */
+  expectRunSeq?: number
+): Promise<WorkTaskGuideDelivery> {
+  return getTransport().call("work_task_guide", {
+    id,
+    text,
+    blocks: stripUploadedTaskBlocks(blocks),
+    ...(expectRunSeq === undefined ? {} : { expectRunSeq }),
+  })
+}
+
+/**
+ * Add a note for the next run of a task waiting to run again (to do / queued)
+ * — guidance that found the run over and the task re-queued. The next launch
+ * gives it to the agent after the note the task was re-queued with.
+ */
+export async function workTaskAddNote(
+  id: number,
+  text: string,
+  blocks?: PromptInputBlock[] | null
+): Promise<void> {
+  return getTransport().call("work_task_add_note", {
+    id,
+    text,
+    blocks: stripUploadedTaskBlocks(blocks),
+  })
 }
 
 /** Withdraw a merge waiting in the project's queue; the task stays in review. */
@@ -6696,13 +6336,11 @@ async function downloadWorkspaceViaRemoteProxy(opts: {
 
 export async function getFileTree(
   path: string,
-  maxDepth?: number,
-  includeIgnored = false
+  maxDepth?: number
 ): Promise<FileTreeNode[]> {
   return getTransport().call("get_file_tree", {
     path,
     maxDepth: maxDepth ?? null,
-    includeIgnored,
   })
 }
 
@@ -6806,16 +6444,6 @@ export async function readFileBase64(
   return getTransport().call("read_file_base64", {
     path,
     maxBytes: maxBytes ?? null,
-  })
-}
-
-export function resolveGrokSessionImage(
-  input: ResolveGrokSessionImageInput
-): Promise<GrokSessionImageResolution> {
-  return getTransport().call("resolve_grok_session_image", {
-    conversationId: input.conversationId,
-    href: input.href,
-    includeData: input.includeData ?? false,
   })
 }
 
@@ -6992,11 +6620,13 @@ export async function gitReset(
 
 export async function terminalSpawn(
   workingDir: string,
+  shell?: string,
   initialCommand?: string,
   terminalId?: string
 ): Promise<string> {
   return getTransport().call("terminal_spawn", {
     workingDir,
+    shell: shell ?? null,
     initialCommand: initialCommand ?? null,
     terminalId: terminalId ?? null,
   })
@@ -7373,10 +7003,6 @@ export async function listProviderModels(
 export interface DelegationSettings {
   enabled: boolean
   depth_limit: number
-  /** Global default managed route when a root has no session override. */
-  route_policy?: DelegationRoutePolicy
-  /** Soft-watchdog stall threshold in seconds (clamped 60..=3600). */
-  stalled_after_seconds?: number
   /** Per-parent byte budget (in MB) for the broker's in-memory cache of
    * completed sub-agent result text. `0` = unlimited. */
   completed_cache_max_mb: number
@@ -7389,41 +7015,10 @@ export async function getDelegationSettings(): Promise<DelegationSettings> {
   return getTransport().call("get_delegation_settings")
 }
 
-export async function getDelegationRunSnapshot(
-  parentConversationId: number,
-  taskId: string
-): Promise<DelegationRunSnapshot> {
-  return getTransport().call("get_delegation_run_snapshot", {
-    parentConversationId,
-    taskId,
-  })
-}
-
 export async function setDelegationSettings(
   settings: DelegationSettings
 ): Promise<DelegationSettings> {
   return getTransport().call("set_delegation_settings", { settings })
-}
-
-export async function getDelegationProfileCatalog(): Promise<DelegationProfileCatalog> {
-  return getTransport().call("get_delegation_profile_catalog")
-}
-
-export async function setDelegationProfiles(
-  document: DelegationProfileDocument
-): Promise<DelegationProfileDocument> {
-  return getTransport().call("set_delegation_profiles", { document })
-}
-
-/** Atomic settings + profiles save (single DB transaction + one broker apply). */
-export async function setDelegationBundle(bundle: {
-  settings: DelegationSettings
-  profiles: DelegationProfileDocument
-}): Promise<{
-  settings: DelegationSettings
-  profiles: DelegationProfileDocument
-}> {
-  return getTransport().call("set_delegation_bundle", { bundle })
 }
 
 // ─── codeg-mcp service status ──────────────────────────────────────────
@@ -7518,9 +7113,16 @@ export async function generativeUiApplyLinks(
   return getTransport().call("generative_ui_apply_links", { ops })
 }
 
-/** The skill's `SKILL.md`, for the matrix's preview drawer. */
-export async function generativeUiReadContent(): Promise<string> {
-  return getTransport().call("generative_ui_read_content")
+/** A UI pack skill's `SKILL.md`, for the matrix's preview drawer: of
+ *  `skillId` (`ui-render` or `codeg-extension-authoring`), `ui-render`'s
+ *  when left out. */
+export async function generativeUiReadContent(
+  skillId?: string
+): Promise<string> {
+  return getTransport().call(
+    "generative_ui_read_content",
+    skillId === undefined ? undefined : { skillId }
+  )
 }
 
 // ─── Live feedback settings + submit ───────────────────────────────────
@@ -7538,168 +7140,6 @@ export async function setFeedbackSettings(
   settings: FeedbackSettings
 ): Promise<FeedbackSettings> {
   return getTransport().call("set_feedback_settings", { settings })
-}
-
-// ─── Conversation experience (automatic titles + document translate) ────────
-
-export async function getConversationExperienceSettings(): Promise<ConversationExperienceSettings> {
-  return getTransport().call("get_conversation_experience_settings")
-}
-
-export interface SetAutoTitleApiConfigParams {
-  api_url: string
-  /**
-   * Omitted or `{ keep: true }` = leave keyring secret unchanged.
-   * Blank password alone must not clear — omit this field (Keep).
-   */
-  api_key_update?: ApiKeyUpdate
-  model: string
-}
-
-export async function setAutoTitleApiConfig(
-  params: SetAutoTitleApiConfigParams
-): Promise<ConversationExperienceSettings> {
-  return getTransport().call(
-    "set_auto_title_api_config",
-    params as unknown as Record<string, unknown>
-  )
-}
-
-export async function setDocumentTranslateAgent(
-  agent: AgentType | null
-): Promise<ConversationExperienceSettings> {
-  return getTransport().call("set_document_translate_agent", { agent })
-}
-
-export async function setReferenceSearchLimit(
-  limit: number
-): Promise<ConversationExperienceSettings> {
-  return getTransport().call("set_reference_search_limit", { limit })
-}
-
-// ─── Document translation ───────────────────────────────────────────────────
-// Backend deadline is 120s; FE uses 195s so Web/remote proxies leave room for
-// transport overhead. Tauri invoke has no client timeout of its own.
-
-export type DocumentTranslateFormat = "markdown" | "plainText"
-
-export interface TranslateDocumentParams {
-  content: string
-  format: DocumentTranslateFormat
-  locale?: string
-  displayName?: string
-}
-
-export interface TranslateDocumentResult {
-  translatedContent: string
-  locale: string
-  format: DocumentTranslateFormat
-}
-
-export async function translateDocument(params: {
-  content: string
-  format: DocumentTranslateFormat
-  locale?: string
-  displayName?: string
-}): Promise<TranslateDocumentResult> {
-  // Must exceed backend DEADLINE_SECS (480s) so the service can return
-  // translateTimeout rather than the transport aborting first.
-  return getTransport().call("translate_document", params, {
-    timeoutMs: 540_000,
-  })
-}
-
-export interface SaveTranslationAsResult {
-  absolutePath: string
-}
-
-/** Exclusive create of a translation result under a workspace folder. */
-export async function saveTranslationAs(params: {
-  folderId: number
-  relativePath: string
-  content: string
-}): Promise<SaveTranslationAsResult> {
-  return getTransport().call("save_translation_as", params)
-}
-
-// ─── Incremental reference search ───────────────────────────────────────────
-// Flat protocol payloads (no nested `request`). Start/page use 35s so the
-// backend's 30s page deadline remains authoritative.
-
-export type {
-  CancelReferenceSearchRequest,
-  MatchReferenceRegexRequest,
-  NextReferenceSearchPageRequest,
-  ReferenceCandidate,
-  ReferenceCandidateValidation,
-  ReferenceDescriptor,
-  ReferenceDoneReason,
-  ReferenceRegexMatch,
-  ReferenceRegexRank,
-  ReferenceSearchPage,
-  ReferenceSearchSource,
-  StartReferenceSearchRequest,
-  ValidateReferenceCandidateRequest,
-} from "./types"
-
-export async function startReferenceSearch(
-  request: StartReferenceSearchRequest,
-  signal?: AbortSignal
-): Promise<ReferenceSearchPage> {
-  return getTransport().call(
-    "start_reference_search",
-    { ...request },
-    {
-      timeoutMs: 35_000,
-      signal,
-    }
-  )
-}
-
-export async function nextReferenceSearchPage(
-  request: NextReferenceSearchPageRequest,
-  signal?: AbortSignal
-): Promise<ReferenceSearchPage> {
-  return getTransport().call(
-    "next_reference_search_page",
-    { ...request },
-    {
-      timeoutMs: 35_000,
-      signal,
-    }
-  )
-}
-
-export async function cancelReferenceSearch(
-  request: CancelReferenceSearchRequest
-): Promise<boolean> {
-  return getTransport().call("cancel_reference_search", { ...request })
-}
-
-export async function validateReferenceCandidate(
-  request: ValidateReferenceCandidateRequest,
-  signal?: AbortSignal
-): Promise<ReferenceCandidateValidation> {
-  return getTransport().call(
-    "validate_reference_candidate",
-    { ...request },
-    {
-      signal,
-    }
-  )
-}
-
-export async function matchReferenceRegex(
-  request: MatchReferenceRegexRequest,
-  signal?: AbortSignal
-): Promise<ReferenceRegexMatch[]> {
-  return getTransport().call(
-    "match_reference_regex",
-    { ...request },
-    {
-      signal,
-    }
-  )
 }
 
 /**
@@ -7720,7 +7160,23 @@ export async function submitSessionFeedback(
   text: string,
   blocks?: PromptInputBlock[] | null
 ): Promise<FeedbackItem> {
-  return getTransport().call("submit_session_feedback", {
+  return feedbackItemOrThrow(
+    await submitSessionFeedbackOutcome(connectionId, text, blocks)
+  )
+}
+
+/**
+ * Submit a note and read what happened to it (`FeedbackSubmitOutcome`):
+ * `submitted` (the stored note), `rerouted` (not consumed — every case that
+ * used to be `NoActiveTurn`; `handle` is null unless an extension admitted
+ * it) or `denied`. Same arguments and stripping as `submitSessionFeedback`.
+ */
+export async function submitSessionFeedbackOutcome(
+  connectionId: string,
+  text: string,
+  blocks?: PromptInputBlock[] | null
+): Promise<FeedbackSubmitOutcome> {
+  const raw = await getTransport().call<unknown>("submit_session_feedback", {
     connectionId,
     text,
     blocks:
@@ -7730,6 +7186,38 @@ export async function submitSessionFeedback(
             !isDesktop() || getActiveRemoteConnectionId() !== null
           )
         : null,
+  })
+  return readFeedbackOutcome(raw)
+}
+
+/**
+ * Trade an unread pull-channel note for a one-time prompt handle, to resend
+ * it as a prompt ("resend"). Send the handle with `acpPromptOutcome`'s
+ * `promptHandle`. `handle` is null while no extension admitted the note:
+ * resend `display.text` as an ordinary prompt then.
+ */
+export async function exchangeSessionFeedbackHandle(
+  connectionId: string,
+  feedbackId: string
+): Promise<PromptReroute> {
+  return getTransport().call<PromptReroute>(
+    "exchange_session_feedback_handle",
+    { connectionId, feedbackId }
+  )
+}
+
+/**
+ * The original of a prompt an extension rewrote ("view original", plan §7.3
+ * "display"), by the conversation row and the prompt's send id. `null` when
+ * Codeg holds no original for it — then no rewrite mark is shown.
+ */
+export async function acpGetPromptOriginal(
+  conversationId: number,
+  sendId: string
+): Promise<PromptOriginal | null> {
+  return getTransport().call<PromptOriginal | null>("acp_get_prompt_original", {
+    conversationId,
+    sendId,
   })
 }
 
@@ -7837,7 +7325,7 @@ export async function describeAgentOptions(
   // that and surface "Request timed out" before the backend can
   // return `ProbeTimedOut`. 70s gives the backend a clean margin to
   // produce its structured error.
-  const snapshot = await getTransport().call<AgentOptionsSnapshot>(
+  return getTransport().call(
     "acp_describe_agent_options",
     {
       agentType,
@@ -7846,12 +7334,6 @@ export async function describeAgentOptions(
     },
     { timeoutMs: 70_000 }
   )
-  // Host-hide Codex Fast mode (and any other product-filtered options)
-  // for delegation / automation pickers the same way live sessions do.
-  return {
-    ...snapshot,
-    config_options: filterSessionConfigOptions(snapshot.config_options) ?? [],
-  }
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -7944,6 +7426,12 @@ export interface StagedRestore {
   restoredExternalPath?: string | null
   skippedConflicts: string[]
   refusedExternal?: RefusedExternal[]
+  /**
+   * Archive files not restored because their names can't be file names on
+   * this system (a Linux backup restored on Windows), as the archive names
+   * them. Absent when there were none.
+   */
+  skippedUnsupportedNames?: string[]
   /** Set when the requested external mode could not be honored. */
   externalDowngraded?: ExternalDowngrade | null
 }
@@ -7992,7 +7480,7 @@ export async function exportBackupDesktop(
   const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")
   const destPath = await save({
     defaultPath: `codeg-backup-${stamp}.${ext}`,
-    filters: [{ name: "DrawCode backup", extensions: [ext] }],
+    filters: [{ name: "Codeg backup", extensions: [ext] }],
   })
   if (!destPath) return null
   return getTransport().call<BackupManifest>("backup_create", {

@@ -1,22 +1,27 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use codeg_lib::app_state::AppState;
+use codeg_lib::extensions::runtime::process::{
+    listen_for_exit_signals, shut_down_server, ExitCause, ExitTrigger,
+};
 use codeg_lib::web::event_bridge::{EventEmitter, WebEventBroadcaster};
 use codeg_lib::web::{
     addresses_for_bind, advertise_host, find_static_dir_standalone, resolve_persisted_server_token,
     WebServerState,
 };
 
-fn completion_protocol_configuration_failure(
-    error: codeg_lib::acp::delegation::workflow::CompletionProtocolConfigurationRemoved,
-) -> (u8, String) {
-    (
-        2,
-        format!("[delegation][FATAL] {}: {}", error.code(), error),
-    )
-}
+/// Where the process is between startup and the hand-over to the shutdown
+/// path (see `async_main`): [`STARTING`] until `async_main` reaches it
+/// ([`SERVING`]), or [`EXITING`] once the standalone stdin watchdog ended the
+/// process during startup. Each side moves it out of `STARTING` with one
+/// compare-and-swap, so exactly one of them owns the exit.
+static PHASE: AtomicU8 = AtomicU8::new(STARTING);
+const STARTING: u8 = 0;
+const SERVING: u8 = 1;
+const EXITING: u8 = 2;
 
 fn main() -> ExitCode {
     // Capture our own executable path before anything can rename it (an
@@ -46,10 +51,6 @@ fn main() -> ExitCode {
     // credential protocol on stdin and exit. Mirrors the desktop binary's
     // early-exit in `main.rs` so server deployments don't accidentally try
     // to start a second server instance per `git credential` invocation.
-    if codeg_lib::roundtable::roundtable_qualify_requested(&args) {
-        return codeg_lib::roundtable::run_roundtable_qualify();
-    }
-
     if args.iter().any(|a| a == "--credential-helper") {
         // Subprocess mode, before init_server(): stderr-only subscriber so
         // helper diagnostics aren't dropped, while stdout stays the git
@@ -58,6 +59,14 @@ fn main() -> ExitCode {
         codeg_lib::git_credential::run_credential_helper();
         return ExitCode::SUCCESS;
     }
+
+    // A Windows self-update relaunch starts while the server it replaces is
+    // still exiting — with the port, the data directory's lock and the
+    // database still its own. Wait it out before touching any of them. The
+    // marker goes either way so nothing this server starts inherits it; like
+    // the `set_var`s below, before any thread exists.
+    codeg_lib::update::runtime::wait_for_predecessor_exit(std::time::Duration::from_secs(30));
+    std::env::remove_var(codeg_lib::update::runtime::ENV_REEXEC_PREDECESSOR_PID);
 
     // PATH initialisation MUST happen before the tokio runtime is created.
     // std::env::set_var is not thread-safe (unsafe in Rust edition 2024);
@@ -109,13 +118,7 @@ fn main() -> ExitCode {
     // (`cli_run::shim`): the matching one, whatever else is on their PATH.
     if let Some(cli) = codeg_lib::update::runtime::self_exe()
         .parent()
-        .map(|dir| {
-            dir.join(if cfg!(windows) {
-                "codeg-cli.exe"
-            } else {
-                "codeg-cli"
-            })
-        })
+        .map(|dir| dir.join(if cfg!(windows) { "codeg-cli.exe" } else { "codeg-cli" }))
         .filter(|p| p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
     {
         std::env::set_var(codeg_lib::cli_run::shim::CLI_ENV, cli);
@@ -127,14 +130,6 @@ fn main() -> ExitCode {
     // abort. Hold the guard for the whole process so buffered file lines flush
     // on a graceful exit.
     let _log_guard = codeg_lib::logging::init::init_server();
-
-    if let Err(error) =
-        codeg_lib::acp::delegation::workflow::reject_removed_completion_protocol_configuration()
-    {
-        let (exit_code, message) = completion_protocol_configuration_failure(error);
-        tracing::error!("{message}");
-        return ExitCode::from(exit_code);
-    }
 
     // `CODEG_HOME` overrides `CODEG_DATA_DIR` for uploads/pets inside
     // `paths::codeg_*_root` (legacy `~/.codeg/` layout). If both are set
@@ -216,9 +211,16 @@ fn main() -> ExitCode {
         }
     };
 
+    // Once the server is about to serve, every way it is asked to end fires
+    // this one trigger, and `async_main` then takes the one shutdown path
+    // (plan §5, deltas D54). Before that, an exit ends the process at once,
+    // as it always did: startup may wait on the network or a lock far longer
+    // than a container's stop grace.
+    let exit = ExitTrigger::new();
     // A `codeg-cli --standalone` server ends with the codeg-cli that started
     // it: its stdin closes when that process is gone, a crash included.
     if std::env::var(codeg_lib::runtime_lock::EXIT_ON_STDIN_EOF_ENV).is_ok_and(|v| v == "1") {
+        let trigger = exit.clone();
         let endpoint =
             codeg_lib::cli_run::discovery::file_for(&resolved_data_dir, std::process::id());
         std::thread::spawn(move || {
@@ -226,8 +228,16 @@ fn main() -> ExitCode {
             let mut stdin = std::io::stdin();
             let mut sink = [0u8; 256];
             while matches!(stdin.read(&mut sink), Ok(n) if n > 0) {}
-            // No CLI may find this process once it is gone, and its broker
-            // socket goes with it: `exit` runs no destructor to remove either.
+            if PHASE
+                .compare_exchange(STARTING, EXITING, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                trigger.trigger(ExitCause::StdinClosed);
+                return;
+            }
+            // Still starting: nothing the shutdown path ends has started yet
+            // (CLI access and the extensions start at the hand-over). The
+            // files `exit` would leave behind go first.
             let _ = std::fs::remove_file(&endpoint);
             #[cfg(unix)]
             let _ = std::fs::remove_file(
@@ -243,35 +253,17 @@ fn main() -> ExitCode {
         .enable_all()
         .build()
         .expect("Failed to build tokio runtime")
-        .block_on(async_main(proxy_auth_config))
+        .block_on(async_main(proxy_auth_config, exit))
 }
 
 async fn async_main(
     proxy_auth_config: Option<codeg_lib::web::proxy_auth::ProxyAuthConfig>,
+    exit: ExitTrigger,
 ) -> ExitCode {
-    let port: u16 = std::env::var("CODEG_PORT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(3080);
-    let host = std::env::var("CODEG_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
-
-    // Reserve the port before any startup reconciliation or background work.
-    // A duplicate launch must not mutate the live server's database and only
-    // then discover the port conflict. Keep this listener until axum serves it.
-    let addr = format!("{}:{}", host, port);
-    let listener = match tokio::net::TcpListener::bind(&addr).await {
-        Ok(listener) => listener,
-        Err(e) => {
-            tracing::error!("[SERVER] Failed to bind {}: {}", addr, e);
-            return ExitCode::FAILURE;
-        }
-    };
-    if let Err(e) = codeg_lib::web::socket_inherit::mark_listener_non_inheritable(&listener) {
-        tracing::warn!(
-            "[SERVER][WARN] failed to mark listener non-inheritable: {}",
-            e
-        );
-    }
+    // The personal agent's hooks into the ACP layer and the board.
+    // Process-wide and stateless until the agent's host is built, so first,
+    // before anything could call through them.
+    codeg_lib::personal_agent::bridge::install_hooks();
 
     // Sweep stale ACP binary cache trash (rename-aside fallback artifacts).
     // Detached OS thread: cannot block startup, panics are caught and dropped,
@@ -284,6 +276,11 @@ async fn async_main(
         });
     });
 
+    let port: u16 = std::env::var("CODEG_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3080);
+    let host = std::env::var("CODEG_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
     // CODEG_DATA_DIR was already resolved and absolutized in `main()` so
     // all path resolvers across the process see the same root. Read it
     // back rather than re-deriving the default.
@@ -351,7 +348,9 @@ async fn async_main(
         // bearer credential and must never enter the durable log files or the
         // in-app log viewer. `eprintln!` bypasses the tracing sinks (file +
         // ring buffer); only the local terminal / Docker stderr sees it.
-        eprintln!("[SERVER] No CODEG_TOKEN set; generated an access token (persisted): {token}");
+        eprintln!(
+            "[SERVER] No CODEG_TOKEN set; generated an access token (persisted): {token}"
+        );
         eprintln!("[SERVER] Pin your own by setting the CODEG_TOKEN environment variable.");
     }
 
@@ -359,40 +358,14 @@ async fn async_main(
     // reqwest clients (including the LazyLock in check_app_update) cache the proxy
     // config at build time, so this must run before the first one is constructed.
     codeg_lib::init_proxy_from_db(&db.conn).await;
+    // The usage-limit switches hold from the first session on.
+    codeg_lib::usage_limits::service::init(&db.conn).await;
 
-    // Reclaim orphaned chat scratch dirs (pre-send drafts that never bound to a
-    // conversation, plus dirs left behind by deleted chat conversations).
-    // Background, non-blocking; failures are logged but non-fatal.
-    {
-        let gc_conn = db.conn.clone();
-        let gc_data_dir = data_dir.clone();
-        tokio::spawn(async move {
-            match codeg_lib::commands::conversations::gc_orphan_chat_dirs_core(
-                &gc_conn,
-                &gc_data_dir,
-            )
-            .await
-            {
-                Ok(n) if n > 0 => {
-                    tracing::info!("[SERVER] chat-dir GC: reclaimed {n} orphan scratch dir(s)")
-                }
-                Ok(_) => {}
-                Err(err) => tracing::error!("[SERVER] chat-dir GC failed: {err}"),
-            }
-        });
-    }
-
-    // Empty-open reconcile: **readiness barrier** (awaited), NOT fire-and-forget
-    // like chat-dir GC above. Must complete before AppState/router bind so the
-    // first client `list_open_folder_details` has no junk empty regular opens.
-    // Failure degrades (log only; do not crash).
-    match codeg_lib::commands::folders::reconcile_empty_open_folders_core(&db).await {
-        Ok(ids) if !ids.is_empty() => {
-            tracing::info!("[folders] empty-open reconcile: closed {}", ids.len())
-        }
-        Ok(_) => {}
-        Err(err) => tracing::error!("[folders] empty-open reconcile failed: {err}"),
-    }
+    // "Experimental: Extensions", read once (mirrors lib.rs setup): the
+    // extension host built below follows this switch, and only
+    // `set_experimental_feature` moves it from here on.
+    let extensions_switch =
+        codeg_lib::commands::experimental::ExtensionsSwitch::load(&db.conn).await;
 
     // Create shared broadcaster + internal ACP event bus.
     let broadcaster = Arc::new(WebEventBroadcaster::new());
@@ -405,8 +378,7 @@ async fn async_main(
     // Build AppState
     let pet_state_handle = codeg_lib::pet_state_mapper::new_pet_state_handle();
     let connection_manager = codeg_lib::app_state::default_connection_manager();
-    let chat_channel_manager = codeg_lib::app_state::default_chat_channel_manager();
-    let cli_runs = codeg_lib::cli_run::CliRunService::new(
+    let cli_runs = codeg_lib::cli_run::service::CliRunService::new(
         &db,
         &connection_manager,
         emitter.clone(),
@@ -414,75 +386,98 @@ async fn async_main(
         data_dir.clone(),
         codeg_lib::cli_run::wire::RuntimeKind::Server,
     );
-    let cli_access = codeg_lib::cli_run::CliAccess::new(cli_runs.clone(), data_dir.clone());
-    codeg_lib::personal_agent::host::pin_data_dir(data_dir.clone());
-    let stack = codeg_lib::app_state::build_delegation_stack(
-        &connection_manager,
-        db.conn.clone(),
-        data_dir.clone(),
+    let cli_access = codeg_lib::cli_run::listener::CliAccess::new(cli_runs.clone(), data_dir.clone());
+    // The extension system (mirrors lib.rs setup), dormant while the switch is
+    // off: built before anything that could launch an agent or answer a
+    // command, its bridges into the lower crates installed first, its loopback
+    // routes handed to the listener before it starts; started further down.
+    let terminal_manager = codeg_lib::app_state::default_terminal_manager();
+    let chat_channel_manager = codeg_lib::app_state::default_chat_channel_manager();
+    let extensions = codeg_lib::extensions::ExtensionHost::new(
+        codeg_lib::extensions::HostServices::new(
+            &db,
+            emitter.clone(),
+            acp_event_bus.clone(),
+            &connection_manager,
+            &chat_channel_manager,
+            &terminal_manager,
+            data_dir.clone(),
+        ),
+        extensions_switch.clone(),
     );
-    let chat_authoring_config = stack.authoring.clone();
-    let internal_sessions =
-        match codeg_lib::auto_title::InternalAgentSessionRegistry::load(db.conn.clone(), &data_dir)
-            .await
-        {
-            Ok(reg) => reg,
-            Err(e) => {
-                tracing::error!("[SERVER] failed to load internal session registry: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
-    let _roundtable_registry =
-        match codeg_lib::roundtable::RoundtableSessionRegistry::install_process_discovery(
+    // IM channel sessions are under the channel's own permission policy
+    // (plan deltas D11).
+    extensions.install_process_bridges(Some(chat_channel_manager.explicit_permission_policy()));
+    cli_access.attach_extensions(extensions.clone());
+    let (
+        delegation_broker,
+        delegation_tokens,
+        delegation_socket_path,
+        feedback_config,
+        question_config,
+        session_info_config,
+        chat_authoring_config,
+        browser_tools_config,
+        computer_tools_config,
+    ) = {
+        codeg_lib::personal_agent::host::pin_data_dir(data_dir.clone());
+        codeg_lib::app_state::build_delegation_stack(
+            &connection_manager,
+            db.conn.clone(),
+            data_dir.clone(),
+        )
+    };
+    let internal_sessions = match codeg_lib::auto_title::InternalAgentSessionRegistry::load(
+        db.conn.clone(),
+        &data_dir,
+    )
+    .await
+    {
+        Ok(registry) => registry,
+        Err(error) => {
+            tracing::error!("[SERVER] failed to load internal session registry: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(error) =
+        codeg_lib::roundtable::RoundtableSessionRegistry::install_process_discovery(
             &internal_sessions,
         )
         .await
-        {
-            Ok(registry) => registry,
-            Err(error) => {
-                tracing::error!("[SERVER] roundtable registry recovery failed: {error}");
-                return ExitCode::FAILURE;
-            }
-        };
-    let title_db = Arc::new(codeg_lib::db::AppDatabase {
-        conn: db.conn.clone(),
-    });
-    // Shared gate for settings mutations and claim config snapshots.
-    // Proxy was initialized above; lazy title HTTP still builds client on first use.
+    {
+        tracing::error!("[SERVER] roundtable registry recovery failed: {error}");
+        return ExitCode::FAILURE;
+    }
     let conversation_experience_gate = Arc::new(
         codeg_lib::commands::conversation_experience::ConversationExperienceMutationGate::default(),
     );
     let auto_title_coordinator = codeg_lib::auto_title::build_production_coordinator(
-        title_db,
+        Arc::new(codeg_lib::db::AppDatabase {
+            conn: db.conn.clone(),
+        }),
         connection_manager.clone_ref(),
         chat_channel_manager.clone_ref(),
         emitter.clone(),
         Arc::clone(&conversation_experience_gate),
     );
-    if let Err(e) = auto_title_coordinator.recover_and_start().await {
-        tracing::error!("[SERVER] auto-title recovery failed: {e}");
+    if let Err(error) = auto_title_coordinator.recover_and_start().await {
+        tracing::error!("[SERVER] auto-title recovery failed: {error}");
         return ExitCode::FAILURE;
     }
-    let document_translation = {
-        let translate_db = Arc::new(codeg_lib::db::AppDatabase {
-            conn: db.conn.clone(),
-        });
+    let document_translation =
         codeg_lib::document_translate::build_production_document_translation_service(
-            translate_db,
+            Arc::new(codeg_lib::db::AppDatabase {
+                conn: db.conn.clone(),
+            }),
             connection_manager.clone_ref(),
             Arc::clone(&internal_sessions),
             data_dir.clone(),
-        )
-    };
-    // Load the persisted reference-search limit before constructing the
-    // production registry so the first start observes the operator's cap.
+        );
     let reference_search_limit =
         codeg_lib::commands::conversation_experience::load_settings_from(&db.conn)
             .await
             .map(|settings| settings.reference_search_limit)
-            .unwrap_or(
-                codeg_lib::commands::conversation_experience::DEFAULT_REFERENCE_SEARCH_LIMIT,
-            );
+            .unwrap_or(codeg_lib::commands::conversation_experience::DEFAULT_REFERENCE_SEARCH_LIMIT);
     let reference_search_registry = codeg_lib::reference_search::ReferenceSearchRegistry::new(
         reference_search_limit,
         Arc::new(
@@ -491,12 +486,25 @@ async fn async_main(
             },
         ),
     );
-    {
-        let registry = Arc::clone(&reference_search_registry);
-        tokio::spawn(codeg_lib::reference_search::run_reference_search_sweeper(
-            registry,
-        ));
-    }
+    tokio::spawn(codeg_lib::reference_search::run_reference_search_sweeper(
+        Arc::clone(&reference_search_registry),
+    ));
+    let delegation_metrics = Arc::new(codeg_lib::acp::delegation::metrics::DelegationMetrics::default());
+    let continuation_coordinator =
+        codeg_lib::acp::delegation::continuation::coordinator::production_coordinator(
+            Arc::new(
+                codeg_lib::acp::delegation::continuation::store::DbContinuationStore::new(
+                    db.conn.clone(),
+                ),
+            ),
+            delegation_broker.clone(),
+            delegation_metrics.clone(),
+            Arc::new(connection_manager.clone_ref()),
+        );
+    let delegation_runtime_settings =
+        codeg_lib::commands::delegation::DelegationRuntimeSettings::default();
+    let delegation_leases =
+        Arc::new(codeg_lib::acp::delegation::lease::CompanionLeaseRegistry::new());
     let completion_outbox_dispatcher = Arc::new(
         codeg_lib::acp::delegation::event_emitter::CompletionOutboxDispatcher::new(
             Arc::new(codeg_lib::db::AppDatabase {
@@ -504,18 +512,19 @@ async fn async_main(
             }),
             emitter.clone(),
         )
-        .with_metrics(stack.metrics.clone()),
+        .with_metrics(delegation_metrics.clone()),
     );
+    let roundtable = Arc::new(codeg_lib::roundtable::RoundtableSlot::new());
     let state = Arc::new(AppState {
         db,
         connection_manager,
-        terminal_manager: codeg_lib::app_state::default_terminal_manager(),
+        terminal_manager,
         event_broadcaster: broadcaster,
         acp_event_bus: acp_event_bus.clone(),
         emitter,
         data_dir,
-        internal_sessions: internal_sessions.clone(),
-        auto_title_coordinator: auto_title_coordinator.clone(),
+        internal_sessions,
+        auto_title_coordinator,
         document_translation,
         conversation_experience_gate,
         reference_search_registry,
@@ -525,26 +534,28 @@ async fn async_main(
             codeg_lib::workspace_transfer::WorkspaceTransferManager::new_from_env(),
         ),
         pet_state: pet_state_handle.clone(),
-        delegation_broker: stack.broker.clone(),
-        continuation_coordinator: stack.continuation_coordinator.clone(),
-        delegation_metrics: stack.metrics.clone(),
-        completion_outbox_dispatcher: completion_outbox_dispatcher.clone(),
-        delegation_runtime_settings: stack.runtime_settings.clone(),
-        delegation_tokens: stack.tokens.clone(),
-        delegation_leases: stack.leases.clone(),
-        delegation_socket_path: stack.socket_path.clone(),
-        feedback_config: stack.feedback.clone(),
-        question_config: stack.ask.clone(),
-        session_info_config: stack.sessions.clone(),
+        delegation_broker: delegation_broker.clone(),
+        continuation_coordinator,
+        delegation_metrics,
+        completion_outbox_dispatcher,
+        delegation_runtime_settings,
+        delegation_leases,
+        delegation_tokens: delegation_tokens.clone(),
+        delegation_socket_path: delegation_socket_path.clone(),
+        feedback_config: feedback_config.clone(),
+        question_config: question_config.clone(),
+        session_info_config: session_info_config.clone(),
         chat_authoring_config: chat_authoring_config.clone(),
-        browser_tools_config: stack.browser.clone(),
-        computer_tools_config: stack.computer.clone(),
+        browser_tools_config: browser_tools_config.clone(),
+        computer_tools_config: computer_tools_config.clone(),
         computer_service: std::sync::OnceLock::new(),
         system_op_lock: codeg_lib::app_state::default_system_op_lock(),
         update_state: codeg_lib::app_state::default_update_state(),
-        roundtable: std::sync::Arc::new(codeg_lib::roundtable::RoundtableSlot::new()),
+        roundtable,
         cli_runs,
         cli_access,
+        extensions_switch: extensions_switch.clone(),
+        extensions,
     });
     match codeg_lib::roundtable::build_production_service(
         state.db.conn.clone(),
@@ -553,90 +564,50 @@ async fn async_main(
     )
     .await
     {
-        Ok(service) => {
-            state.roundtable.install(service);
-        }
+        Ok(service) => state.roundtable.install(service),
         Err(error) => {
             tracing::error!("[SERVER] roundtable startup failed: {error}");
             return ExitCode::FAILURE;
         }
     }
-    codeg_lib::app_state::spawn_completion_outbox_dispatcher(completion_outbox_dispatcher);
     state
         .connection_manager
         .install_chat_channel(state.chat_channel_manager.clone_ref());
 
     // Logging phase 3: wire the emitter so the Logs viewer's live tail
     // (`logs://appended`) reaches WS clients.
-    if let Some(hub) = codeg_lib::logging::hub::log_hub() {
-        hub.set_emitter(state.emitter.clone());
-    }
+    codeg_lib::logging::attach_event_emitter(state.emitter.clone());
 
-    // Apply persisted delegation settings (depth, enabled, route, watchdog)
-    // before the listener starts accepting so even the first companion request
-    // sees the operator's configured behavior. Broker config and the runtime
-    // watch snapshot come from one clamped load. Cancellation is handled
+    // Apply persisted delegation settings (depth, enabled) before
+    // the listener starts accepting so even the first companion request
+    // sees the operator's configured behavior. Cancellation is handled
     // out-of-band via MCP `notifications/cancelled` — no broker-side
     // timeout to apply here.
     codeg_lib::commands::delegation::apply_persisted_config(
         &state.db.conn,
-        &stack.broker,
-        &stack.runtime_settings,
+        &delegation_broker,
+        &state.delegation_runtime_settings,
     )
     .await;
     // Same for the live-feedback enable flag, so the first companion launch
     // sees the operator's configured behavior.
-    codeg_lib::commands::feedback::apply_persisted_feedback_config(&state.db.conn, &stack.feedback)
-        .await;
+    codeg_lib::commands::feedback::apply_persisted_feedback_config(
+        &state.db.conn,
+        &feedback_config,
+    )
+    .await;
     // Same for the ask-user-question enable flag.
-    codeg_lib::commands::question::apply_persisted_question_config(&state.db.conn, &stack.ask)
-        .await;
+    codeg_lib::commands::question::apply_persisted_question_config(
+        &state.db.conn,
+        &question_config,
+    )
+    .await;
     // Same for the get-session-info enable flag.
     codeg_lib::commands::session_info::apply_persisted_session_info_config(
         &state.db.conn,
-        &stack.sessions,
+        &session_info_config,
     )
     .await;
-
-    // After migrations + settings, before the listener accepts: reconcile
-    // Broker children first, then continuation parents. Fail-closed: do not
-    // start the listener (or continue accepting work) when either step fails.
-    if let Err(e) = codeg_lib::acp::delegation::broker::DelegationBroker::require_reconcile_ok(
-        stack.broker.reconcile_running_on_startup().await,
-    ) {
-        tracing::error!("[delegation][FATAL] {e}; aborting startup.");
-        return ExitCode::from(2);
-    }
-    match stack.continuation_coordinator.reconcile_on_startup().await {
-        Ok(reconciled) => tracing::info!(
-            reconciled,
-            "[delegation] continuation startup reconciliation complete"
-        ),
-        Err(error) => {
-            tracing::error!(
-                "[delegation][FATAL] continuation startup reconciliation failed: {error}; aborting startup."
-            );
-            return ExitCode::from(2);
-        }
-    }
-
-    // Soft supervisor: after reconcile (fail-closed preserved), before/with
-    // the listener. Observe-only — no cancel/settle/route capability.
-    codeg_lib::app_state::spawn_delegation_supervisor(
-        stack.broker.clone(),
-        state.connection_manager.clone_ref(),
-        &stack.runtime_settings,
-    );
-
-    // Tool-execution cancel supervisor: load clamped settings into the live
-    // registry first (empty in-memory leases; boot reconciliation covers old
-    // in_progress rows), then start the single coalescing+periodic scan loop.
-    codeg_lib::commands::tool_watchdog::apply_persisted_tool_watchdog_settings(
-        &state.db.conn,
-        &state.connection_manager,
-    )
-    .await;
-    codeg_lib::app_state::spawn_tool_watchdog_supervisor(state.connection_manager.clone_ref());
     // Same for the chat-authoring flags, so the first companion launch knows
     // whether to advertise `create_automation` / `create_work_task`.
     codeg_lib::commands::chat_authoring::apply_persisted_chat_authoring_config(
@@ -714,63 +685,55 @@ async fn async_main(
     // through the broker. Path is PID-scoped, so the listener owns it for
     // the lifetime of the process.
     {
-        if let Some(runs) = stack.broker.run_store() {
-            runs.set_workflow_emitter(state.emitter.clone());
-        }
-        let listener =
-            codeg_lib::acp::delegation::listener::DelegationListener::new_with_workflow_emitter(
-                stack.broker,
-                stack.tokens,
-                stack.leases,
-                Arc::new(codeg_lib::acp::manager::ConnectionManagerParentLookup {
-                    manager: Arc::new(state.connection_manager.clone_ref()),
+        let listener = codeg_lib::acp::delegation::listener::DelegationListener::new(
+            delegation_broker,
+            delegation_tokens,
+            Arc::new(codeg_lib::acp::manager::ConnectionManagerParentLookup {
+                manager: Arc::new(state.connection_manager.clone_ref()),
+            }),
+            Arc::new(codeg_lib::acp::manager::ConnectionManagerFeedbackLookup {
+                manager: Arc::new(state.connection_manager.clone_ref()),
+            }),
+            Arc::new(codeg_lib::acp::manager::ConnectionManagerQuestionLookup {
+                manager: Arc::new(state.connection_manager.clone_ref()),
+            }),
+            Arc::new(codeg_lib::commands::session_info::DbSessionInfoLookup::new(
+                Arc::new(codeg_lib::db::AppDatabase {
+                    conn: state.db.conn.clone(),
                 }),
-                Arc::new(codeg_lib::acp::manager::ConnectionManagerFeedbackLookup {
-                    manager: Arc::new(state.connection_manager.clone_ref()),
+            )),
+            Arc::new(codeg_lib::work_task::EngineWorkTaskTools),
+            Arc::new(codeg_lib::commands::chat_authoring::DbChatAuthoring::new(
+                Arc::new(codeg_lib::db::AppDatabase {
+                    conn: state.db.conn.clone(),
                 }),
-                Arc::new(codeg_lib::acp::manager::ConnectionManagerQuestionLookup {
-                    manager: Arc::new(state.connection_manager.clone_ref()),
-                }),
-                Arc::new(codeg_lib::commands::session_info::DbSessionInfoLookup::new(
-                    Arc::new(codeg_lib::db::AppDatabase {
-                        conn: state.db.conn.clone(),
-                    }),
-                    state.internal_sessions.clone(),
-                )),
-                state.connection_manager.wait_cancel_registry(),
                 state.emitter.clone(),
-                Arc::new(codeg_lib::work_task::EngineWorkTaskTools),
-                Arc::new(codeg_lib::commands::chat_authoring::DbChatAuthoring::new(
-                    Arc::new(codeg_lib::db::AppDatabase {
-                        conn: state.db.conn.clone(),
-                    }),
-                    state.emitter.clone(),
-                    chat_authoring_config.clone(),
-                )),
-                // No native webviews in this process: what a web user sees in a
-                // "browser tab" is an iframe their own browser renders, which
-                // nothing here can reach.
-                Arc::new(codeg_lib::acp::browser_tools::NoBrowserTabs),
-                // The screen this server runs on, where it is let share it
-                // (`CODEG_COMPUTER_USE`); none otherwise.
-                match state.computer_service.get() {
-                    Some(service) => Arc::new(codeg_lib::commands::computer::McpComputerTools::new(
-                        service.clone(),
-                    ))
-                        as Arc<dyn codeg_lib::acp::computer_tools::ComputerToolAccess>,
-                    None => Arc::new(codeg_lib::acp::computer_tools::NoComputerDesktop),
-                },
-                Arc::new(codeg_lib::acp::result_tool::ConnectionManagerResultLookup {
-                    manager: Arc::new(state.connection_manager.clone_ref()),
-                }),
-            );
+                chat_authoring_config.clone(),
+            )),
+            // No native webviews in this process: what a web user sees in a
+            // "browser tab" is an iframe their own browser renders, which
+            // nothing here can reach.
+            Arc::new(codeg_lib::acp::browser_tools::NoBrowserTabs),
+            // The screen this server runs on, where it is let share it
+            // (`CODEG_COMPUTER_USE`); none otherwise.
+            match state.computer_service.get() {
+                Some(service) => Arc::new(codeg_lib::commands::computer::McpComputerTools::new(
+                    service.clone(),
+                ))
+                    as Arc<dyn codeg_lib::acp::computer_tools::ComputerToolAccess>,
+                None => Arc::new(codeg_lib::acp::computer_tools::NoComputerDesktop),
+            },
+            Arc::new(codeg_lib::acp::result_tool::ConnectionManagerResultLookup {
+                manager: Arc::new(state.connection_manager.clone_ref()),
+            }),
+        );
         // Bind through the service handle rather than a bare `listener.run`
         // spawn: it keeps the bind error and the accept-loop handle around, so
         // the workspace status indicator can report why the broker socket is
         // down and rebind it without restarting the server.
         let service = codeg_lib::acp::delegation::service::DelegationService::new(
             listener,
-            stack.socket_path.clone(),
+            delegation_socket_path.clone(),
         );
         codeg_lib::acp::delegation::service::install(service.clone());
         tokio::spawn(async move {
@@ -798,9 +761,6 @@ async fn async_main(
             state.data_dir.clone(),
             state.connection_manager.clone_ref(),
             state.emitter.clone(),
-            codeg_lib::chat_channel::command_dispatcher::ChatCommandRuntimeContext {
-                runtime: state.delegation_runtime_settings.clone(),
-            },
         )
         .await;
 
@@ -829,14 +789,15 @@ async fn async_main(
 
     // Spawn the idle sweep so connections abandoned without an explicit
     // disconnect (e.g. browser tab closed, panic survivors) are reaped.
-    // Override the 15-minute default via `CODEG_ACP_IDLE_TIMEOUT_SECS`.
-    // Zero disables Ready/legacy idle reclaim while lease and failed-record
-    // maintenance continue.
-    tokio::spawn(codeg_lib::idle_sweep_task(
-        state.connection_manager.clone_ref(),
-        codeg_lib::idle_timeout_from_env(),
-        std::time::Duration::from_secs(codeg_lib::SWEEP_INTERVAL_SECS),
-    ));
+    // Override the 60-second default via `CODEG_ACP_IDLE_TIMEOUT_SECS`
+    // (set to `0` to disable).
+    if let Some(idle_timeout) = codeg_lib::idle_timeout_from_env() {
+        tokio::spawn(codeg_lib::idle_sweep_task(
+            state.connection_manager.clone_ref(),
+            idle_timeout,
+            std::time::Duration::from_secs(codeg_lib::SWEEP_INTERVAL_SECS),
+        ));
+    }
 
     // Reclaim scratch directories lost track of mid-session. Deliberately NOT
     // gated on `idle_timeout_from_env` like the sweep above: setting
@@ -862,7 +823,6 @@ async fn async_main(
         state.emitter.clone(),
         state.acp_event_bus.clone(),
         state.data_dir.clone(),
-        state.delegation_runtime_settings.clone(),
     ) {
         tokio::spawn(codeg_lib::automation::run_automation_engine(engine));
     }
@@ -881,7 +841,6 @@ async fn async_main(
         state.connection_manager.clone_ref(),
         state.emitter.clone(),
         state.acp_event_bus.clone(),
-        state.internal_sessions.clone(),
         state.data_dir.clone(),
     ) {
         tokio::spawn(codeg_lib::work_task::run_task_engine(engine));
@@ -933,7 +892,8 @@ async fn async_main(
 
     // The Harness update check (mirrors lib.rs setup): daily, in the
     // background, only tells (but switches off a plugin's autorun parts SRN
-    // no longer vouches for); not started under CODEG_HARNESS=off.
+    // no longer vouches for); under CODEG_HARNESS=off it asks SRN nothing
+    // and only runs the self-installed extensions' checks.
     if let Some(checker) =
         codeg_lib::harness::updates::build(&state.data_dir, state.emitter.clone(), &state.db)
     {
@@ -1003,6 +963,59 @@ async fn async_main(
         shutdown_signal,
     );
 
+    // Bind
+    let addr = format!("{}:{}", host, port);
+    let listener = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            tracing::error!("[SERVER] Failed to bind {}: {}", addr, e);
+            return ExitCode::from(1);
+        }
+    };
+
+    if let Err(e) = codeg_lib::web::socket_inherit::mark_listener_non_inheritable(&listener) {
+        tracing::warn!(
+            "[SERVER][WARN] failed to mark listener non-inheritable: {}",
+            e
+        );
+    }
+
+    // The hand-over: from here on SIGTERM / SIGINT (Windows: Ctrl+C, console
+    // close, logoff, shutdown) and a closed standalone stdin fire the trigger
+    // instead of ending the process on the spot, and the serve loop below
+    // takes it (one that comes before the loop is kept by the trigger). The
+    // listeners are in place when this returns; once the trigger fired,
+    // another signal kills the extension processes and MCP servers and ends
+    // the process at once.
+    let extensions = Arc::clone(&state.extensions);
+    let _signals = listen_for_exit_signals(exit.clone(), move || {
+        extensions.kill_now();
+    });
+    if PHASE
+        .compare_exchange(STARTING, SERVING, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        // The stdin watchdog is ending the process; start nothing more.
+        std::future::pending::<()>().await;
+    }
+
+    // Command-line access, unless the setting is off. Every return after this
+    // point stops it again (the serve error path and the end of `main`).
+    state.cli_access.start_if_enabled(&state.db.conn).await;
+
+    // Extensions start (a pending backup restore was applied before the
+    // database opened): replay the cleanup log, play back stop intents,
+    // activate what is enabled — nothing while the switch is off. Never fatal.
+    // Every return after this point shuts them down again.
+    {
+        let host = state.extensions.clone();
+        tokio::spawn(async move {
+            if let Err(error) = host.start().await {
+                tracing::warn!("[extensions] startup: {error}");
+            }
+        });
+    }
+
     let local_addr = listener.local_addr().ok();
     let actual_port = local_addr.map(|a| a.port()).unwrap_or(port);
     // `CODEG_HOST` may be `localhost` or a bracketed IPv6 (`[::1]`); advertise
@@ -1012,11 +1025,9 @@ async fn async_main(
     // Publish runtime state so the settings page (served by us) shows
     // the truth — running on `actual_port` with this token — instead of
     // the placeholder "stopped" that triggers the stale-port banner.
-    state.web_server_state.mark_externally_running(
-        advertised_host.clone(),
-        actual_port,
-        token.clone(),
-    );
+    state
+        .web_server_state
+        .mark_externally_running(advertised_host.clone(), actual_port, token.clone());
     let addresses = addresses_for_bind(&advertised_host, actual_port);
 
     // Token on stderr ONLY (bearer credential — keep it out of the log files
@@ -1045,73 +1056,57 @@ async fn async_main(
         tracing::info!("  {}", addr);
     }
 
-    let connection_manager = state.connection_manager.clone_ref();
-    let shutdown_for_serve = state.web_server_state.shutdown_signal();
-    let shutdown_for_axum = shutdown_for_serve.clone();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
-                shutdown_for_axum.wait().await;
-            })
-            .await
-    });
-
-    wait_for_shutdown_signal().await;
-    tracing::info!("[SERVER] shutdown signal received; stopping accept then draining ACP");
-    connection_manager.begin_shutdown();
-    shutdown_for_serve.trigger();
-    connection_manager.wait_for_admissions().await;
-    match server.await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            tracing::error!("[SERVER] Server error: {}", e);
-            state.cli_access.stop().await;
-            return ExitCode::from(1);
+    // Serve until the server fails or anything asks it to stop: a signal, the
+    // standalone parent going away. Not `with_graceful_shutdown`: an open
+    // WebSocket would keep it waiting.
+    let failed = tokio::select! {
+        served = axum::serve(listener, router) => match served {
+            Ok(()) => false,
+            Err(e) => {
+                tracing::error!("[SERVER] Server error: {}", e);
+                true
+            }
+        },
+        cause = exit.fired() => {
+            tracing::info!("[SERVER] stopping ({cause:?})");
+            false
         }
-        Err(e) => {
-            tracing::error!("[SERVER] Server join error: {}", e);
-            state.cli_access.stop().await;
-            return ExitCode::from(1);
-        }
+    };
+    exit.trigger(ExitCause::Requested);
+    finish_server(&state).await;
+    if failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
     }
-    connection_manager
-        .drain_for_shutdown(codeg_lib::acp::termination::AcpDisconnectOrigin::ApplicationShutdown)
-        .await;
-    if let Some(service) = state.roundtable.current() {
-        if let Err(error) = service.shutdown().await {
-            tracing::error!("[SERVER] roundtable shutdown failed: {error}");
-        }
-    }
-    codeg_lib::acp::terminal_runtime::kill_all_registered_acp_terminals().await;
-    // No CLI may find this process once it is gone.
-    state.cli_access.stop().await;
-    // Graceful shutdown: release any live office watch preview servers
-    // (kill_on_drop is the backstop, but this frees their ports promptly).
-    codeg_lib::office_watch::stop_all_office_watches();
-    ExitCode::SUCCESS
 }
 
-async fn wait_for_shutdown_signal() {
+/// The server's one shutdown path once its [`ExitTrigger`] fired (plan §5,
+/// deltas D54).
+async fn finish_server(state: &Arc<AppState>) {
+    // Open WebSocket handlers end with the server.
+    state.web_server_state.shutdown_signal().trigger();
+    // No CLI may find this process once it is going, so nothing starts new
+    // agents or terminals behind the shutdown below (this also removes the
+    // discovery file).
+    state.cli_access.stop().await;
+    // No new extension starts, extensions get 5 s (then are killed), and
+    // side by side every agent connection and every terminal goes (CCR
+    // R1-2: takes the shared state).
+    shut_down_server(state).await;
+    // The discovery file once more (gone already when `cli_access` had
+    // published it) and the broker socket: nothing else removes them.
+    let _ = std::fs::remove_file(codeg_lib::cli_run::discovery::file_for(
+        &state.data_dir,
+        std::process::id(),
+    ));
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut sigterm = match signal(SignalKind::terminate()) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!("[SERVER] could not install SIGTERM handler: {e}");
-                let _ = tokio::signal::ctrl_c().await;
-                return;
-            }
-        };
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = sigterm.recv() => {}
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
+    let _ = std::fs::remove_file(codeg_lib::acp::delegation::listener::default_socket_path(
+        &std::env::temp_dir(),
+    ));
+    // Release any live office watch preview servers (kill_on_drop is the
+    // backstop, but this frees their ports promptly).
+    codeg_lib::office_watch::stop_all_office_watches();
 }
 
 /// Whether whoever runs this server lets it share the screen it runs on with
@@ -1157,57 +1152,6 @@ fn default_data_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn occupied_port_exits_before_initializing_data_directory() {
-        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = occupied.local_addr().unwrap().port().to_string();
-        let temp = tempfile::tempdir().unwrap();
-        // Any attempt to open the database here fails: a duplicate server
-        // must reject the occupied port before touching persistent state.
-        let data_dir = temp.path().join("not-a-directory");
-        std::fs::write(&data_dir, b"untouched").unwrap();
-        temp_env::with_vars(
-            [
-                ("CODEG_HOST", Some("127.0.0.1")),
-                ("CODEG_PORT", Some(port.as_str())),
-                ("CODEG_DATA_DIR", data_dir.to_str()),
-            ],
-            || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                assert_eq!(runtime.block_on(async_main(None)), ExitCode::FAILURE);
-            },
-        );
-        assert_eq!(std::fs::read(data_dir).unwrap(), b"untouched");
-    }
-
-    #[test]
-    fn removed_completion_protocol_environment_exits_with_code_two() {
-        for variable in [
-            "CODEG_COMPLETION_PROTOCOL_MODE",
-            "CODEG_COMPLETION_PROTOCOL_OVERRIDES",
-        ] {
-            for value in ["v1", "v2_shadow", "v2_enforce"] {
-                let other = if variable == "CODEG_COMPLETION_PROTOCOL_MODE" {
-                    "CODEG_COMPLETION_PROTOCOL_OVERRIDES"
-                } else {
-                    "CODEG_COMPLETION_PROTOCOL_MODE"
-                };
-                temp_env::with_vars([(variable, Some(value)), (other, None::<&str>)], || {
-                    let error = codeg_lib::acp::delegation::workflow::reject_removed_completion_protocol_configuration()
-                            .expect_err("removed configuration must fail server startup");
-                    let (exit_code, message) = completion_protocol_configuration_failure(error);
-                    assert_eq!(exit_code, 2);
-                    assert!(message.contains("completion_protocol_configuration_removed"));
-                    assert!(message.contains(variable));
-                    assert!(message.contains("remove"));
-                });
-            }
-        }
-    }
 
     /// Only the desktop app's own executable beside the server counts.
     #[test]

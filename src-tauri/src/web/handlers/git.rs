@@ -258,6 +258,7 @@ pub async fn git_has_merge_head(
 #[serde(rename_all = "camelCase")]
 pub struct GitPushInfoParams {
     pub path: String,
+    /// Target branch; omitted means the checked-out one.
     pub branch: Option<String>,
 }
 
@@ -289,14 +290,23 @@ pub struct GitWorktreeAddParams {
     pub path: String,
     pub branch_name: String,
     pub worktree_path: String,
+    #[serde(default)]
+    pub base: Option<String>,
 }
 
+/// Answers the path the worktree was created at (an extension's
+/// `worktree.create.before` may have chosen another, plan §7.6).
 pub async fn git_worktree_add(
     Json(params): Json<GitWorktreeAddParams>,
-) -> Result<Json<()>, AppCommandError> {
-    folder_commands::git_worktree_add(params.path, params.branch_name, params.worktree_path, None)
-        .await?;
-    Ok(Json(()))
+) -> Result<Json<String>, AppCommandError> {
+    let created = folder_commands::git_worktree_add(
+        params.path,
+        params.branch_name,
+        params.worktree_path,
+        params.base,
+    )
+    .await?;
+    Ok(Json(created))
 }
 
 pub async fn git_checkout(
@@ -515,18 +525,17 @@ pub async fn git_remove_worktree(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<GitRemoveWorktreeParams>,
 ) -> Result<Json<folder_commands::GitWorktreeRemoval>, AppCommandError> {
-    Ok(Json(
-        folder_commands::git_remove_worktree_core(
-            &state.emitter,
-            &state.db,
-            params.path,
-            params.branch_name,
-            params.source_folder_id,
-            params.delete_branch,
-            params.force,
-        )
-        .await?,
-    ))
+    let result = folder_commands::git_remove_worktree_core(
+        &state.emitter,
+        &state.db,
+        params.path,
+        params.branch_name,
+        params.source_folder_id,
+        params.delete_branch,
+        params.force,
+    )
+    .await?;
+    Ok(Json(result))
 }
 
 #[derive(Deserialize)]
@@ -651,17 +660,17 @@ pub async fn git_update_branch(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<GitUpdateBranchParams>,
 ) -> Result<Json<folder_commands::GitPullResult>, AppCommandError> {
-    Ok(Json(
-        folder_commands::git_update_branch_core(
-            &params.path,
-            &params.branch,
-            params.is_remote,
-            params.credentials.as_ref(),
-            &state.db,
-            &state.data_dir,
-        )
-        .await?,
-    ))
+    let db = &state.db;
+    let result = folder_commands::git_update_branch_core(
+        &params.path,
+        &params.branch,
+        params.is_remote,
+        params.credentials.as_ref(),
+        db,
+        &state.data_dir,
+    )
+    .await?;
+    Ok(Json(result))
 }
 
 #[derive(Deserialize)]
@@ -670,6 +679,7 @@ pub struct GitPushParams {
     pub folder_id: Option<i32>,
     pub path: String,
     pub remote: Option<String>,
+    /// Target branch; omitted means the checked-out one.
     pub branch: Option<String>,
     pub credentials: Option<GitCredentials>,
 }

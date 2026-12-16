@@ -35,6 +35,9 @@ export interface ResolveDefaultAgentResult {
    * `folderDefault` or `inherit` (those are explicit user intent).
    */
   provisional: boolean
+  /** Which rule decided. Not derivable from `provisional`: a fresh fallback is
+   *  as settled as an explicit choice, yet nobody chose it. */
+  source: "folderDefault" | "inherit" | "fallback"
 }
 
 /**
@@ -67,10 +70,14 @@ export function resolveDefaultAgent(
 ): ResolveDefaultAgentResult {
   const { folderDefault, inherit, folderRecent, sortedTypes, fresh } = input
   if (folderDefault) {
-    return { agentType: folderDefault, provisional: false }
+    return {
+      agentType: folderDefault,
+      provisional: false,
+      source: "folderDefault",
+    }
   }
   if (inherit) {
-    return { agentType: inherit, provisional: false }
+    return { agentType: inherit, provisional: false, source: "inherit" }
   }
   if (folderRecent) {
     if (!fresh) {
@@ -81,7 +88,15 @@ export function resolveDefaultAgent(
     }
   }
   if (sortedTypes.length > 0) {
-    return { agentType: sortedTypes[0], provisional: !fresh }
+    return {
+      agentType: sortedTypes[0],
+      provisional: !fresh,
+      source: "fallback",
+    }
   }
-  return { agentType: AGENT_DISPLAY_ORDER[0], provisional: !fresh }
+  return {
+    agentType: AGENT_DISPLAY_ORDER[0],
+    provisional: !fresh,
+    source: "fallback",
+  }
 }

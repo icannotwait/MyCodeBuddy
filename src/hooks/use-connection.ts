@@ -1,29 +1,23 @@
 "use client"
 
 import { useCallback, useMemo, useRef, useSyncExternalStore } from "react"
-import type { AcpDisconnectOrigin, PromptRewindTarget } from "@/lib/api"
-import type { AcpPromptContext } from "@/lib/types"
+import type { PromptRewindTarget } from "@/lib/api"
 import {
   useAcpActions,
   useConnectionStore,
   getCachedSelectors,
   type ClaudeApiRetryState,
-  type ConnectionIntent,
   type ConnectErrorInfo,
   type ConnectionState,
   type PendingPermission,
   type PendingUserMessage,
   type PendingQuestion,
-  type SharedConnectionState,
 } from "@/contexts/acp-connections-context"
 import type {
   AgentType,
   AvailableCommandInfo,
   ConfigStaleKind,
   ConnectionStatus,
-  ContinuationWaitingProjection,
-  DelegationRoutePolicy,
-  DelegationRouteSnapshot,
   PendingPlanApprovalState,
   PendingQuestionState,
   PromptCapabilitiesInfo,
@@ -34,9 +28,8 @@ import type {
   BackgroundOutstandingTask,
   SessionFailureRecord,
   SessionModeStateInfo,
-  SnapshotTruncation,
+  PromptHandle,
   PromptInputBlock,
-  PromptEnqueueResult,
 } from "@/lib/types"
 import {
   EMPTY_TOOL_APPROVALS,
@@ -73,7 +66,6 @@ export interface UseConnectionReturn {
    * unaffected) — otherwise the attach subscription leaks past tab close.
    */
   isViewer: boolean
-  sharedSession: SharedConnectionState | null
   status: ConnectionStatus | null
   /** Why the last `connect()` for this contextKey failed, as the provider
    *  published it (the toast and the status chip read the same record), or
@@ -127,11 +119,8 @@ export interface UseConnectionReturn {
    *  (see `lib/async-tasks.ts`). Retained after they settle; the strip filters
    *  to the live ones. `[]` when the connection has none. */
   asyncTasks: AsyncTaskRecord[]
-  /** Omission counts from the latest accepted snapshot. `null` until one arrives. */
-  snapshotTruncation: SnapshotTruncation | null
   error: string | null
   loadError: string | null
-  loadErrorCode: string | null
   /** Runnable recovery for `loadError` (today `codex unarchive <id>`), or
    *  null when the failure has none. Carried separately from the localized
    *  message so the banner can offer it as a copy action. */
@@ -152,28 +141,6 @@ export interface UseConnectionReturn {
    *  teardown (`shouldDisconnectOnUnmount`) spares a connection whose agent CLI
    *  still has background work to finish. */
   backgroundOutstanding: number
-  /** Epoch ms while a settled background task's follow-up reply is still being
-   *  generated/surfaced (cleared when overlay turns arrive). Drives the chip's
-   *  transient "syncing results" state so the gap after the running count
-   *  disappears isn't a blank void. */
-  backgroundSettleSyncingSince: number | null
-  /**
-   * Authoritative route snapshot from the backend. `null` until hydrate or
-   * when the server omitted the field. Never derived from live settings.
-   */
-  delegationRoute: DelegationRouteSnapshot | null
-  /**
-   * Durable continuation waiting projection. Independent of connection status
-   * and turn_in_flight. `null` when this conversation is not waiting.
-   */
-  waitingForSubagents: ContinuationWaitingProjection | null
-  /**
-   * Actionable tool-watchdog projections keyed by lease_id (`{}` when none).
-   */
-  toolWatchdogProjections: Record<
-    string,
-    import("@/lib/types").ToolWatchdogProjection
-  >
   /** Those tasks one by one — the background sub-agents the composer's
    *  running list shows after their turn ended. See
    *  `ConnectionState.backgroundTasks`. */
@@ -187,13 +154,9 @@ export interface UseConnectionReturn {
     agentType: AgentType,
     workingDir?: string,
     sessionId?: string,
-    conversationId?: number,
-    delegationRouteOverride?: DelegationRoutePolicy | null,
-    ownerOperationId?: string | null,
-    intent?: ConnectionIntent,
-    retryObserverDiscovery?: boolean
+    conversationId?: number
   ) => Promise<void>
-  disconnect: (reason?: boolean | AcpDisconnectOrigin) => Promise<void>
+  disconnect: (onlyIfIdle?: boolean) => Promise<void>
   /** Restart the session (disconnect + resume same sessionId) so it picks up
    *  current agent/model settings. Returns `true` if it actually restarted,
    *  `false` on a no-op (viewer / delegation child / no connection). */
@@ -206,10 +169,13 @@ export interface UseConnectionReturn {
       folderId?: number | null
       conversationId?: number | null
       clientMessageId?: string | null
-      promptContext?: AcpPromptContext
       rewind?: PromptRewindTarget | null
+      /** A held prompt's handle, sent instead of `blocks`. */
+      promptHandle?: PromptHandle | null
+      /** See `AcpActions.sendPrompt`. */
+      onDispatch?: () => void
     }
-  ) => Promise<PromptEnqueueResult | null>
+  ) => Promise<boolean>
   setMode: (modeId: string) => Promise<void>
   setConfigOption: (
     configId: string,
@@ -330,7 +296,6 @@ export function useConnection(contextKey: string): UseConnectionReturn {
   const connectionId = connection?.connectionId ?? null
   const agentType = connection?.agentType ?? null
   const isViewer = connection?.isViewer ?? false
-  const sharedSession = connection?.sharedSession ?? null
   // An in-flight `connect()` IS "connecting", even though the store has no
   // entry for it yet: the backend call that creates one only returns after the
   // agent has spawned, handshaken and resumed the session, so reporting `null`
@@ -379,21 +344,14 @@ export function useConnection(contextKey: string): UseConnectionReturn {
   const sessionFailures = connection?.sessionFailures ?? EMPTY_SESSION_FAILURES
   const toolApprovals = connection?.toolApprovals ?? EMPTY_TOOL_APPROVALS
   const asyncTasks = connection?.asyncTasks ?? EMPTY_ASYNC_TASKS
-  const snapshotTruncation = connection?.snapshotTruncation ?? null
   const error = connection?.error ?? null
   const loadError = connection?.loadError ?? null
-  const loadErrorCode = connection?.loadErrorCode ?? null
   const loadErrorCommand = connection?.loadErrorCommand ?? null
   const configStale = connection?.configStale ?? false
   const configStaleKind = connection?.configStaleKind ?? null
   const configStaleDismissed = connection?.configStaleDismissed ?? false
   const isDelegationChild = connection?.isDelegationChild ?? false
   const backgroundOutstanding = connection?.backgroundOutstanding ?? 0
-  const backgroundSettleSyncingSince =
-    connection?.backgroundSettleSyncingSince ?? null
-  const delegationRoute = connection?.delegationRoute ?? null
-  const waitingForSubagents = connection?.waitingForSubagents ?? null
-  const toolWatchdogProjections = connection?.toolWatchdogProjections ?? {}
   const backgroundTasks = connection?.backgroundTasks ?? EMPTY_BACKGROUND_TASKS
   const delegatedChildren =
     connection?.delegatedChildren ?? EMPTY_DELEGATED_CHILDREN
@@ -403,22 +361,14 @@ export function useConnection(contextKey: string): UseConnectionReturn {
       agentType: AgentType,
       workingDir?: string,
       sessionId?: string,
-      conversationId?: number,
-      delegationRouteOverride?: DelegationRoutePolicy | null,
-      ownerOperationId?: string | null,
-      intent: ConnectionIntent = "own_or_observe",
-      retryObserverDiscovery = false
+      conversationId?: number
     ) =>
       actions.connect(
         contextKey,
         agentType,
         workingDir,
         sessionId,
-        conversationId,
-        delegationRouteOverride,
-        ownerOperationId,
-        intent,
-        retryObserverDiscovery
+        conversationId
       ),
     [actions, contextKey]
   )
@@ -427,9 +377,9 @@ export function useConnection(contextKey: string): UseConnectionReturn {
   // are closing a surface, and only a caller that reports a restart back to the
   // user (see `reapplyConfig`) has anything to do with that answer.
   const disconnect = useCallback(
-    async (reason?: boolean | AcpDisconnectOrigin) => {
-      if (reason === true) await actions.disconnectIfIdle(contextKey)
-      else await actions.disconnect(contextKey, reason)
+    async (onlyIfIdle?: boolean) => {
+      if (onlyIfIdle) await actions.disconnectIfIdle(contextKey)
+      else await actions.disconnect(contextKey)
     },
     [actions, contextKey]
   )
@@ -441,8 +391,9 @@ export function useConnection(contextKey: string): UseConnectionReturn {
         folderId?: number | null
         conversationId?: number | null
         clientMessageId?: string | null
-        promptContext?: AcpPromptContext
         rewind?: PromptRewindTarget | null
+        promptHandle?: PromptHandle | null
+        onDispatch?: () => void
       }
     ) => actions.sendPrompt(contextKey, blocks, opts),
     [actions, contextKey]
@@ -507,7 +458,6 @@ export function useConnection(contextKey: string): UseConnectionReturn {
       connectionId,
       agentType,
       isViewer,
-      sharedSession,
       status,
       connectError,
       promptCapabilities,
@@ -534,20 +484,14 @@ export function useConnection(contextKey: string): UseConnectionReturn {
       sessionFailures,
       toolApprovals,
       asyncTasks,
-      snapshotTruncation,
       error,
       loadError,
-      loadErrorCode,
       loadErrorCommand,
       configStale,
       configStaleKind,
       configStaleDismissed,
       isDelegationChild,
       backgroundOutstanding,
-      backgroundSettleSyncingSince,
-      delegationRoute,
-      waitingForSubagents,
-      toolWatchdogProjections,
       backgroundTasks,
       delegatedChildren,
       connect,
@@ -568,7 +512,6 @@ export function useConnection(contextKey: string): UseConnectionReturn {
       connectionId,
       agentType,
       isViewer,
-      sharedSession,
       status,
       connectError,
       promptCapabilities,
@@ -595,20 +538,14 @@ export function useConnection(contextKey: string): UseConnectionReturn {
       sessionFailures,
       toolApprovals,
       asyncTasks,
-      snapshotTruncation,
       error,
       loadError,
-      loadErrorCode,
       loadErrorCommand,
       configStale,
       configStaleKind,
       configStaleDismissed,
       isDelegationChild,
       backgroundOutstanding,
-      backgroundSettleSyncingSince,
-      delegationRoute,
-      waitingForSubagents,
-      toolWatchdogProjections,
       backgroundTasks,
       delegatedChildren,
       connect,

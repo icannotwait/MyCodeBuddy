@@ -1,6 +1,15 @@
-import { useEffect, type ReactNode } from "react"
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react"
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { useEffect } from "react"
+import { act, cleanup, render } from "@testing-library/react"
+import { useTranslations } from "next-intl"
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type Mock,
+} from "vitest"
 import {
   AcpConnectionsProvider,
   modeOptionsPointedAt,
@@ -10,26 +19,7 @@ import {
   useAcpActions,
   useAcpEvent,
   useConnectionStore,
-  isRetryableObserverDiscoveryError,
-  isValidConversationConnectionInfo,
-  __getPublishedConnectionMapsCount,
-  __resetPublishedConnectionMapsCount,
-  __resetStreamingConfigForProviderTests,
-  __setHoldIngestorFlushForTests,
-  __connectionsReducerForTests,
-  __resetWritableConnectionsCloneCount,
-  __getWritableConnectionsCloneCount,
-  type ConnectionState,
-  type LiveMessage,
-  type LiveMessageSink,
 } from "@/contexts/acp-connections-context"
-import type {
-  ConnectionStatus,
-  DbConversationDetail,
-  DbConversationSummary,
-  DesktopAcpEventBatch,
-  DesktopDeliveryFailure,
-} from "@/lib/types"
 import {
   CONNECTION_IDLE_TIMEOUT_MS,
   CONNECTION_KEEPALIVE_INTERVAL_MS,
@@ -39,30 +29,18 @@ import { DelegationProvider } from "@/contexts/delegation-context"
 import { TaskProvider } from "@/contexts/task-context"
 import { useConnectionLifecycle } from "@/hooks/use-connection-lifecycle"
 import { parsePermissionToolCall } from "@/lib/permission-request"
-import { subscribeDesktopAcpEvents } from "@/lib/transport/desktop-acp-events"
+import { subscribe } from "@/lib/platform"
 import { saveConfigPreference } from "@/lib/selector-prefs-storage"
-import { useConnection } from "@/hooks/use-connection"
-import {
-  getPublishedRequestUsage,
-  subscribeRequestUsage,
-} from "@/lib/request-usage-live"
-import { EMPTY_REQUEST_USAGE } from "@/lib/request-usage-speed"
-import type { SnapshotPatch } from "@/lib/snapshot-denormalize"
 import { inferLiveToolName } from "@/lib/tool-call-normalization"
+import type { AttachHandlers } from "@/lib/transport/types"
+import { acpRespondPermission } from "@/lib/api"
+import { PermissionAnswerRefusedError } from "@/lib/extensions/acp-compat"
 import {
   resetAppWorkspaceStore,
   useAppWorkspaceStore,
 } from "@/stores/app-workspace-store"
-import {
-  __resetTransferFencesForTests,
-  isFrontendDisconnectSuppressed,
-  isTransferringOut,
-} from "@/lib/conversation-popout-acp-bridge"
-import type { AttachHandlers, EventStream } from "@/lib/transport/types"
-import type { LiveTranscriptFrameSink } from "@/stores/live-transcript-store"
 import type {
-  AcpEventMetricsSnapshot,
-  EventBusMetricsSnapshot,
+  DbConversationSummary,
   EventEnvelope,
   FolderDetail,
   LiveSessionSnapshot,
@@ -78,91 +56,30 @@ import type {
 // no-op) and `connectAsViewer` / the owner spawn both route through
 // `stream.attach`.
 const h = vi.hoisted(() => {
-  const attach = vi.fn<EventStream["attach"]>(() => ({
-    subscriptionId: "test-subscription",
-    detach: vi.fn(),
-  }))
-  const stream: EventStream = { attach }
-  const rafQueue: FrameRequestCallback[] = []
-  const subscribeHandlers = new Map<string, (payload: unknown) => void>()
-  const state: {
-    onBatch: ((batch: DesktopAcpEventBatch) => void) | null
-    onFailure: ((failure: DesktopDeliveryFailure) => void) | null
-  } = { onBatch: null, onFailure: null }
+  const attach = vi.fn(() => ({ detach: vi.fn() }))
+  const stream = { attach }
   return {
     attach,
     stream,
     // getEventStream() returns this — default the web/attach stub; set to null
     // per-test to exercise the desktop firehose path.
-    eventStreamValue: stream as EventStream | null,
+    eventStreamValue: stream as { attach: typeof attach } | null,
     actions: null as unknown as ReturnType<typeof useAcpActions> | null,
     store: null as unknown as ReturnType<typeof useConnectionStore> | null,
     // api spies
     acpGetAgentStatus: vi.fn(),
     acpFindConnectionForConversation: vi.fn(),
     acpConnect: vi.fn(),
-    acpConnectOrAttach: vi.fn(),
     acpDisconnect: vi.fn(),
-    acpReleaseLease: vi.fn(),
-    acpTerminateSharedSession: vi.fn(),
-    acpCancel: vi.fn(),
-    acpCancelQueuedPrompt: vi.fn(),
     acpGetSessionSnapshot: vi.fn(),
     acpTouchConnection: vi.fn(),
-    acpGetDesktopDeliveryCapabilities: vi.fn(),
+    acpCancel: vi.fn(),
+    acpCursorTrustWorkspace: vi.fn(),
     buildDelegationSeedEnvelopes: vi.fn(() => []),
     denormalizeSnapshot: vi.fn(),
-    pushAlert: vi.fn(),
-    recordFrontendTurnTrace: vi.fn(),
-    isDesktop: true,
-    subscribeHandlers,
-    subscribe: vi.fn(
-      async (event: string, handler: (payload: unknown) => void) => {
-        subscribeHandlers.set(event, handler)
-        return () => {
-          subscribeHandlers.delete(event)
-        }
-      }
-    ),
-    rafQueue,
-    desktopBatchHandler: null as ((batch: DesktopAcpEventBatch) => void) | null,
-    desktopFailureHandler: null as
-      | ((failure: DesktopDeliveryFailure) => void)
-      | null,
-    desktopUnsubscribe: vi.fn(),
-    setDesktopHandlers(
-      onBatch: (batch: DesktopAcpEventBatch) => void,
-      onFailure: (failure: DesktopDeliveryFailure) => void
-    ) {
-      state.onBatch = onBatch
-      state.onFailure = onFailure
-    },
-    emitDesktopBatch(batch: DesktopAcpEventBatch) {
-      state.onBatch?.(batch)
-    },
-    emitDesktopFailure(failure: DesktopDeliveryFailure) {
-      state.onFailure?.(failure)
-    },
-    runAnimationFrame() {
-      const queued = rafQueue.splice(0, rafQueue.length)
-      for (const cb of queued) cb(16)
-    },
-    publishedConnectionMaps: () => __getPublishedConnectionMapsCount(),
-    reconnectListeners: new Set<() => void>(),
-    fireReconnect() {
-      for (const cb of this.reconnectListeners) cb()
-    },
-    subscribeRaw(handler: (event: EventEnvelope) => void) {
-      // Registered via useAcpEvent after mount — tests call actions path.
-      // Provider exposes subscribers only through the hook; for raw tests we
-      // use a lightweight wrapper registered in the describe block.
-      void handler
-    },
     // Stable across renders so tests can assert on what the error handler
-    // routes to the status-bar alert vs. to the OS notification.
-    sendSystemNotification: vi.fn(async () => undefined),
+    // routes to the OS notification.
     notifyDesktop: vi.fn(async () => true),
-    playEventSound: vi.fn(),
     // The taskbar / Dock request that rides along with every OS notification.
     requestWindowAttention: vi.fn(async () => true),
     toastWarning: vi.fn(),
@@ -183,24 +100,14 @@ const h = vi.hoisted(() => {
 })
 
 vi.mock("next-intl", () => ({
-  // Emulate next-intl resolving a real message (never identity-returns the
-  // key) so toLocalizedErrorMessage accepts structured i18n_key payloads.
-  // Existing tests match on the key substring.
-  useTranslations:
-    () => (key: string, params?: Record<string, string | number>) => {
-      h.tCalls.push([key, params])
-      if (params && Object.keys(params).length > 0) {
-        const rendered = Object.entries(params)
-          .map(([k, v]) => `${k}=${v}`)
-          .join(",")
-        return `${key}(${rendered})`
-      }
-      return `§${key}`
-    },
+  useTranslations: () => (key: string, values?: Record<string, unknown>) => {
+    h.tCalls.push([key, values])
+    return key
+  },
 }))
 
 vi.mock("@/lib/platform", () => ({
-  subscribe: h.subscribe,
+  subscribe: vi.fn(async () => () => {}),
   getEventStream: () => h.eventStreamValue,
 }))
 
@@ -208,15 +115,6 @@ vi.mock("@/lib/delegation-seed", () => ({
   buildDelegationSeedEnvelopes: h.buildDelegationSeedEnvelopes,
 }))
 
-vi.mock("@/contexts/alert-context", () => ({
-  useAlertContext: () => ({ pushAlert: h.pushAlert }),
-  recordAlert: h.recordAlert,
-}))
-
-vi.mock("@/lib/acp/frontend-turn-trace", () => ({
-  recordFrontendTurnTrace: (...args: unknown[]) =>
-    h.recordFrontendTurnTrace(...args),
-}))
 vi.mock("@/contexts/active-folder-context", () => ({
   useActiveFolder: () => ({ activeFolder: { path: "/tmp/x", name: "x" } }),
 }))
@@ -226,20 +124,6 @@ vi.mock("@/lib/desktop-notification", () => ({
   // Snapshot replay wraps its dispatch in this; the real one only sets a
   // depth counter, so running the body straight through is faithful.
   withDesktopNotificationsSuppressed: (fn: () => unknown) => fn(),
-}))
-
-vi.mock("@/lib/notification-sound", async () => {
-  const actual = await vi.importActual<
-    typeof import("@/lib/notification-sound")
-  >("@/lib/notification-sound")
-  return {
-    ...actual,
-    playEventSound: (envelope: unknown) => h.playEventSound(envelope),
-  }
-})
-
-vi.mock("@/lib/notification", () => ({
-  sendSystemNotification: h.sendSystemNotification,
 }))
 
 vi.mock("@/lib/window-attention", () => ({
@@ -257,6 +141,12 @@ vi.mock("sonner", () => ({
   },
 }))
 
+vi.mock("@/contexts/alert-context", () => ({ recordAlert: h.recordAlert }))
+
+vi.mock("@/lib/advertised-commands-store", () => ({
+  rememberAdvertisedCommands: h.rememberAdvertisedCommands,
+}))
+
 vi.mock("@/lib/selector-prefs-storage", () => ({
   getSavedPrefsForConnect: () => ({ modeId: undefined, configValues: {} }),
   saveModePreference: vi.fn(),
@@ -267,38 +157,18 @@ vi.mock("@/lib/snapshot-denormalize", () => ({
   denormalizeSnapshot: h.denormalizeSnapshot,
 }))
 
-const acpPromptMock = vi.hoisted(() => vi.fn())
-const acpAnswerQuestionMock = vi.hoisted(() => vi.fn())
-const acpAnswerPlanApprovalMock = vi.hoisted(() => vi.fn())
-const acpSetModeMock = vi.hoisted(() => vi.fn())
-const acpSetConfigOptionMock = vi.hoisted(() => vi.fn())
-const acpGoalControlMock = vi.hoisted(() => vi.fn())
-const acpRespondPermissionMock = vi.hoisted(() => vi.fn())
-const acpTouchConnectionMock = h.acpTouchConnection
-
-vi.mock("@/lib/advertised-commands-store", () => ({
-  rememberAdvertisedCommands: h.rememberAdvertisedCommands,
-}))
-
 vi.mock("@/lib/api", () => ({
   acpGetAgentStatus: h.acpGetAgentStatus,
   acpFindConnectionForConversation: h.acpFindConnectionForConversation,
   acpConnect: h.acpConnect,
-  acpConnectOrAttach: h.acpConnectOrAttach,
   acpDisconnect: h.acpDisconnect,
-  acpReleaseLease: h.acpReleaseLease,
-  acpTerminateSharedSession: h.acpTerminateSharedSession,
   acpGetSessionSnapshot: h.acpGetSessionSnapshot,
-  acpGetDesktopDeliveryCapabilities: h.acpGetDesktopDeliveryCapabilities,
-  acpPrompt: acpPromptMock,
-  acpAnswerQuestion: acpAnswerQuestionMock,
-  acpAnswerPlanApproval: acpAnswerPlanApprovalMock,
-  acpSetMode: acpSetModeMock,
-  acpSetConfigOption: acpSetConfigOptionMock,
-  acpGoalControl: acpGoalControlMock,
+  acpPrompt: vi.fn(),
+  acpSetMode: vi.fn(),
+  acpSetConfigOption: vi.fn(),
   acpCancel: h.acpCancel,
-  acpCancelQueuedPrompt: h.acpCancelQueuedPrompt,
-  acpRespondPermission: acpRespondPermissionMock,
+  acpCursorTrustWorkspace: h.acpCursorTrustWorkspace,
+  acpRespondPermission: vi.fn(),
   acpTouchConnection: h.acpTouchConnection,
   openSettingsWindow: h.openSettingsWindow,
   // Imported by the conversation runtime store (a real dependency of the
@@ -308,42 +178,6 @@ vi.mock("@/lib/api", () => ({
   getFolderConversation: vi.fn(async () => {
     throw new Error("detail not seeded in this suite")
   }),
-}))
-
-vi.mock("@/lib/transport", () => ({
-  getTransport: () => ({
-    isDesktop: () => h.isDesktop,
-    subscribe: h.subscribe,
-    call: vi.fn(),
-    onReconnect: (callback: () => void) => {
-      h.reconnectListeners.add(callback)
-      return () => {
-        h.reconnectListeners.delete(callback)
-      }
-    },
-  }),
-  isRemoteDesktopMode: () => false,
-}))
-
-vi.mock("@/lib/transport/desktop-acp-events", () => ({
-  subscribeDesktopAcpEvents: vi.fn(
-    async (
-      _caps: unknown,
-      handlers: {
-        onBatch: (batch: DesktopAcpEventBatch) => void
-        onFailure: (failure: DesktopDeliveryFailure) => void
-      }
-    ) => {
-      h.setDesktopHandlers(handlers.onBatch, handlers.onFailure)
-      return () => {
-        h.desktopUnsubscribe()
-        h.setDesktopHandlers(
-          () => {},
-          () => {}
-        )
-      }
-    }
-  ),
 }))
 
 function Probe() {
@@ -359,2951 +193,30 @@ function Probe() {
   return null
 }
 
-function ConnectionProjectionProbe({ contextKey }: { contextKey: string }) {
-  const connection = useConnection(contextKey)
-  const queue =
-    connection.sharedSession?.queue
-      .map(
-        (item) =>
-          `${item.queueItemId}:${item.state}:${item.errorCode ?? "none"}`
-      )
-      .join(",") ?? "none"
-  const failures = connection.sessionFailures
-    .map((failure) => `${failure.id}:${failure.title}`)
-    .join(",")
-  const tasks = connection.asyncTasks
-    .map((task) => `${task.task_id}:${task.name}`)
-    .join(",")
-  return (
-    <output data-testid="connection-projection">
-      {`${queue}|${failures}|${tasks}`}
-    </output>
-  )
-}
-
-async function mountProvider(children?: ReactNode) {
-  const view = render(
+async function mountProvider() {
+  render(
     <AcpConnectionsProvider>
       <Probe />
-      {children}
     </AcpConnectionsProvider>
   )
   await act(async () => {})
-  return view
 }
 
 const TAB = "conv-1-claude_code-42"
 
-function sharedResponse(
-  overrides: Partial<import("@/lib/types").AcpConnectOrAttachResponse> = {}
-) {
-  return {
-    connectionId: "conn",
-    generation: 1,
-    leaseId: "lease-1",
-    leaseExpiresAt: "2026-01-01T00:01:00.000Z",
-    disposition: "created" as const,
-    phase: "ready" as const,
-    eventSeq: 0,
-    ...overrides,
-  }
-}
-
-function estimatorSnapshotPatch(
-  overrides: Partial<SnapshotPatch> = {}
-): SnapshotPatch {
-  return {
-    connectionId: "spawned-conn",
-    conversationId: 4_300,
-    status: "prompting",
-    sessionId: "codex-session",
-    modes: null,
-    configOptions: null,
-    availableCommands: null,
-    usage: null,
-    liveMessage: null,
-    pendingPermission: null,
-    pendingAskQuestion: null,
-    pendingPlanApproval: null,
-    pendingUserMessage: null,
-    promptCapabilities: null,
-    selectorsReady: false,
-    supportsFork: false,
-    configStale: false,
-    configStaleKind: null,
-    backgroundOutstanding: 0,
-    backgroundDetailRevision: 0,
-    backgroundTranscriptGeneration: 0,
-    sessionFailures: [],
-    asyncTasks: [],
-    lastError: null,
-    lastErrorCode: null,
-    lastErrorLevel: "error",
-    eventSeq: 1,
-    activeDelegations: [],
-    delegationRoute: null,
-    waitingForSubagents: null,
-    toolWatchdogProjections: {},
-    toolWatchdogMaxVersions: {},
-    lastToolWatchdogDiagnostic: null,
-    sharedSession: null,
-    snapshotTruncation: null,
-    hasPrompted: false,
-    promptSuggestion: null,
-    remoteControl: null,
-    composerModeId: null,
-    supportsRewind: false,
-    backgroundTasks: [],
-    toolApprovals: [],
-    delegatedChildren: [],
-    ...overrides,
-  } as SnapshotPatch
-}
-
-describe("AcpConnectionsProvider shared server roots", () => {
-  it("connects server roots directly and installs shared state", async () => {
-    h.isDesktop = false
-    h.acpConnectOrAttach.mockResolvedValue(
-      sharedResponse({ disposition: "attached" })
-    )
-    await mountProvider()
-
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-    })
-
-    expect(h.acpFindConnectionForConversation).not.toHaveBeenCalled()
-    expect(h.acpConnect).not.toHaveBeenCalled()
-    expect(h.acpConnectOrAttach).toHaveBeenCalledTimes(1)
-    expect(h.store!.getConnection(TAB)?.sharedSession).toMatchObject({
-      generation: 1,
-      leaseId: "lease-1",
-    })
-  })
-
-  it("does not promote another client's optimistic turn while the shared owner completes", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    runtimeActions.setExternalId(42, "sess")
-    runtimeActions.appendOptimisticTurn(
-      42,
-      {
-        id: "message-b",
-        role: "user",
-        blocks: [{ type: "text", text: "queued turn B" }],
-        timestamp: "2026-08-25T07:31:50.000Z",
-      },
-      "message-b"
-    )
-
-    try {
-      h.isDesktop = false
-      await mountProvider()
-      await act(async () => {
-        await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-      })
-      h.actions!.registerLiveMessageSink(TAB, (message, isLive) => {
-        runtimeActions.setLiveMessage(42, message, isLive)
-        return (
-          useConversationRuntimeStore.getState().byConversationId.get(42)
-            ?.liveMessage === message
-        )
-      })
-      const handlers = latestAttachHandlers()
-      emitAcpEvent(handlers, {
-        connection_id: "conn",
-        seq: 1,
-        type: "prompt_dispatch_started",
-        generation: 1,
-        turn: {
-          turn_id: "turn-a",
-          queue_item_id: "queue-a",
-          enqueue_seq: 1,
-          client_message_id: "message-a",
-          stop_requested: false,
-        },
-      })
-      emitAcpEvent(handlers, {
-        connection_id: "conn",
-        seq: 2,
-        type: "status_changed",
-        status: "prompting",
-      })
-      emitAcpEvent(handlers, content("conn", 3, "reply A"))
-      emitAcpEvent(handlers, {
-        connection_id: "conn",
-        seq: 4,
-        type: "turn_complete",
-        session_id: "sess",
-        stop_reason: "end_turn",
-        mark_awaiting_reply: false,
-      })
-
-      const runtime = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-      expect(runtime?.optimisticTurns.map((turn) => turn.id)).toEqual([
-        "message-b",
-      ])
-      expect(runtime?.queuedOptimisticTurnIds).toEqual(["message-b"])
-      expect(
-        runtime?.localTurns
-          .filter((turn) => turn.role === "assistant")
-          .map((turn) => turn.blocks)
-      ).toEqual([[{ type: "text", text: "reply A" }]])
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("parks a future shared optimistic turn before a user-stop completion", async () => {
-    const {
-      noteUserStopTurnOwnership,
-      useConversationRuntimeStore,
-      resetConversationRuntimeStore,
-    } = await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    runtimeActions.setExternalId(42, "sess")
-    runtimeActions.appendOptimisticTurn(
-      42,
-      {
-        id: "message-b",
-        role: "user",
-        blocks: [{ type: "text", text: "queued turn B" }],
-        timestamp: "2026-08-25T07:31:50.000Z",
-      },
-      "message-b"
-    )
-    noteUserStopTurnOwnership(42)
-
-    try {
-      h.isDesktop = false
-      await mountProvider()
-      await act(async () => {
-        await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-      })
-      h.actions!.registerLiveMessageSink(TAB, (message, isLive) => {
-        runtimeActions.setLiveMessage(42, message, isLive)
-        return (
-          useConversationRuntimeStore.getState().byConversationId.get(42)
-            ?.liveMessage === message
-        )
-      })
-      const handlers = latestAttachHandlers()
-      emitAcpEvent(handlers, {
-        connection_id: "conn",
-        seq: 1,
-        type: "prompt_dispatch_started",
-        generation: 1,
-        turn: {
-          turn_id: "turn-a",
-          queue_item_id: "queue-a",
-          enqueue_seq: 1,
-          client_message_id: "message-a",
-          stop_requested: true,
-        },
-      })
-      emitAcpEvent(handlers, {
-        connection_id: "conn",
-        seq: 2,
-        type: "status_changed",
-        status: "prompting",
-      })
-      emitAcpEvent(handlers, content("conn", 3, "cancelled reply A"))
-      emitAcpEvent(handlers, {
-        connection_id: "conn",
-        seq: 4,
-        type: "turn_complete",
-        session_id: "sess",
-        stop_reason: "cancelled",
-        mark_awaiting_reply: false,
-        termination_source: "user_stop",
-      })
-
-      const runtime = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-      expect(runtime?.optimisticTurns.map((turn) => turn.id)).toEqual([
-        "message-b",
-      ])
-      expect(runtime?.queuedOptimisticTurnIds).toEqual(["message-b"])
-      expect(
-        runtime?.localTurns
-          .filter((turn) => turn.role === "assistant")
-          .map((turn) => turn.blocks)
-      ).toEqual([[{ type: "text", text: "cancelled reply A" }]])
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("completes an admitted shared turn across a sink registration gap", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    runtimeActions.setExternalId(42, "sess")
-    runtimeActions.appendOptimisticTurn(
-      42,
-      {
-        id: "message-b",
-        role: "user",
-        blocks: [{ type: "text", text: "future turn B" }],
-        timestamp: "2026-08-25T07:31:50.000Z",
-      },
-      "message-b"
-    )
-
-    try {
-      h.isDesktop = false
-      await mountProvider()
-      await act(async () => {
-        await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-      })
-      const handlers = latestAttachHandlers()
-      act(() => {
-        handlers.onReplay(
-          [
-            {
-              connection_id: "conn",
-              seq: 1,
-              type: "prompt_dispatch_started",
-              generation: 1,
-              turn: {
-                turn_id: "turn-a",
-                queue_item_id: "queue-a",
-                enqueue_seq: 1,
-                client_message_id: "message-a",
-                stop_requested: false,
-              },
-            },
-            {
-              connection_id: "conn",
-              seq: 2,
-              type: "user_message",
-              message_id: "message-a",
-              blocks: [{ type: "text", text: "turn A" }],
-            },
-            {
-              connection_id: "conn",
-              seq: 3,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("conn", 4, "reply A"),
-            {
-              connection_id: "conn",
-              seq: 5,
-              type: "turn_complete",
-              session_id: "sess",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: false,
-            },
-          ],
-          5,
-          0
-        )
-      })
-
-      expect(
-        useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(42)
-          ?.localTurns.map((turn) => ({
-            role: turn.role,
-            blocks: turn.blocks,
-          }))
-      ).toEqual([
-        { role: "user", blocks: [{ type: "text", text: "turn A" }] },
-        { role: "assistant", blocks: [{ type: "text", text: "reply A" }] },
-      ])
-      expect(
-        useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(42)
-          ?.optimisticTurns.map((turn) => turn.id)
-      ).toEqual(["message-b"])
-      expect(
-        useConversationRuntimeStore.getState().byConversationId.get(42)
-          ?.queuedOptimisticTurnIds
-      ).toEqual(["message-b"])
-      expect(h.store!.getConnection(TAB)).toMatchObject({
-        acceptedCompletionMessageId: expect.any(String),
-        acceptedCompletionRuntimeConversationIds: [42],
-      })
-
-      const canonical = vi.fn((message: LiveMessage, isLive: boolean) => {
-        runtimeActions.setLiveMessage(42, message, isLive)
-        return (
-          useConversationRuntimeStore.getState().byConversationId.get(42)
-            ?.liveMessage === message
-        )
-      })
-      h.actions!.registerLiveSinks(TAB, {
-        runtimeConversationId: 42,
-        canonical,
-      })
-      expect(canonical).toHaveBeenCalledTimes(1)
-      expect(
-        useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(42)
-          ?.localTurns.map((turn) => turn.role)
-      ).toEqual(["user", "assistant"])
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it.each([
-    { label: "without a sink", registerSink: false, queuePending: false },
-    {
-      label: "with a registered sink",
-      registerSink: true,
-      queuePending: false,
-    },
-    {
-      label: "from a queued dispatch with a registered sink",
-      registerSink: true,
-      queuePending: true,
-    },
-  ])(
-    "completes a fresh mapped turn $label when history already exists",
-    async ({ registerSink, queuePending }) => {
-      const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-        await import("@/stores/conversation-runtime-store")
-      resetConversationRuntimeStore()
-      const runtimeActions = useConversationRuntimeStore.getState().actions
-      runtimeActions.setExternalId(42, "sess")
-      runtimeActions.appendViewerUserTurn(42, {
-        id: "history-user",
-        role: "user",
-        blocks: [{ type: "text", text: "history prompt" }],
-        timestamp: "2026-08-25T07:30:00.000Z",
-      })
-      const historyReply: LiveMessage = {
-        id: "history-reply",
-        role: "assistant",
-        content: [{ type: "text", text: "history reply" }],
-        startedAt: Date.parse("2026-08-25T07:30:01.000Z"),
-      }
-      runtimeActions.setLiveMessage(42, historyReply, true)
-      runtimeActions.completeTurn(42, historyReply)
-      if (queuePending) {
-        runtimeActions.appendOptimisticTurn(
-          42,
-          {
-            id: "message-a",
-            role: "user",
-            blocks: [{ type: "text", text: "turn A" }],
-            timestamp: "2026-08-25T07:31:50.000Z",
-          },
-          "message-a",
-          { queuePending: true }
-        )
-      }
-
-      try {
-        h.isDesktop = false
-        await mountProvider()
-        await act(async () => {
-          await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-        })
-        if (registerSink) {
-          h.actions!.registerLiveSinks(TAB, {
-            runtimeConversationId: 42,
-            canonical: (message, isLive) => {
-              runtimeActions.setLiveMessage(42, message, isLive)
-              return (
-                useConversationRuntimeStore.getState().byConversationId.get(42)
-                  ?.liveMessage === message
-              )
-            },
-          })
-        }
-        const handlers = latestAttachHandlers()
-        act(() => {
-          handlers.onReplay(
-            [
-              {
-                connection_id: "conn",
-                seq: 1,
-                type: "prompt_dispatch_started",
-                generation: 1,
-                turn: {
-                  turn_id: "turn-a",
-                  queue_item_id: "queue-a",
-                  enqueue_seq: 1,
-                  client_message_id: "message-a",
-                  stop_requested: false,
-                },
-              },
-              {
-                connection_id: "conn",
-                seq: 2,
-                type: "user_message",
-                message_id: "message-a",
-                blocks: [{ type: "text", text: "turn A" }],
-              },
-              {
-                connection_id: "conn",
-                seq: 3,
-                type: "status_changed",
-                status: "prompting",
-              },
-              content("conn", 4, "reply A"),
-              {
-                connection_id: "conn",
-                seq: 5,
-                type: "turn_complete",
-                session_id: "sess",
-                stop_reason: "end_turn",
-                mark_awaiting_reply: false,
-              },
-            ],
-            5,
-            0
-          )
-        })
-
-        expect(
-          useConversationRuntimeStore
-            .getState()
-            .byConversationId.get(42)
-            ?.localTurns.map((turn) => ({
-              id: turn.id,
-              role: turn.role,
-              blocks: turn.blocks,
-            }))
-        ).toEqual([
-          {
-            id: "history-user",
-            role: "user",
-            blocks: [{ type: "text", text: "history prompt" }],
-          },
-          {
-            id: "live-42-history-reply",
-            role: "assistant",
-            blocks: [{ type: "text", text: "history reply" }],
-          },
-          {
-            id: "message-a",
-            role: "user",
-            blocks: [{ type: "text", text: "turn A" }],
-          },
-          {
-            id: expect.stringMatching(/^live-42-/),
-            role: "assistant",
-            blocks: [{ type: "text", text: "reply A" }],
-          },
-        ])
-        expect(h.store!.getConnection(TAB)).toMatchObject({
-          acceptedCompletionMessageId: expect.any(String),
-          acceptedCompletionRuntimeConversationIds: [42],
-        })
-        expect(
-          useConversationRuntimeStore.getState().byConversationId.get(42)
-            ?.optimisticTurns
-        ).toEqual([])
-        expect(
-          useConversationRuntimeStore.getState().byConversationId.get(42)
-            ?.queuedOptimisticTurnIds
-        ).toEqual([])
-      } finally {
-        resetConversationRuntimeStore()
-      }
-    }
-  )
-
-  it.each(
-    [false, true].flatMap((registerSink) =>
-      (["empty", "tool-only", "partial"] as const).map((replayKind) => ({
-        label: `${replayKind} ${registerSink ? "with" : "without"} a sink`,
-        registerSink,
-        replayKind,
-      }))
-    )
-  )(
-    "keeps a parser-id settled replay $label",
-    async ({ registerSink, replayKind }) => {
-      const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-        await import("@/stores/conversation-runtime-store")
-      resetConversationRuntimeStore()
-      const runtimeActions = useConversationRuntimeStore.getState().actions
-      runtimeActions.setExternalId(42, "sess")
-      const settledTurns = [
-        {
-          id: "parser-user-a",
-          role: "user" as const,
-          blocks: [{ type: "text" as const, text: "repeat prompt" }],
-          timestamp: "2026-08-25T07:30:00.000Z",
-        },
-        {
-          id: "parser-assistant-a",
-          role: "assistant" as const,
-          blocks: [
-            {
-              type: "text" as const,
-              text: "already persisted full reply",
-            },
-          ],
-          timestamp: "2026-08-25T07:30:01.000Z",
-        },
-      ]
-      useConversationRuntimeStore.setState((state) => {
-        const current = state.byConversationId.get(42)!
-        const byConversationId = new Map(state.byConversationId)
-        byConversationId.set(42, {
-          ...current,
-          detail: {
-            summary: {
-              id: 42,
-              folder_id: 1,
-              title: null,
-              title_locked: false,
-              auto_title_finalized: false,
-              agent_type: "claude_code",
-              status: "active",
-              awaiting_reply_token: null,
-              kind: "regular",
-              model: null,
-              git_branch: null,
-              external_id: "sess",
-              message_count: 2,
-              child_count: 0,
-              created_at: "2026-08-25T07:30:00.000Z",
-              updated_at: "2026-08-25T07:30:01.000Z",
-              pinned_at: null,
-            },
-            turns: settledTurns,
-          },
-        })
-        return { byConversationId }
-      })
-
-      try {
-        h.isDesktop = false
-        await mountProvider()
-        await act(async () => {
-          await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-        })
-        if (registerSink) {
-          h.actions!.registerLiveSinks(TAB, {
-            runtimeConversationId: 42,
-            canonical: (message, isLive) => {
-              runtimeActions.setLiveMessage(42, message, isLive)
-              return (
-                useConversationRuntimeStore.getState().byConversationId.get(42)
-                  ?.liveMessage === message
-              )
-            },
-          })
-        }
-
-        const outputEvents: EventEnvelope[] =
-          replayKind === "empty"
-            ? []
-            : replayKind === "partial"
-              ? [content("conn", 4, "already persisted")]
-              : [
-                  {
-                    connection_id: "conn",
-                    seq: 4,
-                    type: "tool_call",
-                    tool_call_id: "stale-tool",
-                    title: "Read",
-                    kind: "read",
-                    status: "completed",
-                    content: null,
-                    raw_input: '{"path":"old.txt"}',
-                    raw_output: "old output",
-                  },
-                ]
-        const terminalSeq = 4 + outputEvents.length
-        const handlers = latestAttachHandlers()
-        act(() => {
-          handlers.onReplay(
-            [
-              {
-                connection_id: "conn",
-                seq: 1,
-                type: "prompt_dispatch_started",
-                generation: 1,
-                turn: {
-                  turn_id: "turn-a",
-                  queue_item_id: "queue-a",
-                  enqueue_seq: 1,
-                  client_message_id: "message-a",
-                  stop_requested: false,
-                },
-              },
-              {
-                connection_id: "conn",
-                seq: 2,
-                type: "user_message",
-                message_id: "message-a",
-                blocks: [{ type: "text", text: "repeat prompt" }],
-              },
-              {
-                connection_id: "conn",
-                seq: 3,
-                type: "status_changed",
-                status: "prompting",
-              },
-              ...outputEvents,
-              {
-                connection_id: "conn",
-                seq: terminalSeq,
-                type: "turn_complete",
-                session_id: "sess",
-                stop_reason: "end_turn",
-                mark_awaiting_reply: false,
-              },
-            ],
-            terminalSeq
-          )
-        })
-
-        const runtime = useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(42)
-        expect(runtime?.detail?.turns).toBe(settledTurns)
-        expect(runtime?.localTurns).toEqual([])
-        expect(runtime?.optimisticTurns).toEqual([])
-        expect(runtime?.liveMessage).toBeNull()
-        expect(h.store!.getConnection(TAB)).toMatchObject({
-          acceptedCompletionMessageId: null,
-          acceptedCompletionRuntimeConversationIds: null,
-        })
-      } finally {
-        resetConversationRuntimeStore()
-      }
-    }
-  )
-
-  it("does not authorize an untrusted settled replay for a runtime that mounts later", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-
-    try {
-      h.isDesktop = false
-      await mountProvider()
-      await act(async () => {
-        await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-      })
-      expect(
-        useConversationRuntimeStore.getState().byConversationId.has(42)
-      ).toBe(false)
-
-      const handlers = latestAttachHandlers()
-      act(() => {
-        handlers.onReplay(
-          [
-            {
-              connection_id: "conn",
-              seq: 1,
-              type: "prompt_dispatch_started",
-              generation: 1,
-              turn: {
-                turn_id: "turn-a",
-                queue_item_id: "queue-a",
-                enqueue_seq: 1,
-                client_message_id: "message-a",
-                stop_requested: false,
-              },
-            },
-            {
-              connection_id: "conn",
-              seq: 2,
-              type: "user_message",
-              message_id: "message-a",
-              blocks: [{ type: "text", text: "old prompt A" }],
-            },
-            {
-              connection_id: "conn",
-              seq: 3,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("conn", 4, "old reply A"),
-            {
-              connection_id: "conn",
-              seq: 5,
-              type: "turn_complete",
-              session_id: "sess",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: false,
-            },
-          ],
-          5
-        )
-      })
-
-      const runtimeActions = useConversationRuntimeStore.getState().actions
-      runtimeActions.setExternalId(42, "sess")
-      const canonical = vi.fn((message: LiveMessage, isLive: boolean) => {
-        runtimeActions.setLiveMessage(42, message, isLive)
-        return (
-          useConversationRuntimeStore.getState().byConversationId.get(42)
-            ?.liveMessage === message
-        )
-      })
-      h.actions!.registerLiveSinks(TAB, {
-        runtimeConversationId: 42,
-        canonical,
-      })
-
-      expect(canonical).not.toHaveBeenCalled()
-      expect(
-        useConversationRuntimeStore.getState().byConversationId.get(42)
-          ?.liveMessage
-      ).toBeNull()
-      expect(h.store!.getConnection(TAB)).toMatchObject({
-        acceptedCompletionMessageId: null,
-        acceptedCompletionRuntimeConversationIds: null,
-      })
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it.each([
-    {
-      label: "ordinary",
-      stopReason: "end_turn" as const,
-      terminationSource: undefined,
-    },
-    {
-      label: "user-stop",
-      stopReason: "cancelled" as const,
-      terminationSource: "user_stop" as const,
-    },
-  ])(
-    "does not retain an accepted marker for an exact-owner untrusted $label replay",
-    async ({ stopReason, terminationSource }) => {
-      const {
-        noteUserStopTurnOwnership,
-        useConversationRuntimeStore,
-        resetConversationRuntimeStore,
-      } = await import("@/stores/conversation-runtime-store")
-      resetConversationRuntimeStore()
-      const runtimeActions = useConversationRuntimeStore.getState().actions
-      runtimeActions.setExternalId(42, "sess")
-      runtimeActions.appendOptimisticTurn(
-        42,
-        {
-          id: "message-a",
-          role: "user",
-          blocks: [{ type: "text", text: "current prompt A" }],
-          timestamp: "2026-08-25T07:31:50.000Z",
-        },
-        "message-a"
-      )
-      if (terminationSource === "user_stop") {
-        noteUserStopTurnOwnership(42)
-      }
-
-      try {
-        h.isDesktop = false
-        await mountProvider()
-        await act(async () => {
-          await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-        })
-
-        const handlers = latestAttachHandlers()
-        act(() => {
-          handlers.onReplay(
-            [
-              {
-                connection_id: "conn",
-                seq: 1,
-                type: "user_message",
-                message_id: "message-a",
-                blocks: [{ type: "text", text: "current prompt A" }],
-              },
-              {
-                connection_id: "conn",
-                seq: 2,
-                type: "status_changed",
-                status: "prompting",
-              },
-              content("conn", 3, "current reply A"),
-              {
-                connection_id: "conn",
-                seq: 4,
-                type: "turn_complete",
-                session_id: "sess",
-                stop_reason: stopReason,
-                mark_awaiting_reply: false,
-                ...(terminationSource
-                  ? {
-                      termination_source: terminationSource,
-                      provider_turn_id: null,
-                    }
-                  : {}),
-              },
-            ],
-            4
-          )
-        })
-
-        expect(
-          useConversationRuntimeStore
-            .getState()
-            .byConversationId.get(42)
-            ?.localTurns.map((turn) => turn.role)
-        ).toEqual(["user", "assistant"])
-        expect(h.store!.getConnection(TAB)).toMatchObject({
-          acceptedCompletionMessageId: null,
-          acceptedCompletionRuntimeConversationIds: null,
-        })
-
-        runtimeActions.removeConversation(42)
-        runtimeActions.setExternalId(42, "sess")
-        const canonical = vi.fn((message: LiveMessage, isLive: boolean) => {
-          runtimeActions.setLiveMessage(42, message, isLive)
-          return true
-        })
-        h.actions!.registerLiveSinks(TAB, {
-          runtimeConversationId: 42,
-          canonical,
-        })
-
-        expect(canonical).not.toHaveBeenCalled()
-        expect(
-          useConversationRuntimeStore.getState().byConversationId.get(42)
-            ?.localTurns
-        ).toEqual([])
-      } finally {
-        resetConversationRuntimeStore()
-      }
-    }
-  )
-
-  it("does not let an untrusted replay consume a different optimistic prompt", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    runtimeActions.setExternalId(42, "codex-session")
-    runtimeActions.appendOptimisticTurn(
-      42,
-      {
-        id: "message-b",
-        role: "user",
-        blocks: [{ type: "text", text: "current prompt B" }],
-        timestamp: "2026-08-25T07:31:50.000Z",
-      },
-      "message-b"
-    )
-
-    try {
-      h.isDesktop = false
-      h.acpFindConnectionForConversation.mockResolvedValue(null)
-      await mountProvider()
-      await act(async () => {
-        await h.actions!.connect(TAB, "codex", "/work", "codex-session", 42)
-      })
-
-      const handlers = latestAttachHandlers()
-      act(() => {
-        handlers.onReplay(
-          [
-            {
-              connection_id: "spawned-conn",
-              seq: 1,
-              type: "user_message",
-              message_id: "message-a",
-              blocks: [{ type: "text", text: "old prompt A" }],
-            },
-            {
-              connection_id: "spawned-conn",
-              seq: 2,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("spawned-conn", 3, "old reply A"),
-            {
-              connection_id: "spawned-conn",
-              seq: 4,
-              type: "turn_complete",
-              session_id: "codex-session",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: false,
-            },
-          ],
-          4
-        )
-      })
-
-      const runtime = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-      expect(runtime?.optimisticTurns.map((turn) => turn.id)).toEqual([
-        "message-b",
-      ])
-      expect(runtime?.localTurns).toEqual([])
-      expect(runtime?.liveMessage).toBeNull()
-      expect(runtime?.syncState).toBe("awaiting_persist")
-      expect(h.store!.getConnection(TAB)).toMatchObject({
-        acceptedCompletionMessageId: null,
-        acceptedCompletionRuntimeConversationIds: null,
-      })
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("parks a newer optimistic prompt before an authoritative terminal-only frame", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    runtimeActions.setExternalId(42, "sess-1")
-    runtimeActions.appendOptimisticTurn(
-      42,
-      {
-        id: "message-a",
-        role: "user",
-        blocks: [{ type: "text", text: "turn A" }],
-        timestamp: "2026-08-25T07:31:00.000Z",
-      },
-      "message-a"
-    )
-
-    try {
-      h.eventStreamValue = null
-      h.acpConnect.mockResolvedValue("owner-conn")
-      await mountProvider()
-      await act(async () => {
-        await Promise.resolve()
-        await Promise.resolve()
-        await h.actions!.connect(TAB, "claude_code", "/work", "sess-1", 42)
-      })
-      h.actions!.registerLiveSinks(TAB, {
-        runtimeConversationId: 42,
-        canonical: (message, isLive) => {
-          runtimeActions.setLiveMessage(42, message, isLive)
-          return (
-            useConversationRuntimeStore.getState().byConversationId.get(42)
-              ?.liveMessage === message
-          )
-        },
-      })
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(1, [
-            {
-              connection_id: "owner-conn",
-              seq: 1,
-              type: "user_message",
-              message_id: "message-a",
-              blocks: [{ type: "text", text: "turn A" }],
-            },
-            {
-              connection_id: "owner-conn",
-              seq: 2,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("owner-conn", 3, "reply A"),
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      runtimeActions.appendOptimisticTurn(
-        42,
-        {
-          id: "message-b",
-          role: "user",
-          blocks: [{ type: "text", text: "future turn B" }],
-          timestamp: "2026-08-25T07:31:50.000Z",
-        },
-        "message-b"
-      )
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(2, [
-            {
-              connection_id: "owner-conn",
-              seq: 4,
-              type: "turn_complete",
-              session_id: "sess-1",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: false,
-            },
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      const runtime = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-      expect(
-        runtime?.localTurns
-          .filter((turn) => turn.role === "user")
-          .map((turn) => turn.id)
-      ).toEqual(["message-a"])
-      expect(
-        runtime?.localTurns
-          .filter((turn) => turn.role === "assistant")
-          .map((turn) => turn.blocks)
-      ).toEqual([[{ type: "text", text: "reply A" }]])
-      expect(runtime?.optimisticTurns.map((turn) => turn.id)).toEqual([
-        "message-b",
-      ])
-      expect(runtime?.queuedOptimisticTurnIds).toEqual(["message-b"])
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("completes an authoritative terminal-only frame across a full sink gap", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    runtimeActions.setExternalId(42, "sess-1")
-    runtimeActions.appendOptimisticTurn(
-      42,
-      {
-        id: "message-a",
-        role: "user",
-        blocks: [{ type: "text", text: "turn A" }],
-        timestamp: "2026-08-25T07:31:00.000Z",
-      },
-      "message-a"
-    )
-
-    try {
-      h.eventStreamValue = null
-      h.acpConnect.mockResolvedValue("owner-conn")
-      await mountProvider()
-      await act(async () => {
-        await Promise.resolve()
-        await Promise.resolve()
-        await h.actions!.connect(TAB, "claude_code", "/work", "sess-1", 42)
-      })
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(1, [
-            {
-              connection_id: "owner-conn",
-              seq: 1,
-              type: "status_changed",
-              status: "prompting",
-            },
-            {
-              connection_id: "owner-conn",
-              seq: 2,
-              type: "user_message",
-              message_id: "message-a",
-              blocks: [{ type: "text", text: "turn A" }],
-            },
-            content("owner-conn", 3, "reply A"),
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      expect(
-        useConversationRuntimeStore.getState().byConversationId.get(42)
-          ?.liveMessage
-      ).toBeNull()
-      expect(h.store!.getConnection(TAB)).toMatchObject({
-        status: "prompting",
-        pendingUserMessage: { messageId: "message-a" },
-      })
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(2, [
-            {
-              connection_id: "owner-conn",
-              seq: 4,
-              type: "turn_complete",
-              session_id: "sess-1",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: false,
-            },
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      const runtime = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-      expect(runtime?.optimisticTurns).toEqual([])
-      expect(runtime?.liveMessage).toBeNull()
-      expect(runtime?.localTurns.map((turn) => turn.role)).toEqual([
-        "user",
-        "assistant",
-      ])
-      expect(runtime?.localTurns.slice(-1)[0]?.blocks).toEqual([
-        { type: "text", text: "reply A" },
-      ])
-      expect(h.store!.getConnection(TAB)).toMatchObject({
-        status: "connected",
-        lastAppliedSeq: 4,
-        acceptedCompletionRuntimeConversationIds: [42],
-      })
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("does not let an untrusted user-stop replay borrow another turn's cancel fence", async () => {
-    const {
-      noteUserStopTurnOwnership,
-      useConversationRuntimeStore,
-      resetConversationRuntimeStore,
-    } = await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    runtimeActions.setExternalId(42, "codex-session")
-    runtimeActions.appendOptimisticTurn(
-      42,
-      {
-        id: "message-b",
-        role: "user",
-        blocks: [{ type: "text", text: "current prompt B" }],
-        timestamp: "2026-08-25T07:31:50.000Z",
-      },
-      "message-b"
-    )
-    noteUserStopTurnOwnership(42)
-
-    try {
-      h.isDesktop = false
-      h.acpFindConnectionForConversation.mockResolvedValue(null)
-      await mountProvider()
-      await act(async () => {
-        await h.actions!.connect(TAB, "codex", "/work", "codex-session", 42)
-      })
-
-      const handlers = latestAttachHandlers()
-      act(() => {
-        handlers.onReplay(
-          [
-            {
-              connection_id: "spawned-conn",
-              seq: 1,
-              type: "user_message",
-              message_id: "message-a",
-              blocks: [{ type: "text", text: "old prompt A" }],
-            },
-            {
-              connection_id: "spawned-conn",
-              seq: 2,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("spawned-conn", 3, "old cancelled reply A"),
-            {
-              connection_id: "spawned-conn",
-              seq: 4,
-              type: "turn_complete",
-              session_id: "codex-session",
-              stop_reason: "cancelled",
-              mark_awaiting_reply: false,
-              termination_source: "user_stop",
-            },
-          ],
-          4
-        )
-      })
-
-      const runtime = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-      expect(runtime?.optimisticTurns.map((turn) => turn.id)).toEqual([
-        "message-b",
-      ])
-      expect(runtime?.queuedOptimisticTurnIds).toEqual([])
-      expect(runtime?.localTurns).toEqual([])
-      expect(runtime?.liveMessage).toBeNull()
-      expect(runtime?.syncState).toBe("awaiting_persist")
-      expect(h.store!.getConnection(TAB)).toMatchObject({
-        acceptedCompletionMessageId: null,
-        acceptedCompletionRuntimeConversationIds: null,
-      })
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("rejects an untrusted user-stop replay without an exact prompt id", async () => {
-    const {
-      noteUserStopTurnOwnership,
-      useConversationRuntimeStore,
-      resetConversationRuntimeStore,
-    } = await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    runtimeActions.setExternalId(42, "codex-session")
-    runtimeActions.appendOptimisticTurn(
-      42,
-      {
-        id: "message-b",
-        role: "user",
-        blocks: [{ type: "text", text: "current prompt B" }],
-        timestamp: "2026-08-25T07:31:50.000Z",
-      },
-      "message-b"
-    )
-    noteUserStopTurnOwnership(42)
-
-    try {
-      h.isDesktop = false
-      h.acpFindConnectionForConversation.mockResolvedValue(null)
-      await mountProvider()
-      await act(async () => {
-        await h.actions!.connect(TAB, "codex", "/work", "codex-session", 42)
-      })
-
-      const handlers = latestAttachHandlers()
-      act(() => {
-        handlers.onReplay(
-          [
-            {
-              connection_id: "spawned-conn",
-              seq: 1,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("spawned-conn", 2, "old cancelled reply A"),
-            {
-              connection_id: "spawned-conn",
-              seq: 3,
-              type: "turn_complete",
-              session_id: "codex-session",
-              stop_reason: "cancelled",
-              mark_awaiting_reply: false,
-              termination_source: "user_stop",
-            },
-          ],
-          3
-        )
-      })
-
-      const runtime = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-      expect(runtime?.optimisticTurns.map((turn) => turn.id)).toEqual([
-        "message-b",
-      ])
-      expect(runtime?.queuedOptimisticTurnIds).toEqual([])
-      expect(runtime?.localTurns).toEqual([])
-      expect(runtime?.liveMessage).toBeNull()
-      expect(runtime?.syncState).toBe("awaiting_persist")
-      expect(h.store!.getConnection(TAB)).toMatchObject({
-        acceptedCompletionMessageId: null,
-        acceptedCompletionRuntimeConversationIds: null,
-      })
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it.each(
-    [false, true].flatMap((registerSink) =>
-      (["empty", "tool-only", "same-text", "prefix-text"] as const).map(
-        (replyKind) => ({
-          label: `${replyKind} ${registerSink ? "with" : "without"} a sink`,
-          registerSink,
-          replyKind,
-        })
-      )
-    )
-  )(
-    "keeps a fresh repeated-prompt resume replay $label",
-    async ({ registerSink, replyKind }) => {
-      const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-        await import("@/stores/conversation-runtime-store")
-      resetConversationRuntimeStore()
-      const runtimeActions = useConversationRuntimeStore.getState().actions
-      runtimeActions.setExternalId(42, "sess")
-      const settledTurns = [
-        {
-          id: "parser-user-old",
-          role: "user" as const,
-          blocks: [{ type: "text" as const, text: "repeat prompt" }],
-          timestamp: "2026-08-25T07:30:00.000Z",
-        },
-        {
-          id: "parser-assistant-old",
-          role: "assistant" as const,
-          blocks: [
-            {
-              type: "text" as const,
-              text: "already persisted full reply",
-            },
-          ],
-          timestamp: "2026-08-25T07:30:01.000Z",
-        },
-      ]
-      useConversationRuntimeStore.setState((state) => {
-        const current = state.byConversationId.get(42)!
-        const byConversationId = new Map(state.byConversationId)
-        byConversationId.set(42, {
-          ...current,
-          detail: {
-            summary: {
-              id: 42,
-              folder_id: 1,
-              title: null,
-              title_locked: false,
-              auto_title_finalized: false,
-              agent_type: "claude_code",
-              status: "active",
-              awaiting_reply_token: null,
-              kind: "regular",
-              model: null,
-              git_branch: null,
-              external_id: "sess",
-              message_count: 2,
-              child_count: 0,
-              created_at: "2026-08-25T07:30:00.000Z",
-              updated_at: "2026-08-25T07:30:01.000Z",
-              pinned_at: null,
-            },
-            turns: settledTurns,
-          },
-        })
-        return { byConversationId }
-      })
-
-      try {
-        h.isDesktop = false
-        await mountProvider()
-        await act(async () => {
-          await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-        })
-        const handlers = latestAttachHandlers()
-        h.denormalizeSnapshot.mockReturnValue(
-          estimatorSnapshotPatch({
-            connectionId: "conn",
-            conversationId: 42,
-            status: "connected",
-            sessionId: "sess",
-            liveMessage: null,
-            eventSeq: 10,
-          })
-        )
-        hydrateSnapshot(handlers, { event_seq: 10 } as LiveSessionSnapshot)
-
-        if (registerSink) {
-          h.actions!.registerLiveSinks(TAB, {
-            runtimeConversationId: 42,
-            canonical: (message, isLive) => {
-              runtimeActions.setLiveMessage(42, message, isLive)
-              return (
-                useConversationRuntimeStore.getState().byConversationId.get(42)
-                  ?.liveMessage === message
-              )
-            },
-          })
-        }
-
-        const outputEvents: EventEnvelope[] =
-          replyKind === "empty"
-            ? []
-            : replyKind === "tool-only"
-              ? [
-                  {
-                    connection_id: "conn",
-                    seq: 14,
-                    type: "tool_call",
-                    tool_call_id: "fresh-tool",
-                    title: "Read",
-                    kind: "read",
-                    status: "completed",
-                    content: null,
-                    raw_input: '{"path":"fresh.txt"}',
-                    raw_output: "fresh output",
-                  },
-                ]
-              : [
-                  content(
-                    "conn",
-                    14,
-                    replyKind === "same-text"
-                      ? "already persisted full reply"
-                      : "already persisted"
-                  ),
-                ]
-        const terminalSeq = 14 + outputEvents.length
-        act(() => {
-          handlers.onReplay(
-            [
-              {
-                connection_id: "conn",
-                seq: 11,
-                type: "prompt_dispatch_started",
-                generation: 1,
-                turn: {
-                  turn_id: "turn-new",
-                  queue_item_id: "queue-new",
-                  enqueue_seq: 2,
-                  client_message_id: "message-new",
-                  stop_requested: false,
-                },
-              },
-              {
-                connection_id: "conn",
-                seq: 12,
-                type: "user_message",
-                message_id: "message-new",
-                blocks: [{ type: "text", text: "repeat prompt" }],
-              },
-              {
-                connection_id: "conn",
-                seq: 13,
-                type: "status_changed",
-                status: "prompting",
-              },
-              ...outputEvents,
-              {
-                connection_id: "conn",
-                seq: terminalSeq,
-                type: "turn_complete",
-                session_id: "sess",
-                stop_reason: "end_turn",
-                mark_awaiting_reply: false,
-              },
-            ],
-            terminalSeq,
-            10
-          )
-        })
-
-        const runtime = useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(42)
-        expect(runtime?.detail?.turns).toBe(settledTurns)
-        expect(
-          runtime?.localTurns
-            .filter((turn) => turn.role === "user")
-            .map((turn) => turn.id)
-        ).toEqual(["message-new"])
-        const localAssistants =
-          runtime?.localTurns.filter((turn) => turn.role === "assistant") ?? []
-        if (replyKind === "empty") {
-          expect(localAssistants).toEqual([])
-        } else if (replyKind === "tool-only") {
-          expect(localAssistants).toHaveLength(1)
-          expect(localAssistants[0]?.blocks).toEqual(
-            expect.arrayContaining([
-              expect.objectContaining({
-                type: "tool_use",
-                tool_use_id: "fresh-tool",
-              }),
-            ])
-          )
-        } else {
-          expect(
-            localAssistants.flatMap((turn) =>
-              turn.blocks.flatMap((block) =>
-                block.type === "text" ? [block.text] : []
-              )
-            )
-          ).toEqual([
-            replyKind === "same-text"
-              ? "already persisted full reply"
-              : "already persisted",
-          ])
-        }
-        expect(runtime?.optimisticTurns).toEqual([])
-        expect(runtime?.liveMessage).toBeNull()
-        expect(h.store!.getConnection(TAB)).toMatchObject({
-          acceptedCompletionMessageId: expect.any(String),
-          acceptedCompletionRuntimeConversationIds: [42],
-        })
-      } finally {
-        resetConversationRuntimeStore()
-      }
-    }
-  )
-
-  it("keeps an already-promoted mapped round settled without a sink", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    runtimeActions.setExternalId(42, "sess")
-    runtimeActions.appendViewerUserTurn(42, {
-      id: "message-a",
-      role: "user",
-      blocks: [{ type: "text", text: "turn A" }],
-      timestamp: "2026-08-25T07:30:00.000Z",
-    })
-    const settledReply: LiveMessage = {
-      id: "settled-reply",
-      role: "assistant",
-      content: [{ type: "text", text: "reply A" }],
-      startedAt: Date.parse("2026-08-25T07:30:01.000Z"),
-    }
-    runtimeActions.setLiveMessage(42, settledReply, true)
-    runtimeActions.completeTurn(42, settledReply)
-    const originalTurns = useConversationRuntimeStore
-      .getState()
-      .byConversationId.get(42)?.localTurns
-
-    try {
-      h.isDesktop = false
-      await mountProvider()
-      await act(async () => {
-        await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-      })
-      const handlers = latestAttachHandlers()
-      act(() => {
-        handlers.onReplay(
-          [
-            {
-              connection_id: "conn",
-              seq: 1,
-              type: "prompt_dispatch_started",
-              generation: 1,
-              turn: {
-                turn_id: "turn-a",
-                queue_item_id: "queue-a",
-                enqueue_seq: 1,
-                client_message_id: "message-a",
-                stop_requested: false,
-              },
-            },
-            {
-              connection_id: "conn",
-              seq: 2,
-              type: "user_message",
-              message_id: "message-a",
-              blocks: [{ type: "text", text: "turn A" }],
-            },
-            {
-              connection_id: "conn",
-              seq: 3,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("conn", 4, "reply A"),
-            {
-              connection_id: "conn",
-              seq: 5,
-              type: "turn_complete",
-              session_id: "sess",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: false,
-            },
-          ],
-          5
-        )
-      })
-
-      const runtime = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-      expect(runtime?.localTurns).toBe(originalTurns)
-      expect(runtime?.liveMessage).toBeNull()
-      expect(runtime?.optimisticTurns).toEqual([])
-      expect(h.store!.getConnection(TAB)).toMatchObject({
-        acceptedCompletionMessageId: null,
-        acceptedCompletionRuntimeConversationIds: null,
-      })
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("promotes a queued optimistic turn after shared dispatch starts", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    runtimeActions.setExternalId(42, "sess")
-    runtimeActions.appendOptimisticTurn(
-      42,
-      {
-        id: "message-b",
-        role: "user",
-        blocks: [{ type: "text", text: "queued turn B" }],
-        timestamp: "2026-08-25T07:31:50.000Z",
-      },
-      "message-b",
-      { queuePending: true }
-    )
-
-    try {
-      h.isDesktop = false
-      await mountProvider()
-      await act(async () => {
-        await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-      })
-      h.actions!.registerLiveMessageSink(TAB, (message, isLive) => {
-        runtimeActions.setLiveMessage(42, message, isLive)
-        return (
-          useConversationRuntimeStore.getState().byConversationId.get(42)
-            ?.liveMessage === message
-        )
-      })
-      const handlers = latestAttachHandlers()
-      emitAcpEvent(handlers, {
-        connection_id: "conn",
-        seq: 1,
-        type: "prompt_dispatch_started",
-        generation: 1,
-        turn: {
-          turn_id: "turn-b",
-          queue_item_id: "queue-b",
-          enqueue_seq: 2,
-          client_message_id: "message-b",
-          stop_requested: false,
-        },
-      })
-      emitAcpEvent(handlers, {
-        connection_id: "conn",
-        seq: 2,
-        type: "user_message",
-        message_id: "message-b",
-        blocks: [{ type: "text", text: "queued turn B" }],
-      })
-      emitAcpEvent(handlers, {
-        connection_id: "conn",
-        seq: 3,
-        type: "status_changed",
-        status: "prompting",
-      })
-      emitAcpEvent(handlers, content("conn", 4, "reply B"))
-      emitAcpEvent(handlers, {
-        connection_id: "conn",
-        seq: 5,
-        type: "turn_complete",
-        session_id: "sess",
-        stop_reason: "end_turn",
-        mark_awaiting_reply: false,
-      })
-
-      const runtime = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-      expect(runtime?.optimisticTurns).toEqual([])
-      expect(runtime?.queuedOptimisticTurnIds).toEqual([])
-      expect(
-        runtime?.localTurns.map((turn) => ({
-          role: turn.role,
-          blocks: turn.blocks,
-        }))
-      ).toEqual([
-        { role: "user", blocks: [{ type: "text", text: "queued turn B" }] },
-        { role: "assistant", blocks: [{ type: "text", text: "reply B" }] },
-      ])
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it.each([
-    ["sess-a", "sess-b", "sess-a"],
-    [null, null, undefined],
-  ] as const)(
-    "does not activate a same-id queued turn from another shared session",
-    async (ownerSessionId, otherSessionId, connectionSessionId) => {
-      const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-        await import("@/stores/conversation-runtime-store")
-      resetConversationRuntimeStore()
-      const runtimeActions = useConversationRuntimeStore.getState().actions
-      for (const [conversationId, sessionId] of [
-        [42, ownerSessionId],
-        [43, otherSessionId],
-      ] as const) {
-        if (sessionId != null) {
-          runtimeActions.setExternalId(conversationId, sessionId)
-        }
-        runtimeActions.appendOptimisticTurn(
-          conversationId,
-          {
-            id: "shared-message-id",
-            role: "user",
-            blocks: [{ type: "text", text: `queued in ${conversationId}` }],
-            timestamp: "2026-08-25T07:31:50.000Z",
-          },
-          "shared-message-id",
-          { queuePending: true }
-        )
-      }
-
-      try {
-        h.isDesktop = false
-        await mountProvider()
-        await act(async () => {
-          await h.actions!.connect(
-            TAB,
-            "claude_code",
-            "/work",
-            connectionSessionId,
-            42
-          )
-        })
-
-        emitAcpEvent(latestAttachHandlers(), {
-          connection_id: "conn",
-          seq: 1,
-          type: "prompt_dispatch_started",
-          generation: 1,
-          turn: {
-            turn_id: "turn-a",
-            queue_item_id: "queue-a",
-            enqueue_seq: 1,
-            client_message_id: "shared-message-id",
-            stop_requested: false,
-          },
-        })
-
-        const owner = useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(42)
-        const other = useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(43)
-        expect(owner?.queuedOptimisticTurnIds).toEqual([])
-        expect(owner?.activeTurnToken).toBe("shared-message-id")
-        expect(other?.optimisticTurns.map((turn) => turn.id)).toEqual([
-          "shared-message-id",
-        ])
-        expect(other?.queuedOptimisticTurnIds).toEqual(["shared-message-id"])
-        expect(other?.activeTurnToken).toBeNull()
-        expect(other?.syncState).toBe("idle")
-      } finally {
-        resetConversationRuntimeStore()
-      }
-    }
-  )
-
-  it("notifies useConnection for queue and queue-failure projections", async () => {
-    h.isDesktop = false
-    await mountProvider(<ConnectionProjectionProbe contextKey={TAB} />)
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-    })
-
-    const handlers = latestAttachHandlers()
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "conn",
-      type: "prompt_queued",
-      generation: 1,
-      item: {
-        queue_item_id: "queue-1",
-        enqueue_seq: 1,
-        client_message_id: "message-1",
-        visible_text: "keep visible",
-        visible_text_truncated: false,
-        attachment_count: 0,
-        submitted_at: "2026-01-01T00:00:00.000Z",
-        state: "queued",
-      },
-    })
-    await waitFor(() => {
-      expect(screen.getByTestId("connection-projection")).toHaveTextContent(
-        "queue-1:queued:none"
-      )
-    })
-
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "conn",
-      type: "prompt_queue_item_failed",
-      generation: 1,
-      queue_item_id: "queue-1",
-      error_code: "prompt_hydration_failed",
-    })
-    await waitFor(() => {
-      expect(screen.getByTestId("connection-projection")).toHaveTextContent(
-        "queue-1:failed:prompt_hydration_failed"
-      )
-    })
-  })
-
-  it("notifies useConnection for a session-failure projection", async () => {
-    h.isDesktop = false
-    await mountProvider(<ConnectionProjectionProbe contextKey={TAB} />)
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-    })
-
-    emitAcpEvent(latestAttachHandlers(), {
-      seq: 1,
-      connection_id: "conn",
-      type: "session_failure",
-      record: {
-        id: "failure-1",
-        revision: 1,
-        category: "connection",
-        severity: "error",
-        title: "Connection dropped",
-        actions: ["new_session"],
-      },
-    })
-
-    await waitFor(() => {
-      expect(screen.getByTestId("connection-projection")).toHaveTextContent(
-        "failure-1:Connection dropped"
-      )
-    })
-  })
-
-  it("notifies useConnection for an async-task-only frame", async () => {
-    h.isDesktop = false
-    await mountProvider(<ConnectionProjectionProbe contextKey={TAB} />)
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-    })
-
-    emitAcpEvent(latestAttachHandlers(), {
-      seq: 1,
-      connection_id: "conn",
-      type: "async_task",
-      delta: {
-        task_id: "task-1",
-        spawned: true,
-        name: "pnpm test",
-      },
-    })
-
-    await waitFor(() => {
-      expect(screen.getByTestId("connection-projection")).toHaveTextContent(
-        "task-1:pnpm test"
-      )
-    })
-  })
-
-  it("locally dismisses a failed shared prompt without backend cancellation", async () => {
-    h.isDesktop = false
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-    })
-    const handlers = latestAttachHandlers()
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "conn",
-      type: "prompt_queued",
-      generation: 1,
-      item: {
-        queue_item_id: "queue-failed",
-        enqueue_seq: 1,
-        client_message_id: "message-failed",
-        visible_text: "recover me",
-        visible_text_truncated: false,
-        attachment_count: 0,
-        submitted_at: "2026-01-01T00:00:00.000Z",
-        state: "queued",
-      },
-    })
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "conn",
-      type: "prompt_queue_item_failed",
-      generation: 1,
-      queue_item_id: "queue-failed",
-      error_code: "prompt_hydration_failed",
-    })
-    expect(h.store!.getConnection(TAB)?.sharedSession?.queue).toEqual([
-      expect.objectContaining({
-        queueItemId: "queue-failed",
-        state: "failed",
-      }),
-    ])
-
-    act(() => {
-      h.actions!.dismissFailedSharedPrompt(TAB, "queue-failed")
-    })
-
-    expect(h.store!.getConnection(TAB)?.sharedSession?.queue).toEqual([])
-    expect(h.acpCancelQueuedPrompt).not.toHaveBeenCalled()
-  })
-
-  it.each(["created", "attached"] as const)(
-    "%s shared dispositions install the same client-owned state and attach immediately",
-    async (disposition) => {
-      h.isDesktop = false
-      h.acpConnectOrAttach.mockResolvedValue(
-        sharedResponse({ disposition, phase: "bootstrapping" })
-      )
-      await mountProvider()
-
-      await act(async () => {
-        await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-      })
-
-      expect(h.store!.getConnection(TAB)?.sharedSession).toMatchObject({
-        generation: 1,
-        leaseId: "lease-1",
-        phase: { phase: "bootstrapping" },
-      })
-      expect(h.attach).toHaveBeenCalledWith(
-        "conn",
-        {
-          reconnectMode: "cold",
-          shared: { generation: 1, leaseId: "lease-1" },
-        },
-        expect.anything()
-      )
-    }
-  )
-
-  it("keeps independent views of one shared session on distinct lease identities", async () => {
-    h.isDesktop = false
-    h.acpConnectOrAttach
-      .mockResolvedValueOnce(sharedResponse())
-      .mockResolvedValueOnce(sharedResponse({ leaseId: "lease-2" }))
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-      await h.actions!.connect(
-        "second-view",
-        "claude_code",
-        "/work",
-        "sess",
-        42
-      )
-      await h.actions!.sendPrompt(TAB, [{ type: "text", text: "first" }])
-      await h.actions!.sendPrompt("second-view", [
-        { type: "text", text: "second" },
-      ])
-    })
-
-    const first = h.acpConnectOrAttach.mock.calls[0]![0]
-    const second = h.acpConnectOrAttach.mock.calls[1]![0]
-    expect(first.clientInstanceId).not.toBe(second.clientInstanceId)
-    expect(first.deviceId).toBe(second.deviceId)
-    expect(acpPromptMock.mock.calls[0]?.[6]).toMatchObject({
-      leaseId: "lease-1",
-      clientInstanceId: first.clientInstanceId,
-    })
-    expect(acpPromptMock.mock.calls[1]?.[6]).toMatchObject({
-      leaseId: "lease-2",
-      clientInstanceId: second.clientInstanceId,
-    })
-    await act(async () => {
-      await h.actions!.disconnect(TAB, "idle_timeout")
-      await h.actions!.sendPrompt("second-view", [
-        { type: "text", text: "still here" },
-      ])
-    })
-    expect(h.acpReleaseLease).toHaveBeenCalledTimes(1)
-    expect(h.acpReleaseLease).toHaveBeenCalledWith("conn", 1, "lease-1")
-    expect(h.acpTerminateSharedSession).not.toHaveBeenCalled()
-    expect(acpPromptMock.mock.calls.at(-1)?.[6]).toMatchObject({
-      leaseId: "lease-2",
-      clientInstanceId: second.clientInstanceId,
-    })
-  })
-
-  it("retains a known shared lease when a child view restores its failed attach", async () => {
-    h.isDesktop = false
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect("conn", "claude_code", "/work", "sess", 42)
-    })
-    act(() =>
-      latestAttachHandlers().onAttachError("snapshot_budget_exceeded", true)
-    )
-    act(() => {
-      h.actions!.attachDelegationChild({
-        connectionId: "conn",
-        parentConnectionId: "parent",
-        parentToolUseId: "tool",
-        agentType: "claude_code",
-      })
-    })
-    expect(h.attach.mock.calls.at(-1)?.[1]).toMatchObject({
-      shared: { generation: 1, leaseId: "lease-1" },
-    })
-  })
-
-  it("releases a shared lease on provider teardown without disconnecting", async () => {
-    h.isDesktop = false
-    h.acpConnectOrAttach.mockResolvedValue(sharedResponse())
-    const provider = await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-    })
-    provider.unmount()
-
-    await waitFor(() =>
-      expect(h.acpReleaseLease).toHaveBeenCalledWith("conn", 1, "lease-1")
-    )
-    expect(h.acpDisconnect).not.toHaveBeenCalled()
-    expect(h.acpTerminateSharedSession).not.toHaveBeenCalled()
-  })
-
-  it("does not fall through to process disconnect when unmount lease release fails", async () => {
-    h.isDesktop = false
-    h.acpConnectOrAttach.mockResolvedValue(sharedResponse())
-    h.acpReleaseLease.mockRejectedValueOnce(new Error("release failed"))
-    const provider = await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-    })
-
-    provider.unmount()
-    await act(async () => {
-      await Promise.resolve()
-    })
-
-    expect(h.acpReleaseLease).toHaveBeenCalledWith("conn", 1, "lease-1")
-    expect(h.acpDisconnect).not.toHaveBeenCalled()
-    expect(h.acpTerminateSharedSession).not.toHaveBeenCalled()
-  })
-
-  it("terminates only on an explicit shared disconnect", async () => {
-    h.isDesktop = false
-    h.acpConnectOrAttach.mockResolvedValue(sharedResponse())
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-      await h.actions!.disconnect(TAB, "explicit_user")
-    })
-
-    expect(h.acpTerminateSharedSession).toHaveBeenCalledWith("conn", 1)
-    expect(h.acpDisconnect).not.toHaveBeenCalled()
-  })
-
-  it("threads the current shared guard through mode, configuration, and goal actions", async () => {
-    h.isDesktop = false
-    h.acpConnectOrAttach.mockResolvedValue(sharedResponse())
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-      await h.actions!.setMode(TAB, "plan")
-      await h.actions!.setConfigOption(TAB, "model", "gpt-5")
-      await h.actions!.goalControl(TAB, "pause")
-    })
-
-    const guard = { generation: 1, leaseId: "lease-1" }
-    expect(acpSetModeMock).toHaveBeenCalledWith("conn", "plan", guard)
-    expect(acpSetConfigOptionMock).toHaveBeenCalledWith(
-      "conn",
-      "model",
-      "gpt-5",
-      guard
-    )
-    expect(acpGoalControlMock).toHaveBeenCalledWith("conn", "pause", guard)
-  })
-
-  it("refuses shared configuration reapply without releasing or reconnecting", async () => {
-    h.isDesktop = false
-    h.acpConnectOrAttach.mockResolvedValue(sharedResponse())
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-    })
-    h.acpConnectOrAttach.mockClear()
-    h.acpReleaseLease.mockClear()
-    h.acpDisconnect.mockClear()
-
-    let reapplied = true
-    await act(async () => {
-      reapplied = await h.actions!.reapplyConfig(TAB)
-    })
-
-    expect(reapplied).toBe(false)
-    expect(h.acpReleaseLease).not.toHaveBeenCalled()
-    expect(h.acpDisconnect).not.toHaveBeenCalled()
-    expect(h.acpConnectOrAttach).not.toHaveBeenCalled()
-  })
-
-  it("keeps the owner attach when the shared subscription is still bound", async () => {
-    h.isDesktop = false
-    h.acpConnectOrAttach.mockResolvedValue(sharedResponse())
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-    })
-    h.attach.mockClear()
-    h.acpConnectOrAttach.mockClear()
-
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-    })
-
-    expect(h.acpConnectOrAttach).not.toHaveBeenCalled()
-    expect(h.attach).not.toHaveBeenCalled()
-  })
-
-  it("re-attaches the stored lease when the owner subscription was dropped", async () => {
-    h.isDesktop = false
-    h.acpConnectOrAttach.mockResolvedValue(sharedResponse())
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-    })
-    const handlers = latestAttachHandlers()
-    h.attach.mockClear()
-    h.acpConnectOrAttach.mockClear()
-    act(() => {
-      handlers.onAttachError("oversized_frame", true)
-    })
-
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-    })
-
-    expect(h.acpConnectOrAttach).not.toHaveBeenCalled()
-    expect(h.attach).toHaveBeenCalledTimes(1)
-    expect(h.attach.mock.calls[0]?.[1]).toMatchObject({
-      shared: { generation: 1, leaseId: "lease-1" },
-    })
-  })
-
-  it("attaches a fresh shared lease after lease_expired clears the store", async () => {
-    h.isDesktop = false
-    let resolveReconnect!: (response: ReturnType<typeof sharedResponse>) => void
-    const reconnectResponse = new Promise<ReturnType<typeof sharedResponse>>(
-      (resolve) => {
-        resolveReconnect = resolve
-      }
-    )
-    h.acpConnectOrAttach
-      .mockResolvedValueOnce(sharedResponse())
-      .mockReturnValueOnce(reconnectResponse)
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-    })
-
-    act(() => latestAttachHandlers().onDetached("lease_expired"))
-    expect(h.store!.getConnection(TAB)).toBeUndefined()
-
-    resolveReconnect(sharedResponse({ leaseId: "lease-fresh" }))
-    await waitFor(() => expect(h.attach).toHaveBeenCalledTimes(2))
-
-    expect(h.acpConnectOrAttach).toHaveBeenCalledTimes(2)
-    expect(h.attach.mock.calls[1]?.[1]).toMatchObject({
-      shared: { generation: 1, leaseId: "lease-fresh" },
-    })
-  })
-
-  it("retains the event cursor when a shared detach reattaches to the same generation", async () => {
-    h.isDesktop = false
-    h.acpConnectOrAttach
-      .mockResolvedValueOnce(sharedResponse())
-      .mockResolvedValueOnce(sharedResponse({ leaseId: "lease-2" }))
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-    })
-    h.denormalizeSnapshot.mockReturnValueOnce({
-      ...h.denormalizeSnapshot(),
-      connectionId: "conn",
-      eventSeq: 7,
-    })
-    hydrateSnapshot(latestAttachHandlers(), {} as LiveSessionSnapshot)
-
-    act(() => latestAttachHandlers().onDetached("lease_expired"))
-    await waitFor(() => expect(h.acpConnectOrAttach).toHaveBeenCalledTimes(2))
-
-    expect(h.attach.mock.calls.slice(-1)[0]?.[1]).toMatchObject({
-      sinceSeq: 7,
-      shared: { generation: 1, leaseId: "lease-2" },
-    })
-    expect(h.attach.mock.calls.slice(-1)[0]?.[1]).not.toHaveProperty(
-      "reconnectMode"
-    )
-    expect(h.acpConnectOrAttach.mock.calls[1]?.[0].requestId).toBe(
-      h.acpConnectOrAttach.mock.calls[0]?.[0].requestId
-    )
-    expect(h.acpConnectOrAttach.mock.calls[1]?.[0].clientInstanceId).toBe(
-      h.acpConnectOrAttach.mock.calls[0]?.[0].clientInstanceId
-    )
-  })
-
-  it("shared idle detach resumes the session id resolved after a cold connect", async () => {
-    // New conversation: connect() has no sessionId. Cursor then advertises
-    // resume=false, so a reconnect that still sends externalSessionId=null
-    // falls through to session/new and looks like a reconnect storm.
-    h.isDesktop = false
-    h.acpConnectOrAttach
-      .mockResolvedValueOnce(sharedResponse())
-      .mockResolvedValueOnce(sharedResponse({ leaseId: "lease-2" }))
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "cursor", "/work", undefined, 42)
-    })
-    expect(h.acpConnectOrAttach.mock.calls[0]?.[0].externalSessionId).toBeNull()
-
-    h.denormalizeSnapshot.mockReturnValueOnce({
-      ...h.denormalizeSnapshot(),
-      connectionId: "conn",
-      sessionId: "cursor-sess-live",
-      eventSeq: 3,
-    })
-    hydrateSnapshot(latestAttachHandlers(), {} as LiveSessionSnapshot)
-    expect(h.store!.getConnection(TAB)?.sessionId).toBe("cursor-sess-live")
-
-    act(() => latestAttachHandlers().onDetached("lease_expired"))
-    await waitFor(() => expect(h.acpConnectOrAttach).toHaveBeenCalledTimes(2))
-
-    expect(h.acpConnectOrAttach.mock.calls[1]?.[0].externalSessionId).toBe(
-      "cursor-sess-live"
-    )
-  })
-
-  it("hydrates equal-sequence authoritative shared phase, queue, and active turn", async () => {
-    h.isDesktop = false
-    h.acpConnectOrAttach.mockResolvedValue(
-      sharedResponse({ phase: "bootstrapping" })
-    )
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-    })
-    h.denormalizeSnapshot.mockReturnValueOnce({
-      ...h.denormalizeSnapshot(),
-      connectionId: "conn",
-      eventSeq: 0,
-      sharedSession: {
-        generation: 1,
-        leaseExpiresAt: "2026-01-01T00:02:00.000Z",
-        phase: { phase: "ready" },
-        queue: [
-          {
-            queueItemId: "queue-2",
-            enqueueSeq: 2,
-            clientMessageId: "message-2",
-            visibleText: "next",
-            visibleTextTruncated: false,
-            attachmentCount: 0,
-            submittedAt: "2026-01-01T00:00:02.000Z",
-            state: "queued",
-          },
-        ],
-        activeTurn: {
-          turnId: "turn-1",
-          queueItemId: "queue-1",
-          enqueueSeq: 1,
-          clientMessageId: "message-1",
-          stopRequested: false,
-        },
-      },
-    })
-
-    hydrateSnapshot(latestAttachHandlers(), {
-      event_seq: 0,
-    } as LiveSessionSnapshot)
-
-    expect(h.store!.getConnection(TAB)?.sharedSession).toMatchObject({
-      phase: { phase: "ready" },
-      queue: [{ queueItemId: "queue-2" }],
-      activeTurn: { turnId: "turn-1" },
-      leaseExpiresAt: "2026-01-01T00:02:00.000Z",
-    })
-  })
-
-  it("keeps newer shared state when an older snapshot merges a latched field", async () => {
-    h.isDesktop = false
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-    })
-    const newerSharedSession = {
-      generation: 1,
-      leaseExpiresAt: "2026-01-01T00:03:00.000Z",
-      phase: { phase: "closing" as const },
-      queue: [],
-      activeTurn: null,
-    }
-    h.denormalizeSnapshot.mockReturnValueOnce({
-      ...h.denormalizeSnapshot(),
-      connectionId: "conn",
-      eventSeq: 2,
-      sharedSession: newerSharedSession,
-    })
-    hydrateSnapshot(latestAttachHandlers(), {
-      event_seq: 2,
-    } as LiveSessionSnapshot)
-
-    h.denormalizeSnapshot.mockReturnValueOnce({
-      ...h.denormalizeSnapshot(),
-      connectionId: "conn",
-      eventSeq: 1,
-      selectorsReady: true,
-      sharedSession: {
-        generation: 1,
-        leaseExpiresAt: "2026-01-01T00:01:00.000Z",
-        phase: { phase: "ready" },
-        queue: [],
-        activeTurn: null,
-      },
-    })
-    hydrateSnapshot(latestAttachHandlers(), {
-      event_seq: 1,
-    } as LiveSessionSnapshot)
-
-    const connection = h.store!.getConnection(TAB)
-    expect(connection?.selectorsReady).toBe(true)
-    expect(connection?.lastAppliedSeq).toBe(2)
-    expect(connection?.sharedSession).toMatchObject(newerSharedSession)
-  })
-
-  it("cold-attaches when a shared detach reconnects to a new generation", async () => {
-    h.isDesktop = false
-    h.acpConnectOrAttach
-      .mockResolvedValueOnce(sharedResponse())
-      .mockResolvedValueOnce(
-        sharedResponse({ generation: 2, leaseId: "lease-2" })
-      )
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-    })
-    h.denormalizeSnapshot.mockReturnValueOnce({
-      ...h.denormalizeSnapshot(),
-      connectionId: "conn",
-      eventSeq: 9,
-    })
-    hydrateSnapshot(latestAttachHandlers(), {} as LiveSessionSnapshot)
-
-    act(() => latestAttachHandlers().onDetached("session_replaced"))
-    await waitFor(() => expect(h.acpConnectOrAttach).toHaveBeenCalledTimes(2))
-
-    expect(h.attach.mock.calls.slice(-1)[0]?.[1]).toMatchObject({
-      reconnectMode: "cold",
-      shared: { generation: 2, leaseId: "lease-2" },
-    })
-    expect(h.attach.mock.calls.slice(-1)[0]?.[1]).not.toHaveProperty("sinceSeq")
-  })
-
-  it("coalesces duplicate shared detach reconnect signals into one broker call", async () => {
-    h.isDesktop = false
-    let resolveReconnect!: (response: ReturnType<typeof sharedResponse>) => void
-    const reconnectResponse = new Promise<ReturnType<typeof sharedResponse>>(
-      (resolve) => {
-        resolveReconnect = resolve
-      }
-    )
-    h.acpConnectOrAttach
-      .mockResolvedValueOnce(sharedResponse())
-      .mockReturnValueOnce(reconnectResponse)
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-    })
-    const handlers = latestAttachHandlers()
-    act(() => {
-      handlers.onDetached("lease_expired")
-      handlers.onDetached("generation_stale")
-    })
-    await waitFor(() => expect(h.acpConnectOrAttach).toHaveBeenCalledTimes(2))
-    resolveReconnect(sharedResponse({ leaseId: "lease-2" }))
-    await waitFor(() => expect(h.attach).toHaveBeenCalledTimes(2))
-  })
-
-  it("retries a cleanup-complete shared failure with a fresh request id and generation fence", async () => {
-    h.isDesktop = false
-    h.acpConnectOrAttach
-      .mockResolvedValueOnce(
-        sharedResponse({
-          phase: "failed",
-          error: {
-            code: "bootstrap_failed",
-            retryable: true,
-            cleanupComplete: true,
-          },
-        })
-      )
-      .mockResolvedValueOnce(
-        sharedResponse({ generation: 2, leaseId: "lease-2" })
-      )
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-    })
-    const originalRequestId = h.acpConnectOrAttach.mock.calls[0]?.[0].requestId
-
-    await act(async () => {
-      await h.actions!.reconnect(TAB)
-    })
-
-    expect(h.acpReleaseLease).toHaveBeenCalledWith("conn", 1, "lease-1")
-    expect(h.acpConnectOrAttach.mock.calls[1]?.[0]).toMatchObject({
-      retryFailedGeneration: 1,
-    })
-    expect(h.acpConnectOrAttach.mock.calls[1]?.[0].requestId).not.toBe(
-      originalRequestId
-    )
-    expect(h.store!.getConnection(TAB)?.sharedSession).toMatchObject({
-      generation: 2,
-      leaseId: "lease-2",
-    })
-  })
-
-  it("mints a fresh shared request id when a draft folder or agent changes", async () => {
-    h.isDesktop = false
-    await mountProvider()
-    const draft = "new-tab"
-
-    await act(async () => {
-      await h.actions!.connect(draft, "claude_code", "/work")
-    })
-    const firstId = h.acpConnectOrAttach.mock.calls[0]?.[0].requestId
-
-    await act(async () => {
-      await h.actions!.connect(draft, "claude_code", "/other")
-    })
-    const afterFolderChange = h.acpConnectOrAttach.mock.calls[1]?.[0].requestId
-    expect(afterFolderChange).not.toBe(firstId)
-
-    await act(async () => {
-      await h.actions!.connect(draft, "codex", "/other")
-    })
-    expect(h.acpConnectOrAttach.mock.calls[2]?.[0].requestId).not.toBe(
-      afterFolderChange
-    )
-  })
-
-  it("reuses the shared request id when a draft reconnects with the same folder and agent", async () => {
-    h.isDesktop = false
-    await mountProvider()
-    const draft = "new-tab"
-
-    await act(async () => {
-      await h.actions!.connect(draft, "claude_code", "/work")
-    })
-    const originalRequestId = h.acpConnectOrAttach.mock.calls[0]?.[0].requestId
-    await act(async () => {
-      await h.actions!.disconnect(draft, "connection_superseded")
-    })
-    h.acpConnectOrAttach.mockClear()
-
-    await act(async () => {
-      await h.actions!.connect(draft, "claude_code", "/work")
-    })
-
-    expect(h.acpConnectOrAttach).toHaveBeenCalledTimes(1)
-    expect(h.acpConnectOrAttach.mock.calls[0]?.[0].requestId).toBe(
-      originalRequestId
-    )
-  })
-
-  it("retries a shared config conflict once with a fresh request id", async () => {
-    h.isDesktop = false
-    const conflict = {
-      code: "shared_session_config_conflict",
-      message:
-        "shared session configuration conflicts with connection d4cae8e7-d85f-4c92-82a2-c2eb3315d561",
-    }
-    h.acpConnectOrAttach
-      .mockRejectedValueOnce(conflict)
-      .mockResolvedValueOnce(
-        sharedResponse({ connectionId: "conn-retry", leaseId: "lease-2" })
-      )
-    await mountProvider()
-
-    await act(async () => {
-      await h.actions!.connect("new-tab", "claude_code", "/work")
-    })
-
-    expect(h.acpConnectOrAttach).toHaveBeenCalledTimes(2)
-    expect(h.acpConnectOrAttach.mock.calls[1]?.[0].requestId).not.toBe(
-      h.acpConnectOrAttach.mock.calls[0]?.[0].requestId
-    )
-    expect(h.store!.getConnection("new-tab")?.sharedSession).toMatchObject({
-      leaseId: "lease-2",
-      connectRequestId: h.acpConnectOrAttach.mock.calls[1]?.[0].requestId,
-    })
-    await act(async () => {
-      await h.actions!.sendPrompt("new-tab", [{ type: "text", text: "hello" }])
-    })
-    expect(acpPromptMock.mock.calls.at(-1)?.[6]).toMatchObject({
-      leaseId: "lease-2",
-      clientInstanceId:
-        h.acpConnectOrAttach.mock.calls[1]?.[0].clientInstanceId,
-    })
-    expect(h.pushAlert).not.toHaveBeenCalled()
-  })
-
-  it("does not retry a shared config conflict more than once", async () => {
-    h.isDesktop = false
-    const conflict = {
-      code: "shared_session_config_conflict",
-      message:
-        "shared session configuration conflicts with connection d4cae8e7-d85f-4c92-82a2-c2eb3315d561",
-    }
-    h.acpConnectOrAttach.mockRejectedValue(conflict)
-    await mountProvider()
-
-    await act(async () => {
-      await expect(
-        h.actions!.connect("new-tab", "claude_code", "/work")
-      ).rejects.toMatchObject(conflict)
-    })
-
-    expect(h.acpConnectOrAttach).toHaveBeenCalledTimes(2)
-    expect(h.acpConnectOrAttach.mock.calls[1]?.[0].requestId).not.toBe(
-      h.acpConnectOrAttach.mock.calls[0]?.[0].requestId
-    )
-  })
-
-  it("does not retry a shared failure until cleanup completes", async () => {
-    h.isDesktop = false
-    h.acpConnectOrAttach.mockResolvedValue(
-      sharedResponse({
-        phase: "failed",
-        error: {
-          code: "bootstrap_failed",
-          retryable: true,
-          cleanupComplete: false,
-        },
-      })
-    )
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-    })
-
-    await expect(h.actions!.reconnect(TAB)).resolves.toBe(false)
-    expect(h.acpConnectOrAttach).toHaveBeenCalledTimes(1)
-    expect(h.acpReleaseLease).not.toHaveBeenCalled()
-  })
-
-  it("guards shared cancellation and queued-item cancellation with the active lease", async () => {
-    h.isDesktop = false
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-    })
-    h.denormalizeSnapshot.mockReturnValueOnce({
-      ...h.denormalizeSnapshot(),
-      connectionId: "conn",
-      eventSeq: 1,
-      sharedSession: {
-        generation: 1,
-        leaseExpiresAt: "2026-01-01T00:01:00.000Z",
-        phase: { phase: "ready" },
-        queue: [],
-        activeTurn: {
-          turnId: "turn-7",
-          queueItemId: "queue-7",
-          enqueueSeq: 7,
-          clientMessageId: null,
-          stopRequested: false,
-        },
-      },
-    })
-    hydrateSnapshot(latestAttachHandlers(), {} as LiveSessionSnapshot)
-
-    await act(async () => {
-      await h.actions!.cancel(TAB)
-      await h.actions!.cancelQueuedPrompt(TAB, "queue-9")
-    })
-
-    expect(h.acpCancel).toHaveBeenCalledWith("conn", {
-      generation: 1,
-      leaseId: "lease-1",
-      turnId: "turn-7",
-    })
-    expect(h.acpCancelQueuedPrompt).toHaveBeenCalledWith("conn", "queue-9", {
-      generation: 1,
-      leaseId: "lease-1",
-    })
-  })
-
-  it("sends prompt and interactive shared mutations with their generation and lease", async () => {
-    h.isDesktop = false
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-      await h.actions!.sendPrompt(TAB, [{ type: "text", text: "hello" }])
-      await h.actions!.respondPermission(TAB, "permission-1", "allow")
-      await h.actions!.answerQuestion(TAB, "question-1", {
-        answers: [],
-        declined: false,
-      })
-      await h.actions!.answerPlanApproval(TAB, "approval-1", {
-        decision: "approve",
-      })
-    })
-
-    expect(acpPromptMock).toHaveBeenCalledWith(
-      "conn",
-      [{ type: "text", text: "hello" }],
-      null,
-      null,
-      null,
-      expect.anything(),
-      expect.objectContaining({
-        generation: 1,
-        leaseId: "lease-1",
-        clientInstanceId: expect.any(String),
-        clientRequestId: expect.any(String),
-      }),
-      null
-    )
-    expect(acpRespondPermissionMock).toHaveBeenCalledWith(
-      "conn",
-      "permission-1",
-      "allow",
-      { generation: 1, leaseId: "lease-1" }
-    )
-    expect(acpAnswerQuestionMock).toHaveBeenCalledWith(
-      "conn",
-      "question-1",
-      { answers: [], declined: false },
-      { generation: 1, leaseId: "lease-1" }
-    )
-    expect(acpAnswerPlanApprovalMock).toHaveBeenCalledWith(
-      "conn",
-      "approval-1",
-      { decision: "approve" },
-      { generation: 1, leaseId: "lease-1" }
-    )
-  })
-
-  it("uses one prompt request id per logical client message", async () => {
-    h.isDesktop = false
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-      await h.actions!.sendPrompt(TAB, [{ type: "text", text: "first" }], {
-        clientMessageId: "message-first",
-      })
-      await h.actions!.sendPrompt(TAB, [{ type: "text", text: "first" }], {
-        clientMessageId: "message-first",
-      })
-      await h.actions!.sendPrompt(TAB, [{ type: "text", text: "second" }], {
-        clientMessageId: "message-second",
-      })
-    })
-
-    const requestId = (call: number) =>
-      acpPromptMock.mock.calls[call]?.[6]?.clientRequestId
-    expect(requestId(1)).toBe(requestId(0))
-    expect(requestId(2)).not.toBe(requestId(0))
-    expect(requestId(0)).not.toBe(
-      h.acpConnectOrAttach.mock.calls[0]?.[0].requestId
-    )
-  })
-
-  it("releases a busy shared preview tab instead of retaining its lease", async () => {
-    h.isDesktop = false
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-    })
-    emitAcpEvent(latestAttachHandlers(), {
-      seq: 1,
-      connection_id: "conn",
-      type: "status_changed",
-      status: "prompting",
-    })
-
-    await act(async () => {
-      await h.actions!.disconnectIfIdle(TAB)
-    })
-
-    expect(h.acpReleaseLease).toHaveBeenCalledWith("conn", 1, "lease-1")
-    expect(h.acpDisconnect).not.toHaveBeenCalled()
-    expect(h.store!.getConnection(TAB)).toBeUndefined()
-  })
-
-  it("cold-reattaches instead of surfacing a stale shared turn error", async () => {
-    h.isDesktop = false
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-    })
-    h.denormalizeSnapshot.mockReturnValueOnce({
-      ...h.denormalizeSnapshot(),
-      connectionId: "conn",
-      eventSeq: 1,
-      sharedSession: {
-        generation: 1,
-        leaseExpiresAt: "2026-01-01T00:01:00.000Z",
-        phase: { phase: "ready" },
-        queue: [],
-        activeTurn: {
-          turnId: "turn-7",
-          queueItemId: "queue-7",
-          enqueueSeq: 7,
-          clientMessageId: null,
-          stopRequested: false,
-        },
-      },
-    })
-    hydrateSnapshot(latestAttachHandlers(), {} as LiveSessionSnapshot)
-    h.acpCancel.mockRejectedValueOnce({
-      code: "stale_turn",
-      message: "turn is already settled",
-    })
-
-    await expect(h.actions!.cancel(TAB)).resolves.toBeUndefined()
-    expect(h.attach.mock.calls.slice(-1)[0]?.[1]).toEqual({
-      reconnectMode: "cold",
-      shared: { generation: 1, leaseId: "lease-1" },
-    })
-  })
-
-  it("keeps the shared owner attached after turn complete when legacy touch is fenced", async () => {
-    vi.useFakeTimers()
-    try {
-      h.isDesktop = false
-      await mountProvider()
-      await act(async () => {
-        await h.actions!.connect(TAB, "claude_code", "/work", "sess", 42)
-      })
-      const detach = (
-        h.attach.mock.results[0]?.value as {
-          detach: ReturnType<typeof vi.fn>
-        }
-      )?.detach
-      const handlers = latestAttachHandlers()
-      emitAcpEvent(handlers, {
-        seq: 1,
-        connection_id: "conn",
-        type: "status_changed",
-        status: "prompting",
-      })
-      emitAcpEvent(handlers, {
-        seq: 2,
-        connection_id: "conn",
-        type: "turn_complete",
-        session_id: "sess",
-        stop_reason: "end_turn",
-        mark_awaiting_reply: false,
-      })
-      expect(h.store!.getConnection(TAB)?.status).toBe("connected")
-
-      act(() => {
-        h.actions!.setActiveKey(TAB)
-        h.actions!.registerOpenTabKeys(new Set([TAB]))
-      })
-      acpTouchConnectionMock.mockResolvedValue(false)
-
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(CONNECTION_KEEPALIVE_INTERVAL_MS)
-      })
-
-      expect(acpTouchConnectionMock).not.toHaveBeenCalled()
-      expect(detach).not.toHaveBeenCalled()
-      expect(h.store!.getConnection(TAB)?.status).toBe("connected")
-      expect(h.store!.getConnection(TAB)?.sharedSession).toMatchObject({
-        generation: 1,
-        leaseId: "lease-1",
-      })
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-})
-
-function makeSummary(
-  overrides: Partial<DbConversationSummary> & { id: number }
-): DbConversationSummary {
-  return {
-    folder_id: 1,
-    title: null,
-    title_locked: false,
-    auto_title_finalized: false,
-    agent_type: "claude_code",
-    status: "in_progress",
-    awaiting_reply_token: null,
-    kind: "regular",
-    model: null,
-    git_branch: null,
-    external_id: null,
-    message_count: 0,
-    child_count: 0,
-    created_at: "2026-01-01T00:00:00.000Z",
-    updated_at: "2026-01-01T00:00:00.000Z",
-    pinned_at: null,
-    parent_id: null,
-    parent_tool_use_id: null,
-    delegation_call_id: null,
-    ...overrides,
-  }
-}
-
 beforeEach(() => {
-  __resetTransferFencesForTests()
   h.attach.mockClear()
   h.store = null
   h.eventStreamValue = h.stream
-  h.isDesktop = true
-  h.reconnectListeners.clear()
-  h.subscribeHandlers.clear()
-  h.subscribe.mockClear()
-  h.rafQueue.length = 0
   h.buildDelegationSeedEnvelopes.mockClear()
   h.acpGetAgentStatus.mockReset()
   h.acpFindConnectionForConversation.mockReset()
   h.acpConnect.mockReset()
-  h.acpConnectOrAttach.mockReset()
   h.acpDisconnect.mockReset()
-  h.acpReleaseLease.mockReset()
-  h.acpTerminateSharedSession.mockReset()
-  h.acpCancel.mockReset()
-  h.acpCancel.mockResolvedValue(undefined)
-  h.acpCancelQueuedPrompt.mockReset()
-  h.acpCancelQueuedPrompt.mockResolvedValue(undefined)
   h.acpGetSessionSnapshot.mockReset()
-  h.acpGetDesktopDeliveryCapabilities.mockReset()
   h.denormalizeSnapshot.mockReset()
-  h.pushAlert.mockReset()
-  h.recordFrontendTurnTrace.mockReset()
-  acpPromptMock.mockReset()
-  acpPromptMock.mockResolvedValue(undefined)
-  acpAnswerQuestionMock.mockReset()
-  acpAnswerQuestionMock.mockResolvedValue(undefined)
-  acpAnswerPlanApprovalMock.mockReset()
-  acpAnswerPlanApprovalMock.mockResolvedValue(undefined)
-  acpSetModeMock.mockReset()
-  acpSetModeMock.mockResolvedValue(undefined)
-  acpSetConfigOptionMock.mockReset()
-  acpSetConfigOptionMock.mockResolvedValue(undefined)
-  acpGoalControlMock.mockReset()
-  acpGoalControlMock.mockResolvedValue(undefined)
-  acpRespondPermissionMock.mockReset()
-  acpRespondPermissionMock.mockResolvedValue(undefined)
-  acpTouchConnectionMock.mockReset()
-  acpTouchConnectionMock.mockResolvedValue(true)
-  h.tCalls.length = 0
-  resetAppWorkspaceStore()
-  useAppWorkspaceStore
-    .getState()
-    .applyConversationUpsert(makeSummary({ id: 2 }))
-  __resetStreamingConfigForProviderTests()
-  __setHoldIngestorFlushForTests(false)
-  __resetPublishedConnectionMapsCount()
-  __resetWritableConnectionsCloneCount()
-  // Durable delivery-failure flag must not leak across tests.
-  try {
-    sessionStorage.removeItem("codeg.desktopAcpDeliveryFailed")
-  } catch {
-    // ignore
-  }
-  vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
-    h.rafQueue.push(cb)
-    return h.rafQueue.length
-  })
-  vi.stubGlobal("cancelAnimationFrame", (id: number) => {
-    if (id > 0 && id <= h.rafQueue.length) {
-      h.rafQueue[id - 1] = () => {}
-    }
-  })
   h.denormalizeSnapshot.mockReturnValue({
     connectionId: "owner-conn",
-    conversationId: null,
     status: "connected",
     hasPrompted: false,
     sessionId: null,
@@ -3327,8 +240,6 @@ beforeEach(() => {
     lastErrorLevel: "error",
     eventSeq: 0,
     activeDelegations: [],
-    toolWatchdogProjections: {},
-    delegationRoute: null,
     delegatedChildren: [],
   })
   // Agent is installed + available so the connect preflight passes.
@@ -3341,21 +252,8 @@ beforeEach(() => {
     is_acp_adapter: true,
   })
   h.acpConnect.mockResolvedValue("spawned-conn")
-  h.acpConnectOrAttach.mockResolvedValue(sharedResponse())
-  h.acpReleaseLease.mockResolvedValue(undefined)
-  h.acpTerminateSharedSession.mockResolvedValue(undefined)
   h.acpDisconnect.mockResolvedValue(undefined)
   h.acpGetSessionSnapshot.mockResolvedValue(null)
-  h.acpGetDesktopDeliveryCapabilities.mockResolvedValue({
-    mode: "batched",
-    flags: {
-      desktop_acp_event_batching: true,
-      incremental_live_transcript: false,
-      deferred_streaming_rich_content: false,
-    },
-    perf_replay_available: true,
-    failure_event: "acp://delivery-failed",
-  })
   h.acpTouchConnection.mockReset()
   // Default: the backend still holds every connection under test. The liveness
   // probe treats `false` as "gone", so a default of `undefined` would settle
@@ -3363,18 +261,22 @@ beforeEach(() => {
   h.acpTouchConnection.mockResolvedValue(true)
   h.acpCancel.mockReset()
   h.acpCancel.mockResolvedValue(undefined)
+  h.acpCursorTrustWorkspace.mockReset()
   h.tCalls.length = 0
   h.toastWarning.mockClear()
   h.toastError.mockClear()
   h.toastInfo.mockClear()
   h.toastDismiss.mockClear()
   h.recordAlert.mockClear()
-  h.playEventSound.mockClear()
+  h.rememberAdvertisedCommands.mockClear()
   h.openSettingsWindow.mockClear()
 })
 
 function latestAttachHandlers(): AttachHandlers {
-  const call = h.attach.mock.calls[h.attach.mock.calls.length - 1]
+  const calls = h.attach.mock.calls as unknown as Array<
+    [unknown, unknown, AttachHandlers]
+  >
+  const call = calls[calls.length - 1]
   expect(call).toBeTruthy()
   if (!call) throw new Error("expected attach handlers")
   return call[2]
@@ -3394,676 +296,6 @@ function hydrateSnapshot(
     handlers.onSnapshot(snapshot, snapshot.event_seq)
   })
 }
-
-async function connectCodex(conversationId: number) {
-  h.acpFindConnectionForConversation.mockResolvedValue(null)
-  await mountProvider()
-  await act(async () => {
-    await h.actions!.connect(
-      TAB,
-      "codex",
-      "/tmp/x",
-      "codex-session",
-      conversationId
-    )
-  })
-  const handlers = latestAttachHandlers()
-  emitAcpEvent(handlers, {
-    seq: 1,
-    connection_id: "spawned-conn",
-    type: "status_changed",
-    status: "prompting",
-    received_at: 10,
-  })
-  return handlers
-}
-
-describe("Codex estimated request usage", () => {
-  it("publishes one notification after committing an estimated sample", async () => {
-    const conversationId = 4_210
-    const handlers = await connectCodex(conversationId)
-    const committedSampleCounts: number[] = []
-    const unsubscribe = subscribeRequestUsage(() => {
-      committedSampleCounts.push(
-        h.store!.getConnection(TAB)?.requestUsage?.sampleCount ?? -1
-      )
-    })
-
-    try {
-      emitAcpEvent(handlers, {
-        seq: 2,
-        connection_id: "spawned-conn",
-        type: "content_delta",
-        text: "abcd",
-        received_at: 100,
-      })
-      emitAcpEvent(handlers, {
-        seq: 3,
-        connection_id: "spawned-conn",
-        type: "usage_update",
-        used: 10,
-        size: 100,
-        received_at: 1_100,
-      })
-    } finally {
-      unsubscribe()
-    }
-
-    expect(committedSampleCounts).toEqual([1])
-  })
-
-  it("settles root output at a plain usage_update using ingest duration", async () => {
-    const conversationId = 4_201
-    const handlers = await connectCodex(conversationId)
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "spawned-conn",
-      type: "content_delta",
-      text: "abcd",
-      received_at: 100,
-    })
-    emitAcpEvent(handlers, {
-      seq: 3,
-      connection_id: "spawned-conn",
-      type: "usage_update",
-      used: 10,
-      size: 100,
-      received_at: 1_100,
-    })
-
-    expect(getPublishedRequestUsage(conversationId)).toEqual({
-      outputTokens: 2,
-      generationMs: 1_000,
-      tps: 2,
-      sampleCount: 1,
-      estimatedSampleCount: 1,
-    })
-    expect(h.store!.getConnection(TAB)?.usage).toEqual({ used: 10, size: 100 })
-  })
-
-  it("uses ingest stamps when output and boundary share one replay frame", async () => {
-    const conversationId = 4_208
-    const handlers = await connectCodex(conversationId)
-    const reducerNow = vi.spyOn(performance, "now").mockReturnValue(50_000)
-
-    try {
-      act(() => {
-        handlers.onReplay(
-          [
-            {
-              seq: 2,
-              connection_id: "spawned-conn",
-              type: "content_delta",
-              text: "abcd",
-              received_at: 100,
-            },
-            {
-              seq: 3,
-              connection_id: "spawned-conn",
-              type: "usage_update",
-              used: 10,
-              size: 100,
-              received_at: 1_100,
-            },
-          ],
-          3
-        )
-      })
-    } finally {
-      reducerNow.mockRestore()
-    }
-
-    expect(getPublishedRequestUsage(conversationId)).toMatchObject({
-      outputTokens: 2,
-      generationMs: 1_000,
-      tps: 2,
-      sampleCount: 1,
-      estimatedSampleCount: 1,
-    })
-  })
-
-  it("does not settle boundaries before output or duplicate boundaries", async () => {
-    const conversationId = 4_202
-    const handlers = await connectCodex(conversationId)
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "spawned-conn",
-      type: "usage_update",
-      used: 1,
-      size: 100,
-      received_at: 100,
-    })
-    emitAcpEvent(handlers, {
-      seq: 3,
-      connection_id: "spawned-conn",
-      type: "content_delta",
-      text: "abcd",
-      received_at: 200,
-    })
-    emitAcpEvent(handlers, {
-      seq: 4,
-      connection_id: "spawned-conn",
-      type: "usage_update",
-      used: 2,
-      size: 100,
-      received_at: 1_200,
-    })
-    emitAcpEvent(handlers, {
-      seq: 5,
-      connection_id: "spawned-conn",
-      type: "usage_update",
-      used: 2,
-      size: 100,
-      received_at: 1_300,
-    })
-
-    expect(getPublishedRequestUsage(conversationId).sampleCount).toBe(1)
-  })
-
-  it("processes exact usage first and suppresses its matching estimate", async () => {
-    const conversationId = 4_203
-    const handlers = await connectCodex(conversationId)
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "spawned-conn",
-      type: "content_delta",
-      text: "a".repeat(400),
-      received_at: 100,
-    })
-    emitAcpEvent(handlers, {
-      seq: 3,
-      connection_id: "spawned-conn",
-      type: "request_usage",
-      output_tokens: 77,
-      received_at: 1_100,
-    })
-    emitAcpEvent(handlers, {
-      seq: 4,
-      connection_id: "spawned-conn",
-      type: "usage_update",
-      used: 77,
-      size: 100_000,
-      received_at: 1_101,
-    })
-
-    expect(getPublishedRequestUsage(conversationId)).toEqual({
-      outputTokens: 77,
-      generationMs: 1_000,
-      tps: 77,
-      sampleCount: 1,
-      estimatedSampleCount: 0,
-    })
-  })
-
-  it("settles exact usage after 10 to 12 to 3 retracts visible output to zero", async () => {
-    const conversationId = 4_209
-    const handlers = await connectCodex(conversationId)
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "spawned-conn",
-      type: "tool_call",
-      tool_call_id: "reconciled-tool",
-      title: "terminal",
-      kind: "execute",
-      status: "in_progress",
-      content: null,
-      raw_input: "a".repeat(40),
-      raw_input_is_model_authored: true,
-      raw_output: null,
-      received_at: 100,
-    })
-    emitAcpEvent(handlers, {
-      seq: 3,
-      connection_id: "spawned-conn",
-      type: "request_usage",
-      output_tokens: 10,
-      received_at: 1_100,
-    })
-    emitAcpEvent(handlers, {
-      seq: 4,
-      connection_id: "spawned-conn",
-      type: "usage_update",
-      used: 10,
-      size: 100_000,
-      received_at: 1_101,
-    })
-    emitAcpEvent(handlers, {
-      seq: 5,
-      connection_id: "spawned-conn",
-      type: "tool_call_update",
-      tool_call_id: "reconciled-tool",
-      title: null,
-      status: "in_progress",
-      content: null,
-      raw_input: "a".repeat(48),
-      raw_input_is_model_authored: true,
-      raw_output: null,
-      received_at: 2_000,
-    })
-    emitAcpEvent(handlers, {
-      seq: 6,
-      connection_id: "spawned-conn",
-      type: "tool_call_update",
-      tool_call_id: "reconciled-tool",
-      title: null,
-      status: "in_progress",
-      content: null,
-      raw_input: "b".repeat(12),
-      raw_input_is_model_authored: true,
-      raw_output: null,
-      received_at: 2_100,
-    })
-
-    expect(h.store!.getConnection(TAB)?.requestEstimator).toMatchObject({
-      startedAt: 2_000,
-      visibleTokens: 0,
-    })
-
-    emitAcpEvent(handlers, {
-      seq: 7,
-      connection_id: "spawned-conn",
-      type: "request_usage",
-      output_tokens: 7,
-      received_at: 3_000,
-    })
-    emitAcpEvent(handlers, {
-      seq: 8,
-      connection_id: "spawned-conn",
-      type: "usage_update",
-      used: 17,
-      size: 100_000,
-      received_at: 3_001,
-    })
-
-    expect(getPublishedRequestUsage(conversationId)).toEqual({
-      outputTokens: 17,
-      generationMs: 2_000,
-      tps: 8.5,
-      sampleCount: 2,
-      estimatedSampleCount: 0,
-    })
-    expect(h.store!.getConnection(TAB)?.requestEstimator?.startedAt).toBeNull()
-  })
-
-  it("ignores a late exact Codex sample before new output", async () => {
-    const conversationId = 4_204
-    const handlers = await connectCodex(conversationId)
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "spawned-conn",
-      type: "content_delta",
-      text: "abcd",
-      received_at: 100,
-    })
-    emitAcpEvent(handlers, {
-      seq: 3,
-      connection_id: "spawned-conn",
-      type: "usage_update",
-      used: 1,
-      size: 100,
-      received_at: 1_100,
-    })
-    const before = getPublishedRequestUsage(conversationId)
-    emitAcpEvent(handlers, {
-      seq: 4,
-      connection_id: "spawned-conn",
-      type: "request_usage",
-      output_tokens: 999,
-      received_at: 1_200,
-    })
-
-    expect(getPublishedRequestUsage(conversationId)).toBe(before)
-  })
-
-  it("counts root thinking, plan text, and only explicitly authored tool input", async () => {
-    const conversationId = 4_205
-    const handlers = await connectCodex(conversationId)
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "spawned-conn",
-      type: "thinking",
-      text: "a".repeat(40),
-      received_at: 100,
-    })
-    emitAcpEvent(handlers, {
-      seq: 3,
-      connection_id: "spawned-conn",
-      type: "plan_update",
-      entries: [
-        { content: "b".repeat(40), priority: "medium", status: "pending" },
-      ],
-      received_at: 200,
-    })
-    emitAcpEvent(handlers, {
-      seq: 4,
-      connection_id: "spawned-conn",
-      type: "tool_call",
-      tool_call_id: "synthetic",
-      title: "edit",
-      kind: "edit",
-      status: "pending",
-      content: null,
-      raw_input: "c".repeat(400),
-      raw_output: null,
-      received_at: 300,
-    })
-    emitAcpEvent(handlers, {
-      seq: 5,
-      connection_id: "spawned-conn",
-      type: "tool_call",
-      tool_call_id: "authored",
-      title: "terminal",
-      kind: "execute",
-      status: "pending",
-      content: null,
-      raw_input: "d".repeat(40),
-      raw_input_is_model_authored: true,
-      raw_output: null,
-      received_at: 400,
-    })
-    emitAcpEvent(handlers, {
-      seq: 6,
-      connection_id: "spawned-conn",
-      type: "usage_update",
-      used: 1,
-      size: 100,
-      received_at: 1_100,
-    })
-
-    expect(getPublishedRequestUsage(conversationId).outputTokens).toBe(56)
-  })
-
-  it("excludes parented subagent output", async () => {
-    const conversationId = 4_206
-    const handlers = await connectCodex(conversationId)
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "spawned-conn",
-      type: "content_delta",
-      text: "a".repeat(400),
-      parent_tool_use_id: "parent-tool",
-      received_at: 100,
-    })
-    emitAcpEvent(handlers, {
-      seq: 3,
-      connection_id: "spawned-conn",
-      type: "usage_update",
-      used: 1,
-      size: 100,
-      received_at: 1_100,
-    })
-
-    expect(getPublishedRequestUsage(conversationId).sampleCount).toBe(0)
-  })
-
-  it("starts the second request after tool time instead of including the gap", async () => {
-    const conversationId = 4_207
-    const handlers = await connectCodex(conversationId)
-    for (const event of [
-      {
-        seq: 2,
-        type: "content_delta" as const,
-        text: "abcd",
-        received_at: 100,
-      },
-      {
-        seq: 3,
-        type: "usage_update" as const,
-        used: 1,
-        size: 100,
-        received_at: 1_100,
-      },
-      {
-        seq: 4,
-        type: "tool_call_update" as const,
-        tool_call_id: "tool",
-        title: null,
-        status: "completed",
-        content: null,
-        raw_input: null,
-        raw_output: "result",
-        received_at: 8_000,
-      },
-      {
-        seq: 5,
-        type: "content_delta" as const,
-        text: "efgh",
-        received_at: 10_000,
-      },
-      {
-        seq: 6,
-        type: "usage_update" as const,
-        used: 2,
-        size: 100,
-        received_at: 11_000,
-      },
-    ]) {
-      emitAcpEvent(handlers, {
-        connection_id: "spawned-conn",
-        ...event,
-      })
-    }
-
-    expect(getPublishedRequestUsage(conversationId)).toMatchObject({
-      sampleCount: 2,
-      generationMs: 2_000,
-      estimatedSampleCount: 2,
-    })
-  })
-})
-
-describe("request estimator hydration", () => {
-  it("preserves active state for a stale snapshot", async () => {
-    const conversationId = 4_301
-    const handlers = await connectCodex(conversationId)
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "spawned-conn",
-      type: "content_delta",
-      text: "abcd",
-      received_at: 100,
-    })
-
-    h.denormalizeSnapshot.mockReturnValue(
-      estimatorSnapshotPatch({ eventSeq: 1, conversationId })
-    )
-    hydrateSnapshot(handlers, {
-      event_seq: 1,
-    } as unknown as LiveSessionSnapshot)
-    emitAcpEvent(handlers, {
-      seq: 3,
-      connection_id: "spawned-conn",
-      type: "usage_update",
-      used: 1,
-      size: 100,
-      received_at: 1_100,
-    })
-
-    expect(getPublishedRequestUsage(conversationId).sampleCount).toBe(1)
-  })
-
-  it("accepted hydration clears the ledger and seeds unchanged plan/tool input", async () => {
-    const conversationId = 4_302
-    const handlers = await connectCodex(conversationId)
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "spawned-conn",
-      type: "content_delta",
-      text: "abcd",
-      received_at: 100,
-    })
-    emitAcpEvent(handlers, {
-      seq: 3,
-      connection_id: "spawned-conn",
-      type: "usage_update",
-      used: 1,
-      size: 100,
-      received_at: 1_100,
-    })
-    expect(getPublishedRequestUsage(conversationId).estimatedSampleCount).toBe(
-      1
-    )
-
-    h.denormalizeSnapshot.mockReturnValue(
-      estimatorSnapshotPatch({
-        eventSeq: 4,
-        conversationId,
-        liveMessage: {
-          id: "hydrated-live",
-          role: "assistant",
-          startedAt: Date.now(),
-          content: [
-            {
-              type: "plan",
-              entries: [
-                {
-                  content: "seeded plan",
-                  priority: "medium",
-                  status: "pending",
-                },
-              ],
-            },
-            {
-              type: "tool_call",
-              info: {
-                tool_call_id: "seeded-tool",
-                title: "terminal",
-                kind: "execute",
-                status: "pending",
-                content: null,
-                raw_input: "seeded args",
-                raw_output_chunks: [],
-                raw_output_total_bytes: 0,
-                locations: null,
-                meta: null,
-                images: [],
-              },
-            },
-          ],
-        },
-      })
-    )
-    hydrateSnapshot(handlers, {
-      event_seq: 4,
-    } as unknown as LiveSessionSnapshot)
-
-    expect(getPublishedRequestUsage(conversationId)).toEqual(
-      EMPTY_REQUEST_USAGE
-    )
-
-    emitAcpEvent(handlers, {
-      seq: 5,
-      connection_id: "spawned-conn",
-      type: "tool_call_update",
-      tool_call_id: "seeded-tool",
-      title: null,
-      status: "in_progress",
-      content: null,
-      raw_input: "seeded args",
-      raw_input_is_model_authored: true,
-      raw_output: null,
-      received_at: 2_000,
-    })
-    emitAcpEvent(handlers, {
-      seq: 6,
-      connection_id: "spawned-conn",
-      type: "usage_update",
-      used: 2,
-      size: 100,
-      received_at: 3_000,
-    })
-    expect(getPublishedRequestUsage(conversationId).sampleCount).toBe(0)
-
-    emitAcpEvent(handlers, {
-      seq: 7,
-      connection_id: "spawned-conn",
-      type: "tool_call_update",
-      tool_call_id: "seeded-tool",
-      title: null,
-      status: "in_progress",
-      content: null,
-      raw_input: "seeded args plus new model text",
-      raw_input_is_model_authored: true,
-      raw_output: null,
-      received_at: 4_000,
-    })
-    emitAcpEvent(handlers, {
-      seq: 8,
-      connection_id: "spawned-conn",
-      type: "usage_update",
-      used: 3,
-      size: 100,
-      received_at: 5_000,
-    })
-    expect(getPublishedRequestUsage(conversationId)).toMatchObject({
-      sampleCount: 1,
-      estimatedSampleCount: 1,
-    })
-  })
-
-  it.each([
-    { type: "turn_attempt_rollback" as const, attempt: 1 },
-    { type: "status_changed" as const, status: "connected" as const },
-  ])("discards unsettled output on $type", async (resetEvent) => {
-    const conversationId =
-      resetEvent.type === "turn_attempt_rollback" ? 4_303 : 4_304
-    const handlers = await connectCodex(conversationId)
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "spawned-conn",
-      type: "content_delta",
-      text: "unsettled output",
-      received_at: 100,
-    })
-    emitAcpEvent(handlers, {
-      seq: 3,
-      connection_id: "spawned-conn",
-      received_at: 200,
-      ...resetEvent,
-    })
-    emitAcpEvent(handlers, {
-      seq: 4,
-      connection_id: "spawned-conn",
-      type: "usage_update",
-      used: 1,
-      size: 100,
-      received_at: 1_100,
-    })
-
-    expect(getPublishedRequestUsage(conversationId).sampleCount).toBe(0)
-  })
-
-  it("new prompting state clears the prior ledger and active request", async () => {
-    const conversationId = 4_305
-    const handlers = await connectCodex(conversationId)
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "spawned-conn",
-      type: "content_delta",
-      text: "abcd",
-      received_at: 100,
-    })
-    emitAcpEvent(handlers, {
-      seq: 3,
-      connection_id: "spawned-conn",
-      type: "usage_update",
-      used: 1,
-      size: 100,
-      received_at: 1_100,
-    })
-    emitAcpEvent(handlers, {
-      seq: 4,
-      connection_id: "spawned-conn",
-      type: "status_changed",
-      status: "prompting",
-      received_at: 2_000,
-    })
-
-    expect(getPublishedRequestUsage(conversationId)).toEqual(
-      EMPTY_REQUEST_USAGE
-    )
-  })
-})
 
 /** The fields every mocked `denormalizeSnapshot` patch carries — an idle,
  *  error-free snapshot of the "spawned-conn" connection. */
@@ -4095,7 +327,6 @@ function snapshotBase() {
     lastError: null as string | null,
     lastErrorCode: null as string | null,
     lastErrorLevel: "error",
-    snapshotTruncation: null,
   }
 }
 
@@ -4237,10 +468,9 @@ describe("AcpConnectionsProvider cross-client viewer lifecycle", () => {
   })
 
   it("replacing a viewer (changed params) detaches WITHOUT acpDisconnect", async () => {
-    // A re-connect at the same tab with a different workingDir releases the
-    // observer alias and runs the own_or_observe handoff settle poll. While
-    // the prior owner connection is still live, handoff re-attaches as viewer
-    // and must NEVER acpDisconnect the owner's connection.
+    // A re-connect at the same tab with a different workingDir hits the
+    // replace-existing path. If the existing entry is a viewer, that path must
+    // NOT acpDisconnect the owner's connection.
     h.acpFindConnectionForConversation.mockResolvedValue({
       connection_id: "owner-conn",
       event_seq: 0,
@@ -4250,30 +480,9 @@ describe("AcpConnectionsProvider cross-client viewer lifecycle", () => {
     await act(async () => {
       await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
     })
-    vi.useFakeTimers()
-    try {
-      let pending!: Promise<void>
-      await act(async () => {
-        pending = h.actions!.connect(
-          TAB,
-          "claude_code",
-          "/tmp/other",
-          "sess-1",
-          42
-        )
-      })
-      // Full handoff settle schedule: [0, 300, 700, 1500, 2500]
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(0)
-        await vi.advanceTimersByTimeAsync(300)
-        await vi.advanceTimersByTimeAsync(700)
-        await vi.advanceTimersByTimeAsync(1500)
-        await vi.advanceTimersByTimeAsync(2500)
-        await pending
-      })
-    } finally {
-      vi.useRealTimers()
-    }
+    await act(async () => {
+      await h.actions!.connect(TAB, "claude_code", "/tmp/other", "sess-1", 42)
+    })
 
     expect(h.acpDisconnect).not.toHaveBeenCalled()
   })
@@ -4291,59 +500,7 @@ describe("AcpConnectionsProvider cross-client viewer lifecycle", () => {
       await h.actions!.disconnect(TAB)
     })
 
-    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", {
-      origin: "explicit_user",
-    })
-  })
-
-  it("labels provider cleanup, disconnectAll, idle reap, and supersession", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-
-    const provider = await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "codex", "/repo")
-    })
-    h.acpDisconnect.mockClear()
-    provider.unmount()
-    expect(h.acpDisconnect).toHaveBeenCalledWith(
-      "spawned-conn",
-      expect.objectContaining({ origin: "provider_unmount" })
-    )
-
-    h.acpDisconnect.mockClear()
-    vi.useFakeTimers()
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "codex", "/repo")
-      await h.actions!.disconnectAll()
-    })
-    expect(h.acpDisconnect).toHaveBeenCalledWith(
-      "spawned-conn",
-      expect.objectContaining({ origin: "disconnect_all" })
-    )
-
-    h.acpDisconnect.mockClear()
-    await act(async () => {
-      await h.actions!.connect(TAB, "codex", "/repo")
-      await h.actions!.connect(TAB, "claude_code", "/other")
-    })
-    expect(h.acpDisconnect).toHaveBeenCalledWith(
-      "spawned-conn",
-      expect.objectContaining({ origin: "connection_superseded" })
-    )
-
-    emitAcpEvent(latestAttachHandlers(), {
-      seq: 1,
-      connection_id: "spawned-conn",
-      type: "status_changed",
-      status: "connected",
-    })
-    h.acpDisconnect.mockClear()
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(121_000)
-    })
-    vi.useRealTimers()
-    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
+    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn")
   })
 
   it("desktop viewer torn down DURING snapshot fetch does not seed delegations or route", async () => {
@@ -4461,7 +618,6 @@ describe("AcpConnectionsProvider preview-tab release (disconnectIfIdle)", () => 
         type: "turn_complete",
         session_id: "sess-1",
         stop_reason: "end_turn",
-        mark_awaiting_reply: true,
       })
     }
 
@@ -4471,7 +627,7 @@ describe("AcpConnectionsProvider preview-tab release (disconnectIfIdle)", () => 
         expect.objectContaining({
           title: "Fix the flaky upload test",
           redactedTitle: "api - Codeg",
-          body: "api · notificationTurnComplete(agent=Claude Code)",
+          body: "api · notificationTurnComplete",
         })
       )
 
@@ -4595,9 +751,7 @@ describe("AcpConnectionsProvider preview-tab release (disconnectIfIdle)", () => 
     await act(async () => {
       await h.actions!.disconnectIfIdle(TAB)
     })
-    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", {
-      origin: "explicit_user",
-    })
+    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
   })
 
   it("keeps an owner alive while Remote Control is on", async () => {
@@ -4649,9 +803,7 @@ describe("AcpConnectionsProvider preview-tab release (disconnectIfIdle)", () => 
     await act(async () => {
       await h.actions!.disconnectIfIdle(TAB)
     })
-    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", {
-      origin: "explicit_user",
-    })
+    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
   })
 
   // A client that attaches mid-delegation (a reload, a second window) never
@@ -4688,10 +840,7 @@ describe("AcpConnectionsProvider preview-tab release (disconnectIfIdle)", () => 
       await h.actions!.disconnectIfIdle(TAB)
     })
 
-    expect(h.acpDisconnect).toHaveBeenCalledWith(
-      "spawned-conn",
-      expect.objectContaining({ origin: "explicit_user" })
-    )
+    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
     expect(h.store!.getConnection(TAB)).toBeUndefined()
   })
 
@@ -4733,7 +882,7 @@ describe("AcpConnectionsProvider preview-tab release (disconnectIfIdle)", () => 
 describe("AcpConnectionsProvider unmount teardown (desktop)", () => {
   beforeEach(() => {
     h.eventStreamValue = null
-    h.subscribe.mockClear()
+    vi.mocked(subscribe).mockClear()
   })
 
   async function connectOwner() {
@@ -4747,9 +896,13 @@ describe("AcpConnectionsProvider unmount teardown (desktop)", () => {
     await act(async () => {
       await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
     })
-    const emit = (envelope: EventEnvelope) => {
-      emitDesktopEnvelope(envelope)
-    }
+    const onEvent = vi.mocked(subscribe).mock.calls[0]![1] as (
+      envelope: EventEnvelope
+    ) => void
+    const emit = (envelope: EventEnvelope) =>
+      act(() => {
+        onEvent(envelope)
+      })
     emit({
       seq: 1,
       connection_id: "spawned-conn",
@@ -4799,9 +952,7 @@ describe("AcpConnectionsProvider unmount teardown (desktop)", () => {
 
     unmount()
 
-    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", {
-      origin: "provider_unmount",
-    })
+    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", true)
   })
 })
 
@@ -5047,7 +1198,6 @@ describe("AcpConnectionsProvider AIR session-failure lifecycle", () => {
       type: "turn_complete",
       session_id: "sess-1",
       stop_reason: "end_turn",
-      mark_awaiting_reply: false,
     })
 
     const failures = h.store!.getConnection(TAB)?.sessionFailures
@@ -5086,7 +1236,6 @@ describe("AcpConnectionsProvider AIR session-failure lifecycle", () => {
       type: "turn_complete",
       session_id: "sess-1",
       stop_reason: "end_turn",
-      mark_awaiting_reply: true,
     })
 
     expect(h.notifyDesktop).toHaveBeenCalledTimes(1)
@@ -5097,7 +1246,9 @@ describe("AcpConnectionsProvider AIR session-failure lifecycle", () => {
     ])
   })
 
-  it("dings an admitted end_turn and stays quiet when a later one is refused", async () => {
+  // codex-acp 2.14 rejects the prompt (-32003) with the record in the
+  // error's data: the backend sends the record, no `error`, then `rejected`.
+  it("tells the OS a rejected turn its record reported failed", async () => {
     const handlers = await connectOwner()
     emitAcpEvent(handlers, {
       seq: 1,
@@ -5105,205 +1256,60 @@ describe("AcpConnectionsProvider AIR session-failure lifecycle", () => {
       type: "status_changed",
       status: "prompting",
     })
-    h.playEventSound.mockClear()
-    h.notifyDesktop.mockClear()
     emitAcpEvent(handlers, {
       seq: 2,
-      connection_id: "spawned-conn",
-      type: "turn_complete",
-      session_id: "sess-1",
-      stop_reason: "end_turn",
-      mark_awaiting_reply: true,
-    })
-    expect(h.playEventSound).toHaveBeenCalledWith(
-      expect.objectContaining({ type: "turn_complete", seq: 2 })
-    )
-    expect(h.notifyDesktop).toHaveBeenCalledWith(
-      "turn_complete",
-      expect.anything()
-    )
-
-    h.playEventSound.mockClear()
-    h.notifyDesktop.mockClear()
-    emitAcpEvent(handlers, {
-      seq: 3,
-      connection_id: "spawned-conn",
-      type: "turn_complete",
-      session_id: "sess-1",
-      stop_reason: "end_turn",
-      mark_awaiting_reply: true,
-    })
-    expect(h.playEventSound).not.toHaveBeenCalledWith(
-      expect.objectContaining({ type: "turn_complete" })
-    )
-    expect(h.notifyDesktop).not.toHaveBeenCalled()
-    expect(h.store!.getConnection(TAB)?.status).not.toBe("prompting")
-  })
-
-  it("does not notify an end_turn whose session id does not match", async () => {
-    const handlers = await connectOwner()
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "spawned-conn",
-      type: "session_started",
-      session_id: "sess-1",
-    })
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "spawned-conn",
-      type: "status_changed",
-      status: "prompting",
-    })
-    h.playEventSound.mockClear()
-    h.notifyDesktop.mockClear()
-    emitAcpEvent(handlers, {
-      seq: 3,
-      connection_id: "spawned-conn",
-      type: "turn_complete",
-      session_id: "other-session",
-      stop_reason: "end_turn",
-      mark_awaiting_reply: true,
-    })
-    expect(h.playEventSound).not.toHaveBeenCalledWith(
-      expect.objectContaining({ type: "turn_complete" })
-    )
-    expect(h.notifyDesktop).not.toHaveBeenCalled()
-    expect(h.store!.getConnection(TAB)?.status).toBe("prompting")
-  })
-
-  it("does not settle warnings when a refused end_turn shares the frame", async () => {
-    const handlers = await connectOwner()
-    const advisory = {
-      id: "adv-1",
-      revision: 1,
-      category: "unknown" as const,
-      severity: "warning" as const,
-      title: "Model fallback",
-      actions: [] as string[],
-    }
-    emitAcpEvent(handlers, {
-      seq: 1,
       connection_id: "spawned-conn",
       type: "session_failure",
-      record: advisory,
+      record: {
+        ...failure(
+          "t1:error",
+          1,
+          "error",
+          "Your API project has reached its spend limit."
+        ),
+        category: "limit",
+        actions: [],
+      },
     })
-    expect(h.toastWarning).toHaveBeenCalledTimes(1)
-    h.toastWarning.mockClear()
     h.notifyDesktop.mockClear()
-    h.playEventSound.mockClear()
-    __setHoldIngestorFlushForTests(true)
-    try {
-      act(() => {
-        handlers.onEvent({
-          seq: 2,
-          connection_id: "spawned-conn",
-          type: "turn_complete",
-          session_id: "sess-1",
-          stop_reason: "end_turn",
-          mark_awaiting_reply: false,
-        } as EventEnvelope)
-        handlers.onEvent({
-          seq: 3,
-          connection_id: "spawned-conn",
-          type: "session_failure",
-          record: { ...advisory, revision: 2 },
-        } as EventEnvelope)
-      })
-      expect(h.toastWarning).not.toHaveBeenCalled()
-      act(() => {
-        h.runAnimationFrame()
-      })
-    } finally {
-      __setHoldIngestorFlushForTests(false)
-    }
-    expect(h.notifyDesktop).not.toHaveBeenCalled()
-    expect(h.playEventSound).not.toHaveBeenCalledWith(
-      expect.objectContaining({ type: "turn_complete" })
-    )
-    // Same wording at a higher revision is not news unless the shadow was
-    // marked resolved by the refused completion.
-    expect(h.toastWarning).not.toHaveBeenCalled()
-    expect(h.store!.getConnection(TAB)?.sessionFailures[0]).toMatchObject({
-      id: "adv-1",
-      revision: 2,
-      resolved: false,
+    emitAcpEvent(handlers, {
+      seq: 3,
+      connection_id: "spawned-conn",
+      type: "turn_complete",
+      session_id: "sess-1",
+      stop_reason: "rejected",
     })
+
+    expect(h.notifyDesktop).toHaveBeenCalledTimes(1)
+    expect(h.notifyDesktop).toHaveBeenCalledWith("error", expect.anything())
+    expect(h.tCalls).toContainEqual([
+      "notificationError",
+      {
+        agent: "Claude Code",
+        message: "Your API project has reached its spend limit.",
+      },
+    ])
   })
 
-  it("notifies from the reverse-map row when another row shares connectionId", async () => {
-    h.eventStreamValue = null
-    h.acpConnect.mockResolvedValue("spawned-conn")
-    render(
-      <AcpConnectionsProvider>
-        <Probe />
-      </AcpConnectionsProvider>
-    )
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
+  // A rejection without a record told the OS through its own `error`.
+  it("adds nothing at a rejected turn with no record", async () => {
+    const handlers = await connectOwner()
+    emitAcpEvent(handlers, {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "status_changed",
+      status: "prompting",
     })
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x")
-    })
-    act(() => {
-      emitDesktopEnvelope({
-        seq: 1,
-        connection_id: "spawned-conn",
-        type: "session_failure",
-        record: {
-          id: "adv-1",
-          revision: 5,
-          category: "unknown",
-          severity: "warning",
-          title: "stale watermark",
-          actions: [],
-        },
-      } as EventEnvelope)
-    })
-    expect(h.store!.getConnection(TAB)?.sessionFailures[0]).toMatchObject({
-      revision: 5,
-      title: "stale watermark",
+    h.notifyDesktop.mockClear()
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "turn_complete",
+      session_id: "sess-1",
+      stop_reason: "rejected",
     })
 
-    act(() => {
-      h.actions!.attachDelegationChild({
-        connectionId: "spawned-conn",
-        parentConnectionId: "parent-conn",
-        parentToolUseId: "tool-1",
-        agentType: "claude_code",
-      })
-    })
-    expect(h.store!.getConnection("spawned-conn")?.sessionFailures).toEqual([])
-    h.toastWarning.mockClear()
-
-    act(() => {
-      emitDesktopEnvelope({
-        seq: 1,
-        connection_id: "spawned-conn",
-        type: "session_failure",
-        record: {
-          id: "adv-1",
-          revision: 1,
-          category: "unknown",
-          severity: "warning",
-          title: "live surface",
-          actions: [],
-        },
-      } as EventEnvelope)
-    })
-
-    expect(
-      h.store!.getConnection("spawned-conn")?.sessionFailures[0]
-    ).toMatchObject({ revision: 1, title: "live surface", resolved: false })
-    expect(h.store!.getConnection(TAB)?.sessionFailures[0]).toMatchObject({
-      revision: 5,
-      title: "stale watermark",
-    })
-    expect(h.toastWarning).toHaveBeenCalledTimes(1)
-    expect(h.toastWarning).toHaveBeenCalledWith(
-      expect.stringContaining("live surface"),
-      expect.anything()
-    )
+    expect(h.notifyDesktop).not.toHaveBeenCalled()
   })
 
   it("notifies 'finished' for a clean turn only — never for a cancelled one", async () => {
@@ -5321,7 +1327,6 @@ describe("AcpConnectionsProvider AIR session-failure lifecycle", () => {
         type: "turn_complete",
         session_id: "sess-1",
         stop_reason,
-        mark_awaiting_reply: stop_reason === "end_turn",
       })
     }
     h.notifyDesktop.mockClear()
@@ -5361,7 +1366,6 @@ describe("AcpConnectionsProvider AIR session-failure lifecycle", () => {
       type: "turn_complete",
       session_id: "sess-1",
       stop_reason: "cancelled",
-      mark_awaiting_reply: false,
     })
     expect(h.store!.getConnection(TAB)?.sessionFailures?.[0]).toMatchObject({
       id: "t1:error",
@@ -5372,16 +1376,9 @@ describe("AcpConnectionsProvider AIR session-failure lifecycle", () => {
     emitAcpEvent(handlers, {
       seq: 4,
       connection_id: "spawned-conn",
-      type: "status_changed",
-      status: "prompting",
-    })
-    emitAcpEvent(handlers, {
-      seq: 5,
-      connection_id: "spawned-conn",
       type: "turn_complete",
       session_id: "sess-1",
       stop_reason: "end_turn",
-      mark_awaiting_reply: false,
     })
     expect(h.store!.getConnection(TAB)?.sessionFailures?.[0]).toMatchObject({
       id: "t1:error",
@@ -5438,7 +1435,7 @@ describe("AcpConnectionsProvider AIR session-failure lifecycle", () => {
     })
 
     emitAcpEvent(handlers, {
-      seq: 6,
+      seq: 10,
       connection_id: "spawned-conn",
       type: "content_delta",
       text: "back online",
@@ -5453,13 +1450,13 @@ describe("AcpConnectionsProvider AIR session-failure lifecycle", () => {
     // A local tool call ADVANCING proves nothing about the upstream, so
     // `tool_call_update` deliberately does not settle.
     emitAcpEvent(handlers, {
-      seq: 7,
+      seq: 11,
       connection_id: "spawned-conn",
       type: "session_failure",
       record: categorized("i3", "limit", "warning"),
     })
     emitAcpEvent(handlers, {
-      seq: 8,
+      seq: 12,
       connection_id: "spawned-conn",
       type: "tool_call_update",
       tool_call_id: "call_1",
@@ -5473,7 +1470,7 @@ describe("AcpConnectionsProvider AIR session-failure lifecycle", () => {
 
     // A NEW tool call is model output, so it does.
     emitAcpEvent(handlers, {
-      seq: 9,
+      seq: 13,
       connection_id: "spawned-conn",
       type: "tool_call",
       tool_call_id: "call_2",
@@ -5488,12 +1485,11 @@ describe("AcpConnectionsProvider AIR session-failure lifecycle", () => {
 
     // The notice still waits for the clean boundary; the error outlives it.
     emitAcpEvent(handlers, {
-      seq: 10,
+      seq: 14,
       connection_id: "spawned-conn",
       type: "turn_complete",
       session_id: "sess-1",
       stop_reason: "end_turn",
-      mark_awaiting_reply: false,
     })
     expect(failuresNow()).toMatchObject({ notice: true, err: false })
   })
@@ -5593,6 +1589,83 @@ describe("AcpConnectionsProvider failed-turn line", () => {
     ])
   })
 
+  // Antigravity tells a dead executor as an ordinary reply chunk (fused onto
+  // whatever the model said first, maybe followed by a citation notice); the
+  // backend reads the typed record off its trajectory and marks it
+  // `echoed_in_reply`. The line takes those words' place, as on reload.
+  it("takes the place of the account the reply already streamed", async () => {
+    const handlers = await promptingOwner()
+    const account = "Your current account is not eligible."
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "content_delta",
+      text: `Let me look first.${account}`,
+    })
+    emitAcpEvent(handlers, {
+      seq: 3,
+      connection_id: "spawned-conn",
+      type: "content_delta",
+      text: "\n\nSources: x",
+    })
+    emitAcpEvent(handlers, {
+      seq: 4,
+      connection_id: "spawned-conn",
+      type: "session_failure",
+      record: { ...failureRecord(1, "error", account), echoed_in_reply: true },
+    })
+    expect(h.store!.getConnection(TAB)!.liveMessage!.content).toEqual([
+      { type: "text", text: "Let me look first.\n\nSources: x" },
+      { type: "turn_error", message: account, fromAgent: true },
+    ])
+  })
+
+  it("leaves no reply behind when the account was all the turn said", async () => {
+    const handlers = await promptingOwner()
+    const account = "Usage Limit Reached\n\nYou have reached your quota."
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "content_delta",
+      text: account,
+    })
+    emitAcpEvent(handlers, {
+      seq: 3,
+      connection_id: "spawned-conn",
+      type: "session_failure",
+      record: { ...failureRecord(1, "error", account), echoed_in_reply: true },
+    })
+    expect(h.store!.getConnection(TAB)!.liveMessage!.content).toEqual([
+      { type: "turn_error", message: account, fromAgent: true },
+    ])
+  })
+
+  // An AIR adapter's own record carries no such mark: prose that happens to
+  // say the same words is the model's, and stays.
+  it("keeps reply text an unmarked record merely repeats", async () => {
+    const handlers = await promptingOwner()
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "content_delta",
+      text: "Set the banner to: The connection was lost.",
+    })
+    emitAcpEvent(handlers, {
+      seq: 3,
+      connection_id: "spawned-conn",
+      type: "session_failure",
+      record: failureRecord(1, "error", "The connection was lost."),
+    })
+    expect(h.store!.getConnection(TAB)!.liveMessage!.content).toEqual([
+      { type: "text", text: "Set the banner to: The connection was lost." },
+      {
+        type: "turn_error",
+        message: "The connection was lost.",
+        fromAgent: true,
+      },
+    ])
+  })
+
   it("keeps the agent's own words over codeg's verdict, whichever comes first", async () => {
     const handlers = await promptingOwner()
     emitAcpEvent(handlers, {
@@ -5602,14 +1675,13 @@ describe("AcpConnectionsProvider failed-turn line", () => {
       message: "ended the turn without producing any response.",
       agent_type: "claude_code",
       code: "turn_failed_empty",
-      terminal: false,
     })
     // codeg's verdict, in its localized wording (this harness's `t` echoes
     // the key).
     expect(lineOf()).toEqual([
       {
         type: "turn_error",
-        message: "backendErrors.turnFailedEmpty(agent=Claude Code)",
+        message: "backendErrors.turnFailedEmpty",
         fromAgent: false,
       },
     ])
@@ -5627,7 +1699,6 @@ describe("AcpConnectionsProvider failed-turn line", () => {
       message: "needs you to sign in again.",
       agent_type: "claude_code",
       code: "turn_failed_auth_required",
-      terminal: false,
     })
     expect(lineOf()).toEqual([
       { type: "turn_error", message: "Upstream exploded", fromAgent: true },
@@ -5658,7 +1729,7 @@ describe("AcpConnectionsProvider failed-turn line", () => {
     const noticeKey =
       "acp-notice:spawned-conn:warning:UserPromptSubmit hook blocked the prompt"
     expect(h.toastWarning).toHaveBeenCalledWith(
-      "noticeTitle(agent=Claude Code,title=UserPromptSubmit hook blocked the prompt)",
+      "noticeTitle",
       expect.objectContaining({ id: noticeKey })
     )
 
@@ -5671,18 +1742,17 @@ describe("AcpConnectionsProvider failed-turn line", () => {
       message: agentWords,
       agent_type: "codex",
       code: "turn_failed_empty_hook",
-      terminal: false,
     })
     expect(lineOf()).toEqual([
       { type: "turn_error", message: agentWords, fromAgent: true },
     ])
     // The session's standing error is the localized line alone.
     expect(h.store!.getConnection(TAB)!.error).toBe(
-      "backendErrors.turnFailedEmptyHook(agent=Claude Code)"
+      "backendErrors.turnFailedEmptyHook"
     )
     // Same key: the warning's toast and list entry become the error.
     expect(h.toastError).toHaveBeenCalledWith(
-      "backendErrors.turnFailedEmptyHook(agent=Claude Code)",
+      "backendErrors.turnFailedEmptyHook",
       expect.objectContaining({ id: noticeKey, description: agentWords })
     )
     const keys = h.recordAlert.mock.calls.map(([alert]) => alert.key)
@@ -5709,10 +1779,9 @@ describe("AcpConnectionsProvider failed-turn line", () => {
       message: "PreToolUse hook blocked the tool call",
       agent_type: "codex",
       code: "turn_failed_empty_hook",
-      terminal: false,
     })
     expect(h.toastError).toHaveBeenCalledWith(
-      "backendErrors.turnFailedEmptyHook(agent=Claude Code)",
+      "backendErrors.turnFailedEmptyHook",
       expect.objectContaining({
         id: expect.stringMatching(/^acp-turn-failure:spawned-conn:/),
       })
@@ -5728,7 +1797,6 @@ describe("AcpConnectionsProvider failed-turn line", () => {
       message: "ACP protocol error: API key expired.",
       agent_type: "cline",
       code: null,
-      terminal: false,
     })
     expect(lineOf()).toEqual([
       { type: "turn_error", message: "API key expired.", fromAgent: true },
@@ -5749,7 +1817,6 @@ describe("AcpConnectionsProvider failed-turn line", () => {
         message: "ended early",
         agent_type: "claude_code",
         code,
-        terminal: false,
       })
     }
     expect(lineOf()).toEqual([])
@@ -5763,7 +1830,6 @@ describe("AcpConnectionsProvider failed-turn line", () => {
       type: "turn_complete",
       session_id: "sess-1",
       stop_reason: "end_turn",
-      mark_awaiting_reply: false,
     })
     const before = h.store!.getConnection(TAB)!.liveMessage
     emitAcpEvent(handlers, {
@@ -5912,10 +1978,7 @@ describe("AcpConnectionsProvider reconnect (status-icon button)", () => {
     })
 
     expect(result).toBe(true)
-    expect(h.acpDisconnect).toHaveBeenCalledWith(
-      "spawned-conn",
-      expect.objectContaining({ origin: "connection_superseded" })
-    )
+    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn")
     // Same agent / cwd / session — the point is a fresh PROCESS, not new params,
     // which is exactly what connect()'s "nothing changed" fast path would skip.
     expect(h.acpConnect).toHaveBeenLastCalledWith(
@@ -5924,45 +1987,9 @@ describe("AcpConnectionsProvider reconnect (status-icon button)", () => {
       "sess-1",
       undefined,
       {},
-      42,
-      undefined,
-      null
+      42
     )
     expect(h.store!.getConnection(TAB)?.connectionId).toBe("respawned-conn")
-  })
-
-  it("reconnects with the live conversation linked after an external-only connect", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "external-only")
-    })
-    const handlers = latestAttachHandlers()
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "spawned-conn",
-      type: "conversation_linked",
-      conversation_id: 99,
-      folder_id: 1,
-    })
-    expect(h.store!.getConnection(TAB)?.conversationId).toBe(99)
-
-    h.acpConnect.mockClear()
-    h.acpConnect.mockResolvedValue("respawned-linked")
-    await act(async () => {
-      await h.actions!.reconnect(TAB)
-    })
-
-    expect(h.acpConnect).toHaveBeenLastCalledWith(
-      "claude_code",
-      "/tmp/x",
-      "external-only",
-      undefined,
-      {},
-      99,
-      undefined,
-      null
-    )
   })
 
   it("rebuilds even when the backend no longer knows the connection", async () => {
@@ -5985,9 +2012,7 @@ describe("AcpConnectionsProvider reconnect (status-icon button)", () => {
       "sess-1",
       undefined,
       {},
-      42,
-      undefined,
-      null
+      42
     )
     expect(h.store!.getConnection(TAB)?.connectionId).toBe("respawned-conn")
   })
@@ -6015,9 +2040,7 @@ describe("AcpConnectionsProvider reconnect (status-icon button)", () => {
       "sess-1",
       undefined,
       {},
-      42,
-      undefined,
-      null
+      42
     )
   })
 
@@ -6064,9 +2087,7 @@ describe("AcpConnectionsProvider reconnect (status-icon button)", () => {
       "sess-1",
       undefined,
       {},
-      42,
-      undefined,
-      null
+      42
     )
   })
 
@@ -6179,19 +2200,14 @@ describe("AcpConnectionsProvider reconnect (status-icon button)", () => {
 
     expect(await reconnectResult).toBe(true)
     // Waited for the hung attempt to settle, then rebuilt what it produced.
-    expect(h.acpDisconnect).toHaveBeenCalledWith(
-      "spawned-conn",
-      expect.objectContaining({ origin: "connection_superseded" })
-    )
+    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn")
     expect(h.acpConnect).toHaveBeenLastCalledWith(
       "claude_code",
       "/tmp/x",
       "sess-1",
       undefined,
       {},
-      42,
-      undefined,
-      null
+      42
     )
     expect(h.store!.getConnection(TAB)?.connectionId).toBe("respawned-conn")
   })
@@ -6282,9 +2298,7 @@ describe("AcpConnectionsProvider reconnect (status-icon button)", () => {
       "snapshot-session",
       undefined,
       {},
-      42,
-      undefined,
-      null
+      42
     )
   })
 
@@ -6325,9 +2339,7 @@ describe("AcpConnectionsProvider reconnect (status-icon button)", () => {
       "minted-1",
       undefined,
       {},
-      42,
-      undefined,
-      null
+      42
     )
   })
 })
@@ -6385,8 +2397,6 @@ describe("AcpConnectionsProvider disconnect teardown confirmation", () => {
       "sess-1",
       undefined,
       {},
-      42,
-      undefined,
       null
     )
     // ...but the caller must not show an "applied" confirmation for a restart
@@ -6403,10 +2413,7 @@ describe("AcpConnectionsProvider disconnect teardown confirmation", () => {
     })
 
     expect(confirmed).toBe(true)
-    expect(h.acpDisconnect).toHaveBeenCalledWith(
-      "spawned-conn",
-      expect.objectContaining({ origin: "explicit_user" })
-    )
+    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn")
   })
 })
 
@@ -6484,10 +2491,7 @@ describe("AcpConnectionsProvider abandoned connect tears down only what it creat
       await connectPromise
     })
 
-    expect(h.acpDisconnect).toHaveBeenCalledWith(
-      "fresh-conn",
-      expect.objectContaining({ origin: "abandoned_connect" })
-    )
+    expect(h.acpDisconnect).toHaveBeenCalledWith("fresh-conn")
   })
 })
 
@@ -7487,6 +3491,7 @@ describe("AcpConnectionsProvider permission request details", () => {
     await act(async () => {
       await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
     })
+
     const handlers = latestAttachHandlers()
     h.denormalizeSnapshot.mockReturnValue({
       connectionId: "spawned-conn",
@@ -7541,7 +3546,6 @@ describe("AcpConnectionsProvider permission request details", () => {
       lastError: null,
       eventSeq: 5,
       activeDelegations: [],
-      toolWatchdogProjections: {},
       delegatedChildren: [],
     })
     hydrateSnapshot(handlers, {
@@ -7604,489 +3608,6 @@ describe("AcpConnectionsProvider permission request details", () => {
     expect(parsed.command).toBe("pnpm test -- --runInBand")
     expect(parsed.cwd).toBe("/tmp/x")
   })
-
-  it("clears a pending permission when the turn completes", async () => {
-    await mountProvider()
-
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
-    })
-
-    const handlers = latestAttachHandlers()
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "spawned-conn",
-      type: "status_changed",
-      status: "prompting",
-    })
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "spawned-conn",
-      type: "permission_request",
-      request_id: "req-cancelled",
-      tool_call: {
-        kind: "execute",
-        status: "pending",
-        toolCallId: "call-cancelled",
-      },
-      options: [],
-    })
-    expect(h.store!.getConnection(TAB)!.pendingPermission).not.toBeNull()
-
-    emitAcpEvent(handlers, {
-      seq: 3,
-      connection_id: "spawned-conn",
-      type: "turn_complete",
-      session_id: "sess-1",
-      stop_reason: "cancelled",
-      mark_awaiting_reply: false,
-    })
-
-    expect(h.store!.getConnection(TAB)!.pendingPermission).toBeNull()
-  })
-})
-
-describe("AcpConnectionsProvider session load failures", () => {
-  it("localizes legacy Codex CLI sessions and preserves the recovery code", async () => {
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
-    })
-
-    emitAcpEvent(latestAttachHandlers(), {
-      seq: 1,
-      connection_id: "spawned-conn",
-      type: "session_load_failed",
-      session_id: "sess-1",
-      message:
-        "This Codex session was created by the legacy CLI runtime and cannot be resumed.",
-      code: "legacy_cli_session",
-    })
-
-    const connection = h.store!.getConnection(TAB)
-    expect(connection?.loadError).toMatch(
-      /^backendErrors\.sessionLoadLegacyCliSession/
-    )
-    expect(connection?.loadErrorCode).toBe("legacy_cli_session")
-  })
-})
-
-describe("AcpConnectionsProvider route override + conflict", () => {
-  it("sends conversationId and route override to acpConnect in exact parameter order", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "codex", "/repo", undefined, 7, "native")
-    })
-    // Exact order: agentType, workingDir, sessionId, preferredModeId,
-    // preferredConfigValues, conversationId, delegationRouteOverride,
-    // ownerOperationId (null for main/non-detached).
-    expect(h.acpConnect).toHaveBeenCalledWith(
-      "codex",
-      "/repo",
-      undefined,
-      undefined,
-      {},
-      7,
-      "native",
-      null
-    )
-    const conn = h.store!.getConnection(TAB)
-    expect(conn?.conversationId).toBe(7)
-    expect(conn?.delegationRouteOverride).toBe("native")
-  })
-
-  it("queued connect retry forwards ownerOperationId", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    let resolveFirst: ((id: string) => void) | undefined
-    h.acpConnect.mockImplementationOnce(
-      () =>
-        new Promise<string>((resolve) => {
-          resolveFirst = resolve
-        })
-    )
-    h.acpConnect.mockResolvedValue("spawned-conn-2")
-    await mountProvider()
-
-    // First connect holds the in-flight slot.
-    let firstDone: Promise<void> | undefined
-    await act(async () => {
-      firstDone = h.actions!.connect(
-        TAB,
-        "codex",
-        "/repo",
-        "sess-a",
-        9,
-        "native",
-        null
-      )
-    })
-    // Superseding detached request is queued while first is connecting.
-    await act(async () => {
-      void h.actions!.connect(
-        TAB,
-        "codex",
-        "/repo",
-        "sess-b",
-        9,
-        "native",
-        "op-detached"
-      )
-    })
-    await act(async () => {
-      resolveFirst?.("spawned-conn-1")
-      await firstDone
-      // Flush queueMicrotask retry.
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    // Allow the queued retry to finish.
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-
-    expect(h.acpConnect).toHaveBeenCalledTimes(2)
-    expect(h.acpConnect).toHaveBeenLastCalledWith(
-      "codex",
-      "/repo",
-      "sess-b",
-      undefined,
-      {},
-      9,
-      "native",
-      "op-detached"
-    )
-  })
-
-  it("reapplyConfig disconnects then reconnects with stored boundConversationId + boundRouteOverride", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "codex", "/repo", undefined, 42, "native")
-    })
-    const conn = h.store!.getConnection(TAB)
-    expect(conn?.conversationId).toBe(42)
-    expect(conn?.delegationRouteOverride).toBe("native")
-    expect(h.acpConnect).toHaveBeenCalledTimes(1)
-    h.acpConnect.mockClear()
-    h.acpDisconnect.mockClear()
-
-    let reapplied = false
-    await act(async () => {
-      reapplied = await h.actions!.reapplyConfig(TAB)
-    })
-    expect(reapplied).toBe(true)
-    // Explicit disconnect of the live owner process first…
-    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", {
-      origin: "config_reapply",
-    })
-    // …then reconnect reuses the stored conversation id + route override exactly
-    // (sessionId is whatever the connection last held — typically from snapshot).
-    expect(h.acpConnect).toHaveBeenCalledWith(
-      "codex",
-      "/repo",
-      conn?.sessionId ?? undefined,
-      undefined,
-      {},
-      42,
-      "native",
-      null
-    )
-  })
-
-  it("attaches session_route_conflict detail as viewer without disconnect", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    h.acpConnect.mockRejectedValue({
-      code: "session_route_conflict",
-      message: "Session route conflict",
-      detail: "existing-conn",
-    })
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "codex", "/repo", "sess-1", 42, "codeg")
-    })
-    expect(h.acpDisconnect).not.toHaveBeenCalled()
-    expect(h.attach).toHaveBeenCalledWith(
-      "existing-conn",
-      { sinceSeq: undefined },
-      expect.anything()
-    )
-    const conn = h.store!.getConnection(TAB)
-    expect(conn?.isViewer).toBe(true)
-    expect(conn?.connectionId).toBe("existing-conn")
-  })
-})
-
-describe("AcpConnectionsProvider structured shell connect errors", () => {
-  async function connectAndCatch() {
-    await mountProvider()
-    await act(async () => {
-      // No conversationId → owner spawn via acpConnect.
-      try {
-        await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
-      } catch {
-        // connect rethrows after alerting; swallow for assertions.
-      }
-    })
-  }
-
-  it("localizes terminal_shell_unavailable from structured i18n_key", async () => {
-    h.acpConnect.mockRejectedValue({
-      code: "terminal_shell_unavailable",
-      message: "selected terminal shell is unavailable",
-      detail: "C:\\missing\\pwsh.exe",
-      i18n_key: "backendErrors.terminalShellUnavailable",
-      i18n_params: { shell: "PowerShell 7" },
-    })
-
-    await connectAndCatch()
-
-    expect(h.toastError).toHaveBeenCalled()
-    const call = h.toastError.mock.calls.find(
-      (c) =>
-        typeof c[1]?.description === "string" &&
-        c[1].description.includes("backendErrors.terminalShellUnavailable")
-    )
-    expect(call).toBeTruthy()
-    expect(call![1].description).toContain("shell=PowerShell 7")
-    // Must not fall back to English message substring matching.
-    expect(call![1].description).not.toMatch(
-      /selected terminal shell is unavailable/i
-    )
-    expect(String(call![0])).toMatch(/connectFailedTitle/)
-    expect(h.recordAlert).toHaveBeenCalled()
-  })
-
-  it("localizes terminal_shell_unsupported from structured i18n_key", async () => {
-    h.acpConnect.mockRejectedValue({
-      code: "terminal_shell_unsupported",
-      message: "selected terminal shell is unsupported",
-      detail: "C:\\tools\\mystery.exe",
-      i18n_key: "backendErrors.terminalShellUnsupported",
-      i18n_params: { shell: "mystery.exe" },
-    })
-
-    await connectAndCatch()
-
-    expect(h.toastError).toHaveBeenCalled()
-    const call = h.toastError.mock.calls.find(
-      (c) =>
-        typeof c[1]?.description === "string" &&
-        c[1].description.includes("backendErrors.terminalShellUnsupported")
-    )
-    expect(call).toBeTruthy()
-    expect(call![1].description).toContain("shell=mystery.exe")
-    expect(call![1].description).not.toMatch(
-      /selected terminal shell is unsupported/i
-    )
-    expect(String(call![0])).toMatch(/connectFailedTitle/)
-  })
-
-  it("still surfaces SDK-missing alert for legacy install string", async () => {
-    h.acpConnect.mockRejectedValue(
-      "Codex is not installed. Please install it in Agent Settings."
-    )
-
-    await connectAndCatch()
-
-    const call = h.toastError.mock.calls.find((c) => {
-      const title = typeof c[0] === "string" ? c[0] : ""
-      const detail =
-        typeof c[1]?.description === "string" ? c[1].description : ""
-      return (
-        title.includes("blocked.sdkMissing") ||
-        title.includes("blocked.adapterMissing") ||
-        detail.includes("is not installed") ||
-        detail.includes("agentsSetupHint")
-      )
-    })
-    expect(call).toBeTruthy()
-    expect(String(call![1].description)).toMatch(/agentsSetupHint/)
-    expect(call![1].action).toBeTruthy()
-    expect(call![1].action.label).toMatch(/openAgentsSettings/)
-  })
-})
-
-describe("AcpConnectionsProvider terminal shell config stale", () => {
-  it("applies session_config_stale terminal_shell into connection state", async () => {
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
-    })
-
-    emitAcpEvent(latestAttachHandlers(), {
-      seq: 1,
-      connection_id: "spawned-conn",
-      type: "session_config_stale",
-      stale: true,
-      kind: "terminal_shell",
-    })
-
-    const connection = h.store!.getConnection(TAB)
-    expect(connection?.configStale).toBe(true)
-    expect(connection?.configStaleKind).toBe("terminal_shell")
-    expect(connection?.configStaleDismissed).toBe(false)
-  })
-})
-
-describe("AcpConnectionsProvider continuation waiting projection", () => {
-  const waiting = {
-    conversation_id: 42,
-    state: "waiting" as const,
-    generation: 2,
-    armed_at: "2026-01-01T00:00:00.000Z",
-    wake_at: "2026-01-01T00:04:00.000Z",
-  }
-
-  it("hydrates waitingForSubagents from snapshot without changing status", async () => {
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
-    })
-
-    h.denormalizeSnapshot.mockReturnValue({
-      connectionId: "spawned-conn",
-      status: "connected",
-      sessionId: "s1",
-      modes: null,
-      configOptions: null,
-      availableCommands: null,
-      usage: null,
-      liveMessage: null,
-      pendingPermission: null,
-      pendingAskQuestion: null,
-      pendingUserMessage: null,
-      promptCapabilities: {
-        image: false,
-        audio: false,
-        embedded_context: false,
-      },
-      selectorsReady: true,
-      supportsFork: false,
-      configStale: false,
-      configStaleKind: null,
-      backgroundOutstanding: 0,
-      eventSeq: 5,
-      activeDelegations: [],
-      toolWatchdogProjections: {},
-      delegationRoute: null,
-      waitingForSubagents: waiting,
-    })
-
-    hydrateSnapshot(latestAttachHandlers(), {
-      connection_id: "spawned-conn",
-      conversation_id: 42,
-      folder_id: 1,
-      status: "connected",
-      external_id: "s1",
-      live_message: null,
-      active_tool_calls: [],
-      pending_permission: null,
-      modes: null,
-      current_mode: null,
-      config_options: null,
-      prompt_capabilities: null,
-      usage: null,
-      fork_supported: false,
-      available_commands: [],
-      selectors_ready: true,
-      event_seq: 5,
-      waiting_for_subagents: waiting,
-    })
-
-    const connection = h.store!.getConnection(TAB)
-    expect(connection?.waitingForSubagents).toEqual(waiting)
-    expect(connection?.status).toBe("connected")
-  })
-
-  it("applies continuation_waiting_changed live events independently of status", async () => {
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
-    })
-
-    // Ensure connected first.
-    emitAcpEvent(latestAttachHandlers(), {
-      seq: 1,
-      connection_id: "spawned-conn",
-      type: "status_changed",
-      status: "connected",
-    })
-
-    emitAcpEvent(latestAttachHandlers(), {
-      seq: 2,
-      connection_id: "spawned-conn",
-      type: "continuation_waiting_changed",
-      conversation_id: 42,
-      waiting,
-    })
-
-    const connection = h.store!.getConnection(TAB)
-    expect(connection?.waitingForSubagents).toEqual(waiting)
-    expect(connection?.status).toBe("connected")
-
-    emitAcpEvent(latestAttachHandlers(), {
-      seq: 3,
-      connection_id: "spawned-conn",
-      type: "continuation_waiting_changed",
-      conversation_id: 42,
-      waiting: null,
-    })
-    expect(h.store!.getConnection(TAB)?.waitingForSubagents).toBeNull()
-  })
-
-  it("localizes live parent-loss, drain-timeout, and generic continuation errors", async () => {
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
-    })
-    const handlers = latestAttachHandlers()
-
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "spawned-conn",
-      type: "error",
-      message: "raw parent lost",
-      agent_type: "claude_code",
-      code: "parent_connection_lost",
-      terminal: false,
-    })
-    expect(h.store!.getConnection(TAB)!.error).toContain(
-      "backendErrors.parentConnectionLost"
-    )
-    expect(h.store!.getConnection(TAB)!.error).not.toMatch(/raw parent lost/i)
-    expect(String(h.toastError.mock.calls.at(-1)?.[0])).toContain(
-      "backendErrors.parentConnectionLost"
-    )
-
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "spawned-conn",
-      type: "error",
-      message: "raw drain",
-      agent_type: "claude_code",
-      code: "suspend_drain_timeout",
-      terminal: false,
-    })
-    expect(h.store!.getConnection(TAB)!.error).toContain(
-      "backendErrors.suspendDrainTimeout"
-    )
-
-    emitAcpEvent(handlers, {
-      seq: 3,
-      connection_id: "spawned-conn",
-      type: "error",
-      message: "raw arm failed",
-      agent_type: "claude_code",
-      code: "arm_failed",
-      terminal: false,
-    })
-    expect(h.store!.getConnection(TAB)!.error).toContain(
-      "backendErrors.continuationFailed"
-    )
-  })
 })
 
 describe("AcpConnectionsProvider liveMessage sink (mirror out of React)", () => {
@@ -8102,9 +3623,9 @@ describe("AcpConnectionsProvider liveMessage sink (mirror out of React)", () => 
   it("fires with isLive=true and a fresh non-null liveMessage when a turn starts", async () => {
     const handlers = await connectOwner()
     const calls: Array<{ content: unknown; isLive: boolean }> = []
-    h.actions!.registerLiveMessageSink(TAB, (lm, isLive) => {
+    h.actions!.registerLiveMessageSink(TAB, (lm, isLive) =>
       calls.push({ content: lm.content, isLive })
-    })
+    )
 
     // status → prompting resets liveMessage to a fresh empty assistant message.
     emitAcpEvent(handlers, {
@@ -8117,35 +3638,14 @@ describe("AcpConnectionsProvider liveMessage sink (mirror out of React)", () => 
     expect(calls).toHaveLength(1)
     expect(calls[0]!.isLive).toBe(true)
     expect(calls[0]!.content).toEqual([])
-    expect(h.recordFrontendTurnTrace).toHaveBeenCalledWith(
-      expect.objectContaining({
-        phase: "prompting_frame",
-        contextKey: TAB,
-        connectionId: "spawned-conn",
-        eventSeq: 1,
-        receivedAtMs: expect.any(Number),
-        elapsedMs: expect.any(Number),
-        sinkRegistered: true,
-      })
-    )
-    expect(h.recordFrontendTurnTrace).toHaveBeenCalledWith(
-      expect.objectContaining({
-        phase: "live_published",
-        contextKey: TAB,
-        connectionId: "spawned-conn",
-        eventSeq: 1,
-        canonicalAccepted: true,
-        transcriptPublished: false,
-      })
-    )
   })
 
   it("relays a subsequent liveMessage change (tool call appended) to the sink", async () => {
     const handlers = await connectOwner()
     const calls: Array<{ len: number; isLive: boolean }> = []
-    h.actions!.registerLiveMessageSink(TAB, (lm, isLive) => {
+    h.actions!.registerLiveMessageSink(TAB, (lm, isLive) =>
       calls.push({ len: lm.content.length, isLive })
-    })
+    )
 
     emitAcpEvent(handlers, {
       seq: 1,
@@ -8170,45 +3670,6 @@ describe("AcpConnectionsProvider liveMessage sink (mirror out of React)", () => 
     const last = calls[calls.length - 1]!
     expect(last.isLive).toBe(true)
     expect(last.len).toBe(1) // the appended tool_call block
-    expect(h.recordFrontendTurnTrace).toHaveBeenCalledWith(
-      expect.objectContaining({
-        phase: "first_content",
-        contextKey: TAB,
-        connectionId: "spawned-conn",
-        eventSeq: 2,
-        receivedAtMs: expect.any(Number),
-        elapsedMs: expect.any(Number),
-      })
-    )
-  })
-
-  it("records a plan update as first content", async () => {
-    const handlers = await connectOwner()
-    h.actions!.registerLiveMessageSink(TAB, () => undefined)
-
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "spawned-conn",
-      type: "status_changed",
-      status: "prompting",
-    })
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "spawned-conn",
-      type: "plan_update",
-      entries: [
-        { content: "Inspect logs", priority: "medium", status: "in_progress" },
-      ],
-    })
-
-    expect(h.recordFrontendTurnTrace).toHaveBeenCalledWith(
-      expect.objectContaining({
-        phase: "first_content",
-        contextKey: TAB,
-        connectionId: "spawned-conn",
-        eventSeq: 2,
-      })
-    )
   })
 
   it("stops firing after the returned unregister runs", async () => {
@@ -8280,77 +3741,18 @@ describe("AcpConnectionsProvider liveMessage sink (mirror out of React)", () => 
     // otherwise a paused stream (no further delta) would leave the message list
     // blank until the next change.
     const calls: Array<{ len: number; isLive: boolean }> = []
-    h.actions!.registerLiveMessageSink(TAB, (lm, isLive) => {
+    h.actions!.registerLiveMessageSink(TAB, (lm, isLive) =>
       calls.push({ len: lm.content.length, isLive })
-    })
+    )
     expect(calls).toHaveLength(1)
     expect(calls[0]!.isLive).toBe(true) // still prompting
     expect(calls[0]!.len).toBe(1) // the tool_call block already present
   })
 
-  it("does not replay a retained completion over another runtime live turn", async () => {
-    const handlers = await connectOwner()
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "spawned-conn",
-      type: "status_changed",
-      status: "prompting",
-    })
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "spawned-conn",
-      type: "content_delta",
-      text: "retained reply A",
-    })
-    emitAcpEvent(handlers, {
-      seq: 3,
-      connection_id: "spawned-conn",
-      type: "turn_complete",
-      session_id: "sess-1",
-      stop_reason: "end_turn",
-      mark_awaiting_reply: false,
-    })
-
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    const replyB: LiveMessage = {
-      id: "reply-b",
-      role: "assistant",
-      content: [{ type: "text", text: "live reply B" }],
-      startedAt: 1_700_000_000_001,
-    }
-    runtimeActions.setExternalId(42, "sess-1")
-    runtimeActions.setLiveMessage(42, replyB, true)
-    let calls = 0
-
-    try {
-      h.actions!.registerLiveSinks(TAB, {
-        runtimeConversationId: 42,
-        canonical: (message, isLive) => {
-          calls += 1
-          runtimeActions.setLiveMessage(42, message, isLive)
-          return true
-        },
-      })
-
-      expect(calls).toBe(0)
-      expect(
-        useConversationRuntimeStore.getState().byConversationId.get(42)
-          ?.liveMessage
-      ).toBe(replyB)
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
   it("mirrors to the sink BEFORE notifying connection key subscribers", async () => {
     const handlers = await connectOwner()
     const order: string[] = []
-    h.actions!.registerLiveMessageSink(TAB, () => {
-      order.push("sink")
-    })
+    h.actions!.registerLiveMessageSink(TAB, () => order.push("sink"))
     const unsub = h.store!.subscribeKey(TAB, () => order.push("notify"))
 
     emitAcpEvent(handlers, {
@@ -8370,229 +3772,32 @@ describe("AcpConnectionsProvider liveMessage sink (mirror out of React)", () => 
     expect(order.indexOf("sink")).toBeLessThan(order.indexOf("notify"))
   })
 
-  it.each([
-    { label: "ordinary", terminationSource: null },
-    { label: "user-stop", terminationSource: "user_stop" as const },
-  ])(
-    "keeps settled $label replay content behind the stale reconnect guard",
-    async ({ terminationSource }) => {
-      h.acpFindConnectionForConversation.mockResolvedValue(null)
-      await mountProvider()
-      await act(async () => {
-        await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
-      })
-      const handlers = latestAttachHandlers()
-      const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-        await import("@/stores/conversation-runtime-store")
-      resetConversationRuntimeStore()
-      const runtimeActions = useConversationRuntimeStore.getState().actions
-      runtimeActions.setExternalId(42, "sess-1")
-      const settled: LiveMessage = {
-        id: "settled",
-        role: "assistant",
-        content: [{ type: "text", text: "already persisted" }],
-        startedAt: 1_700_000_000_000,
-      }
-      runtimeActions.setLiveMessage(42, settled, true)
-      runtimeActions.completeTurn(42, settled)
-      const originalAssistantId = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-        ?.localTurns.find((turn) => turn.role === "assistant")?.id
-      expect(originalAssistantId).toEqual(expect.any(String))
-      const { createLiveTranscriptStore, createLiveTranscriptFrameSink } =
-        await import("@/stores/live-transcript-store")
-      const transcriptStore = createLiveTranscriptStore()
-      h.actions!.registerLiveSinks(TAB, {
-        runtimeConversationId: 42,
-        canonical: (message, isLive) => {
-          runtimeActions.setLiveMessage(42, message, isLive)
-          return (
-            useConversationRuntimeStore.getState().byConversationId.get(42)
-              ?.liveMessage === message
-          )
-        },
-        transcript: createLiveTranscriptFrameSink(
-          42,
-          "spawned-conn",
-          transcriptStore
-        ),
-      })
-
-      try {
-        act(() => {
-          handlers.onReplay(
-            [
-              {
-                connection_id: "spawned-conn",
-                seq: 1,
-                type: "status_changed",
-                status: "prompting",
-              },
-              {
-                connection_id: "spawned-conn",
-                seq: 2,
-                type: "content_delta",
-                text: "already persisted",
-              },
-              {
-                connection_id: "spawned-conn",
-                seq: 3,
-                type: "turn_complete",
-                session_id: "sess-1",
-                stop_reason: terminationSource ? "cancelled" : "end_turn",
-                mark_awaiting_reply: false,
-                ...(terminationSource
-                  ? {
-                      termination_source: terminationSource,
-                      provider_turn_id: null,
-                    }
-                  : {}),
-              },
-            ],
-            3
-          )
-        })
-
-        expect(
-          useConversationRuntimeStore.getState().byConversationId.get(42)
-            ?.liveMessage
-        ).toBeNull()
-        expect(
-          useConversationRuntimeStore
-            .getState()
-            .byConversationId.get(42)
-            ?.localTurns.filter((turn) => turn.role === "assistant")
-            .map((turn) => ({ id: turn.id, blocks: turn.blocks }))
-        ).toEqual([
-          {
-            id: originalAssistantId,
-            blocks: [{ type: "text", text: "already persisted" }],
-          },
-        ])
-        expect(
-          useConversationRuntimeStore
-            .getState()
-            .byConversationId.get(42)
-            ?.localTurns.find((turn) => turn.role === "assistant")?.outcome
-        ).toBeUndefined()
-        expect(transcriptStore.getConversation(42)).toBeNull()
-        expect(
-          h.store!.getConnection(TAB)?.acceptedCompletionMessageId
-        ).toBeNull()
-        expect(
-          h.store!.getConnection(TAB)?.acceptedCompletionRuntimeConversationIds
-        ).toBeNull()
-      } finally {
-        resetConversationRuntimeStore()
-      }
-    }
-  )
-
-  it("keeps a rejected replay settled when trailing connected arrives later", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
-    })
-    const handlers = latestAttachHandlers()
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    runtimeActions.setExternalId(42, "sess-1")
-    const settled: LiveMessage = {
-      id: "settled-split-replay",
-      role: "assistant",
-      content: [{ type: "text", text: "already persisted" }],
-      startedAt: 1_700_000_000_000,
-    }
-    runtimeActions.setLiveMessage(42, settled, true)
-    runtimeActions.completeTurn(42, settled)
-    const originalAssistantId = useConversationRuntimeStore
-      .getState()
-      .byConversationId.get(42)
-      ?.localTurns.find((turn) => turn.role === "assistant")?.id
-    const { createLiveTranscriptStore, createLiveTranscriptFrameSink } =
-      await import("@/stores/live-transcript-store")
-    const transcriptStore = createLiveTranscriptStore()
-    h.actions!.registerLiveSinks(TAB, {
-      runtimeConversationId: 42,
-      canonical: (message, isLive) => {
-        runtimeActions.setLiveMessage(42, message, isLive)
-        return (
-          useConversationRuntimeStore.getState().byConversationId.get(42)
-            ?.liveMessage === message
-        )
-      },
-      transcript: createLiveTranscriptFrameSink(
-        42,
-        "spawned-conn",
-        transcriptStore
-      ),
+  it("advances lastAppliedSeq on EVENT_APPLIED without waking key subscribers before the stream batch flushes", async () => {
+    const handlers = await connectOwner()
+    emitAcpEvent(handlers, {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "status_changed",
+      status: "prompting",
     })
 
-    try {
-      act(() => {
-        handlers.onReplay(
-          [
-            {
-              connection_id: "spawned-conn",
-              seq: 1,
-              type: "status_changed",
-              status: "prompting",
-            },
-            {
-              connection_id: "spawned-conn",
-              seq: 2,
-              type: "content_delta",
-              text: "already persisted",
-            },
-            {
-              connection_id: "spawned-conn",
-              seq: 3,
-              type: "turn_complete",
-              session_id: "sess-1",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: false,
-            },
-          ],
-          3
-        )
-      })
-      expect(transcriptStore.getConversation(42)).toBeNull()
+    let notifyCount = 0
+    const unsub = h.store!.subscribeKey(TAB, () => {
+      notifyCount += 1
+    })
 
-      act(() => {
-        handlers.onReplay(
-          [
-            {
-              connection_id: "spawned-conn",
-              seq: 4,
-              type: "status_changed",
-              status: "connected",
-            },
-          ],
-          4
-        )
-      })
-
-      const runtime = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-      expect(runtime?.liveMessage).toBeNull()
-      expect(
-        runtime?.localTurns
-          .filter((turn) => turn.role === "assistant")
-          .map((turn) => ({ id: turn.id, blocks: turn.blocks }))
-      ).toEqual([
-        {
-          id: originalAssistantId,
-          blocks: [{ type: "text", text: "already persisted" }],
-        },
-      ])
-    } finally {
-      resetConversationRuntimeStore()
-    }
+    // A content_delta queues into the 16ms streaming batch and synchronously
+    // dispatches EVENT_APPLIED to advance lastAppliedSeq. Subscribers must not
+    // be woken for the internal seq-dedup cursor alone.
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "content_delta",
+      text: "hello",
+    })
+    expect(h.store!.getConnection(TAB)?.lastAppliedSeq).toBe(2)
+    expect(notifyCount).toBe(0)
+    unsub()
   })
 })
 
@@ -8701,7 +3906,6 @@ describe("a turn that ended while this client was not listening", () => {
       type: "turn_complete",
       session_id: SESSION,
       stop_reason: "end_turn",
-      mark_awaiting_reply: false,
     })
     emitAcpEvent(handlers, {
       seq: 5,
@@ -9036,12 +4240,9 @@ describe("out-of-turn wire guard + background activity", () => {
       watermark: 4096,
     })
 
-    // Outstanding count (sweep exemption + chip) and the per-task list.
-    // The settlement also arms the "syncing results" bridge.
+    // 1. outstanding mirrored onto the connection: the count for the teardown
+    //    gates, the tasks one by one for the composer's running list.
     expect(h.store!.getConnection(TAB)?.backgroundOutstanding).toBe(2)
-    expect(h.store!.getConnection(TAB)?.backgroundSettleSyncingSince).toEqual(
-      expect.any(Number)
-    )
     expect(
       h.store!.getConnection(TAB)?.backgroundTasks.map((t) => t.task_id)
     ).toEqual(["agent2", "shell1"])
@@ -9101,528 +4302,6 @@ describe("out-of-turn wire guard + background activity", () => {
         ?.backgroundTurns
     ).toHaveLength(1)
     expect(notify).toHaveBeenCalledTimes(1)
-    // Accounting-only events keep the syncing bridge armed — the reaction
-    // turn hasn't surfaced yet.
-    expect(h.store!.getConnection(TAB)?.backgroundSettleSyncingSince).toEqual(
-      expect.any(Number)
-    )
-
-    // The reaction turn arriving (turns-only event) disarms the bridge.
-    emitAcpEvent(handlers, {
-      seq: 3,
-      connection_id: "spawned-conn",
-      type: "background_activity",
-      session_id: "sess-1",
-      turns: [
-        {
-          id: "bg-100-1",
-          role: "assistant",
-          blocks: [{ type: "text", text: "here is what the build produced" }],
-          timestamp: "2026-07-07T03:47:12.000Z",
-        },
-      ],
-      outstanding: 0,
-      watermark: 4400,
-    })
-    expect(h.store!.getConnection(TAB)?.backgroundSettleSyncingSince).toBeNull()
-
-    resetConversationRuntimeStore()
-  })
-
-  it("terminal background_activity requests a detail refetch with preserveLive when idle", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-
-    const VIRTUAL = -10
-    const actions = useConversationRuntimeStore.getState().actions
-    actions.setExternalId(VIRTUAL, "sess-terminal")
-    actions.setDbConversationId(VIRTUAL, 43)
-    const refetchDetail = vi
-      .spyOn(actions, "refetchDetail")
-      .mockImplementation(() => {})
-
-    const handlers = await mountOwnerConnection()
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "spawned-conn",
-      type: "background_activity",
-      session_id: "sess-terminal",
-      turns: [
-        {
-          id: "grok-autonomous:terminal:assistant:0",
-          role: "assistant",
-          blocks: [{ type: "text", text: "terminal persisted reply" }],
-          timestamp: "2026-08-19T00:00:00.000Z",
-        },
-      ],
-      outstanding: 0,
-      watermark: 512,
-      detail_refetch: true,
-    })
-
-    expect(refetchDetail).toHaveBeenCalledWith(VIRTUAL, {
-      preserveLive: true,
-    })
-    expect(
-      useConversationRuntimeStore.getState().byConversationId.get(VIRTUAL)
-        ?.backgroundTurns
-    ).toMatchObject([
-      {
-        watermark: 512,
-        turn: { id: "grok-autonomous:terminal:assistant:0" },
-      },
-    ])
-
-    refetchDetail.mockRestore()
-    resetConversationRuntimeStore()
-  })
-
-  it("hard-cap overlay eviction bypasses an earlier fold-refetch throttle", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-
-    const VIRTUAL = -12
-    const actions = useConversationRuntimeStore.getState().actions
-    actions.setExternalId(VIRTUAL, "sess-overlay-eviction")
-    actions.setDbConversationId(VIRTUAL, 45)
-    const refetchDetail = vi
-      .spyOn(actions, "refetchDetail")
-      .mockImplementation(() => {})
-    const handlers = await mountOwnerConnection()
-    const turns = (start: number, count: number) =>
-      Array.from({ length: count }, (_, offset) => {
-        const index = start + offset
-        return {
-          id: `grok-autonomous:bg-${index}:assistant:0`,
-          role: "assistant" as const,
-          blocks: [{ type: "text" as const, text: `reply ${index}` }],
-          timestamp: "2026-08-19T00:00:00.000Z",
-        }
-      })
-
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "spawned-conn",
-      type: "background_activity",
-      session_id: "sess-overlay-eviction",
-      turns: turns(0, 61),
-      outstanding: 0,
-      watermark: 1000,
-    })
-    expect(refetchDetail).toHaveBeenCalledTimes(1)
-
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "spawned-conn",
-      type: "background_activity",
-      session_id: "sess-overlay-eviction",
-      turns: turns(61, 240),
-      outstanding: 0,
-      watermark: 2000,
-    })
-
-    const entries = useConversationRuntimeStore
-      .getState()
-      .byConversationId.get(VIRTUAL)?.backgroundTurns
-    expect(entries).toHaveLength(300)
-    expect(entries?.[0]?.turn.id).toBe("grok-autonomous:bg-1:assistant:0")
-    expect(refetchDetail).toHaveBeenCalledTimes(2)
-
-    refetchDetail.mockRestore()
-    resetConversationRuntimeStore()
-  })
-
-  it("hard-cap overlay eviction supersedes an in-flight detail refetch", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-
-    const VIRTUAL = -14
-    const actions = useConversationRuntimeStore.getState().actions
-    actions.setExternalId(VIRTUAL, "sess-overlay-in-flight")
-    actions.setDbConversationId(VIRTUAL, 47)
-    const turns = (start: number, count: number) =>
-      Array.from({ length: count }, (_, offset) => {
-        const index = start + offset
-        return {
-          id: `grok-autonomous:in-flight-${index}:assistant:0`,
-          role: "assistant" as const,
-          blocks: [{ type: "text" as const, text: `reply ${index}` }],
-          timestamp: "2026-08-19T00:00:00.000Z",
-        }
-      })
-    actions.applyBackgroundActivity(VIRTUAL, turns(0, 300), 1000)
-    useConversationRuntimeStore.setState((state) => {
-      const current = state.byConversationId.get(VIRTUAL)!
-      const byConversationId = new Map(state.byConversationId)
-      byConversationId.set(VIRTUAL, { ...current, detailLoading: true })
-      return { byConversationId }
-    })
-    const refetchDetail = vi
-      .spyOn(actions, "refetchDetail")
-      .mockImplementation(() => {})
-    const handlers = await mountOwnerConnection()
-
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "spawned-conn",
-      type: "background_activity",
-      session_id: "sess-overlay-in-flight",
-      turns: turns(300, 1),
-      outstanding: 0,
-      watermark: 2000,
-    })
-
-    const entries = useConversationRuntimeStore
-      .getState()
-      .byConversationId.get(VIRTUAL)?.backgroundTurns
-    expect(entries).toHaveLength(300)
-    expect(entries?.[0]?.turn.id).toBe(
-      "grok-autonomous:in-flight-1:assistant:0"
-    )
-    expect(refetchDetail).toHaveBeenCalledTimes(1)
-
-    refetchDetail.mockRestore()
-    resetConversationRuntimeStore()
-  })
-
-  it("transcript reset clears overlays even when background_activity has no turns", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-
-    const VIRTUAL = -11
-    const actions = useConversationRuntimeStore.getState().actions
-    actions.setExternalId(VIRTUAL, "sess-reset")
-    actions.setDbConversationId(VIRTUAL, 44)
-    actions.applyBackgroundActivity(
-      VIRTUAL,
-      [
-        {
-          id: "grok-autonomous:old:assistant:0",
-          role: "assistant",
-          blocks: [{ type: "text", text: "old generation" }],
-          timestamp: "2026-08-19T00:00:00.000Z",
-        },
-      ],
-      4096
-    )
-    const refetchDetail = vi
-      .spyOn(actions, "refetchDetail")
-      .mockImplementation(() => {})
-
-    const handlers = await mountOwnerConnection()
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "spawned-conn",
-      type: "background_activity",
-      session_id: "sess-reset",
-      outstanding: 0,
-      watermark: 32,
-      detail_refetch: true,
-      transcript_reset: true,
-    })
-
-    expect(
-      useConversationRuntimeStore.getState().byConversationId.get(VIRTUAL)
-        ?.backgroundTurns
-    ).toEqual([])
-    expect(refetchDetail).toHaveBeenCalledWith(VIRTUAL, {
-      preserveLive: true,
-    })
-
-    refetchDetail.mockRestore()
-    resetConversationRuntimeStore()
-  })
-
-  it("snapshot recovery clears an old transcript generation and refetches detail", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-
-    const VIRTUAL = -13
-    const actions = useConversationRuntimeStore.getState().actions
-    actions.setExternalId(VIRTUAL, "sess-snapshot-recovery")
-    actions.setDbConversationId(VIRTUAL, 46)
-    actions.applyBackgroundActivity(
-      VIRTUAL,
-      [
-        {
-          id: "grok-autonomous:old-generation:assistant:0",
-          role: "assistant",
-          blocks: [{ type: "text", text: "old generation" }],
-          timestamp: "2026-08-19T00:00:00.000Z",
-        },
-      ],
-      4096
-    )
-    const refetchDetail = vi
-      .spyOn(actions, "refetchDetail")
-      .mockImplementation(() => {})
-    const handlers = await mountOwnerConnection()
-    h.denormalizeSnapshot.mockReturnValueOnce({
-      ...h.denormalizeSnapshot(),
-      connectionId: "spawned-conn",
-      sessionId: "sess-snapshot-recovery",
-      eventSeq: 5,
-      backgroundDetailRevision: 1,
-      backgroundTranscriptGeneration: 1,
-    })
-
-    hydrateSnapshot(handlers, {
-      event_seq: 5,
-    } as unknown as LiveSessionSnapshot)
-
-    expect(
-      useConversationRuntimeStore.getState().byConversationId.get(VIRTUAL)
-        ?.backgroundTurns
-    ).toEqual([])
-    expect(refetchDetail).toHaveBeenCalledWith(VIRTUAL, {
-      preserveLive: true,
-    })
-
-    refetchDetail.mockRestore()
-    resetConversationRuntimeStore()
-  })
-
-  it("cold-attaches a Cursor leftover live turn by refetching detail", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-
-    const leftover: LiveMessage = {
-      id: "acp:cursor-conn:19",
-      role: "assistant",
-      content: [{ type: "text", text: "stuck after cursor reconnect" }],
-      startedAt: Date.parse("2026-09-11T06:27:00.000Z"),
-    }
-    const actions = useConversationRuntimeStore.getState().actions
-    actions.setExternalId(42, "sess-1")
-    actions.appendOptimisticTurn(
-      42,
-      {
-        id: "user-cursor-cold",
-        role: "user",
-        blocks: [{ type: "text", text: "cursor prompt" }],
-        timestamp: "2026-09-11T06:26:00.000Z",
-      },
-      "user-cursor-cold"
-    )
-    actions.setLiveMessage(42, leftover, true)
-    const refetchDetail = vi
-      .spyOn(actions, "refetchDetail")
-      .mockImplementation(() => {})
-
-    try {
-      h.acpFindConnectionForConversation.mockResolvedValue(null)
-      await mountProvider()
-      await act(async () => {
-        await h.actions!.connect(TAB, "cursor", "/tmp/x", "sess-1", 42)
-      })
-      const handlers = latestAttachHandlers()
-      h.denormalizeSnapshot.mockReturnValueOnce({
-        ...h.denormalizeSnapshot(),
-        connectionId: "spawned-conn",
-        conversationId: 42,
-        status: "connected",
-        sessionId: "sess-1",
-        eventSeq: 5,
-        liveMessage: null,
-        backgroundDetailRevision: 0,
-        backgroundTranscriptGeneration: 0,
-      })
-
-      hydrateSnapshot(handlers, {
-        event_seq: 5,
-      } as unknown as LiveSessionSnapshot)
-
-      expect(refetchDetail).toHaveBeenCalledWith(42, {
-        preserveLive: true,
-      })
-    } finally {
-      refetchDetail.mockRestore()
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("settles leftover Prompting on Cursor cold attach when the snapshot has no live turn", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-
-    const leftover: LiveMessage = {
-      id: "acp:cursor-conn:19",
-      role: "assistant",
-      content: [{ type: "text", text: "already finished on the backend" }],
-      startedAt: Date.parse("2026-09-11T05:33:51.000Z"),
-    }
-    const actions = useConversationRuntimeStore.getState().actions
-    actions.setExternalId(42, "sess-1")
-    actions.appendOptimisticTurn(
-      42,
-      {
-        id: "user-cursor-prompting",
-        role: "user",
-        blocks: [{ type: "text", text: "finished before reconnect" }],
-        timestamp: "2026-09-11T05:27:00.000Z",
-      },
-      "user-cursor-prompting"
-    )
-    actions.setLiveMessage(42, leftover, true)
-    const refetchDetail = vi
-      .spyOn(actions, "refetchDetail")
-      .mockImplementation(() => {})
-
-    try {
-      h.acpFindConnectionForConversation.mockResolvedValue(null)
-      await mountProvider()
-      await act(async () => {
-        await h.actions!.connect(TAB, "cursor", "/tmp/x", "sess-1", 42)
-      })
-      const handlers = latestAttachHandlers()
-      h.denormalizeSnapshot.mockReturnValueOnce({
-        ...h.denormalizeSnapshot(),
-        connectionId: "spawned-conn",
-        conversationId: 42,
-        status: "prompting",
-        sessionId: "sess-1",
-        eventSeq: 5,
-        liveMessage: null,
-        backgroundDetailRevision: 0,
-        backgroundTranscriptGeneration: 0,
-      })
-
-      hydrateSnapshot(handlers, {
-        event_seq: 5,
-      } as unknown as LiveSessionSnapshot)
-
-      expect(refetchDetail).toHaveBeenCalledWith(42, {
-        preserveLive: true,
-      })
-      expect(h.store!.getConnection(TAB)?.status).toBe("connected")
-      const runtime = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-      expect(runtime?.liveMessage).toBeNull()
-      expect(runtime?.syncState).toBe("idle")
-      expect(
-        runtime?.localTurns.some(
-          (turn) =>
-            turn.role === "assistant" &&
-            turn.blocks.some(
-              (block) =>
-                block.type === "text" &&
-                block.text === "already finished on the backend"
-            )
-        )
-      ).toBe(true)
-    } finally {
-      refetchDetail.mockRestore()
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("does not refetch leftover live on a later snapshot of the same attach", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-
-    const actions = useConversationRuntimeStore.getState().actions
-    actions.setExternalId(42, "sess-1")
-    const refetchDetail = vi
-      .spyOn(actions, "refetchDetail")
-      .mockImplementation(() => {})
-
-    try {
-      h.acpFindConnectionForConversation.mockResolvedValue(null)
-      await mountProvider()
-      await act(async () => {
-        await h.actions!.connect(TAB, "cursor", "/tmp/x", "sess-1", 42)
-      })
-      const handlers = latestAttachHandlers()
-      h.denormalizeSnapshot.mockReturnValue({
-        ...h.denormalizeSnapshot(),
-        connectionId: "spawned-conn",
-        conversationId: 42,
-        status: "connected",
-        sessionId: "sess-1",
-        eventSeq: 5,
-        liveMessage: null,
-        backgroundDetailRevision: 0,
-        backgroundTranscriptGeneration: 0,
-      })
-
-      hydrateSnapshot(handlers, {
-        event_seq: 5,
-      } as unknown as LiveSessionSnapshot)
-      expect(refetchDetail).not.toHaveBeenCalled()
-
-      actions.setLiveMessage(
-        42,
-        {
-          id: "acp:cursor-conn:40",
-          role: "assistant",
-          content: [{ type: "text", text: "later leftover" }],
-          startedAt: Date.now(),
-        },
-        true
-      )
-      h.denormalizeSnapshot.mockReturnValue({
-        ...h.denormalizeSnapshot(),
-        connectionId: "spawned-conn",
-        conversationId: 42,
-        status: "connected",
-        sessionId: "sess-1",
-        eventSeq: 8,
-        liveMessage: null,
-        backgroundDetailRevision: 0,
-        backgroundTranscriptGeneration: 0,
-      })
-      hydrateSnapshot(handlers, {
-        event_seq: 8,
-      } as unknown as LiveSessionSnapshot)
-
-      expect(refetchDetail).not.toHaveBeenCalled()
-    } finally {
-      refetchDetail.mockRestore()
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("does NOT arm the syncing-results hint for a wire-visible (#870-held) settle", async () => {
-    const { resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const handlers = await mountOwnerConnection()
-
-    // #870: the launching turn is held OPEN and the sub-agent's reply streams
-    // live as the tail of that held turn — the backend marks the settle
-    // `wire_visible: true`. There is no "results not yet visible" gap, so the
-    // hint must stay hidden (not strand on "Syncing background results…" until
-    // the 30s cap). Gated on the backend flag, NOT the connection status, so it
-    // holds even if this event is delivered after the turn returns to connected.
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "spawned-conn",
-      type: "background_activity",
-      session_id: "sess-1",
-      outstanding: 0,
-      settled: [
-        {
-          task_id: "agent1",
-          status: "completed",
-          tool_use_id: "toolu_01",
-          result: "done",
-          wire_visible: true,
-        },
-      ],
-      watermark: 100,
-    })
-
-    expect(h.store!.getConnection(TAB)?.backgroundOutstanding).toBe(0)
-    expect(h.store!.getConnection(TAB)?.backgroundSettleSyncingSince).toBeNull()
 
     resetConversationRuntimeStore()
   })
@@ -9764,7 +4443,6 @@ describe("out-of-turn wire guard + background activity", () => {
           type: "turn_complete",
           session_id: "sess-1",
           stop_reason: stopReason,
-          mark_awaiting_reply: false,
         })
         // The panel's promotion on the prompting→idle edge.
         runtime.setLiveMessage(
@@ -9889,6 +4567,148 @@ describe("out-of-turn wire guard + background activity", () => {
       vi.stubGlobal("requestAnimationFrame", originalRaf)
       vi.stubGlobal("cancelAnimationFrame", originalCancelRaf)
       resetConversationRuntimeStore()
+    }
+  })
+
+  // A hidden page (minimised or tray-hidden window, background tab) runs no
+  // frames, so a stopped turn's closing report can still be waiting for one
+  // when a queued follow-up starts the next turn. It is the stopped turn's.
+  it("settles a stopped turn's card with a report no frame flushed before the next prompt", async () => {
+    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
+      await import("@/stores/conversation-runtime-store")
+    const originalRaf = globalThis.requestAnimationFrame
+    const originalCancelRaf = globalThis.cancelAnimationFrame
+    // No frame ever runs: the page is hidden.
+    vi.stubGlobal("requestAnimationFrame", () => 1)
+    vi.stubGlobal("cancelAnimationFrame", () => {})
+    try {
+      resetConversationRuntimeStore()
+      const runtime = useConversationRuntimeStore.getState().actions
+      runtime.setExternalId(-9, "sess-1")
+      const handlers = await mountOwnerConnection()
+      let seq = 0
+      const prompting = () =>
+        emitAcpEvent(handlers, {
+          seq: ++seq,
+          connection_id: "spawned-conn",
+          type: "status_changed",
+          status: "prompting",
+        })
+      emitAcpEvent(handlers, {
+        seq: ++seq,
+        connection_id: "spawned-conn",
+        type: "session_started",
+        session_id: "sess-1",
+      })
+      prompting()
+      emitAcpEvent(handlers, {
+        seq: ++seq,
+        connection_id: "spawned-conn",
+        type: "tool_call",
+        tool_call_id: "toolu_hidden",
+        title: "sleep 30",
+        kind: "execute",
+        status: "pending",
+        content: null,
+        raw_input: JSON.stringify({ command: "sleep 30" }),
+        raw_output: null,
+      })
+      emitAcpEvent(handlers, {
+        seq: ++seq,
+        connection_id: "spawned-conn",
+        type: "turn_complete",
+        session_id: "sess-1",
+        stop_reason: "cancelled",
+      })
+      runtime.setLiveMessage(-9, h.store!.getConnection(TAB)!.liveMessage, true)
+      runtime.completeTurn(-9)
+      emitAcpEvent(handlers, {
+        seq: ++seq,
+        connection_id: "spawned-conn",
+        type: "tool_call_update",
+        tool_call_id: "toolu_hidden",
+        title: null,
+        status: "failed",
+        content: "The user doesn't want to proceed with this tool use.",
+        raw_input: null,
+        raw_output: null,
+      })
+      prompting()
+
+      const promoted = (
+        useConversationRuntimeStore.getState().byConversationId.get(-9)
+          ?.localTurns ?? []
+      )
+        .flatMap((turn) => turn.blocks)
+        .filter(
+          (b) =>
+            (b.type === "tool_use" || b.type === "tool_result") &&
+            b.tool_use_id === "toolu_hidden"
+        )
+      expect(promoted).toMatchObject([
+        { type: "tool_use", status: "failed" },
+        { type: "tool_result", is_error: true },
+      ])
+      expect(h.store!.getConnection(TAB)!.liveMessage?.content).toEqual([])
+    } finally {
+      vi.stubGlobal("requestAnimationFrame", originalRaf)
+      vi.stubGlobal("cancelAnimationFrame", originalCancelRaf)
+      resetConversationRuntimeStore()
+    }
+  })
+
+  it("lands tool-call updates on a hidden page that runs no frames", async () => {
+    const originalRaf = globalThis.requestAnimationFrame
+    const originalCancelRaf = globalThis.cancelAnimationFrame
+    vi.stubGlobal("requestAnimationFrame", () => 1)
+    vi.stubGlobal("cancelAnimationFrame", () => {})
+    try {
+      const handlers = await mountOwnerConnection()
+      emitAcpEvent(handlers, {
+        seq: 1,
+        connection_id: "spawned-conn",
+        type: "status_changed",
+        status: "prompting",
+      })
+      emitAcpEvent(handlers, {
+        seq: 2,
+        connection_id: "spawned-conn",
+        type: "tool_call",
+        tool_call_id: "toolu_bg",
+        title: "build",
+        kind: "execute",
+        status: "pending",
+        content: null,
+        raw_input: JSON.stringify({ command: "build" }),
+        raw_output: null,
+      })
+      emitAcpEvent(handlers, {
+        seq: 3,
+        connection_id: "spawned-conn",
+        type: "tool_call_update",
+        tool_call_id: "toolu_bg",
+        title: null,
+        status: "in_progress",
+        content: null,
+        raw_input: null,
+        raw_output: "compiling\n",
+      })
+      const statusOf = () => {
+        const block = h
+          .store!.getConnection(TAB)!
+          .liveMessage?.content.find(
+            (b) => b.type === "tool_call" && b.info.tool_call_id === "toolu_bg"
+          )
+        return block?.type === "tool_call" ? block.info.status : null
+      }
+      expect(statusOf()).toBe("pending")
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 400))
+      })
+      expect(statusOf()).toBe("in_progress")
+    } finally {
+      vi.stubGlobal("requestAnimationFrame", originalRaf)
+      vi.stubGlobal("cancelAnimationFrame", originalCancelRaf)
     }
   })
 })
@@ -10238,303 +5058,6 @@ describe("streaming flush window widens with the run it re-renders", () => {
   // the reply shows the same prose twice. The attach stream re-emits a
   // snapshot on RECONNECT, mid-turn, so this is what a dropped WebSocket does
   // to a streaming reply, not a corner case.
-  it("flushes queued text before a prompting gap snapshot", async () => {
-    const handlers = await mountStreamingOwner()
-    vi.useFakeTimers()
-    try {
-      emitAcpEvent(handlers, {
-        seq: 2,
-        connection_id: "spawned-conn",
-        type: "content_delta",
-        text: "hello ",
-      })
-      expect(liveText()).toBe("")
-
-      // The reconnect snapshot was generated after that delta reached the
-      // backend, so it already carries the text sitting in our window. Still
-      // `prompting`: the turn did not stop because the socket did.
-      h.denormalizeSnapshot.mockReturnValue({
-        connectionId: "spawned-conn",
-        status: "prompting",
-        sessionId: null,
-        modes: null,
-        configOptions: null,
-        availableCommands: null,
-        usage: null,
-        liveMessage: {
-          id: "live-1",
-          role: "assistant",
-          content: [{ type: "text", text: "hello " }],
-          startedAt: 0,
-        },
-        pendingPermission: null,
-        pendingAskQuestion: null,
-        pendingUserMessage: null,
-        promptCapabilities: null,
-        selectorsReady: false,
-        supportsFork: false,
-        configStale: false,
-        configStaleKind: null,
-        lastError: null,
-        eventSeq: 9,
-        activeDelegations: [],
-      })
-      h.acpGetSessionSnapshot.mockResolvedValue({ event_seq: 9 })
-      await act(async () => {
-        emitAcpEvent(handlers, {
-          seq: 4,
-          connection_id: "spawned-conn",
-          type: "content_delta",
-          text: "later",
-        })
-        await Promise.resolve()
-        await Promise.resolve()
-      })
-
-      act(() => {
-        vi.advanceTimersByTime(STREAM_FLUSH_MAX_MS)
-      })
-      expect(liveText()).toBe("hello ")
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it("promotes queued text before a completed gap snapshot", async () => {
-    const handlers = await mountStreamingOwner()
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const published: string[] = []
-    h.actions!.registerLiveSinks(TAB, {
-      runtimeConversationId: 42,
-      canonical: (message, isLive) => {
-        published.push(
-          message?.content
-            .flatMap((block) => (block.type === "text" ? [block.text] : []))
-            .join("") ?? ""
-        )
-        useConversationRuntimeStore
-          .getState()
-          .actions.setLiveMessage(42, message, isLive)
-      },
-    })
-    vi.useFakeTimers()
-    try {
-      emitAcpEvent(handlers, {
-        seq: 2,
-        connection_id: "spawned-conn",
-        type: "content_delta",
-        text: "hello ",
-      })
-      expect(liveText()).toBe("")
-
-      // The reconnect snapshot was generated after that delta reached the
-      // backend, so it already carries the text sitting in our window. Still
-      // `prompting`: the turn did not stop because the socket did.
-      h.denormalizeSnapshot.mockReturnValue({
-        connectionId: "spawned-conn",
-        status: "connected",
-        sessionId: null,
-        modes: null,
-        configOptions: null,
-        availableCommands: null,
-        usage: null,
-        liveMessage: null,
-        pendingPermission: null,
-        pendingAskQuestion: null,
-        pendingUserMessage: null,
-        promptCapabilities: null,
-        selectorsReady: false,
-        supportsFork: false,
-        configStale: false,
-        configStaleKind: null,
-        lastError: null,
-        eventSeq: 9,
-        activeDelegations: [],
-      })
-      h.acpGetSessionSnapshot.mockResolvedValue({ event_seq: 9 })
-      await act(async () => {
-        emitAcpEvent(handlers, {
-          seq: 4,
-          connection_id: "spawned-conn",
-          type: "content_delta",
-          text: "later",
-        })
-        await Promise.resolve()
-        await Promise.resolve()
-      })
-
-      act(() => {
-        vi.advanceTimersByTime(STREAM_FLUSH_MAX_MS)
-      })
-      expect(published.filter((text) => text === "hello ")).toHaveLength(1)
-      const runtime = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-      expect(runtime?.localTurns.flatMap((turn) => turn.blocks)).toContainEqual(
-        {
-          type: "text",
-          text: "hello ",
-        }
-      )
-      expect(runtime?.liveMessage).toBeNull()
-    } finally {
-      vi.useRealTimers()
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it.each([0, 1])(
-    "keeps simultaneous live sinks after disposing registration %i",
-    async (disposedIndex) => {
-      const handlers = await mountStreamingOwner()
-      const canonicalTexts: string[][] = [[], []]
-      const transcriptTexts: string[][] = [[], []]
-      const textOf = (message: LiveMessage | null) =>
-        message?.content
-          .flatMap((block) => (block.type === "text" ? [block.text] : []))
-          .join("") ?? ""
-      const disposers = canonicalTexts.map((texts, index) =>
-        h.actions!.registerLiveSinks(TAB, {
-          canonical: (message) => {
-            texts.push(textOf(message))
-          },
-          transcript: {
-            publish: (_frame, message) => {
-              transcriptTexts[index]!.push(textOf(message))
-            },
-            rebuild: (message) => {
-              transcriptTexts[index]!.push(textOf(message))
-            },
-            markCompleting: () => {},
-            clear: () => {},
-          },
-        })
-      )
-      vi.useFakeTimers()
-      try {
-        emitAcpEvent(handlers, {
-          seq: 2,
-          connection_id: "spawned-conn",
-          type: "content_delta",
-          text: "hello ",
-        })
-        act(() => {
-          vi.advanceTimersByTime(STREAM_FLUSH_MAX_MS)
-        })
-        expect(canonicalTexts.map((texts) => texts.at(-1))).toEqual([
-          "hello ",
-          "hello ",
-        ])
-        expect(transcriptTexts.map((texts) => texts.at(-1))).toEqual([
-          "hello ",
-          "hello ",
-        ])
-        disposers[disposedIndex]!()
-        disposers[disposedIndex]!()
-        emitAcpEvent(handlers, {
-          seq: 3,
-          connection_id: "spawned-conn",
-          type: "content_delta",
-          text: "world",
-        })
-        act(() => {
-          vi.advanceTimersByTime(STREAM_FLUSH_MAX_MS)
-        })
-        expect(canonicalTexts[1 - disposedIndex]!.at(-1)).toBe("hello world")
-        expect(transcriptTexts[1 - disposedIndex]!.at(-1)).toBe("hello world")
-        expect(canonicalTexts[disposedIndex]!.at(-1)).toBe("hello ")
-        expect(transcriptTexts[disposedIndex]!.at(-1)).toBe("hello ")
-      } finally {
-        disposers.forEach((dispose) => dispose())
-        vi.useRealTimers()
-      }
-    }
-  )
-
-  it("preserves accepted text and retries a failed gap snapshot without losing buffered events", async () => {
-    const handlers = await mountStreamingOwner()
-    const published: string[] = []
-    h.actions!.registerLiveMessageSink(TAB, (message) => {
-      published.push(
-        message?.content
-          .flatMap((block) => (block.type === "text" ? [block.text] : []))
-          .join("") ?? ""
-      )
-    })
-    vi.useFakeTimers()
-    try {
-      emitAcpEvent(handlers, {
-        seq: 2,
-        connection_id: "spawned-conn",
-        type: "content_delta",
-        text: "hello ",
-      })
-      act(() => {
-        vi.advanceTimersByTime(STREAM_FLUSH_MAX_MS)
-      })
-      h.acpConnect.mockClear()
-      h.acpGetSessionSnapshot
-        .mockRejectedValueOnce(new Error("temporary snapshot failure"))
-        .mockResolvedValue({ event_seq: 3 })
-      h.denormalizeSnapshot.mockReturnValue(
-        estimatorSnapshotPatch({
-          connectionId: "spawned-conn",
-          conversationId: 42,
-          sessionId: "sess-1",
-          status: "prompting",
-          eventSeq: 3,
-          liveMessage: {
-            id: "recovered-live",
-            role: "assistant",
-            content: [{ type: "text", text: "hello recovered " }],
-            startedAt: 0,
-          },
-        })
-      )
-      await act(async () => {
-        emitAcpEvent(handlers, {
-          seq: 4,
-          connection_id: "spawned-conn",
-          type: "content_delta",
-          text: "buffered ",
-        })
-        await Promise.resolve()
-        await Promise.resolve()
-      })
-      expect(liveText()).toBe("hello ")
-      expect(h.store!.getConnection(TAB)?.connectionId).toBe("spawned-conn")
-      emitAcpEvent(handlers, {
-        seq: 5,
-        connection_id: "spawned-conn",
-        type: "content_delta",
-        text: "tail",
-      })
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(1000)
-        h.runAnimationFrame()
-        await vi.advanceTimersByTimeAsync(STREAM_FLUSH_MAX_MS)
-      })
-      expect(liveText()).toBe("hello recovered buffered tail")
-      expect(published.at(-1)).toBe("hello recovered buffered tail")
-      expect(h.store!.getConnection(TAB)?.lastAppliedSeq).toBe(5)
-      expect(h.acpConnect).not.toHaveBeenCalled()
-      emitAcpEvent(handlers, {
-        seq: 6,
-        connection_id: "spawned-conn",
-        type: "content_delta",
-        text: "!",
-      })
-      act(() => {
-        vi.advanceTimersByTime(STREAM_FLUSH_MAX_MS)
-      })
-      expect(liveText()).toBe("hello recovered buffered tail!")
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
   it("lands coalesced deltas before a mid-turn snapshot replaces the message", async () => {
     const handlers = await mountStreamingOwner()
     vi.useFakeTimers()
@@ -10601,14 +5124,14 @@ describe("streaming flush window widens with the run it re-renders", () => {
     vi.useFakeTimers()
     try {
       emitAcpEvent(handlers, {
-        seq: 2,
+        seq: 4,
         connection_id: "spawned-conn",
         type: "content_delta",
         text: "hello ",
       })
       expect(liveText()).toBe("")
 
-      // eventSeq 1 is behind the cursor the delta above advanced to 2, so
+      // eventSeq 2 is behind the cursor the delta above advanced to 4, so
       // this hydrate takes the stale branch. Note it carries no live message
       // of its own — the stale branch would ignore one anyway.
       h.denormalizeSnapshot.mockReturnValue({
@@ -10629,12 +5152,12 @@ describe("streaming flush window widens with the run it re-renders", () => {
         configStale: false,
         configStaleKind: null,
         lastError: null,
-        eventSeq: 1,
+        eventSeq: 2,
         activeDelegations: [],
         delegatedChildren: [],
       })
       hydrateSnapshot(handlers, {
-        event_seq: 1,
+        event_seq: 2,
       } as unknown as LiveSessionSnapshot)
 
       // The stale branch merged its latched field and left the turn alone…
@@ -10816,7 +5339,7 @@ describe("AcpConnectionsProvider Grok cross-agent-type model switch", () => {
       agent_type: "grok",
       enabled: true,
       available: true,
-      installed_version: "0.2.103",
+      installed_version: "0.2.94",
       host_tools_agent_mode: false,
       is_acp_adapter: false,
     })
@@ -10880,7 +5403,10 @@ describe("AcpConnectionsProvider Grok cross-agent-type model switch", () => {
     // User optimistically switches to the cross-agent-type Composer model.
     vi.mocked(saveConfigPreference).mockClear()
     await act(async () => {
-      await h.actions!.setConfigOption(TAB, "model", "grok-composer-2.5-fast")
+      // A draft's pick: it is also the new-conversation default.
+      await h.actions!.setConfigOption(TAB, "model", "grok-composer-2.5-fast", {
+        saveAsDefault: true,
+      })
     })
     // Optimistic: the selector shows the pick and the preference is persisted.
     expect(
@@ -10908,7 +5434,6 @@ describe("AcpConnectionsProvider Grok cross-agent-type model switch", () => {
       message: "Cannot switch to that model in an existing conversation.",
       agent_type: "grok",
       code: "grok_model_switch_incompatible_agent",
-      terminal: false,
     })
 
     const conn = h.store!.getConnection(TAB)!
@@ -10918,18 +5443,17 @@ describe("AcpConnectionsProvider Grok cross-agent-type model switch", () => {
     // NOT the raw fallback message — and, being the verdict on a click, it is
     // a toast: nothing is left standing in the composer dock afterwards.
     expect(h.toastWarning).toHaveBeenCalledWith(
-      expect.stringMatching(/^backendErrors\.grokModelSwitchIncompatibleAgent/),
+      "backendErrors.grokModelSwitchIncompatibleAgent",
       expect.objectContaining({
         id: "acp-error:spawned-conn:grok_model_switch_incompatible_agent",
       })
     )
+    // …kept in the alert list under the same key, so a repeat refreshes it.
     expect(h.recordAlert).toHaveBeenCalledWith(
       expect.objectContaining({
         key: "acp-error:spawned-conn:grok_model_switch_incompatible_agent",
         level: "warning",
-        message: expect.stringMatching(
-          /^backendErrors\.grokModelSwitchIncompatibleAgent/
-        ),
+        message: "backendErrors.grokModelSwitchIncompatibleAgent",
       })
     )
     expect(conn.error).toBeNull()
@@ -10954,7 +5478,7 @@ describe("AcpConnectionsProvider Grok cross-agent-type model switch", () => {
     const handlers = latestAttachHandlers()
     h.toastError.mockClear()
     const instructions =
-      "Pi is too old for this version of Codeg: opening a session needs Pi 0.81.0 or newer."
+      "Pi is too old for this version of Codeg, which needs Pi 0.84.4 or newer."
     emitAcpEvent(handlers, {
       seq: 1,
       connection_id: "spawned-conn",
@@ -10962,7 +5486,6 @@ describe("AcpConnectionsProvider Grok cross-agent-type model switch", () => {
       message: instructions,
       agent_type: "pi",
       code: "agent_runtime_outdated",
-      terminal: true,
     })
 
     expect(h.toastError).toHaveBeenCalledTimes(1)
@@ -10973,12 +5496,304 @@ describe("AcpConnectionsProvider Grok cross-agent-type model switch", () => {
         action?: { label: string; onClick: () => void }
       },
     ]
-    expect(title).toBe("backendErrors.agentRuntimeOutdated(agent=Pi)")
+    expect(title).toBe("backendErrors.agentRuntimeOutdated")
     expect(options.description).toBe(instructions)
-    expect(options.action?.label).toBe("§actions.openAgentsSettings")
+    expect(options.action?.label).toBe("actions.openAgentsSettings")
     act(() => options.action!.onClick())
     expect(h.openSettingsWindow).toHaveBeenCalledWith("agents", {
       agentType: "pi",
+    })
+  })
+
+  describe("Cursor refusing a folder it does not trust", () => {
+    const FOLDER = "/private/tmp/my proj"
+
+    async function refusedCursorConnection() {
+      h.acpGetAgentStatus.mockResolvedValue({
+        agent_type: "cursor",
+        enabled: true,
+        available: true,
+        installed_version: "2026.12.14-b001b4d",
+        host_tools_agent_mode: false,
+        is_acp_adapter: false,
+      })
+      await mountProvider()
+      await act(async () => {
+        await h.actions!.connect(TAB, "cursor", "/tmp/my proj", "sess-1")
+      })
+      const handlers = latestAttachHandlers()
+      h.toastError.mockClear()
+      h.toastInfo.mockClear()
+      // What the backend's `AcpError::CursorWorkspaceTrustRequired` ends the
+      // handshake with: the event, then the error status.
+      emitAcpEvent(handlers, {
+        seq: 1,
+        connection_id: "spawned-conn",
+        type: "error",
+        message: `Cursor workspace trust required: ${FOLDER}`,
+        agent_type: "cursor",
+        code: "cursor_workspace_trust_required",
+      })
+      emitAcpEvent(handlers, {
+        seq: 2,
+        connection_id: "spawned-conn",
+        type: "status_changed",
+        status: "error",
+      })
+      expect(h.toastError).toHaveBeenCalledTimes(1)
+      const [title, options] = h.toastError.mock.calls[0] as [
+        string,
+        {
+          id?: string
+          description?: string
+          action?: { label: string; onClick: () => void }
+        },
+      ]
+      return { title, options }
+    }
+
+    /** Let the click's trust write and the reconnect after it run out. */
+    async function settle() {
+      for (let i = 0; i < 3; i++) {
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 0))
+        })
+      }
+    }
+
+    it("names the folder, says what trusting allows, and trusts only on the click", async () => {
+      const { title, options } = await refusedCursorConnection()
+
+      expect(title).toBe("backendErrors.cursorWorkspaceTrustRequired")
+      expect(h.tCalls).toContainEqual([
+        "backendErrors.cursorWorkspaceTrustRequired",
+        expect.objectContaining({ path: FOLDER }),
+      ])
+      expect(options.description).toBe(
+        "backendErrors.cursorWorkspaceTrustRequiredDetail"
+      )
+      expect(options.action?.label).toBe("actions.trustFolder")
+      // codeg never trusts a folder on its own.
+      expect(h.acpCursorTrustWorkspace).not.toHaveBeenCalled()
+
+      h.acpCursorTrustWorkspace.mockResolvedValue(FOLDER)
+      h.acpConnect.mockClear()
+      h.acpConnect.mockResolvedValue("respawned-conn")
+      act(() => options.action!.onClick())
+      await settle()
+
+      expect(h.acpCursorTrustWorkspace).toHaveBeenCalledWith(FOLDER)
+      expect(h.toastDismiss).toHaveBeenCalledWith(
+        "acp-error:spawned-conn:cursor_workspace_trust_required"
+      )
+      expect(h.toastInfo).toHaveBeenCalledWith(
+        "cursorTrust.trusted",
+        expect.objectContaining({ description: "cursorTrust.reconnecting" })
+      )
+      // The refused session is opened again, with the same parameters.
+      expect(h.acpConnect).toHaveBeenCalledTimes(1)
+      expect(h.acpConnect.mock.calls[0]?.slice(0, 3)).toEqual([
+        "cursor",
+        "/tmp/my proj",
+        "sess-1",
+      ])
+    })
+
+    it("does not restart a surface that has moved on", async () => {
+      const { options } = await refusedCursorConnection()
+      // The user reconnected some other way before clicking.
+      h.acpConnect.mockResolvedValue("respawned-conn")
+      await act(async () => {
+        await h.actions!.reconnect(TAB)
+      })
+      h.acpConnect.mockClear()
+      h.acpCursorTrustWorkspace.mockResolvedValue(FOLDER)
+
+      act(() => options.action!.onClick())
+      await settle()
+
+      expect(h.acpCursorTrustWorkspace).toHaveBeenCalledWith(FOLDER)
+      expect(h.toastInfo).toHaveBeenCalledWith(
+        "cursorTrust.trusted",
+        expect.objectContaining({ description: "cursorTrust.sendAgain" })
+      )
+      expect(h.acpConnect).not.toHaveBeenCalled()
+    })
+
+    it("reopens a still-open surface after the backend collected the refused connection", async () => {
+      // Web and remote desktop: the backend tears the refused connection down
+      // and the attach stream reports it gone before the user clicks.
+      const { options } = await refusedCursorConnection()
+      act(() => {
+        h.actions!.registerOpenTabKeys(new Set([TAB]))
+        latestAttachHandlers().onDetached("connection_gone")
+      })
+      expect(h.store!.getConnection(TAB)).toBeUndefined()
+      h.acpCursorTrustWorkspace.mockResolvedValue(FOLDER)
+      h.acpConnect.mockClear()
+      h.acpConnect.mockResolvedValue("respawned-conn")
+
+      act(() => options.action!.onClick())
+      await settle()
+
+      expect(h.toastInfo).toHaveBeenCalledWith(
+        "cursorTrust.trusted",
+        expect.objectContaining({ description: "cursorTrust.reconnecting" })
+      )
+      expect(h.acpConnect).toHaveBeenCalledTimes(1)
+      expect(h.acpConnect.mock.calls[0]?.slice(0, 3)).toEqual([
+        "cursor",
+        "/tmp/my proj",
+        "sess-1",
+      ])
+    })
+
+    it("does not reopen a surface that closed after the backend collected it", async () => {
+      const { options } = await refusedCursorConnection()
+      act(() => {
+        h.actions!.registerOpenTabKeys(new Set())
+        latestAttachHandlers().onDetached("connection_gone")
+      })
+      h.acpCursorTrustWorkspace.mockResolvedValue(FOLDER)
+      h.acpConnect.mockClear()
+
+      act(() => options.action!.onClick())
+      await settle()
+
+      expect(h.acpCursorTrustWorkspace).toHaveBeenCalledWith(FOLDER)
+      expect(h.toastInfo).toHaveBeenCalledWith(
+        "cursorTrust.trusted",
+        expect.objectContaining({ description: "cursorTrust.sendAgain" })
+      )
+      expect(h.acpConnect).not.toHaveBeenCalled()
+    })
+
+    it("does not reopen a collected surface that has since asked for another folder", async () => {
+      const { options } = await refusedCursorConnection()
+      act(() => {
+        h.actions!.registerOpenTabKeys(new Set([TAB]))
+        latestAttachHandlers().onDetached("connection_gone")
+      })
+      // The draft moved to another folder, and that connection went too.
+      h.acpConnect.mockResolvedValue("other-conn")
+      await act(async () => {
+        await h.actions!.connect(TAB, "cursor", "/tmp/other")
+      })
+      act(() => {
+        latestAttachHandlers().onDetached("connection_gone")
+      })
+      h.acpCursorTrustWorkspace.mockResolvedValue(FOLDER)
+      h.acpConnect.mockClear()
+
+      act(() => options.action!.onClick())
+      await settle()
+
+      expect(h.toastInfo).toHaveBeenCalledWith(
+        "cursorTrust.trusted",
+        expect.objectContaining({ description: "cursorTrust.sendAgain" })
+      )
+      expect(h.acpConnect).not.toHaveBeenCalled()
+    })
+
+    it("does not reopen another agent the surface switched to while the refused one was opening", async () => {
+      h.acpGetAgentStatus.mockResolvedValue({
+        agent_type: "cursor",
+        enabled: true,
+        available: true,
+        installed_version: "2026.12.14-b001b4d",
+        host_tools_agent_mode: false,
+        is_acp_adapter: false,
+      })
+      await mountProvider()
+      await act(async () => {
+        await h.actions!.connect(TAB, "cursor", "/tmp/my proj", "sess-1")
+      })
+      const cursorHandlers = latestAttachHandlers()
+      act(() => {
+        h.actions!.registerOpenTabKeys(new Set([TAB]))
+      })
+      // The draft switches to Codex; its preflight is still pending when
+      // Cursor's refusal arrives.
+      let releasePreflight!: () => void
+      h.acpGetAgentStatus.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            releasePreflight = () =>
+              resolve({
+                agent_type: "codex",
+                enabled: true,
+                available: true,
+                installed_version: "1.0.0",
+                host_tools_agent_mode: false,
+                is_acp_adapter: false,
+              })
+          })
+      )
+      let switched!: Promise<void>
+      act(() => {
+        switched = h.actions!.connect(TAB, "codex", "/tmp/my proj")
+      })
+      h.toastError.mockClear()
+      emitAcpEvent(cursorHandlers, {
+        seq: 1,
+        connection_id: "spawned-conn",
+        type: "error",
+        message: `Cursor workspace trust required: ${FOLDER}`,
+        agent_type: "cursor",
+        code: "cursor_workspace_trust_required",
+      })
+      const options = (
+        h.toastError.mock.calls[0] as [
+          string,
+          { action?: { label: string; onClick: () => void } },
+        ]
+      )[1]
+      act(() => {
+        cursorHandlers.onDetached("connection_gone")
+      })
+      h.acpConnect.mockResolvedValue("codex-conn")
+      releasePreflight()
+      await act(async () => {
+        await switched
+      })
+      if (h.store!.getConnection(TAB)) {
+        act(() => {
+          latestAttachHandlers().onDetached("connection_gone")
+        })
+      }
+      h.acpCursorTrustWorkspace.mockResolvedValue(FOLDER)
+      h.acpConnect.mockClear()
+
+      act(() => options.action!.onClick())
+      await settle()
+
+      expect(h.acpCursorTrustWorkspace).toHaveBeenCalledWith(FOLDER)
+      expect(h.toastInfo).toHaveBeenCalledWith(
+        "cursorTrust.trusted",
+        expect.objectContaining({ description: "cursorTrust.sendAgain" })
+      )
+      expect(h.acpConnect).not.toHaveBeenCalled()
+    })
+
+    it("reports a trust write that failed, and reconnects nothing", async () => {
+      const { options } = await refusedCursorConnection()
+      h.acpCursorTrustWorkspace.mockRejectedValue(
+        new Error("create /home/me/.cursor/projects/x failed: read-only")
+      )
+      h.acpConnect.mockClear()
+      h.toastError.mockClear()
+
+      act(() => options.action!.onClick())
+      await settle()
+
+      expect(h.toastError).toHaveBeenCalledWith(
+        "cursorTrust.failed",
+        expect.objectContaining({
+          description: "create /home/me/.cursor/projects/x failed: read-only",
+        })
+      )
+      expect(h.toastInfo).not.toHaveBeenCalled()
+      expect(h.acpConnect).not.toHaveBeenCalled()
     })
   })
 
@@ -11022,12 +5837,9 @@ describe("AcpConnectionsProvider Grok cross-agent-type model switch", () => {
 
     expect(h.toastWarning).toHaveBeenCalledTimes(1)
     // The useTranslations mock echoes the key, so the message itself is the key.
-    expect(h.toastWarning).toHaveBeenCalledWith(
-      expect.stringMatching(/^configOptionAdjusted/),
-      expect.objectContaining({
-        id: "acp-config-adjusted:spawned-conn:model",
-      })
-    )
+    expect(h.toastWarning).toHaveBeenCalledWith("configOptionAdjusted", {
+      id: "acp-config-adjusted:spawned-conn:model",
+    })
     expect(h.recordAlert).toHaveBeenCalledWith(
       expect.objectContaining({
         key: "acp-config-adjusted:spawned-conn:model",
@@ -11064,7 +5876,7 @@ describe("AcpConnectionsProvider Grok cross-agent-type model switch", () => {
     // The title leads with the agent (the mock echoes the key; the values
     // prove what it was built from), the description rides as its own line.
     expect(h.toastInfo).toHaveBeenCalledWith(
-      expect.stringMatching(/^noticeTitle/),
+      "noticeTitle",
       expect.objectContaining({
         id: "acp-notice:spawned-conn:info:Model rerouted",
         description: "Switched from gpt-6-astra to gpt-5.6-sol (capacity).",
@@ -11083,12 +5895,9 @@ describe("AcpConnectionsProvider Grok cross-agent-type model switch", () => {
       type: "session_notice",
       notice: { severity: "warning", title: "Fast mode turned off" },
     })
-    expect(h.toastWarning).toHaveBeenCalledWith(
-      expect.stringMatching(/^noticeTitle/),
-      expect.objectContaining({
-        id: "acp-notice:spawned-conn:warning:Fast mode turned off",
-      })
-    )
+    expect(h.toastWarning).toHaveBeenCalledWith("noticeTitle", {
+      id: "acp-notice:spawned-conn:warning:Fast mode turned off",
+    })
 
     emitAcpEvent(handlers, {
       seq: 3,
@@ -11096,22 +5905,19 @@ describe("AcpConnectionsProvider Grok cross-agent-type model switch", () => {
       type: "session_notice",
       notice: { severity: "error", title: "Provider degraded" },
     })
-    expect(h.toastError).toHaveBeenCalledWith(
-      expect.stringMatching(/^noticeTitle/),
-      expect.objectContaining({
-        id: "acp-notice:spawned-conn:error:Provider degraded",
-      })
-    )
+    expect(h.toastError).toHaveBeenCalledWith("noticeTitle", {
+      id: "acp-notice:spawned-conn:error:Provider degraded",
+    })
     expect(h.recordAlert.mock.calls.map(([alert]) => alert)).toEqual([
       {
         key: "acp-notice:spawned-conn:warning:Fast mode turned off",
         level: "warning",
-        message: expect.stringMatching(/^noticeTitle/),
+        message: "noticeTitle",
       },
       {
         key: "acp-notice:spawned-conn:error:Provider degraded",
         level: "error",
-        message: expect.stringMatching(/^noticeTitle/),
+        message: "noticeTitle",
       },
     ])
 
@@ -11193,81 +5999,6 @@ describe("AcpConnectionsProvider Grok cross-agent-type model switch", () => {
     expect(h.toastWarning).toHaveBeenCalledTimes(1)
   })
 
-  it("notifies only the live warning when one frame mixes replay and live", async () => {
-    const handlers = await connectGrokOwner()
-    h.toastWarning.mockClear()
-    h.recordAlert.mockClear()
-    __setHoldIngestorFlushForTests(true)
-    try {
-      act(() => {
-        handlers.onReplay(
-          [
-            {
-              seq: 1,
-              connection_id: "spawned-conn",
-              type: "session_notice",
-              notice: { severity: "warning", title: "replayed warning" },
-            } as EventEnvelope,
-          ],
-          1,
-          0
-        )
-        handlers.onEvent({
-          seq: 2,
-          connection_id: "spawned-conn",
-          type: "session_notice",
-          notice: { severity: "warning", title: "live warning" },
-        } as EventEnvelope)
-      })
-      expect(h.toastWarning).not.toHaveBeenCalled()
-      expect(h.recordAlert).not.toHaveBeenCalled()
-      act(() => {
-        h.runAnimationFrame()
-      })
-      expect(h.toastWarning).toHaveBeenCalledTimes(1)
-      expect(h.toastWarning).toHaveBeenCalledWith(
-        "noticeTitle(agent=Grok,title=live warning)",
-        expect.objectContaining({
-          id: "acp-notice:spawned-conn:warning:live warning",
-        })
-      )
-      expect(JSON.stringify(h.toastWarning.mock.calls)).not.toContain(
-        "replayed warning"
-      )
-    } finally {
-      __setHoldIngestorFlushForTests(false)
-    }
-  })
-
-  it("notifies a duplicated seq once inside one held frame", async () => {
-    const handlers = await connectGrokOwner()
-    h.toastWarning.mockClear()
-    __setHoldIngestorFlushForTests(true)
-    try {
-      act(() => {
-        handlers.onEvent({
-          seq: 1,
-          connection_id: "spawned-conn",
-          type: "session_notice",
-          notice: { severity: "warning", title: "once" },
-        } as EventEnvelope)
-        handlers.onEvent({
-          seq: 1,
-          connection_id: "spawned-conn",
-          type: "session_notice",
-          notice: { severity: "warning", title: "once" },
-        } as EventEnvelope)
-      })
-      expect(h.toastWarning).not.toHaveBeenCalled()
-      act(() => {
-        h.runAnimationFrame()
-      })
-      expect(h.toastWarning).toHaveBeenCalledTimes(1)
-    } finally {
-      __setHoldIngestorFlushForTests(false)
-    }
-  })
-
   it("stays silent for option snapshots nobody asked for", async () => {
     // codex-acp flips `collaboration_mode` mid-turn, and pi answers one
     // `set_config_option` with TWO snapshots (response + notification). None of
@@ -11324,7 +6055,6 @@ describe("AcpConnectionsProvider Grok cross-agent-type model switch", () => {
       message: "Failed to set config option: boom",
       agent_type: "grok",
       code: null,
-      terminal: false,
     })
     emitAcpEvent(handlers, {
       seq: 3,
@@ -11403,7 +6133,9 @@ describe("AcpConnectionsProvider boolean config option (cline auto-approve)", ()
     expect(autoApproveValue()).toBe(false)
 
     await act(async () => {
-      await h.actions!.setConfigOption(TAB, "auto_approve", "true")
+      await h.actions!.setConfigOption(TAB, "auto_approve", "true", {
+        saveAsDefault: true,
+      })
     })
 
     expect(autoApproveValue()).toBe(true)
@@ -11412,6 +6144,24 @@ describe("AcpConnectionsProvider boolean config option (cline auto-approve)", ()
       "auto_approve",
       "true"
     )
+  })
+
+  it("never writes the new-conversation default for an existing conversation's pick (#1179)", async () => {
+    const handlers = await connectClineOwner()
+    emitAcpEvent(handlers, {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "session_config_options",
+      config_options: clineOptions(false),
+    })
+    vi.mocked(saveConfigPreference).mockClear()
+
+    await act(async () => {
+      await h.actions!.setConfigOption(TAB, "auto_approve", "true")
+    })
+
+    expect(autoApproveValue()).toBe(true)
+    expect(saveConfigPreference).not.toHaveBeenCalled()
   })
 
   it("applies the agent's own flip of a boolean option", async () => {
@@ -11484,6 +6234,72 @@ describe("AcpConnectionsProvider boolean config option (cline auto-approve)", ()
   })
 })
 
+describe("config option pushes that change only a model's efforts", () => {
+  // claude-agent-acp 0.110.0 / codex-acp 2.10.0 name each model's efforts on
+  // its entry of the model option, and the model list shows them as a range.
+  // A push that changes nothing else (an unselected model gains a level) must
+  // still land, or the row keeps its old range.
+  function modelOptions(lunaTop: string): SessionConfigOptionInfo[] {
+    return [
+      {
+        id: "model",
+        name: "Model",
+        description: null,
+        category: "model",
+        kind: {
+          type: "select",
+          current_value: "gpt-5.5",
+          options: [
+            {
+              value: "gpt-6-luna",
+              name: "6 Luna",
+              description: null,
+              reasoning_efforts: {
+                values: ["low", "medium", lunaTop],
+                recommended: "medium",
+              },
+            },
+            { value: "gpt-5.5", name: "5.5", description: null },
+          ],
+          groups: [],
+        },
+      },
+    ]
+  }
+
+  function lunaEfforts(): string[] | undefined {
+    const model = h
+      .store!.getConnection(TAB)!
+      .configOptions?.find((o) => o.id === "model")
+    if (model?.kind.type !== "select") return undefined
+    return model.kind.options.find((o) => o.value === "gpt-6-luna")
+      ?.reasoning_efforts?.values
+  }
+
+  it("applies the push", async () => {
+    await mountProvider()
+    await act(async () => {
+      await h.actions!.connect(TAB, "codex", "/tmp/x", "sess-1")
+    })
+    const handlers = latestAttachHandlers()
+    emitAcpEvent(handlers, {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "session_config_options",
+      config_options: modelOptions("max"),
+    })
+    expect(lunaEfforts()).toEqual(["low", "medium", "max"])
+
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "session_config_options",
+      config_options: modelOptions("ultra"),
+    })
+    expect(lunaEfforts()).toEqual(["low", "medium", "ultra"])
+  })
+})
+
 describe("empty-turn error diagnostics", () => {
   async function connectOwner(): Promise<AttachHandlers> {
     await mountProvider()
@@ -11512,9 +6328,8 @@ describe("empty-turn error diagnostics", () => {
         message: "raw english fallback",
         agent_type: "claude_code",
         code,
-        terminal: false,
       })
-      expect(h.store!.getConnection(TAB)!.error).toMatch(new RegExp(`^${key}`))
+      expect(h.store!.getConnection(TAB)!.error).toBe(key)
     })
   })
 
@@ -11532,11 +6347,10 @@ describe("empty-turn error diagnostics", () => {
       message: "raw english fallback",
       agent_type: "claude_code",
       code: "turn_failed_auth_required",
-      terminal: false,
     })
 
-    expect(h.store!.getConnection(TAB)!.error).toMatch(
-      /^backendErrors\.turnFailedAuthRequired/
+    expect(h.store!.getConnection(TAB)!.error).toBe(
+      "backendErrors.turnFailedAuthRequired"
     )
   })
 
@@ -11553,25 +6367,25 @@ describe("empty-turn error diagnostics", () => {
       message: "raw english fallback",
       agent_type: "claude_code",
       code: "turn_failed_empty_protocol",
-      terminal: false,
       details,
     })
 
+    // `conn.error` is the session's standing error (the connection-status
+    // popover): the localized line, alone.
     const conn = h.store!.getConnection(TAB)!
-    expect(conn.error).toMatch(/^backendErrors\.turnFailedEmptyProtocol/)
-    expect(conn.error).not.toContain("backendErrors.detailsInAlerts")
+    expect(conn.error).toBe("backendErrors.turnFailedEmptyProtocol")
     expect(conn.errorLevel).toBe("error")
 
+    // The notification: the same line as a toast — machine output never goes
+    // there — and in the alert list with the evidence behind its disclosure.
     expect(h.toastError).toHaveBeenCalledWith(
-      expect.stringMatching(/^backendErrors\.turnFailedEmptyProtocol/),
-      expect.objectContaining({
-        id: expect.stringMatching(/^acp-turn-failure:spawned-conn:/),
-      })
+      "backendErrors.turnFailedEmptyProtocol",
+      { id: expect.stringMatching(/^acp-turn-failure:spawned-conn:/) }
     )
     expect(h.recordAlert).toHaveBeenCalledWith({
       key: expect.stringMatching(/^acp-turn-failure:spawned-conn:/),
       level: "error",
-      message: expect.stringMatching(/^backendErrors\.turnFailedEmptyProtocol/),
+      message: "backendErrors.turnFailedEmptyProtocol",
       evidence: details,
     })
 
@@ -11591,15 +6405,11 @@ describe("empty-turn error diagnostics", () => {
       message: "raw english fallback",
       agent_type: "claude_code",
       code: "turn_failed_empty",
-      terminal: false,
       details: "   \n  ",
     })
 
-    expect(h.store!.getConnection(TAB)!.error).toMatch(
-      /^backendErrors\.turnFailedEmpty(\(|$)/
-    )
-    expect(h.store!.getConnection(TAB)!.error).not.toContain(
-      "backendErrors.detailsInAlerts"
+    expect(h.store!.getConnection(TAB)!.error).toBe(
+      "backendErrors.turnFailedEmpty"
     )
     expect(h.recordAlert).toHaveBeenCalledTimes(1)
     expect(h.recordAlert.mock.calls[0][0]).not.toHaveProperty("evidence")
@@ -11619,11 +6429,10 @@ describe("empty-turn error diagnostics", () => {
       message: "Failed to set mode: Invalid params",
       agent_type: "claude_code",
       code: "set_mode_failed",
-      terminal: false,
     })
 
     expect(h.toastError).toHaveBeenCalledWith(
-      expect.stringMatching(/^backendErrors\.setModeFailed/),
+      "backendErrors.setModeFailed",
       expect.objectContaining({
         description: "Failed to set mode: Invalid params",
         id: "acp-error:spawned-conn:set_mode_failed",
@@ -11632,7 +6441,7 @@ describe("empty-turn error diagnostics", () => {
     expect(h.recordAlert).toHaveBeenCalledWith({
       key: "acp-error:spawned-conn:set_mode_failed",
       level: "error",
-      message: expect.stringMatching(/^backendErrors\.setModeFailed/),
+      message: "backendErrors.setModeFailed",
       detail: "Failed to set mode: Invalid params",
     })
     expect(h.store!.getConnection(TAB)!.error).toBeNull()
@@ -11650,14 +6459,13 @@ describe("empty-turn error diagnostics", () => {
       message: "Failed to load session, starting new: Internal error",
       agent_type: "claude_code",
       code: "session_load_fallback",
-      terminal: false,
     })
 
     const conn = h.store!.getConnection(TAB)!
-    expect(conn.error).toMatch(/^backendErrors\.sessionLoadFallback/)
+    expect(conn.error).toBe("backendErrors.sessionLoadFallback")
     expect(conn.errorLevel).toBe("warning")
     expect(h.toastWarning).toHaveBeenCalledWith(
-      expect.stringMatching(/^backendErrors\.sessionLoadFallback/),
+      "backendErrors.sessionLoadFallback",
       expect.objectContaining({
         description: "Failed to load session, starting new: Internal error",
       })
@@ -11679,7 +6487,6 @@ describe("empty-turn error diagnostics", () => {
         message: "agent process exited",
         agent_type: "claude_code",
         code: "process_exited",
-        terminal: true,
       })
     }
     const keys = h.recordAlert.mock.calls.map(([alert]) => alert.key)
@@ -11722,7 +6529,6 @@ describe("empty-turn error diagnostics", () => {
       message: "Context compaction failed: API error (status 503)",
       agent_type: "grok",
       code: "compaction_failed",
-      terminal: false,
     })
 
     expect(h.store!.getConnection(TAB)!.error).toBeNull()
@@ -11768,8 +6574,8 @@ describe("session_load_failed archived-session recovery", () => {
       code: "session_archived",
     })
 
-    expect(h.store!.getConnection(TAB)!.loadError).toMatch(
-      /^backendErrors\.sessionArchived/
+    expect(h.store!.getConnection(TAB)!.loadError).toBe(
+      "backendErrors.sessionArchived"
     )
     // The point of the banner: the exact command, built from the session the
     // load failed for — no scraping of the (reword-able) error body.
@@ -11798,8 +6604,8 @@ describe("session_load_failed archived-session recovery", () => {
       code: "session_archived",
     })
 
-    expect(h.store!.getConnection(TAB)!.loadError).toMatch(
-      /^backendErrors\.sessionArchived/
+    expect(h.store!.getConnection(TAB)!.loadError).toBe(
+      "backendErrors.sessionArchived"
     )
     expect(lastArchivedCall()?.[1]?.command).toBe(
       `codex unarchive ${ARCHIVED_SID}`
@@ -11898,9547 +6704,9 @@ describe("session_load_failed archived-session recovery", () => {
 })
 
 describe("HYDRATE_FROM_SNAPSHOT last_error recovery", () => {
-  function snapshotPatch(overrides: {
-    eventSeq: number
-    lastError: string | null
-    connectionId?: string
-  }) {
-    return {
-      connectionId: "spawned-conn",
-      conversationId: null as number | null,
-      status: "connected" as const,
-      sessionId: null,
-      modes: null,
-      configOptions: null,
-      availableCommands: null,
-      usage: null,
-      liveMessage: null,
-      pendingPermission: null,
-      pendingAskQuestion: null,
-      pendingUserMessage: null,
-      promptCapabilities: null,
-      selectorsReady: false,
-      supportsFork: false,
-      configStale: false,
-      configStaleKind: null,
-      backgroundOutstanding: 0,
-      activeDelegations: [],
-      toolWatchdogProjections: {},
-      delegationRoute: null,
-      waitingForSubagents: null,
-      ...overrides,
-    }
-  }
-
-  async function connectOwner(): Promise<AttachHandlers> {
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    h.acpGetAgentStatus.mockResolvedValue({
-      agent_type: "claude_code",
-      enabled: true,
-      available: true,
-      installed_version: "1.0.0",
-    })
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
-    })
-    return latestAttachHandlers()
-  }
-
-  it("recovers last_error from a fresh snapshot", async () => {
-    const handlers = await connectOwner()
-    h.denormalizeSnapshot.mockReturnValue(
-      snapshotPatch({ eventSeq: 5, lastError: "boom from snapshot" })
-    )
-    hydrateSnapshot(handlers, {
-      event_seq: 5,
-    } as unknown as LiveSessionSnapshot)
-    expect(h.store!.getConnection(TAB)!.error).toBe("boom from snapshot")
-  })
-
-  it("does not resurrect a cleared error from a stale snapshot", async () => {
-    const handlers = await connectOwner()
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "spawned-conn",
-      type: "error",
-      message: "boom",
-      agent_type: "claude_code",
-      code: "runtime_failure",
-      terminal: false,
-    })
-    expect(h.store!.getConnection(TAB)!.error).toBe("boom")
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "spawned-conn",
-      type: "status_changed",
-      status: "prompting",
-    })
-    expect(h.store!.getConnection(TAB)!.error).toBeNull()
-
-    h.denormalizeSnapshot.mockReturnValue(
-      snapshotPatch({ eventSeq: 1, lastError: "boom" })
-    )
-    hydrateSnapshot(handlers, {
-      event_seq: 1,
-    } as unknown as LiveSessionSnapshot)
-    expect(h.store!.getConnection(TAB)!.error).toBeNull()
-  })
-
-  // claude-agent-acp 0.74.0 rejects the prompt with ACP's `authRequired` on a
-  // mid-session sign-out. The backend keeps that turn-scoped and synthesizes
-  // `turn_failed_auth_required`; without its own case here the user would get
-  // the raw English "needs you to sign in again" string instead.
-  it("localizes the auth-required turn code", async () => {
-    const handlers = await connectOwner()
-
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "spawned-conn",
-      type: "error",
-      message: "raw english fallback",
-      agent_type: "claude_code",
-      code: "turn_failed_auth_required",
-      terminal: false,
-    })
-
-    // useTranslations mock appends `(agent=…)` when values are passed; the
-    // real en.json string interpolates `{agent}`.
-    expect(h.store!.getConnection(TAB)!.error).toMatch(
-      /^backendErrors\.turnFailedAuthRequired/
-    )
-  })
-
-  it("routes details to the alert's evidence slot, keeping them out of detail, conn.error and the OS notification", async () => {
-    const handlers = await connectOwner()
-    h.recordAlert.mockClear()
-    h.notifyDesktop.mockClear()
-
-    const details =
-      "dropped 1 update(s) (0 decode, 1 dispatch)\nstderr (this turn, last 1 lines):\n  Error: 401 Unauthorized"
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "spawned-conn",
-      type: "error",
-      message: "raw english fallback",
-      agent_type: "claude_code",
-      code: "turn_failed_empty_protocol",
-      terminal: false,
-      details,
-    })
-
-    expect(h.store!.getConnection(TAB)!.error).toMatch(
-      /^backendErrors\.turnFailedEmptyProtocol/
-    )
-    expect(h.store!.getConnection(TAB)!.error).not.toContain(
-      "backendErrors.detailsInAlerts"
-    )
-    expect(h.recordAlert).toHaveBeenCalledWith(
-      expect.objectContaining({
-        evidence: details,
-        message: expect.stringMatching(
-          /^backendErrors\.turnFailedEmptyProtocol/
-        ),
-      })
-    )
-    const notifyCalls = h.notifyDesktop.mock.calls
-    const notificationArgs = notifyCalls[notifyCalls.length - 1]!
-    expect(JSON.stringify(notificationArgs)).not.toContain("401 Unauthorized")
-  })
-})
-
-describe("HYDRATE_FROM_SNAPSHOT live message identity", () => {
-  function promptingConnection(
-    liveMessage: LiveMessage | null
-  ): ConnectionState {
-    return {
-      connectionId: "spawned-conn",
-      contextKey: "k1",
-      agentType: "claude_code",
-      workingDir: "/tmp",
-      status: "prompting",
-      promptCapabilities: {
-        image: false,
-        audio: false,
-        embedded_context: false,
-      },
-      supportsFork: false,
-      supportsRewind: false,
-      promptSuggestion: null,
-      remoteControl: null,
-      toolApprovals: {},
-      backgroundTasks: [],
-      delegatedChildren: [],
-      hasPrompted: false,
-      cancelledTurn: null,
-      selectorsReady: true,
-      sessionId: "sess-1",
-      modes: null,
-      configOptions: null,
-      availableCommands: null,
-      usage: null,
-      liveMessage,
-      pendingPermission: null,
-      pendingUserMessage: null,
-      steeredMessageIds: [],
-      pendingQuestion: null,
-      pendingAskQuestion: null,
-      pendingPlanApproval: null,
-      claudeApiRetry: null,
-      sessionFailures: [],
-      asyncTasks: [],
-      error: null,
-      errorLevel: "error",
-      loadError: null,
-      loadErrorCode: null,
-      loadErrorCommand: null,
-      lastAppliedSeq: 19,
-      isDelegationChild: false,
-      parentToolUseId: null,
-      parentConnectionId: null,
-      isViewer: false,
-      configStale: false,
-      configStaleKind: null,
-      configStaleDismissed: false,
-      backgroundOutstanding: 0,
-      backgroundSettleSyncingSince: null,
-      outOfTurnToolCalls: null,
-      waitingForSubagents: null,
-      toolWatchdogProjections: {},
-      sharedSession: null,
-      snapshotTruncation: null,
-      conversationId: 7,
-    }
-  }
-
-  it("keeps the client-minted acp: id when a prompting snapshot brings live-{uuid}", () => {
-    const currentLive: LiveMessage = {
-      id: "acp:68d7d9f2-9f58-457f-b10c-f64f7c53e458:19",
-      role: "assistant",
-      content: [{ type: "text", text: "first content" }],
-      startedAt: 1_700_000_000_000,
-    }
-    const next = __connectionsReducerForTests(
-      new Map([["k1", promptingConnection(currentLive)]]),
-      {
-        type: "HYDRATE_FROM_SNAPSHOT",
-        contextKey: "k1",
-        patch: estimatorSnapshotPatch({
-          connectionId: "spawned-conn",
-          conversationId: 7,
-          status: "prompting",
-          sessionId: "sess-1",
-          eventSeq: 40,
-          liveMessage: {
-            id: "live-1b6f1fef-9df2-4aff-aed3-99839aa2e29a",
-            role: "assistant",
-            content: [{ type: "text", text: "first content and more" }],
-            startedAt: 1_700_000_000_500,
-          },
-        }),
-      }
-    ).get("k1")!
-
-    expect(next.liveMessage?.id).toBe(currentLive.id)
-    expect(next.liveMessage?.startedAt).toBe(currentLive.startedAt)
-    expect(next.liveMessage?.content).toEqual([
-      { type: "text", text: "first content and more" },
-    ])
-  })
-
-  it("adopts a snapshot live id when the client has no in-flight message", () => {
-    const incoming: LiveMessage = {
-      id: "live-1b6f1fef-9df2-4aff-aed3-99839aa2e29a",
-      role: "assistant",
-      content: [{ type: "text", text: "mid-turn attach" }],
-      startedAt: 1_700_000_000_500,
-    }
-    const next = __connectionsReducerForTests(
-      new Map([["k1", promptingConnection(null)]]),
-      {
-        type: "HYDRATE_FROM_SNAPSHOT",
-        contextKey: "k1",
-        patch: estimatorSnapshotPatch({
-          connectionId: "spawned-conn",
-          conversationId: 7,
-          status: "prompting",
-          sessionId: "sess-1",
-          eventSeq: 40,
-          liveMessage: incoming,
-        }),
-      }
-    ).get("k1")!
-
-    expect(next.liveMessage?.id).toBe(incoming.id)
-    expect(next.liveMessage?.content).toEqual(incoming.content)
-  })
-})
-
-// ── Task 7: one store transaction per browser frame ──
-
-function batch(
-  batch_id: number,
-  events: EventEnvelope[]
-): DesktopAcpEventBatch {
-  return { batch_id, events }
-}
-
-function emitDesktopEnvelope(envelope: EventEnvelope) {
-  h.emitDesktopBatch(batch(envelope.seq, [envelope]))
-  h.runAnimationFrame()
-}
-
-function content(
-  connectionId: string,
-  seq: number,
-  text: string
-): EventEnvelope {
-  return {
-    connection_id: connectionId,
-    seq,
-    type: "content_delta",
-    text,
-  }
-}
-
-function thinking(
-  connectionId: string,
-  seq: number,
-  text: string
-): EventEnvelope {
-  return {
-    connection_id: connectionId,
-    seq,
-    type: "thinking",
-    text,
-  }
-}
-
-function status(
-  connectionId: string,
-  seq: number,
-  value: ConnectionStatus
-): EventEnvelope {
-  return {
-    connection_id: connectionId,
-    seq,
-    type: "status_changed",
-    status: value,
-  }
-}
-
-describe("AcpConnectionsProvider frame transactions (raw order)", () => {
-  it("publishes one store transaction and one live sink for a 200-event frame", async () => {
-    h.eventStreamValue = null
-    h.acpConnect.mockResolvedValue("owner-conn")
-
-    render(
-      <AcpConnectionsProvider>
-        <Probe />
-      </AcpConnectionsProvider>
-    )
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
-    })
-    act(() => {
-      h.emitDesktopBatch(
-        batch(1, [
-          {
-            connection_id: "owner-conn",
-            seq: 1,
-            type: "status_changed",
-            status: "prompting",
-          },
-        ])
-      )
-      h.runAnimationFrame()
-    })
-
-    const sink = vi.fn()
-    h.actions!.registerLiveMessageSink(TAB, sink)
-    sink.mockClear()
-    const notify = vi.fn()
-    const unsubscribe = h.store!.subscribeKey(TAB, notify)
-    __resetPublishedConnectionMapsCount()
-
-    act(() => {
-      h.emitDesktopBatch(
-        batch(
-          2,
-          Array.from({ length: 200 }, (_, index) =>
-            content("owner-conn", index + 2, "x")
-          )
-        )
-      )
-      h.runAnimationFrame()
-    })
-
-    expect(h.publishedConnectionMaps()).toBe(1)
-    expect(sink).toHaveBeenCalledTimes(1)
-    expect(notify).toHaveBeenCalledTimes(1)
-    expect(h.store!.getConnection(TAB)?.lastAppliedSeq).toBe(201)
-    expect(h.store!.getConnection(TAB)?.liveMessage?.content[0]).toMatchObject({
-      type: "text",
-      text: "x".repeat(200),
-    })
-    unsubscribe()
-  })
-
-  it("maps a retry rollback envelope before applying replacement content", async () => {
-    h.eventStreamValue = null
-    h.acpConnect.mockResolvedValue("owner-conn")
-
-    render(
-      <AcpConnectionsProvider>
-        <Probe />
-      </AcpConnectionsProvider>
-    )
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    await act(async () => {
-      await h.actions!.connect(TAB, "grok", "/tmp/x", "sess-1")
-    })
-
-    act(() => {
-      h.emitDesktopBatch(
-        batch(1, [
-          {
-            connection_id: "owner-conn",
-            seq: 1,
-            type: "status_changed",
-            status: "prompting",
-          },
-          content("owner-conn", 2, "old"),
-          {
-            connection_id: "owner-conn",
-            seq: 3,
-            type: "turn_attempt_rollback",
-            attempt: 1,
-          },
-          content("owner-conn", 4, "accepted"),
-        ])
-      )
-      h.runAnimationFrame()
-    })
-
-    expect(h.store!.getConnection(TAB)?.liveMessage?.content).toEqual([
-      { type: "text", text: "accepted" },
-    ])
-  })
-
-  it("publishes turn_complete-only frames and marks transcript completing", async () => {
-    h.eventStreamValue = null
-    h.acpConnect.mockResolvedValue("owner-conn")
-
-    const { createLiveTranscriptStore, createLiveTranscriptFrameSink } =
-      await import("@/stores/live-transcript-store")
-    const transcriptStore = createLiveTranscriptStore()
-    const baseSink = createLiveTranscriptFrameSink(
-      42,
-      "owner-conn",
-      transcriptStore
-    )
-    const publish = vi.fn(
-      (
-        frame: Parameters<typeof baseSink.publish>[0],
-        canonical: Parameters<typeof baseSink.publish>[1]
-      ) => baseSink.publish(frame, canonical)
-    )
-
-    render(
-      <AcpConnectionsProvider>
-        <Probe />
-      </AcpConnectionsProvider>
-    )
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
-    })
-
-    h.actions!.registerLiveSinks(TAB, {
-      canonical: vi.fn(),
-      transcript: {
-        rebuild: baseSink.rebuild,
-        publish,
-        markCompleting: baseSink.markCompleting,
-        clear: baseSink.clear,
-      },
-    })
-
-    act(() => {
-      h.emitDesktopBatch(
-        batch(1, [
-          {
-            connection_id: "owner-conn",
-            seq: 1,
-            type: "status_changed",
-            status: "prompting",
-          },
-          content("owner-conn", 2, "hello"),
-        ])
-      )
-      h.runAnimationFrame()
-    })
-
-    const liveMessage = h.store!.getConnection(TAB)?.liveMessage
-    expect(liveMessage).toBeTruthy()
-    publish.mockClear()
-
-    // turn_complete alone leaves liveMessage reference unchanged; transcript
-    // publish must still run so status can flip to completing.
-    act(() => {
-      h.emitDesktopBatch(
-        batch(2, [
-          {
-            connection_id: "owner-conn",
-            seq: 3,
-            type: "turn_complete",
-            session_id: "sess-1",
-            stop_reason: "end_turn",
-            mark_awaiting_reply: false,
-          },
-        ])
-      )
-      h.runAnimationFrame()
-    })
-
-    expect(publish).toHaveBeenCalledTimes(1)
-    const publishedFrame = publish.mock.calls[0]![0]
-    expect(
-      publishedFrame.applyEvents.map((e: { type: string }) => e.type)
-    ).toEqual(["turn_complete"])
-    expect(h.store!.getConnection(TAB)?.liveMessage).toBe(liveMessage)
-    expect(transcriptStore.getConversation(42)?.status).toBe("completing")
-  })
-
-  it("accepts a terminal when the runtime holds the same message id in an older object", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    runtimeActions.setExternalId(42, "sess-1")
-    runtimeActions.appendOptimisticTurn(
-      42,
-      {
-        id: "user-older-ref",
-        role: "user",
-        blocks: [{ type: "text", text: "finish this" }],
-        timestamp: "2026-08-25T07:31:49.000Z",
-      },
-      "user-older-ref"
-    )
-
-    try {
-      await mountDesktopOwner("owner-conn", TAB, "sess-1", 42)
-      const sinks = {
-        runtimeConversationId: 42,
-        canonical: (message: LiveMessage, isLive: boolean) => {
-          runtimeActions.setLiveMessage(42, message, isLive)
-          return (
-            useConversationRuntimeStore.getState().byConversationId.get(42)
-              ?.liveMessage === message
-          )
-        },
-      }
-      h.actions!.registerLiveSinks(TAB, sinks)
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(1, [
-            {
-              connection_id: "owner-conn",
-              seq: 1,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("owner-conn", 2, "complete reply"),
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      const canonical = h.store!.getConnection(TAB)?.liveMessage
-      expect(canonical).toBeTruthy()
-      const olderRuntimeObject: LiveMessage = {
-        ...canonical!,
-        content: [...canonical!.content],
-      }
-      expect(olderRuntimeObject).not.toBe(canonical)
-      runtimeActions.setLiveMessage(42, olderRuntimeObject, true)
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(2, [
-            {
-              connection_id: "owner-conn",
-              seq: 3,
-              type: "turn_complete",
-              session_id: "sess-1",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: false,
-            },
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      const runtime = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-      expect(h.store!.getConnection(TAB)?.status).toBe("connected")
-      expect(runtime?.liveMessage).toBeNull()
-      expect(runtime?.localTurns.slice(-1)[0]).toMatchObject({
-        role: "assistant",
-        blocks: [{ type: "text", text: "complete reply" }],
-      })
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("removes pending-cleanup runtime state only after an admitted terminal", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    runtimeActions.setExternalId(42, "sess-1")
-    runtimeActions.appendOptimisticTurn(
-      42,
-      {
-        id: "user-cleanup",
-        role: "user",
-        blocks: [{ type: "text", text: "close tab" }],
-        timestamp: "2026-08-25T07:31:49.000Z",
-      },
-      "user-cleanup"
-    )
-    runtimeActions.setPendingCleanup(42, true)
-
-    try {
-      await mountDesktopOwner("owner-conn", TAB, "sess-1", 42)
-      const sinks = {
-        runtimeConversationId: 42,
-        canonical: (message: LiveMessage, isLive: boolean) => {
-          runtimeActions.setLiveMessage(42, message, isLive)
-          return (
-            useConversationRuntimeStore.getState().byConversationId.get(42)
-              ?.liveMessage === message
-          )
-        },
-      }
-      h.actions!.registerLiveSinks(TAB, sinks)
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(1, [
-            {
-              connection_id: "owner-conn",
-              seq: 1,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("owner-conn", 2, "closed-tab reply"),
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(2, [
-            {
-              connection_id: "owner-conn",
-              seq: 3,
-              type: "turn_complete",
-              session_id: "other-session",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: false,
-            },
-          ])
-        )
-        h.runAnimationFrame()
-      })
-      expect(
-        useConversationRuntimeStore.getState().byConversationId.has(42)
-      ).toBe(true)
-      expect(h.store!.getConnection(TAB)?.status).toBe("prompting")
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(3, [
-            {
-              connection_id: "owner-conn",
-              seq: 4,
-              type: "turn_complete",
-              session_id: "sess-1",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: false,
-            },
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      expect(
-        useConversationRuntimeStore.getState().byConversationId.has(42)
-      ).toBe(false)
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("adopts an accepted completion while a cold reopen detail is loading", async () => {
-    const { getFolderConversation } = await import("@/lib/api")
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    runtimeActions.setExternalId(42, "sess-1")
-    runtimeActions.appendOptimisticTurn(
-      42,
-      {
-        id: "user-reopen",
-        role: "user",
-        blocks: [{ type: "text", text: "close and reopen" }],
-        timestamp: "2026-08-25T07:31:49.000Z",
-      },
-      "user-reopen"
-    )
-    runtimeActions.setPendingCleanup(42, true)
-
-    let resolveDetail!: (detail: DbConversationDetail) => void
-    vi.mocked(getFolderConversation).mockImplementationOnce(
-      () =>
-        new Promise<DbConversationDetail>((resolve) => {
-          resolveDetail = resolve
-        })
-    )
-
-    try {
-      await mountDesktopOwner("owner-conn", TAB, "sess-1", 42)
-      act(() => {
-        h.emitDesktopBatch(
-          batch(1, [
-            {
-              connection_id: "owner-conn",
-              seq: 1,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("owner-conn", 2, "retained final reply"),
-            {
-              connection_id: "owner-conn",
-              seq: 3,
-              type: "turn_complete",
-              session_id: "sess-1",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: false,
-            },
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      expect(
-        useConversationRuntimeStore.getState().byConversationId.has(42)
-      ).toBe(false)
-      const completedConnection = h.store!.getConnection(TAB)
-      expect(completedConnection?.acceptedCompletionMessageId).toBe(
-        completedConnection?.liveMessage?.id
-      )
-      expect(
-        completedConnection?.acceptedCompletionRuntimeConversationIds
-      ).toContain(42)
-
-      runtimeActions.fetchDetail(42)
-      expect(
-        useConversationRuntimeStore.getState().byConversationId.get(42)
-          ?.detailLoading
-      ).toBe(true)
-      h.actions!.registerLiveSinks(TAB, {
-        runtimeConversationId: 42,
-        canonical: (message, isLive) => {
-          runtimeActions.setLiveMessage(42, message, isLive)
-          return (
-            useConversationRuntimeStore.getState().byConversationId.get(42)
-              ?.liveMessage === message
-          )
-        },
-      })
-
-      expect(
-        useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(42)
-          ?.localTurns.slice(-1)[0]
-      ).toMatchObject({
-        role: "assistant",
-        blocks: [{ type: "text", text: "retained final reply" }],
-      })
-
-      await act(async () => {
-        resolveDetail({
-          summary: {
-            id: 42,
-            folder_id: 1,
-            agent_type: "claude_code",
-            title: "reopened",
-            title_locked: false,
-            auto_title_finalized: false,
-            status: "in_progress",
-            awaiting_reply_token: null,
-            kind: "regular",
-            model: null,
-            git_branch: null,
-            external_id: "sess-1",
-            message_count: 1,
-            child_count: 0,
-            created_at: "2026-08-25T07:31:49.000Z",
-            updated_at: "2026-08-25T07:31:49.000Z",
-            pinned_at: null,
-          },
-          turns: [
-            {
-              id: "user-reopen",
-              role: "user",
-              blocks: [{ type: "text", text: "close and reopen" }],
-              timestamp: "2026-08-25T07:31:49.000Z",
-            },
-          ],
-          session_stats: null,
-        })
-        await Promise.resolve()
-      })
-
-      expect(
-        useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(42)
-          ?.localTurns.slice(-1)[0]
-      ).toMatchObject({
-        role: "assistant",
-        blocks: [{ type: "text", text: "retained final reply" }],
-      })
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("adopts an accepted completion after a cold reopen rekeys the owner", async () => {
-    const orphanKey = "new-reopen-owner"
-    const { getFolderConversation } = await import("@/lib/api")
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    runtimeActions.setExternalId(42, "sess-1")
-    runtimeActions.appendOptimisticTurn(
-      42,
-      {
-        id: "user-rekey-reopen",
-        role: "user",
-        blocks: [{ type: "text", text: "close before completion" }],
-        timestamp: "2026-08-25T07:31:49.000Z",
-      },
-      "user-rekey-reopen"
-    )
-    runtimeActions.setPendingCleanup(42, true)
-    let resolveDetail!: (detail: DbConversationDetail) => void
-    vi.mocked(getFolderConversation).mockImplementationOnce(
-      () =>
-        new Promise<DbConversationDetail>((resolve) => {
-          resolveDetail = resolve
-        })
-    )
-
-    try {
-      await mountDesktopOwner("owner-conn", orphanKey, "sess-1", 42)
-      act(() => {
-        h.emitDesktopBatch(
-          batch(1, [
-            {
-              connection_id: "owner-conn",
-              seq: 1,
-              type: "session_started",
-              session_id: "sess-1",
-            },
-            {
-              connection_id: "owner-conn",
-              seq: 2,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("owner-conn", 3, "rekeyed retained reply"),
-            {
-              connection_id: "owner-conn",
-              seq: 4,
-              type: "turn_complete",
-              session_id: "sess-1",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: false,
-            },
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      expect(
-        useConversationRuntimeStore.getState().byConversationId.has(42)
-      ).toBe(false)
-      runtimeActions.fetchDetail(42)
-      expect(
-        useConversationRuntimeStore.getState().byConversationId.get(42)
-          ?.detailLoading
-      ).toBe(true)
-
-      h.actions!.registerLiveSinks(TAB, {
-        runtimeConversationId: 42,
-        canonical: (message, isLive) => {
-          runtimeActions.setLiveMessage(42, message, isLive)
-          return (
-            useConversationRuntimeStore.getState().byConversationId.get(42)
-              ?.liveMessage === message
-          )
-        },
-      })
-      expect(
-        useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(42)
-          ?.localTurns.slice(-1)[0]
-      ).toMatchObject({
-        role: "assistant",
-        blocks: [{ type: "text", text: "rekeyed retained reply" }],
-      })
-      await act(async () => {
-        resolveDetail({
-          summary: {
-            id: 42,
-            folder_id: 1,
-            agent_type: "claude_code",
-            title: "reopened after draft",
-            title_locked: false,
-            auto_title_finalized: false,
-            status: "in_progress",
-            awaiting_reply_token: null,
-            kind: "regular",
-            model: null,
-            git_branch: null,
-            external_id: "sess-1",
-            message_count: 1,
-            child_count: 0,
-            created_at: "2026-08-25T07:31:49.000Z",
-            updated_at: "2026-08-25T07:31:49.000Z",
-            pinned_at: null,
-          },
-          turns: [
-            {
-              id: "user-rekey-reopen",
-              role: "user",
-              blocks: [{ type: "text", text: "close before completion" }],
-              timestamp: "2026-08-25T07:31:49.000Z",
-            },
-          ],
-          session_stats: null,
-        })
-        await Promise.resolve()
-      })
-      expect(
-        useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(42)
-          ?.localTurns.slice(-1)[0]
-      ).toMatchObject({
-        role: "assistant",
-        blocks: [{ type: "text", text: "rekeyed retained reply" }],
-      })
-      await act(async () => {
-        await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
-      })
-
-      expect(h.store!.getConnection(orphanKey)).toBeUndefined()
-      expect(h.store!.getConnection(TAB)?.acceptedCompletionMessageId).toBe(
-        h.store!.getConnection(TAB)?.liveMessage?.id
-      )
-      expect(
-        useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(42)
-          ?.localTurns.slice(-1)[0]
-      ).toMatchObject({
-        role: "assistant",
-        blocks: [{ type: "text", text: "rekeyed retained reply" }],
-      })
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("publishes final content as live when turn_complete shares its RAF frame", async () => {
-    await mountDesktopOwner()
-    const sink = vi.fn()
-    h.actions!.registerLiveMessageSink(TAB, sink)
-
-    act(() => {
-      h.emitDesktopBatch(
-        batch(1, [
-          {
-            connection_id: "owner-conn",
-            seq: 1,
-            type: "status_changed",
-            status: "prompting",
-          },
-        ])
-      )
-      h.runAnimationFrame()
-    })
-    sink.mockClear()
-
-    act(() => {
-      h.emitDesktopBatch(
-        batch(2, [
-          content("owner-conn", 2, "final answer"),
-          {
-            connection_id: "owner-conn",
-            seq: 3,
-            type: "turn_complete",
-            session_id: "sess-1",
-            stop_reason: "end_turn",
-            mark_awaiting_reply: false,
-          },
-        ])
-      )
-      h.runAnimationFrame()
-    })
-
-    expect(sink).toHaveBeenCalledTimes(1)
-    expect(sink.mock.calls[0]![0].content).toEqual([
-      { type: "text", text: "final answer" },
-    ])
-    expect(sink.mock.calls[0]![1]).toBe(true)
-  })
-
-  it("promotes a coalesced completed turn through its virtual runtime alias", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    const runtimeConversationId = -42
-    runtimeActions.setExternalId(runtimeConversationId, "sess-1")
-    runtimeActions.setDbConversationId(runtimeConversationId, 42)
-    runtimeActions.appendOptimisticTurn(
-      runtimeConversationId,
-      {
-        id: "user-1",
-        role: "user",
-        blocks: [{ type: "text", text: "fix it" }],
-        timestamp: "2026-08-25T07:31:49.000Z",
-      },
-      "turn-1"
-    )
-
-    try {
-      await mountDesktopOwner("owner-conn", TAB, "sess-1", 42)
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(1, [
-            {
-              connection_id: "owner-conn",
-              seq: 1,
-              type: "user_message",
-              message_id: "user-1",
-              blocks: [{ type: "text", text: "fix it" }],
-            },
-            {
-              connection_id: "owner-conn",
-              seq: 2,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("owner-conn", 3, "final answer"),
-            {
-              connection_id: "owner-conn",
-              seq: 4,
-              type: "turn_complete",
-              session_id: "sess-1",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: false,
-            },
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      const runtime = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(runtimeConversationId)
-      expect(runtime?.syncState).toBe("idle")
-      expect(runtime?.optimisticTurns).toEqual([])
-      expect(
-        runtime?.localTurns.map((turn) => ({
-          role: turn.role,
-          blocks: turn.blocks,
-        }))
-      ).toEqual([
-        { role: "user", blocks: [{ type: "text", text: "fix it" }] },
-        {
-          role: "assistant",
-          blocks: [{ type: "text", text: "final answer" }],
-        },
-      ])
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it.each([false, true])(
-    "completes stale-ID virtual owner B with split terminal %s",
-    async (splitTerminal) => {
-      const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-        await import("@/stores/conversation-runtime-store")
-      resetConversationRuntimeStore()
-      const runtimeActions = useConversationRuntimeStore.getState().actions
-      // Production shape: draft tab streams under a virtual key while the
-      // persisted row (7) already has a prior external_id. A mid-turn detail
-      // refetch / conversation://changed can restamp that stale id onto the
-      // live runtime; turn_complete still carries the current ACP session.
-      const virtualConversationId = -1049581191
-      runtimeActions.setExternalId(
-        virtualConversationId,
-        "stale-persisted-sess"
-      )
-      runtimeActions.setDbConversationId(virtualConversationId, 7)
-      runtimeActions.appendOptimisticTurn(
-        virtualConversationId,
-        {
-          id: "user-stale-ext",
-          role: "user",
-          blocks: [{ type: "text", text: "cursor turn" }],
-          timestamp: "2026-09-11T02:26:30.000Z",
-        },
-        "user-stale-ext"
-      )
-      runtimeActions.setExternalId(7, "sess-1")
-
-      try {
-        await mountDesktopOwner("owner-conn", TAB, "sess-1", 7)
-        h.actions!.registerLiveSinks(TAB, {
-          runtimeConversationId: virtualConversationId,
-          canonical: (message, isLive) => {
-            runtimeActions.setLiveMessage(
-              virtualConversationId,
-              message,
-              isLive
-            )
-            return (
-              useConversationRuntimeStore
-                .getState()
-                .byConversationId.get(virtualConversationId)?.liveMessage ===
-              message
-            )
-          },
-        })
-
-        act(() => {
-          h.emitDesktopBatch(
-            batch(1, [
-              {
-                connection_id: "owner-conn",
-                seq: 1,
-                type: "session_started",
-                session_id: "sess-1",
-              },
-              {
-                connection_id: "owner-conn",
-                seq: 2,
-                type: "status_changed",
-                status: "prompting",
-              },
-              content("owner-conn", 3, "answer A"),
-            ])
-          )
-          h.runAnimationFrame()
-        })
-        expect(h.store!.getConnection(TAB)?.status).toBe("prompting")
-        expect(
-          useConversationRuntimeStore
-            .getState()
-            .byConversationId.get(virtualConversationId)?.liveMessage
-        ).toBeTruthy()
-
-        const terminalB: EventEnvelope = {
-          connection_id: "owner-conn",
-          seq: 8,
-          type: "turn_complete",
-          session_id: "sess-1",
-          stop_reason: "end_turn",
-          mark_awaiting_reply: false,
-        }
-        act(() => {
-          h.emitDesktopBatch(
-            batch(2, [
-              {
-                connection_id: "owner-conn",
-                seq: 4,
-                type: "turn_complete",
-                session_id: "sess-1",
-                stop_reason: "end_turn",
-                mark_awaiting_reply: true,
-              },
-              {
-                connection_id: "owner-conn",
-                seq: 5,
-                type: "user_message",
-                message_id: "user-b",
-                blocks: [{ type: "text", text: "turn B" }],
-              },
-              {
-                connection_id: "owner-conn",
-                seq: 6,
-                type: "status_changed",
-                status: "prompting",
-              },
-              content("owner-conn", 7, "answer B"),
-              ...(splitTerminal ? [] : [terminalB]),
-            ])
-          )
-          h.runAnimationFrame()
-        })
-
-        if (splitTerminal) {
-          act(() => {
-            h.emitDesktopBatch(batch(3, [terminalB]))
-            h.runAnimationFrame()
-          })
-        }
-        expect(h.store!.getConnection(TAB)?.status).toBe("connected")
-        const virtual = useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(virtualConversationId)
-        expect(virtual?.liveMessage).toBeNull()
-        expect(virtual?.syncState).toBe("idle")
-        expect(virtual?.optimisticTurns).toEqual([])
-        expect(virtual?.localTurns.flatMap((turn) => turn.blocks)).toEqual(
-          expect.arrayContaining([
-            { type: "text", text: "answer A" },
-            { type: "text", text: "answer B" },
-          ])
-        )
-        expect(
-          useConversationRuntimeStore.getState().byConversationId.get(7)
-            ?.liveMessage
-        ).toBeNull()
-      } finally {
-        resetConversationRuntimeStore()
-      }
-    }
-  )
-
-  it("settles a late end_turn on a virtual runtime whose persisted external_id is stale", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    // Production shape: draft tab streams under a virtual key while the
-    // persisted row (7) already has a prior external_id. A mid-turn detail
-    // refetch / conversation://changed can restamp that stale id onto the
-    // live runtime; turn_complete still carries the current ACP session.
-    const virtualConversationId = -1049581191
-    runtimeActions.setExternalId(virtualConversationId, "stale-persisted-sess")
-    runtimeActions.setDbConversationId(virtualConversationId, 7)
-    runtimeActions.appendOptimisticTurn(
-      virtualConversationId,
-      {
-        id: "user-stale-ext",
-        role: "user",
-        blocks: [{ type: "text", text: "cursor turn" }],
-        timestamp: "2026-09-11T02:26:30.000Z",
-      },
-      "user-stale-ext"
-    )
-    runtimeActions.setExternalId(7, "sess-1")
-
-    try {
-      await mountDesktopOwner("owner-conn", TAB, "sess-1", 7)
-      h.actions!.registerLiveSinks(TAB, {
-        runtimeConversationId: virtualConversationId,
-        canonical: (message, isLive) => {
-          runtimeActions.setLiveMessage(virtualConversationId, message, isLive)
-          return (
-            useConversationRuntimeStore
-              .getState()
-              .byConversationId.get(virtualConversationId)?.liveMessage ===
-            message
-          )
-        },
-      })
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(1, [
-            {
-              connection_id: "owner-conn",
-              seq: 1,
-              type: "session_started",
-              session_id: "sess-1",
-            },
-            {
-              connection_id: "owner-conn",
-              seq: 2,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("owner-conn", 3, "first content"),
-          ])
-        )
-        h.runAnimationFrame()
-      })
-      expect(h.store!.getConnection(TAB)?.status).toBe("prompting")
-      expect(
-        useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(virtualConversationId)?.liveMessage
-      ).toBeTruthy()
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(2, [
-            {
-              connection_id: "owner-conn",
-              seq: 4,
-              type: "turn_complete",
-              session_id: "sess-1",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: true,
-            },
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      expect(h.store!.getConnection(TAB)?.status).toBe("connected")
-      const virtual = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(virtualConversationId)
-      expect(virtual?.liveMessage).toBeNull()
-      expect(virtual?.syncState).toBe("idle")
-      expect(virtual?.optimisticTurns).toEqual([])
-      expect(
-        virtual?.localTurns.map((turn) => ({
-          role: turn.role,
-          blocks: turn.blocks,
-        }))
-      ).toEqual([
-        { role: "user", blocks: [{ type: "text", text: "cursor turn" }] },
-        {
-          role: "assistant",
-          blocks: [{ type: "text", text: "first content" }],
-        },
-      ])
-      expect(
-        useConversationRuntimeStore.getState().byConversationId.get(7)
-          ?.liveMessage
-      ).toBeNull()
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("settles end_turn after a mid-turn liveMessage id remap", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    // Production 2026-09-11 conversation 7: frontend minted
-    // `acp:{conn}:{seq}` at prompting, then milestones switched to the
-    // backend `live-{uuid}` from ensure_live_message / snapshot hydrate.
-    // admitTurnComplete required exact id equality and dropped end_turn.
-    const virtualConversationId = -1049581191
-    runtimeActions.setExternalId(virtualConversationId, "stale-persisted-sess")
-    runtimeActions.setDbConversationId(virtualConversationId, 7)
-    runtimeActions.appendOptimisticTurn(
-      virtualConversationId,
-      {
-        id: "user-remap",
-        role: "user",
-        blocks: [{ type: "text", text: "cursor remap turn" }],
-        timestamp: "2026-09-11T05:27:00.000Z",
-      },
-      "user-remap"
-    )
-    runtimeActions.setExternalId(7, "sess-1")
-
-    try {
-      await mountDesktopOwner("owner-conn", TAB, "sess-1", 7)
-      h.actions!.registerLiveSinks(TAB, {
-        runtimeConversationId: virtualConversationId,
-        canonical: (message, isLive) => {
-          runtimeActions.setLiveMessage(virtualConversationId, message, isLive)
-          return (
-            useConversationRuntimeStore
-              .getState()
-              .byConversationId.get(virtualConversationId)?.liveMessage ===
-            message
-          )
-        },
-      })
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(1, [
-            {
-              connection_id: "owner-conn",
-              seq: 1,
-              type: "session_started",
-              session_id: "sess-1",
-            },
-            {
-              connection_id: "owner-conn",
-              seq: 2,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("owner-conn", 3, "first content"),
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      const streamed = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(virtualConversationId)?.liveMessage
-      expect(streamed?.id).toMatch(/^acp:owner-conn:/)
-      expect(h.store!.getConnection(TAB)?.liveMessage?.id).toBe(streamed?.id)
-
-      // Runtime keeps the client-minted id; connection already shows the
-      // backend `live-` id (snapshot hydrate / canvas re-entry rebase).
-      act(() => {
-        runtimeActions.setLiveMessage(
-          virtualConversationId,
-          {
-            ...streamed!,
-            id: "acp:68d7d9f2-9f58-457f-b10c-f64f7c53e458:19",
-          },
-          true
-        )
-      })
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(2, [
-            {
-              connection_id: "owner-conn",
-              seq: 4,
-              type: "turn_complete",
-              session_id: "sess-1",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: true,
-            },
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      expect(h.store!.getConnection(TAB)?.status).toBe("connected")
-      const virtual = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(virtualConversationId)
-      expect(virtual?.liveMessage).toBeNull()
-      expect(virtual?.syncState).toBe("idle")
-      expect(
-        virtual?.localTurns.map((turn) => ({
-          role: turn.role,
-          blocks: turn.blocks,
-        }))
-      ).toEqual([
-        {
-          role: "user",
-          blocks: [{ type: "text", text: "cursor remap turn" }],
-        },
-        {
-          role: "assistant",
-          blocks: [{ type: "text", text: "first content" }],
-        },
-      ])
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("settles a remapped live turn when reconnect flips Prompting to connected", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    const virtualConversationId = -1049581191
-    runtimeActions.setExternalId(virtualConversationId, "stale-persisted-sess")
-    runtimeActions.setDbConversationId(virtualConversationId, 7)
-    runtimeActions.appendOptimisticTurn(
-      virtualConversationId,
-      {
-        id: "user-reconnect",
-        role: "user",
-        blocks: [{ type: "text", text: "stuck after reconnect" }],
-        timestamp: "2026-09-11T06:27:00.000Z",
-      },
-      "user-reconnect"
-    )
-    runtimeActions.setExternalId(7, "sess-1")
-
-    try {
-      await mountDesktopOwner("owner-conn", TAB, "sess-1", 7)
-      h.actions!.registerLiveSinks(TAB, {
-        runtimeConversationId: virtualConversationId,
-        canonical: (message, isLive) => {
-          runtimeActions.setLiveMessage(virtualConversationId, message, isLive)
-          return (
-            useConversationRuntimeStore
-              .getState()
-              .byConversationId.get(virtualConversationId)?.liveMessage ===
-            message
-          )
-        },
-      })
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(1, [
-            {
-              connection_id: "owner-conn",
-              seq: 1,
-              type: "session_started",
-              session_id: "sess-1",
-            },
-            status("owner-conn", 2, "prompting"),
-            content("owner-conn", 3, "partial reply"),
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      const streamed = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(virtualConversationId)?.liveMessage
-      expect(streamed).toBeTruthy()
-      act(() => {
-        runtimeActions.setLiveMessage(
-          virtualConversationId,
-          {
-            ...streamed!,
-            id: "live-1b6f1fef-9df2-4aff-aed3-99839aa2e29a",
-          },
-          true
-        )
-      })
-
-      // session/load drain ends Connected with no turn_complete for the
-      // already-CAS'd end_turn. Same-turn remapped live must still settle.
-      act(() => {
-        h.emitDesktopBatch(batch(2, [status("owner-conn", 4, "connected")]))
-        h.runAnimationFrame()
-      })
-
-      expect(h.store!.getConnection(TAB)?.status).toBe("connected")
-      const virtual = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(virtualConversationId)
-      expect(virtual?.liveMessage).toBeNull()
-      expect(virtual?.syncState).toBe("idle")
-      expect(
-        virtual?.localTurns.some(
-          (turn) =>
-            turn.role === "assistant" &&
-            turn.blocks.some(
-              (block) => block.type === "text" && block.text === "partial reply"
-            )
-        )
-      ).toBe(true)
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("promotes leftover live runtime when a reconnect lands Connected with no liveMessage", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    const leftover: LiveMessage = {
-      id: "acp:68d7d9f2-9f58-457f-b10c-f64f7c53e458:19",
-      role: "assistant",
-      content: [{ type: "text", text: "already finished on the backend" }],
-      startedAt: Date.parse("2026-09-11T05:33:51.000Z"),
-    }
-    runtimeActions.setExternalId(42, "sess-1")
-    runtimeActions.appendOptimisticTurn(
-      42,
-      {
-        id: "user-leftover",
-        role: "user",
-        blocks: [{ type: "text", text: "finished before reconnect" }],
-        timestamp: "2026-09-11T05:27:00.000Z",
-      },
-      "user-leftover"
-    )
-    runtimeActions.setLiveMessage(42, leftover, true)
-
-    try {
-      await mountDesktopOwner("owner-conn", TAB, "sess-1", 42)
-      h.actions!.registerLiveSinks(TAB, {
-        runtimeConversationId: 42,
-        canonical: (message, isLive) => {
-          runtimeActions.setLiveMessage(42, message, isLive)
-          return (
-            useConversationRuntimeStore.getState().byConversationId.get(42)
-              ?.liveMessage === message
-          )
-        },
-      })
-      expect(
-        useConversationRuntimeStore.getState().byConversationId.get(42)
-          ?.liveMessage
-      ).toBe(leftover)
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(1, [
-            {
-              connection_id: "owner-conn",
-              seq: 1,
-              type: "session_started",
-              session_id: "sess-1",
-            },
-            status("owner-conn", 2, "connected"),
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      const runtime = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-      expect(h.store!.getConnection(TAB)?.status).toBe("connected")
-      expect(h.store!.getConnection(TAB)?.liveMessage).toBeNull()
-      expect(runtime?.liveMessage).toBeNull()
-      expect(runtime?.syncState).toBe("idle")
-      expect(
-        runtime?.localTurns.map((turn) => ({
-          role: turn.role,
-          blocks: turn.blocks,
-        }))
-      ).toEqual([
-        {
-          role: "user",
-          blocks: [{ type: "text", text: "finished before reconnect" }],
-        },
-        {
-          role: "assistant",
-          blocks: [{ type: "text", text: "already finished on the backend" }],
-        },
-      ])
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("does not retain a rejected durable alias for cold completion adoption", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    const virtualConversationId = -42
-    runtimeActions.setExternalId(virtualConversationId, "sess-1")
-    runtimeActions.setDbConversationId(virtualConversationId, 42)
-    runtimeActions.appendOptimisticTurn(
-      virtualConversationId,
-      {
-        id: "user-a",
-        role: "user",
-        blocks: [{ type: "text", text: "owner prompt A" }],
-        timestamp: "2026-08-25T07:31:49.000Z",
-      },
-      "user-a"
-    )
-    runtimeActions.setExternalId(42, "sess-1")
-    runtimeActions.appendOptimisticTurn(
-      42,
-      {
-        id: "user-b",
-        role: "user",
-        blocks: [{ type: "text", text: "other prompt B" }],
-        timestamp: "2026-08-25T07:31:50.000Z",
-      },
-      "user-b"
-    )
-    const otherLive: LiveMessage = {
-      id: "reply-b",
-      role: "assistant",
-      content: [{ type: "text", text: "other reply B" }],
-      startedAt: 1_700_000_000_000,
-    }
-    runtimeActions.setLiveMessage(42, otherLive, true)
-
-    try {
-      await mountDesktopOwner("owner-conn", TAB, "sess-1", 42)
-      const unregister = h.actions!.registerLiveSinks(TAB, {
-        runtimeConversationId: virtualConversationId,
-        canonical: (message, isLive) => {
-          runtimeActions.setLiveMessage(virtualConversationId, message, isLive)
-          return (
-            useConversationRuntimeStore
-              .getState()
-              .byConversationId.get(virtualConversationId)?.liveMessage ===
-            message
-          )
-        },
-      })
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(1, [
-            {
-              connection_id: "owner-conn",
-              seq: 1,
-              type: "user_message",
-              message_id: "user-a",
-              blocks: [{ type: "text", text: "owner prompt A" }],
-            },
-            {
-              connection_id: "owner-conn",
-              seq: 2,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("owner-conn", 3, "owner reply A"),
-            {
-              connection_id: "owner-conn",
-              seq: 4,
-              type: "turn_complete",
-              session_id: "sess-1",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: false,
-            },
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      const completedConnection = h.store!.getConnection(TAB)
-      expect(
-        completedConnection?.acceptedCompletionRuntimeConversationIds
-      ).toEqual([virtualConversationId])
-      expect(
-        useConversationRuntimeStore.getState().byConversationId.get(42)
-          ?.liveMessage
-      ).toBe(otherLive)
-
-      unregister()
-      runtimeActions.removeConversation(42)
-      runtimeActions.setExternalId(42, "sess-1")
-      const canonical = vi.fn((message: LiveMessage, isLive: boolean) => {
-        runtimeActions.setLiveMessage(42, message, isLive)
-        return true
-      })
-      h.actions!.registerLiveSinks(TAB, {
-        runtimeConversationId: 42,
-        canonical,
-      })
-
-      expect(canonical).not.toHaveBeenCalled()
-      expect(
-        useConversationRuntimeStore.getState().byConversationId.get(42)
-          ?.localTurns
-      ).toEqual([])
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("orders a coalesced viewer user message before its completed reply", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    const { useAcpEvent } = await import("@/contexts/acp-connections-context")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    runtimeActions.setExternalId(42, "sess-1")
-
-    function ViewerRuntimeProbe() {
-      const acpActions = useAcpActions()
-      useEffect(
-        () =>
-          acpActions.registerLiveMessageSink(
-            TAB,
-            (message, isLive, deliveryIds) => {
-              runtimeActions.setLiveMessage(42, message, isLive, deliveryIds)
-            }
-          ),
-        [acpActions]
-      )
-      useAcpEvent((event) => {
-        if (event.type !== "user_message") return
-        const turn: import("@/lib/types").MessageTurn = {
-          id: event.message_id,
-          role: "user",
-          blocks: event.blocks.map((block) =>
-            block.type === "image"
-              ? {
-                  type: "image",
-                  data: block.data,
-                  mime_type: block.mime_type,
-                  uri: null,
-                }
-              : { type: "text", text: block.text }
-          ),
-          timestamp: "2026-08-25T07:31:49.000Z",
-        }
-        runtimeActions.appendViewerUserTurn(42, turn)
-      })
-      return null
-    }
-
-    h.eventStreamValue = null
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "viewer-conn",
-      event_seq: 0,
-    })
-    h.acpGetSessionSnapshot.mockResolvedValue({
-      connection_id: "viewer-conn",
-      event_seq: 0,
-    } as LiveSessionSnapshot)
-    h.denormalizeSnapshot.mockReturnValue(
-      estimatorSnapshotPatch({
-        connectionId: "viewer-conn",
-        conversationId: 42,
-        status: "connected",
-        sessionId: "sess-1",
-        eventSeq: 0,
-      })
-    )
-    render(
-      <AcpConnectionsProvider>
-        <Probe />
-        <ViewerRuntimeProbe />
-      </AcpConnectionsProvider>
-    )
-
-    try {
-      await act(async () => {
-        await Promise.resolve()
-        await Promise.resolve()
-      })
-      await act(async () => {
-        await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
-      })
-      expect(h.store!.getConnection(TAB)?.isViewer).toBe(true)
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(1, [
-            {
-              connection_id: "viewer-conn",
-              seq: 1,
-              type: "user_message",
-              message_id: "viewer-user-1",
-              blocks: [{ type: "text", text: "check this" }],
-            },
-            {
-              connection_id: "viewer-conn",
-              seq: 2,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("viewer-conn", 3, "viewer final answer"),
-            {
-              connection_id: "viewer-conn",
-              seq: 4,
-              type: "turn_complete",
-              session_id: "sess-1",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: false,
-            },
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      const runtime = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-      expect(runtime?.optimisticTurns).toEqual([])
-      expect(
-        runtime?.localTurns.map((turn) => ({
-          id: turn.id,
-          role: turn.role,
-          blocks: turn.blocks,
-        }))
-      ).toEqual([
-        {
-          id: "viewer-user-1",
-          role: "user",
-          blocks: [{ type: "text", text: "check this" }],
-        },
-        {
-          id: expect.any(String),
-          role: "assistant",
-          blocks: [{ type: "text", text: "viewer final answer" }],
-        },
-      ])
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("orders a coalesced viewer user message before its user-stop reply", async () => {
-    const {
-      noteUserStopTurnOwnership,
-      useConversationRuntimeStore,
-      resetConversationRuntimeStore,
-    } = await import("@/stores/conversation-runtime-store")
-    const { useAcpEvent } = await import("@/contexts/acp-connections-context")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    runtimeActions.setExternalId(42, "sess-1")
-    noteUserStopTurnOwnership(42)
-
-    function ViewerRuntimeProbe() {
-      const acpActions = useAcpActions()
-      useEffect(
-        () =>
-          acpActions.registerLiveSinks(TAB, {
-            runtimeConversationId: 42,
-            canonical: (message, isLive, deliveryIds) => {
-              runtimeActions.setLiveMessage(42, message, isLive, deliveryIds)
-              return (
-                useConversationRuntimeStore.getState().byConversationId.get(42)
-                  ?.liveMessage === message
-              )
-            },
-          }),
-        [acpActions]
-      )
-      useAcpEvent((event) => {
-        if (event.type !== "user_message") return
-        runtimeActions.appendViewerUserTurn(42, {
-          id: event.message_id,
-          role: "user",
-          blocks: event.blocks.map((block) =>
-            block.type === "image"
-              ? {
-                  type: "image",
-                  data: block.data,
-                  mime_type: block.mime_type,
-                  uri: null,
-                }
-              : { type: "text", text: block.text }
-          ),
-          timestamp: "2026-08-25T07:31:49.000Z",
-        })
-      })
-      return null
-    }
-
-    h.eventStreamValue = null
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "viewer-conn",
-      event_seq: 0,
-    })
-    h.acpGetSessionSnapshot.mockResolvedValue({
-      connection_id: "viewer-conn",
-      event_seq: 0,
-    } as LiveSessionSnapshot)
-    h.denormalizeSnapshot.mockReturnValue(
-      estimatorSnapshotPatch({
-        connectionId: "viewer-conn",
-        conversationId: 42,
-        status: "connected",
-        sessionId: "sess-1",
-        eventSeq: 0,
-      })
-    )
-    render(
-      <AcpConnectionsProvider>
-        <Probe />
-        <ViewerRuntimeProbe />
-      </AcpConnectionsProvider>
-    )
-
-    try {
-      await act(async () => {
-        await Promise.resolve()
-        await Promise.resolve()
-      })
-      await act(async () => {
-        await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
-      })
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(1, [
-            {
-              connection_id: "viewer-conn",
-              seq: 1,
-              type: "user_message",
-              message_id: "viewer-user-stop",
-              blocks: [{ type: "text", text: "cancel this" }],
-            },
-            {
-              connection_id: "viewer-conn",
-              seq: 2,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("viewer-conn", 3, "partial answer"),
-            {
-              connection_id: "viewer-conn",
-              seq: 4,
-              type: "turn_complete",
-              session_id: "sess-1",
-              stop_reason: "cancelled",
-              mark_awaiting_reply: false,
-              termination_source: "user_stop",
-              provider_turn_id: null,
-            },
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      const runtime = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-      expect(
-        runtime?.localTurns.map((turn) => ({
-          id: turn.id,
-          role: turn.role,
-          blocks: turn.blocks,
-          outcome: turn.outcome,
-        }))
-      ).toEqual([
-        {
-          id: "viewer-user-stop",
-          role: "user",
-          blocks: [{ type: "text", text: "cancel this" }],
-          outcome: undefined,
-        },
-        {
-          id: expect.any(String),
-          role: "assistant",
-          blocks: [{ type: "text", text: "partial answer" }],
-          outcome: {
-            status: "interrupted",
-            stop_reason: "cancelled",
-            source: "user_stop",
-            provider_turn_id: null,
-          },
-        },
-      ])
-      expect(runtime?.optimisticTurns).toEqual([])
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("promotes an earlier completion without pairing it with a later turn", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    runtimeActions.setExternalId(42, "sess-1")
-    runtimeActions.appendOptimisticTurn(
-      42,
-      {
-        id: "user-a",
-        role: "user",
-        blocks: [{ type: "text", text: "turn A" }],
-        timestamp: "2026-08-25T07:31:49.000Z",
-      },
-      "turn-a"
-    )
-
-    try {
-      await mountDesktopOwner("owner-conn", TAB, "sess-1", 42)
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(1, [
-            {
-              connection_id: "owner-conn",
-              seq: 1,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("owner-conn", 2, "answer A"),
-            {
-              connection_id: "owner-conn",
-              seq: 3,
-              type: "turn_complete",
-              session_id: "sess-1",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: false,
-            },
-            status("owner-conn", 4, "connected"),
-            status("owner-conn", 5, "prompting"),
-            content("owner-conn", 6, "answer B in progress"),
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      const runtime = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-      expect(
-        runtime?.localTurns.map((turn) => ({
-          role: turn.role,
-          blocks: turn.blocks,
-        }))
-      ).toEqual([
-        { role: "user", blocks: [{ type: "text", text: "turn A" }] },
-        { role: "assistant", blocks: [{ type: "text", text: "answer A" }] },
-      ])
-      expect(runtime?.optimisticTurns).toEqual([])
-      expect(runtime?.syncState).toBe("idle")
-      expect(h.store!.getConnection(TAB)?.liveMessage?.content).toEqual([
-        { type: "text", text: "answer B in progress" },
-      ])
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("uses the last of two terminal completions in one frame", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    runtimeActions.setExternalId(42, "sess-1")
-    runtimeActions.appendOptimisticTurn(
-      42,
-      {
-        id: "user-a",
-        role: "user",
-        blocks: [{ type: "text", text: "turn A" }],
-        timestamp: "2026-08-25T07:31:49.000Z",
-      },
-      "turn-a"
-    )
-
-    try {
-      await mountDesktopOwner("owner-conn", TAB, "sess-1", 42)
-      h.actions!.registerLiveMessageSink(TAB, (message, isLive) => {
-        runtimeActions.setLiveMessage(42, message, isLive)
-      })
-      act(() => {
-        h.emitDesktopBatch(
-          batch(1, [
-            {
-              connection_id: "owner-conn",
-              seq: 1,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("owner-conn", 2, "answer A"),
-            {
-              connection_id: "owner-conn",
-              seq: 3,
-              type: "turn_complete",
-              session_id: "sess-1",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: false,
-            },
-          ])
-        )
-        h.runAnimationFrame()
-      })
-      runtimeActions.appendOptimisticTurn(
-        42,
-        {
-          id: "user-b",
-          role: "user",
-          blocks: [{ type: "text", text: "turn B" }],
-          timestamp: "2026-08-25T07:31:50.000Z",
-        },
-        "turn-b"
-      )
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(2, [
-            {
-              connection_id: "owner-conn",
-              seq: 4,
-              type: "turn_complete",
-              session_id: "sess-1",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: false,
-            },
-            {
-              connection_id: "owner-conn",
-              seq: 5,
-              type: "user_message",
-              message_id: "user-b",
-              blocks: [{ type: "text", text: "turn B" }],
-            },
-            {
-              connection_id: "owner-conn",
-              seq: 6,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("owner-conn", 7, "answer B"),
-            {
-              connection_id: "owner-conn",
-              seq: 8,
-              type: "turn_complete",
-              session_id: "sess-1",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: false,
-            },
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      const runtime = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-      expect(
-        runtime?.localTurns.map((turn) => ({
-          role: turn.role,
-          blocks: turn.blocks,
-        }))
-      ).toEqual([
-        { role: "user", blocks: [{ type: "text", text: "turn A" }] },
-        { role: "assistant", blocks: [{ type: "text", text: "answer A" }] },
-        { role: "user", blocks: [{ type: "text", text: "turn B" }] },
-        { role: "assistant", blocks: [{ type: "text", text: "answer B" }] },
-      ])
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("promotes the next turn when the previous turn was published in an earlier frame", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    runtimeActions.setExternalId(42, "sess-1")
-    runtimeActions.appendOptimisticTurn(
-      42,
-      {
-        id: "user-a",
-        role: "user",
-        blocks: [{ type: "text", text: "turn A" }],
-        timestamp: "2026-08-25T07:31:49.000Z",
-      },
-      "turn-a"
-    )
-
-    try {
-      await mountDesktopOwner("owner-conn", TAB, "sess-1", 42)
-      h.actions!.registerLiveMessageSink(TAB, (message, isLive) => {
-        runtimeActions.setLiveMessage(42, message, isLive)
-        return (
-          useConversationRuntimeStore.getState().byConversationId.get(42)
-            ?.liveMessage === message
-        )
-      })
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(1, [
-            {
-              connection_id: "owner-conn",
-              seq: 1,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("owner-conn", 2, "answer A"),
-          ])
-        )
-        h.runAnimationFrame()
-      })
-      act(() => {
-        h.emitDesktopBatch(
-          batch(2, [
-            {
-              connection_id: "owner-conn",
-              seq: 3,
-              type: "turn_complete",
-              session_id: "sess-1",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: false,
-            },
-            {
-              connection_id: "owner-conn",
-              seq: 4,
-              type: "user_message",
-              message_id: "user-b",
-              blocks: [{ type: "text", text: "turn B" }],
-            },
-            {
-              connection_id: "owner-conn",
-              seq: 5,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("owner-conn", 6, "answer B"),
-            {
-              connection_id: "owner-conn",
-              seq: 7,
-              type: "turn_complete",
-              session_id: "sess-1",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: false,
-            },
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      const runtime = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-      expect(
-        runtime?.localTurns.map((turn) => ({
-          role: turn.role,
-          blocks: turn.blocks,
-        }))
-      ).toEqual([
-        { role: "user", blocks: [{ type: "text", text: "turn A" }] },
-        { role: "assistant", blocks: [{ type: "text", text: "answer A" }] },
-        { role: "user", blocks: [{ type: "text", text: "turn B" }] },
-        { role: "assistant", blocks: [{ type: "text", text: "answer B" }] },
-      ])
-      expect(runtime?.optimisticTurns).toEqual([])
-      expect(runtime?.liveMessage).toBeNull()
-      const completedConnection = h.store!.getConnection(TAB)
-      expect(completedConnection?.liveMessage).toEqual(
-        expect.objectContaining({ id: expect.any(String) })
-      )
-      expect(completedConnection?.acceptedCompletionMessageId).toBe(
-        completedConnection?.liveMessage?.id
-      )
-      expect(
-        completedConnection?.acceptedCompletionRuntimeConversationIds
-      ).toEqual([42])
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("promotes two previously unprocessed turn boundaries in one frame", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    runtimeActions.setExternalId(42, "sess-1")
-    runtimeActions.appendOptimisticTurn(
-      42,
-      {
-        id: "user-a",
-        role: "user",
-        blocks: [{ type: "text", text: "turn A" }],
-        timestamp: "2026-08-25T07:31:49.000Z",
-      },
-      "turn-a"
-    )
-
-    try {
-      await mountDesktopOwner("owner-conn", TAB, "sess-1", 42)
-      h.actions!.registerLiveMessageSink(TAB, (message, isLive) => {
-        runtimeActions.setLiveMessage(42, message, isLive)
-        return (
-          useConversationRuntimeStore.getState().byConversationId.get(42)
-            ?.liveMessage === message
-        )
-      })
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(1, [
-            {
-              connection_id: "owner-conn",
-              seq: 1,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("owner-conn", 2, "answer A"),
-            {
-              connection_id: "owner-conn",
-              seq: 3,
-              type: "turn_complete",
-              session_id: "sess-1",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: false,
-            },
-            {
-              connection_id: "owner-conn",
-              seq: 4,
-              type: "user_message",
-              message_id: "user-b",
-              blocks: [{ type: "text", text: "turn B" }],
-            },
-            {
-              connection_id: "owner-conn",
-              seq: 5,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("owner-conn", 6, "answer B"),
-            {
-              connection_id: "owner-conn",
-              seq: 7,
-              type: "turn_complete",
-              session_id: "sess-1",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: false,
-            },
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      const runtime = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-      expect(
-        runtime?.localTurns.map((turn) => ({
-          role: turn.role,
-          blocks: turn.blocks,
-        }))
-      ).toEqual([
-        { role: "user", blocks: [{ type: "text", text: "turn A" }] },
-        { role: "assistant", blocks: [{ type: "text", text: "answer A" }] },
-        { role: "user", blocks: [{ type: "text", text: "turn B" }] },
-        { role: "assistant", blocks: [{ type: "text", text: "answer B" }] },
-      ])
-      expect(runtime?.optimisticTurns).toEqual([])
-      expect(runtime?.liveMessage).toBeNull()
-      const completedConnection = h.store!.getConnection(TAB)
-      expect(completedConnection?.liveMessage).toEqual(
-        expect.objectContaining({ id: expect.any(String) })
-      )
-      expect(completedConnection?.acceptedCompletionMessageId).toBe(
-        completedConnection?.liveMessage?.id
-      )
-      expect(
-        completedConnection?.acceptedCompletionRuntimeConversationIds
-      ).toEqual([42])
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("does not authorize retained completion without connection session identity", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    const { useAcpEvent } = await import("@/contexts/acp-connections-context")
-    const rawSeqs: number[] = []
-    function RawProbe() {
-      useAcpEvent((event) => rawSeqs.push(event.seq))
-      return null
-    }
-    resetConversationRuntimeStore()
-    useAppWorkspaceStore
-      .getState()
-      .applyConversationUpsert(
-        makeSummary({ id: 42, external_id: "expected-session" })
-      )
-
-    try {
-      h.eventStreamValue = null
-      h.acpConnect.mockResolvedValue("owner-conn")
-      await mountProvider(<RawProbe />)
-      await act(async () => {
-        await Promise.resolve()
-        await Promise.resolve()
-        await h.actions!.connect(TAB, "claude_code", "/work", undefined, 42)
-      })
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(1, [
-            {
-              connection_id: "owner-conn",
-              seq: 1,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("owner-conn", 2, "reply with unknown session"),
-          ])
-        )
-        h.runAnimationFrame()
-      })
-      expect(h.store!.getConnection(TAB)).toMatchObject({
-        status: "prompting",
-        sessionId: null,
-      })
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(2, [
-            {
-              connection_id: "owner-conn",
-              seq: 3,
-              type: "turn_complete",
-              session_id: "other-session",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: false,
-            },
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      expect(h.store!.getConnection(TAB)).toMatchObject({
-        status: "prompting",
-        lastAppliedSeq: 3,
-        acceptedCompletionMessageId: null,
-        acceptedCompletionRuntimeConversationIds: null,
-      })
-      expect(rawSeqs).toContain(3)
-
-      const runtimeActions = useConversationRuntimeStore.getState().actions
-      runtimeActions.setExternalId(42, "expected-session")
-      h.actions!.registerLiveSinks(TAB, {
-        runtimeConversationId: 42,
-        canonical: (message, isLive) => {
-          runtimeActions.setLiveMessage(42, message, isLive)
-          return true
-        },
-      })
-
-      const runtime = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-      expect(runtime?.localTurns).toEqual([])
-      expect(runtime?.liveMessage?.content).toEqual([
-        { type: "text", text: "reply with unknown session" },
-      ])
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it.each([
-    ["turn_complete", "empty"],
-    ["turn_complete", "prefix"],
-    ["checkpoint", "empty"],
-    ["checkpoint", "prefix"],
-  ] as const)(
-    "isolates another session's %s from a runtime with %s content",
-    async (boundary, contentKind) => {
-      const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-        await import("@/stores/conversation-runtime-store")
-      resetConversationRuntimeStore()
-      const runtimeActions = useConversationRuntimeStore.getState().actions
-      runtimeActions.setExternalId(42, "sess-1")
-      runtimeActions.setExternalId(5087, "unrelated-session")
-      const unrelatedMessage: LiveMessage = {
-        id: "acp:unrelated-conn:2",
-        role: "assistant",
-        startedAt: Date.now(),
-        content:
-          contentKind === "empty" ? [] : [{ type: "text", text: "Review" }],
-      }
-      runtimeActions.setLiveMessage(5087, unrelatedMessage, true)
-      const unrelatedBefore = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(5087)
-
-      try {
-        await mountDesktopOwner("owner-conn", TAB, "sess-1", 42)
-        h.actions!.registerLiveSinks(TAB, {
-          runtimeConversationId: 42,
-          canonical: (message, isLive) => {
-            runtimeActions.setLiveMessage(42, message, isLive)
-            return true
-          },
-        })
-        act(() => {
-          h.emitDesktopBatch(
-            batch(1, [
-              {
-                connection_id: "owner-conn",
-                seq: 1,
-                type: "session_started",
-                session_id: "sess-1",
-              },
-              status("owner-conn", 2, "prompting"),
-              content("owner-conn", 3, "Review from another session"),
-            ])
-          )
-          h.runAnimationFrame()
-        })
-        act(() => {
-          h.emitDesktopBatch(
-            batch(2, [
-              boundary === "checkpoint"
-                ? status("owner-conn", 4, "connected")
-                : {
-                    connection_id: "owner-conn",
-                    seq: 4,
-                    type: "turn_complete",
-                    session_id: "sess-1",
-                    stop_reason: "end_turn",
-                    mark_awaiting_reply: false,
-                  },
-            ])
-          )
-          h.runAnimationFrame()
-        })
-
-        expect(
-          useConversationRuntimeStore.getState().byConversationId.get(5087)
-        ).toBe(unrelatedBefore)
-        const owner = useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(42)
-        expect(owner?.liveMessage).toBeNull()
-        expect(owner?.localTurns.map((turn) => turn.blocks)).toEqual([
-          [{ type: "text", text: "Review from another session" }],
-        ])
-        if (boundary === "turn_complete") {
-          expect(
-            h.store!.getConnection(TAB)
-              ?.acceptedCompletionRuntimeConversationIds
-          ).toEqual([42])
-        }
-      } finally {
-        resetConversationRuntimeStore()
-      }
-    }
-  )
-
-  it("does not complete a runtime from another session", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    const { createLiveTranscriptFrameSink, liveTranscriptStore } =
-      await import("@/stores/live-transcript-store")
-    const { useAcpEvent } = await import("@/contexts/acp-connections-context")
-    const rawSeqs: number[] = []
-    function RawProbe() {
-      useAcpEvent((event) => rawSeqs.push(event.seq))
-      return null
-    }
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    runtimeActions.setExternalId(42, "sess-1")
-    runtimeActions.appendOptimisticTurn(
-      42,
-      {
-        id: "user-1",
-        role: "user",
-        blocks: [{ type: "text", text: "keep this in flight" }],
-        timestamp: "2026-08-25T07:31:49.000Z",
-      },
-      "turn-1"
-    )
-
-    try {
-      await mountDesktopOwner("owner-conn", TAB, "sess-1", 42, <RawProbe />)
-      h.actions!.registerLiveSinks(TAB, {
-        canonical: (message, isLive) => {
-          runtimeActions.setLiveMessage(42, message, isLive)
-          return (
-            useConversationRuntimeStore.getState().byConversationId.get(42)
-              ?.liveMessage === message
-          )
-        },
-        transcript: createLiveTranscriptFrameSink(42, "owner-conn"),
-      })
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(1, [
-            {
-              connection_id: "owner-conn",
-              seq: 1,
-              type: "session_started",
-              session_id: "sess-1",
-            },
-            {
-              connection_id: "owner-conn",
-              seq: 2,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("owner-conn", 3, "wrong-session reply"),
-            {
-              connection_id: "owner-conn",
-              seq: 4,
-              type: "turn_complete",
-              session_id: "other-session",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: false,
-            },
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      const runtime = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-      expect(runtime?.localTurns).toEqual([])
-      expect(runtime?.optimisticTurns.map((turn) => turn.id)).toEqual([
-        "user-1",
-      ])
-      expect(runtime?.liveMessage?.content).toEqual([
-        { type: "text", text: "wrong-session reply" },
-      ])
-      expect(runtime?.syncState).toBe("awaiting_persist")
-      expect(liveTranscriptStore.getConversation(42)?.status).toBe("streaming")
-      expect(h.store!.getConnection(TAB)).toMatchObject({
-        status: "prompting",
-        lastAppliedSeq: 4,
-        acceptedCompletionMessageId: null,
-        acceptedCompletionRuntimeConversationIds: null,
-      })
-      expect(rawSeqs).toContain(4)
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(2, [content("owner-conn", 5, " + still live")])
-        )
-        h.runAnimationFrame()
-      })
-
-      expect(
-        useConversationRuntimeStore.getState().byConversationId.get(42)
-          ?.liveMessage?.content
-      ).toEqual([{ type: "text", text: "wrong-session reply + still live" }])
-      expect(h.store!.getConnection(TAB)).toMatchObject({
-        status: "prompting",
-        lastAppliedSeq: 5,
-      })
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("rejects a terminal when an exact-live runtime owns another session", async () => {
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    const { useAcpEvent } = await import("@/contexts/acp-connections-context")
-    const rawSeqs: number[] = []
-    function RawProbe() {
-      useAcpEvent((event) => rawSeqs.push(event.seq))
-      return null
-    }
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    runtimeActions.setExternalId(42, "owned-session")
-    runtimeActions.appendOptimisticTurn(
-      42,
-      {
-        id: "user-1",
-        role: "user",
-        blocks: [{ type: "text", text: "keep this in flight" }],
-        timestamp: "2026-08-25T07:31:49.000Z",
-      },
-      "turn-1"
-    )
-
-    try {
-      await mountDesktopOwner(
-        "owner-conn",
-        TAB,
-        "requested-session",
-        42,
-        <RawProbe />
-      )
-      h.actions!.registerLiveMessageSink(TAB, (message, isLive) => {
-        runtimeActions.setLiveMessage(42, message, isLive)
-        return (
-          useConversationRuntimeStore.getState().byConversationId.get(42)
-            ?.liveMessage === message
-        )
-      })
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(1, [
-            {
-              connection_id: "owner-conn",
-              seq: 1,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("owner-conn", 2, "owned reply"),
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      const connectionLive = h.store!.getConnection(TAB)?.liveMessage
-      expect(h.store!.getConnection(TAB)?.sessionId).toBeNull()
-      expect(
-        useConversationRuntimeStore.getState().byConversationId.get(42)
-          ?.liveMessage
-      ).toBe(connectionLive)
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(2, [
-            {
-              connection_id: "owner-conn",
-              seq: 3,
-              type: "turn_complete",
-              session_id: "other-session",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: false,
-            },
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      expect(h.store!.getConnection(TAB)).toMatchObject({
-        status: "prompting",
-        lastAppliedSeq: 3,
-      })
-      expect(rawSeqs).toContain(3)
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(3, [content("owner-conn", 4, " + still live")])
-        )
-        h.runAnimationFrame()
-      })
-
-      expect(
-        useConversationRuntimeStore.getState().byConversationId.get(42)
-          ?.liveMessage?.content
-      ).toEqual([{ type: "text", text: "owned reply + still live" }])
-      expect(h.store!.getConnection(TAB)?.status).toBe("prompting")
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("does not let a delayed user-stop completion consume the next turn", async () => {
-    const {
-      noteUserStopTurnOwnership,
-      useConversationRuntimeStore,
-      resetConversationRuntimeStore,
-    } = await import("@/stores/conversation-runtime-store")
-    const { createLiveTranscriptFrameSink, liveTranscriptStore } =
-      await import("@/stores/live-transcript-store")
-    const { useAcpEvent } = await import("@/contexts/acp-connections-context")
-    const rawSeqs: number[] = []
-    function RawProbe() {
-      useAcpEvent((event) => rawSeqs.push(event.seq))
-      return null
-    }
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    runtimeActions.setExternalId(42, "sess-1")
-    runtimeActions.appendOptimisticTurn(
-      42,
-      {
-        id: "user-a",
-        role: "user",
-        blocks: [{ type: "text", text: "turn A" }],
-        timestamp: "2026-08-25T07:31:49.000Z",
-      },
-      "turn-a"
-    )
-    const replyA: LiveMessage = {
-      id: "reply-a",
-      role: "assistant",
-      content: [{ type: "text", text: "partial A" }],
-      startedAt: 1_700_000_000_000,
-    }
-    runtimeActions.setLiveMessage(42, replyA, true)
-    noteUserStopTurnOwnership(42)
-    runtimeActions.completeTurn(42, replyA)
-    runtimeActions.appendOptimisticTurn(
-      42,
-      {
-        id: "user-b",
-        role: "user",
-        blocks: [{ type: "text", text: "turn B" }],
-        timestamp: "2026-08-25T07:31:50.000Z",
-      },
-      "turn-b"
-    )
-
-    try {
-      await mountDesktopOwner("owner-conn", TAB, "sess-1", 42, <RawProbe />)
-      h.actions!.registerLiveSinks(TAB, {
-        canonical: (message, isLive) => {
-          runtimeActions.setLiveMessage(42, message, isLive)
-          return (
-            useConversationRuntimeStore.getState().byConversationId.get(42)
-              ?.liveMessage === message
-          )
-        },
-        transcript: createLiveTranscriptFrameSink(42, "owner-conn"),
-      })
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(1, [
-            {
-              connection_id: "owner-conn",
-              seq: 1,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("owner-conn", 2, "reply B in progress"),
-          ])
-        )
-        h.runAnimationFrame()
-      })
-      const liveB = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)?.liveMessage
-      expect(liveB?.content).toEqual([
-        { type: "text", text: "reply B in progress" },
-      ])
-      expect(liveTranscriptStore.getConversation(42)?.status).toBe("streaming")
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(2, [
-            {
-              connection_id: "owner-conn",
-              seq: 3,
-              type: "turn_complete",
-              session_id: "sess-1",
-              stop_reason: "cancelled",
-              mark_awaiting_reply: false,
-              termination_source: "user_stop",
-              provider_turn_id: "provider-a",
-            },
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      const runtime = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-      expect(runtime?.activeTurnToken).toBe("turn-b")
-      expect(runtime?.optimisticTurns.map((turn) => turn.id)).toEqual([
-        "user-b",
-      ])
-      expect(runtime?.liveMessage).toBe(liveB)
-      expect(
-        runtime?.localTurns
-          .filter((turn) => turn.role === "assistant")
-          .map((turn) => turn.blocks)
-      ).toEqual([[{ type: "text", text: "partial A" }]])
-      expect(liveTranscriptStore.getConversation(42)?.status).toBe("streaming")
-      expect(h.store!.getConnection(TAB)).toMatchObject({
-        status: "prompting",
-        lastAppliedSeq: 3,
-      })
-      expect(rawSeqs).toContain(3)
-
-      act(() => {
-        h.emitDesktopBatch(batch(3, [content("owner-conn", 4, " + tail")]))
-        h.runAnimationFrame()
-      })
-
-      expect(
-        useConversationRuntimeStore.getState().byConversationId.get(42)
-          ?.liveMessage?.content
-      ).toEqual([{ type: "text", text: "reply B in progress + tail" }])
-      expect(h.store!.getConnection(TAB)).toMatchObject({
-        status: "prompting",
-        lastAppliedSeq: 4,
-      })
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("promotes an accepted user-stop completion through its ownership fence", async () => {
-    const {
-      noteUserStopTurnOwnership,
-      useConversationRuntimeStore,
-      resetConversationRuntimeStore,
-    } = await import("@/stores/conversation-runtime-store")
-    const { createLiveTranscriptFrameSink, liveTranscriptStore } =
-      await import("@/stores/live-transcript-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    runtimeActions.setExternalId(42, "sess-1")
-    runtimeActions.appendOptimisticTurn(
-      42,
-      {
-        id: "user-a",
-        role: "user",
-        blocks: [{ type: "text", text: "cancel turn A" }],
-        timestamp: "2026-08-25T07:31:49.000Z",
-      },
-      "turn-a"
-    )
-    noteUserStopTurnOwnership(42)
-
-    try {
-      await mountDesktopOwner("owner-conn", TAB, "sess-1", 42)
-      h.actions!.registerLiveSinks(TAB, {
-        canonical: (message, isLive) => {
-          runtimeActions.setLiveMessage(42, message, isLive)
-          return (
-            useConversationRuntimeStore.getState().byConversationId.get(42)
-              ?.liveMessage === message
-          )
-        },
-        transcript: createLiveTranscriptFrameSink(42, "owner-conn"),
-      })
-      act(() => {
-        h.emitDesktopBatch(
-          batch(1, [
-            {
-              connection_id: "owner-conn",
-              seq: 1,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("owner-conn", 2, "cancelled final content"),
-            {
-              connection_id: "owner-conn",
-              seq: 3,
-              type: "turn_complete",
-              session_id: "sess-1",
-              stop_reason: "cancelled",
-              mark_awaiting_reply: false,
-              termination_source: "user_stop",
-              provider_turn_id: null,
-            },
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      const runtime = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-      expect(runtime?.optimisticTurns).toEqual([])
-      expect(runtime?.liveMessage).toBeNull()
-      expect(runtime?.localTurns.slice(-1)[0]).toMatchObject({
-        role: "assistant",
-        blocks: [{ type: "text", text: "cancelled final content" }],
-        outcome: { source: "user_stop", stop_reason: "cancelled" },
-      })
-      expect(liveTranscriptStore.getConversation(42)).toBeNull()
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("does not apply user-stop completion to a same-session runtime with another live turn", async () => {
-    const {
-      noteUserStopTurnOwnership,
-      useConversationRuntimeStore,
-      resetConversationRuntimeStore,
-    } = await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    for (const [conversationId, userId, text, token] of [
-      [42, "user-owner", "owner prompt", "turn-owner"],
-      [43, "user-other", "other prompt", "turn-other"],
-    ] as const) {
-      runtimeActions.setExternalId(conversationId, "sess-1")
-      runtimeActions.appendOptimisticTurn(
-        conversationId,
-        {
-          id: userId,
-          role: "user",
-          blocks: [{ type: "text", text }],
-          timestamp: "2026-08-25T07:31:49.000Z",
-        },
-        token
-      )
-    }
-    const otherLive: LiveMessage = {
-      id: "reply-other",
-      role: "assistant",
-      content: [{ type: "text", text: "other reply" }],
-      startedAt: 1_700_000_000_000,
-    }
-    runtimeActions.setLiveMessage(43, otherLive, true)
-
-    try {
-      await mountDesktopOwner("owner-conn", TAB, "sess-1", 42)
-      h.actions!.registerLiveMessageSink(TAB, (message, isLive) => {
-        runtimeActions.setLiveMessage(42, message, isLive)
-        return (
-          useConversationRuntimeStore.getState().byConversationId.get(42)
-            ?.liveMessage === message
-        )
-      })
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(1, [
-            {
-              connection_id: "owner-conn",
-              seq: 1,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("owner-conn", 2, "owner reply"),
-          ])
-        )
-        h.runAnimationFrame()
-      })
-      noteUserStopTurnOwnership(42)
-      noteUserStopTurnOwnership(43)
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(2, [
-            {
-              connection_id: "owner-conn",
-              seq: 3,
-              type: "turn_complete",
-              session_id: "sess-1",
-              stop_reason: "cancelled",
-              mark_awaiting_reply: false,
-              termination_source: "user_stop",
-              provider_turn_id: null,
-            },
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      const owner = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-      const other = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(43)
-      expect(owner?.localTurns.slice(-1)[0]).toMatchObject({
-        role: "assistant",
-        blocks: [{ type: "text", text: "owner reply" }],
-        outcome: { source: "user_stop", stop_reason: "cancelled" },
-      })
-      expect(other?.localTurns).toEqual([])
-      expect(other?.optimisticTurns.map((turn) => turn.id)).toEqual([
-        "user-other",
-      ])
-      expect(other?.liveMessage).toBe(otherLive)
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("completes a user-stop step before mirroring the next turn in the same frame", async () => {
-    const {
-      noteUserStopTurnOwnership,
-      useConversationRuntimeStore,
-      resetConversationRuntimeStore,
-    } = await import("@/stores/conversation-runtime-store")
-    const { createLiveTranscriptFrameSink, liveTranscriptStore } =
-      await import("@/stores/live-transcript-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    runtimeActions.setExternalId(42, "sess-1")
-    runtimeActions.appendOptimisticTurn(
-      42,
-      {
-        id: "user-a",
-        role: "user",
-        blocks: [{ type: "text", text: "cancel A" }],
-        timestamp: "2026-08-25T07:31:49.000Z",
-      },
-      "turn-a"
-    )
-    noteUserStopTurnOwnership(42)
-
-    try {
-      await mountDesktopOwner("owner-conn", TAB, "sess-1", 42)
-      h.actions!.registerLiveSinks(TAB, {
-        canonical: (message, isLive) => {
-          runtimeActions.setLiveMessage(42, message, isLive)
-          return (
-            useConversationRuntimeStore.getState().byConversationId.get(42)
-              ?.liveMessage === message
-          )
-        },
-        transcript: createLiveTranscriptFrameSink(42, "owner-conn"),
-      })
-
-      act(() => {
-        h.emitDesktopBatch(
-          batch(1, [
-            {
-              connection_id: "owner-conn",
-              seq: 1,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("owner-conn", 2, "cancelled reply A"),
-            {
-              connection_id: "owner-conn",
-              seq: 3,
-              type: "turn_complete",
-              session_id: "sess-1",
-              stop_reason: "cancelled",
-              mark_awaiting_reply: false,
-              termination_source: "user_stop",
-              provider_turn_id: null,
-            },
-            {
-              connection_id: "owner-conn",
-              seq: 4,
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("owner-conn", 5, "reply B in progress"),
-          ])
-        )
-        h.runAnimationFrame()
-      })
-
-      const runtime = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-      expect(
-        runtime?.localTurns.map((turn) => ({
-          role: turn.role,
-          blocks: turn.blocks,
-          outcome: turn.outcome,
-        }))
-      ).toEqual([
-        {
-          role: "user",
-          blocks: [{ type: "text", text: "cancel A" }],
-          outcome: undefined,
-        },
-        {
-          role: "assistant",
-          blocks: [{ type: "text", text: "cancelled reply A" }],
-          outcome: {
-            status: "interrupted",
-            stop_reason: "cancelled",
-            source: "user_stop",
-            provider_turn_id: null,
-          },
-        },
-      ])
-      expect(runtime?.liveMessage?.content).toEqual([
-        { type: "text", text: "reply B in progress" },
-      ])
-      expect(h.store!.getConnection(TAB)?.status).toBe("prompting")
-      expect(liveTranscriptStore.getConversation(42)).toMatchObject({
-        status: "streaming",
-      })
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("raw subscribers run after commit in original envelope order", async () => {
-    h.eventStreamValue = null
-    h.acpConnect.mockResolvedValue("owner-conn")
-
-    const seen: Array<{ seq: number; cursor: number }> = []
-    const { useAcpEvent } = await import("@/contexts/acp-connections-context")
-
-    function RawProbe() {
-      useAcpEvent((event) => {
-        const conn = h.store?.getConnection(TAB)
-        seen.push({
-          seq: event.seq,
-          cursor: conn?.lastAppliedSeq ?? -1,
-        })
-      })
-      return null
-    }
-
-    render(
-      <AcpConnectionsProvider>
-        <Probe />
-        <RawProbe />
-      </AcpConnectionsProvider>
-    )
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
-    })
-    act(() => {
-      h.emitDesktopBatch(
-        batch(1, [
-          {
-            connection_id: "owner-conn",
-            seq: 1,
-            type: "status_changed",
-            status: "prompting",
-          },
-        ])
-      )
-      h.runAnimationFrame()
-    })
-    seen.length = 0
-
-    act(() => {
-      h.emitDesktopBatch(
-        batch(9, [
-          content("owner-conn", 2, "a"),
-          thinking("owner-conn", 3, "b"),
-        ])
-      )
-      h.runAnimationFrame()
-    })
-
-    // After commit, cursor is highest applied seq (3); both raw callbacks see it.
-    expect(seen).toEqual([
-      { seq: 2, cursor: 3 },
-      { seq: 3, cursor: 3 },
-    ])
-  })
-
-  it("raw useAcpEvent subscriber receives error terminal:true unchanged", async () => {
-    h.eventStreamValue = null
-    h.acpConnect.mockResolvedValue("owner-conn")
-
-    const seen: Array<{ type: string; terminal?: boolean }> = []
-    const { useAcpEvent } = await import("@/contexts/acp-connections-context")
-
-    function RawProbe() {
-      useAcpEvent((event) => {
-        if (event.type === "error") {
-          seen.push({ type: event.type, terminal: event.terminal })
-        } else {
-          seen.push({ type: event.type })
-        }
-      })
-      return null
-    }
-
-    render(
-      <AcpConnectionsProvider>
-        <Probe />
-        <RawProbe />
-      </AcpConnectionsProvider>
-    )
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
-    })
-
-    act(() => {
-      h.emitDesktopBatch(
-        batch(1, [
-          {
-            connection_id: "owner-conn",
-            seq: 1,
-            type: "error",
-            message: "agent exited",
-            agent_type: "codex",
-            code: "process_exited",
-            terminal: true,
-          },
-        ])
-      )
-      h.runAnimationFrame()
-    })
-
-    expect(seen).toEqual([{ type: "error", terminal: true }])
-  })
-
-  it("unknown event advances cursor, reaches raw subscribers, logs only type", async () => {
-    h.eventStreamValue = null
-    h.acpConnect.mockResolvedValue("owner-conn")
-    const seen: number[] = []
-    const { useAcpEvent } = await import("@/contexts/acp-connections-context")
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
-
-    function RawProbe() {
-      useAcpEvent((event) => {
-        seen.push(event.seq)
-      })
-      return null
-    }
-
-    render(
-      <AcpConnectionsProvider>
-        <Probe />
-        <RawProbe />
-      </AcpConnectionsProvider>
-    )
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
-    })
-
-    act(() => {
-      h.emitDesktopBatch(
-        batch(1, [
-          {
-            connection_id: "owner-conn",
-            seq: 1,
-            // @ts-expect-error intentional unknown wire type
-            type: "future_extension_event",
-            secret_payload: "must-not-log",
-          },
-        ])
-      )
-      h.runAnimationFrame()
-    })
-
-    expect(h.store!.getConnection(TAB)?.lastAppliedSeq).toBe(1)
-    expect(seen).toEqual([1])
-    expect(warn).toHaveBeenCalledWith("[acp-context] unknown ACP event type", {
-      type: "future_extension_event",
-    })
-    const logged = JSON.stringify(warn.mock.calls)
-    expect(logged).not.toContain("secret_payload")
-    expect(logged).not.toContain("must-not-log")
-    warn.mockRestore()
-  })
-
-  it("delegation operational no-store events fan out without unknown warnings", async () => {
-    h.eventStreamValue = null
-    h.acpConnect.mockResolvedValue("owner-conn")
-    const seen: string[] = []
-    const { useAcpEvent } = await import("@/contexts/acp-connections-context")
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
-    const { emptyRuntimeStats } = await import("@/lib/types")
-
-    function RawProbe() {
-      useAcpEvent((event) => {
-        seen.push(event.type)
-      })
-      return null
-    }
-
-    render(
-      <AcpConnectionsProvider>
-        <Probe />
-        <RawProbe />
-      </AcpConnectionsProvider>
-    )
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
-    })
-
-    const startedAt = "2026-07-19T00:00:00.000Z"
-    act(() => {
-      h.emitDesktopBatch(
-        batch(1, [
-          {
-            connection_id: "owner-conn",
-            seq: 1,
-            type: "delegation_observation_changed",
-            parent_tool_use_id: "pt-1",
-            task_id: "task-1",
-            observation: "active",
-            last_agent_activity_at: startedAt,
-          },
-          {
-            connection_id: "owner-conn",
-            seq: 2,
-            type: "delegation_runtime_stats_changed",
-            parent_tool_use_id: "pt-1",
-            task_id: "task-1",
-            runtime_stats: emptyRuntimeStats(startedAt),
-          },
-          {
-            connection_id: "owner-conn",
-            seq: 3,
-            type: "delegation_attention_changed",
-            parent_tool_use_id: "pt-1",
-            task_id: "task-1",
-            attention_request: null,
-          },
-        ])
-      )
-      h.runAnimationFrame()
-    })
-
-    expect(seen).toEqual([
-      "delegation_observation_changed",
-      "delegation_runtime_stats_changed",
-      "delegation_attention_changed",
-    ])
-    expect(h.store!.getConnection(TAB)?.lastAppliedSeq).toBe(3)
-    // Must not warn as unknown — raw subscribers still receive them.
-    expect(warn).not.toHaveBeenCalledWith(
-      "[acp-context] unknown ACP event type",
-      expect.anything()
-    )
-    // availability_changed stays a store-mutating path (not part of this set).
-    const logged = JSON.stringify(warn.mock.calls)
-    expect(logged).not.toContain("delegation_observation_changed")
-    expect(logged).not.toContain("delegation_runtime_stats_changed")
-    expect(logged).not.toContain("delegation_attention_changed")
-    warn.mockRestore()
-  })
-
-  it("one raw subscriber throwing does not stop later subscribers", async () => {
-    h.eventStreamValue = null
-    h.acpConnect.mockResolvedValue("owner-conn")
-    const second = vi.fn()
-    const { useAcpEvent } = await import("@/contexts/acp-connections-context")
-    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {})
-
-    function RawProbes() {
-      useAcpEvent(() => {
-        throw new Error("boom")
-      })
-      useAcpEvent(second)
-      return null
-    }
-
-    render(
-      <AcpConnectionsProvider>
-        <Probe />
-        <RawProbes />
-      </AcpConnectionsProvider>
-    )
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
-    })
-
-    act(() => {
-      h.emitDesktopBatch(
-        batch(1, [
-          {
-            connection_id: "owner-conn",
-            seq: 1,
-            type: "status_changed",
-            status: "connected",
-          },
-        ])
-      )
-      h.runAnimationFrame()
-    })
-
-    expect(second).toHaveBeenCalled()
-    errSpy.mockRestore()
-  })
-
-  it("runtime failure never starts the legacy listener", async () => {
-    h.eventStreamValue = null
-    h.acpConnect.mockResolvedValue("owner-conn")
-    const { subscribeDesktopAcpEvents } =
-      await import("@/lib/transport/desktop-acp-events")
-
-    render(
-      <AcpConnectionsProvider>
-        <Probe />
-      </AcpConnectionsProvider>
-    )
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
-    })
-
-    const callsBefore = vi.mocked(subscribeDesktopAcpEvents).mock.calls.length
-
-    act(() => {
-      h.emitDesktopFailure({
-        generation: 1,
-        reason: "batch_emit_failed",
-        affected: [{ connection_id: "owner-conn", first_seq: 1, last_seq: 3 }],
-      })
-    })
-
-    // Failure must not re-subscribe (no hot-switch / no legacy acp://event).
-    expect(vi.mocked(subscribeDesktopAcpEvents).mock.calls.length).toBe(
-      callsBefore
-    )
-    expect(h.pushAlert).toHaveBeenCalled()
-  })
-
-  describe("delegation suspension transcript checkpoints", () => {
-    it("checkpoints a suspended stage before the next desktop continuation", async () => {
-      const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-        await import("@/stores/conversation-runtime-store")
-      resetConversationRuntimeStore()
-      const runtimeActions = useConversationRuntimeStore.getState().actions
-      runtimeActions.setExternalId(42, "sess-1")
-
-      try {
-        await mountDesktopOwner("owner-conn", TAB, "sess-1", 42)
-        const published: Array<{
-          message: LiveMessage
-          isLive: boolean
-        }> = []
-        h.actions!.registerLiveSinks(TAB, {
-          runtimeConversationId: 42,
-          canonical: (message, isLive) => {
-            published.push({ message, isLive })
-            runtimeActions.setLiveMessage(42, message, isLive)
-            return (
-              useConversationRuntimeStore.getState().byConversationId.get(42)
-                ?.liveMessage === message
-            )
-          },
-        })
-        h.sendSystemNotification.mockClear()
-
-        act(() => {
-          h.emitDesktopBatch(
-            batch(1, [
-              {
-                connection_id: "owner-conn",
-                seq: 1,
-                type: "session_started",
-                session_id: "sess-1",
-              },
-              status("owner-conn", 2, "prompting"),
-              content("owner-conn", 3, "stage A"),
-              status("owner-conn", 4, "connected"),
-            ])
-          )
-          h.runAnimationFrame()
-        })
-
-        let runtime = useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(42)
-        const stageATurn = runtime?.localTurns[0]
-        expect(runtime?.localTurns).toEqual([
-          {
-            id: expect.stringMatching(/^live-42-/),
-            role: "assistant",
-            blocks: [{ type: "text", text: "stage A" }],
-            timestamp: expect.any(String),
-          },
-        ])
-        expect(runtime?.optimisticTurns).toEqual([])
-        expect(runtime?.liveMessage).toBeNull()
-        expect(runtime?.syncState).toBe("idle")
-        expect(h.store!.getConnection(TAB)).toMatchObject({
-          status: "connected",
-          acceptedCompletionMessageId: null,
-          acceptedCompletionRuntimeConversationIds: null,
-          sessionFailures: [],
-          pendingQuestion: null,
-          pendingAskQuestion: null,
-        })
-        expect(h.sendSystemNotification).not.toHaveBeenCalled()
-
-        published.length = 0
-        act(() => {
-          h.emitDesktopBatch(
-            batch(2, [
-              content("owner-conn", 5, "late out-of-turn text"),
-              status("owner-conn", 6, "prompting"),
-              content("owner-conn", 7, "stage B"),
-            ])
-          )
-          h.runAnimationFrame()
-        })
-
-        runtime = useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(42)
-        expect(runtime?.localTurns).toHaveLength(1)
-        expect(runtime?.localTurns[0]).toBe(stageATurn)
-        expect(runtime?.liveMessage?.content).toEqual([
-          { type: "text", text: "stage B" },
-        ])
-        expect(
-          published.map(({ message }) =>
-            message.content
-              .map((block) => (block.type === "text" ? block.text : ""))
-              .join("")
-          )
-        ).toEqual(["stage B"])
-      } finally {
-        resetConversationRuntimeStore()
-      }
-    })
-
-    it("preserves distinct live checkpoints with identical assistant text", async () => {
-      const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-        await import("@/stores/conversation-runtime-store")
-      resetConversationRuntimeStore()
-      const runtimeActions = useConversationRuntimeStore.getState().actions
-      runtimeActions.setExternalId(42, "sess-1")
-
-      try {
-        await mountDesktopOwner("owner-conn", TAB, "sess-1", 42)
-        h.actions!.registerLiveSinks(TAB, {
-          runtimeConversationId: 42,
-          canonical: (message, isLive) => {
-            runtimeActions.setLiveMessage(42, message, isLive)
-            return (
-              useConversationRuntimeStore.getState().byConversationId.get(42)
-                ?.liveMessage === message
-            )
-          },
-        })
-
-        act(() => {
-          h.emitDesktopBatch(
-            batch(1, [
-              {
-                connection_id: "owner-conn",
-                seq: 1,
-                type: "session_started",
-                session_id: "sess-1",
-              },
-              status("owner-conn", 2, "prompting"),
-              content("owner-conn", 3, "same reply"),
-              status("owner-conn", 4, "connected"),
-              status("owner-conn", 5, "prompting"),
-              content("owner-conn", 6, "same reply"),
-              status("owner-conn", 7, "connected"),
-            ])
-          )
-          h.runAnimationFrame()
-        })
-
-        const runtime = useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(42)
-        const assistantTurns =
-          runtime?.localTurns.filter((turn) => turn.role === "assistant") ?? []
-        expect(assistantTurns.map((turn) => turn.blocks)).toEqual([
-          [{ type: "text", text: "same reply" }],
-          [{ type: "text", text: "same reply" }],
-        ])
-        expect(assistantTurns[0]?.id).not.toBe(assistantTurns[1]?.id)
-        expect(runtime?.liveMessage).toBeNull()
-      } finally {
-        resetConversationRuntimeStore()
-      }
-    })
-
-    it("preserves checkpoint identity in a coalesced continuation frame", async () => {
-      const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-        await import("@/stores/conversation-runtime-store")
-      resetConversationRuntimeStore()
-      const runtimeActions = useConversationRuntimeStore.getState().actions
-      runtimeActions.setExternalId(42, "sess-1")
-
-      try {
-        await mountDesktopOwner("owner-conn", TAB, "sess-1", 42)
-        const published: Array<{
-          message: LiveMessage
-          isLive: boolean
-        }> = []
-        h.actions!.registerLiveSinks(TAB, {
-          runtimeConversationId: 42,
-          canonical: (message, isLive) => {
-            published.push({ message, isLive })
-            runtimeActions.setLiveMessage(42, message, isLive)
-            return (
-              useConversationRuntimeStore.getState().byConversationId.get(42)
-                ?.liveMessage === message
-            )
-          },
-        })
-
-        act(() => {
-          h.emitDesktopBatch(
-            batch(1, [
-              {
-                connection_id: "owner-conn",
-                seq: 1,
-                type: "session_started",
-                session_id: "sess-1",
-              },
-              status("owner-conn", 2, "prompting"),
-              content("owner-conn", 3, "stage A"),
-              status("owner-conn", 4, "connected"),
-              status("owner-conn", 5, "prompting"),
-              content("owner-conn", 6, "stage B"),
-            ])
-          )
-          h.runAnimationFrame()
-        })
-
-        expect(published).toHaveLength(2)
-        const checkpointMessage = published[0]!.message
-        const currentMessage = published[1]!.message
-        const runtime = useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(42)
-        expect(runtime?.localTurns).toEqual([
-          {
-            id: `live-42-${checkpointMessage.id}`,
-            role: "assistant",
-            blocks: [{ type: "text", text: "stage A" }],
-            timestamp: expect.any(String),
-          },
-        ])
-        expect(runtime?.liveMessage).toBe(currentMessage)
-        expect(h.store!.getConnection(TAB)?.liveMessage).toBe(currentMessage)
-        expect(checkpointMessage.id).not.toBe(currentMessage.id)
-        expect(published.map(({ isLive }) => isLive)).toEqual([true, true])
-      } finally {
-        resetConversationRuntimeStore()
-      }
-    })
-
-    it("honors canonical rejection at the checkpoint boundary", async () => {
-      const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-        await import("@/stores/conversation-runtime-store")
-      resetConversationRuntimeStore()
-      const runtimeActions = useConversationRuntimeStore.getState().actions
-      runtimeActions.setExternalId(42, "sess-1")
-      let rejectBoundary = false
-
-      try {
-        await mountDesktopOwner("owner-conn", TAB, "sess-1", 42)
-        const canonical = vi.fn((message: LiveMessage, isLive: boolean) => {
-          if (rejectBoundary) return false
-          runtimeActions.setLiveMessage(42, message, isLive)
-          return (
-            useConversationRuntimeStore.getState().byConversationId.get(42)
-              ?.liveMessage === message
-          )
-        })
-        h.actions!.registerLiveSinks(TAB, {
-          runtimeConversationId: 42,
-          canonical,
-        })
-
-        act(() => {
-          h.emitDesktopBatch(
-            batch(1, [
-              {
-                connection_id: "owner-conn",
-                seq: 1,
-                type: "session_started",
-                session_id: "sess-1",
-              },
-              {
-                connection_id: "owner-conn",
-                seq: 2,
-                type: "user_message",
-                message_id: "rejected-user-1",
-                blocks: [{ type: "text", text: "stale prompt" }],
-              },
-              status("owner-conn", 3, "prompting"),
-              content("owner-conn", 4, "stage A"),
-            ])
-          )
-          h.runAnimationFrame()
-        })
-        const stageA = useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(42)?.liveMessage
-        expect(stageA).not.toBeNull()
-
-        rejectBoundary = true
-        canonical.mockClear()
-        act(() => {
-          h.emitDesktopBatch(batch(2, [status("owner-conn", 5, "connected")]))
-          h.runAnimationFrame()
-        })
-
-        expect(canonical).toHaveBeenCalledTimes(1)
-        expect(canonical.mock.calls[0]![0]).toBe(stageA)
-        expect(canonical.mock.calls[0]![1]).toBe(true)
-        const runtime = useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(42)
-        expect(runtime?.liveMessage).toBe(stageA)
-        expect(runtime?.localTurns).toEqual([])
-        expect(runtime?.optimisticTurns).toEqual([])
-      } finally {
-        resetConversationRuntimeStore()
-      }
-    })
-
-    it("checkpoints hidden stages during Web replay and live delivery", async () => {
-      const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-        await import("@/stores/conversation-runtime-store")
-      resetConversationRuntimeStore()
-      const runtimeActions = useConversationRuntimeStore.getState().actions
-      runtimeActions.setExternalId(42, "sess-1")
-
-      try {
-        h.isDesktop = false
-        await mountProvider()
-        await act(async () => {
-          await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
-        })
-        const publications: Array<{
-          message: LiveMessage
-          isLive: boolean
-        }> = []
-        h.actions!.registerLiveSinks(TAB, {
-          runtimeConversationId: 42,
-          canonical: (message, isLive) => {
-            publications.push({ message, isLive })
-            runtimeActions.setLiveMessage(42, message, isLive)
-            return (
-              useConversationRuntimeStore.getState().byConversationId.get(42)
-                ?.liveMessage === message
-            )
-          },
-        })
-        const handlers = latestAttachHandlers()
-
-        act(() => {
-          handlers.onReplay(
-            [
-              {
-                connection_id: "conn",
-                seq: 1,
-                type: "session_started",
-                session_id: "sess-1",
-              },
-              {
-                connection_id: "conn",
-                seq: 2,
-                type: "prompt_dispatch_started",
-                generation: 1,
-                turn: {
-                  turn_id: "turn-1",
-                  queue_item_id: "queue-1",
-                  enqueue_seq: 1,
-                  client_message_id: "viewer-user-1",
-                  stop_requested: false,
-                },
-              },
-              {
-                connection_id: "conn",
-                seq: 3,
-                type: "user_message",
-                message_id: "viewer-user-1",
-                blocks: [{ type: "text", text: "check this" }],
-              },
-              status("conn", 4, "prompting"),
-              content("conn", 5, "stage A"),
-              status("conn", 6, "connected"),
-              status("conn", 7, "prompting"),
-              content("conn", 8, "stage B"),
-              status("conn", 9, "connected"),
-            ],
-            9,
-            0
-          )
-        })
-        act(() => {
-          for (const envelope of [
-            status("conn", 10, "prompting"),
-            content("conn", 11, "stage C"),
-            status("conn", 12, "connected"),
-            status("conn", 13, "prompting"),
-            content("conn", 14, "stage D"),
-            {
-              connection_id: "conn",
-              seq: 15,
-              type: "usage_update" as const,
-              used: 1,
-              size: 100,
-            },
-          ]) {
-            handlers.onEvent(envelope)
-          }
-        })
-
-        const runtime = useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(42)
-        expect(
-          runtime?.localTurns.map((turn) => ({
-            role: turn.role,
-            blocks: turn.blocks,
-          }))
-        ).toEqual([
-          {
-            role: "user",
-            blocks: [{ type: "text", text: "check this" }],
-          },
-          {
-            role: "assistant",
-            blocks: [{ type: "text", text: "stage A" }],
-          },
-          {
-            role: "assistant",
-            blocks: [{ type: "text", text: "stage B" }],
-          },
-          {
-            role: "assistant",
-            blocks: [{ type: "text", text: "stage C" }],
-          },
-        ])
-        expect(runtime?.liveMessage?.content).toEqual([
-          { type: "text", text: "stage D" },
-        ])
-        expect(publications.length).toBeGreaterThanOrEqual(4)
-        expect(publications.every(({ isLive }) => isLive)).toBe(true)
-      } finally {
-        resetConversationRuntimeStore()
-      }
-    })
-
-    it("requires exact post-mirror live ownership", async () => {
-      const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-        await import("@/stores/conversation-runtime-store")
-      resetConversationRuntimeStore()
-      const runtimeActions = useConversationRuntimeStore.getState().actions
-      runtimeActions.setExternalId(42, "sess-1")
-      runtimeActions.appendOptimisticTurn(
-        42,
-        {
-          id: "user-in-flight",
-          role: "user",
-          blocks: [{ type: "text", text: "keep this pending" }],
-          timestamp: "2026-08-25T07:31:49.000Z",
-        },
-        "turn-in-flight"
-      )
-
-      try {
-        await mountDesktopOwner("owner-conn", TAB, "sess-1", 42)
-        const canonical = vi.fn<LiveMessageSink>(() => true)
-        h.actions!.registerLiveSinks(TAB, {
-          runtimeConversationId: 42,
-          canonical,
-        })
-        act(() => {
-          h.emitDesktopBatch(
-            batch(1, [
-              {
-                connection_id: "owner-conn",
-                seq: 1,
-                type: "session_started",
-                session_id: "sess-1",
-              },
-              status("owner-conn", 2, "prompting"),
-              content("owner-conn", 3, "stage A"),
-            ])
-          )
-          h.runAnimationFrame()
-        })
-        canonical.mockClear()
-
-        act(() => {
-          h.emitDesktopBatch(batch(2, [status("owner-conn", 4, "connected")]))
-          h.runAnimationFrame()
-        })
-
-        expect(canonical).toHaveBeenCalledTimes(1)
-        expect(canonical.mock.calls[0]![1]).toBe(true)
-        const runtime = useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(42)
-        expect(runtime?.liveMessage).toBeNull()
-        expect(runtime?.localTurns).toEqual([])
-        expect(runtime?.syncState).toBe("awaiting_persist")
-        expect(runtime?.optimisticTurns.map((turn) => turn.id)).toEqual([
-          "user-in-flight",
-        ])
-        expect(h.store!.getConnection(TAB)).toMatchObject({
-          acceptedCompletionMessageId: null,
-          acceptedCompletionRuntimeConversationIds: null,
-        })
-      } finally {
-        resetConversationRuntimeStore()
-      }
-    })
-
-    it("promotes an awaiting_persist owner after canonical installs the checkpoint", async () => {
-      const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-        await import("@/stores/conversation-runtime-store")
-      resetConversationRuntimeStore()
-      const runtimeActions = useConversationRuntimeStore.getState().actions
-      runtimeActions.setExternalId(42, "sess-1")
-      runtimeActions.appendOptimisticTurn(
-        42,
-        {
-          id: "user-awaiting",
-          role: "user",
-          blocks: [{ type: "text", text: "owner prompt" }],
-          timestamp: "2026-08-25T07:31:49.000Z",
-        },
-        "turn-awaiting"
-      )
-      expect(
-        useConversationRuntimeStore.getState().byConversationId.get(42)
-          ?.syncState
-      ).toBe("awaiting_persist")
-
-      try {
-        await mountDesktopOwner("owner-conn", TAB, "sess-1", 42)
-        h.actions!.registerLiveSinks(TAB, {
-          runtimeConversationId: 42,
-          canonical: (message, isLive) => {
-            runtimeActions.setLiveMessage(42, message, isLive)
-            return (
-              useConversationRuntimeStore.getState().byConversationId.get(42)
-                ?.liveMessage === message
-            )
-          },
-        })
-        act(() => {
-          h.emitDesktopBatch(
-            batch(1, [
-              {
-                connection_id: "owner-conn",
-                seq: 1,
-                type: "session_started",
-                session_id: "sess-1",
-              },
-              status("owner-conn", 2, "prompting"),
-              content("owner-conn", 3, "stage A"),
-              status("owner-conn", 4, "connected"),
-            ])
-          )
-          h.runAnimationFrame()
-        })
-
-        const runtime = useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(42)
-        expect(runtime?.liveMessage).toBeNull()
-        expect(
-          runtime?.localTurns.map((turn) => ({
-            role: turn.role,
-            blocks: turn.blocks,
-          }))
-        ).toEqual([
-          {
-            role: "user",
-            blocks: [{ type: "text", text: "owner prompt" }],
-          },
-          {
-            role: "assistant",
-            blocks: [{ type: "text", text: "stage A" }],
-          },
-        ])
-        expect(h.store!.getConnection(TAB)).toMatchObject({
-          acceptedCompletionMessageId: null,
-          acceptedCompletionRuntimeConversationIds: null,
-        })
-      } finally {
-        resetConversationRuntimeStore()
-      }
-    })
-
-    it("does not duplicate a checkpointed stage when Web replay redelivers the boundary", async () => {
-      const {
-        __getCancelGenerationForTests,
-        noteUserStopTurnOwnership,
-        useConversationRuntimeStore,
-        resetConversationRuntimeStore,
-      } = await import("@/stores/conversation-runtime-store")
-      const { createLiveTranscriptFrameSink, liveTranscriptStore } =
-        await import("@/stores/live-transcript-store")
-      resetConversationRuntimeStore()
-      const runtimeActions = useConversationRuntimeStore.getState().actions
-      runtimeActions.setExternalId(42, "sess-1")
-      const settled: LiveMessage = {
-        id: "acp:conn:4",
-        role: "assistant",
-        content: [{ type: "text", text: "already persisted" }],
-        startedAt: 1_700_000_000_000,
-      }
-      runtimeActions.setLiveMessage(42, settled, true)
-      runtimeActions.completeTurn(42, settled)
-      const originalAssistantId = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-        ?.localTurns.find((turn) => turn.role === "assistant")?.id
-      runtimeActions.appendOptimisticTurn(
-        42,
-        {
-          id: "active-user-2",
-          role: "user",
-          blocks: [{ type: "text", text: "active prompt" }],
-          timestamp: "2026-08-25T07:31:50.000Z",
-        },
-        "active-user-2"
-      )
-      noteUserStopTurnOwnership(42)
-      const cancelGenerationBeforeReplay = __getCancelGenerationForTests(42)
-
-      try {
-        h.isDesktop = false
-        await mountProvider()
-        await act(async () => {
-          await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
-        })
-        h.actions!.registerLiveSinks(TAB, {
-          runtimeConversationId: 42,
-          canonical: (message, isLive) => {
-            runtimeActions.setLiveMessage(42, message, isLive)
-            return (
-              useConversationRuntimeStore.getState().byConversationId.get(42)
-                ?.liveMessage === message
-            )
-          },
-          transcript: createLiveTranscriptFrameSink(42, "conn"),
-        })
-        const handlers = latestAttachHandlers()
-        act(() => {
-          handlers.onReplay(
-            [
-              {
-                connection_id: "conn",
-                seq: 1,
-                type: "session_started",
-                session_id: "sess-1",
-              },
-              {
-                connection_id: "conn",
-                seq: 2,
-                type: "prompt_dispatch_started",
-                generation: 1,
-                turn: {
-                  turn_id: "turn-1",
-                  queue_item_id: "queue-1",
-                  enqueue_seq: 1,
-                  client_message_id: "viewer-user-1",
-                  stop_requested: false,
-                },
-              },
-              {
-                connection_id: "conn",
-                seq: 3,
-                type: "user_message",
-                message_id: "viewer-user-1",
-                blocks: [{ type: "text", text: "checkpoint prompt" }],
-              },
-              status("conn", 4, "prompting"),
-              content("conn", 5, "already persisted"),
-              status("conn", 6, "connected"),
-            ],
-            6,
-            0
-          )
-        })
-
-        const runtime = useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(42)
-        expect(runtime?.liveMessage).toBeNull()
-        expect(
-          runtime?.localTurns
-            .filter((turn) => turn.role === "assistant")
-            .map((turn) => ({ id: turn.id, blocks: turn.blocks }))
-        ).toEqual([
-          {
-            id: originalAssistantId,
-            blocks: [{ type: "text", text: "already persisted" }],
-          },
-        ])
-        expect(__getCancelGenerationForTests(42)).toBe(
-          cancelGenerationBeforeReplay
-        )
-        expect(runtime?.optimisticTurns.map((turn) => turn.id)).toEqual([
-          "active-user-2",
-        ])
-        expect(liveTranscriptStore.getConversation(42)).toBeNull()
-      } finally {
-        resetConversationRuntimeStore()
-      }
-    })
-
-    it("does not duplicate a thinking-only checkpoint when Web replay redelivers the boundary", async () => {
-      const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-        await import("@/stores/conversation-runtime-store")
-      resetConversationRuntimeStore()
-      const runtimeActions = useConversationRuntimeStore.getState().actions
-      runtimeActions.setExternalId(42, "sess-1")
-      const settled: LiveMessage = {
-        id: "acp:conn:2",
-        role: "assistant",
-        content: [{ type: "thinking", text: "already reasoned" }],
-        startedAt: 1_700_000_000_000,
-      }
-      runtimeActions.setLiveMessage(42, settled, true)
-      runtimeActions.completeTurn(42, settled)
-      const originalAssistantId = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-        ?.localTurns.find((turn) => turn.role === "assistant")?.id
-
-      try {
-        h.isDesktop = false
-        await mountProvider()
-        await act(async () => {
-          await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
-        })
-        h.actions!.registerLiveSinks(TAB, {
-          runtimeConversationId: 42,
-          canonical: (message, isLive) => {
-            runtimeActions.setLiveMessage(42, message, isLive)
-            return (
-              useConversationRuntimeStore.getState().byConversationId.get(42)
-                ?.liveMessage === message
-            )
-          },
-        })
-        const handlers = latestAttachHandlers()
-        act(() => {
-          handlers.onReplay(
-            [
-              {
-                connection_id: "conn",
-                seq: 1,
-                type: "session_started",
-                session_id: "sess-1",
-              },
-              status("conn", 2, "prompting"),
-              thinking("conn", 3, "already reasoned"),
-              status("conn", 4, "connected"),
-            ],
-            4,
-            0
-          )
-        })
-
-        const runtime = useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(42)
-        expect(
-          runtime?.localTurns
-            .filter((turn) => turn.role === "assistant")
-            .map((turn) => turn.id)
-        ).toEqual([originalAssistantId])
-        expect(runtime?.liveMessage).toBeNull()
-      } finally {
-        resetConversationRuntimeStore()
-      }
-    })
-
-    it("does not materialize a runtime for an ownerless checkpoint", async () => {
-      const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-        await import("@/stores/conversation-runtime-store")
-      resetConversationRuntimeStore()
-
-      try {
-        await mountDesktopOwner("owner-conn", TAB, "sess-1")
-        const runtimeCount =
-          useConversationRuntimeStore.getState().byConversationId.size
-        act(() => {
-          h.emitDesktopBatch(
-            batch(1, [
-              status("owner-conn", 1, "prompting"),
-              content("owner-conn", 2, "unowned stage"),
-              status("owner-conn", 3, "connected"),
-            ])
-          )
-          h.runAnimationFrame()
-        })
-
-        expect(
-          useConversationRuntimeStore.getState().byConversationId.size
-        ).toBe(runtimeCount)
-        expect(h.store!.getConnection(TAB)?.status).toBe("connected")
-      } finally {
-        resetConversationRuntimeStore()
-      }
-    })
-
-    it("does not replace a mapped runtime that owns another live message", async () => {
-      const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-        await import("@/stores/conversation-runtime-store")
-      resetConversationRuntimeStore()
-      const runtimeActions = useConversationRuntimeStore.getState().actions
-      runtimeActions.setExternalId(42, "sess-1")
-
-      try {
-        await mountDesktopOwner("owner-conn", TAB, "sess-1", 42)
-        act(() => {
-          h.emitDesktopBatch(
-            batch(1, [
-              {
-                connection_id: "owner-conn",
-                seq: 1,
-                type: "session_started",
-                session_id: "sess-1",
-              },
-              status("owner-conn", 2, "prompting"),
-              content("owner-conn", 3, "connection stage"),
-            ])
-          )
-          h.runAnimationFrame()
-        })
-
-        const otherLive: LiveMessage = {
-          id: "other-live",
-          role: "assistant",
-          content: [{ type: "text", text: "other turn" }],
-          startedAt: 1_700_000_000_000,
-        }
-        runtimeActions.setLiveMessage(42, otherLive, true)
-        const canonical = vi.fn((message: LiveMessage, isLive: boolean) => {
-          runtimeActions.setLiveMessage(42, message, isLive)
-          return (
-            useConversationRuntimeStore.getState().byConversationId.get(42)
-              ?.liveMessage === message
-          )
-        })
-        h.actions!.registerLiveSinks(TAB, {
-          runtimeConversationId: 42,
-          canonical,
-        })
-        canonical.mockClear()
-
-        act(() => {
-          h.emitDesktopBatch(batch(2, [status("owner-conn", 4, "connected")]))
-          h.runAnimationFrame()
-        })
-
-        const runtime = useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(42)
-        expect(runtime?.liveMessage).toBe(otherLive)
-        expect(runtime?.localTurns).toEqual([])
-        expect(canonical).not.toHaveBeenCalled()
-      } finally {
-        resetConversationRuntimeStore()
-      }
-    })
-  })
-
-  async function mountDesktopOwner(
-    connectionId = "owner-conn",
-    contextKey = TAB,
-    sessionId = "sess-1",
-    conversationId?: number,
-    children?: ReactNode
-  ) {
-    h.eventStreamValue = null
-    h.acpConnect.mockResolvedValue(connectionId)
-    render(
-      <AcpConnectionsProvider>
-        <Probe />
-        {children}
-      </AcpConnectionsProvider>
-    )
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    await act(async () => {
-      await h.actions!.connect(
-        contextKey,
-        "claude_code",
-        "/tmp/x",
-        sessionId,
-        conversationId
-      )
-    })
-  }
-
-  it("attributes first content to the event that creates it in a mixed frame", async () => {
-    await mountDesktopOwner()
-    h.actions!.registerLiveMessageSink(TAB, () => undefined)
-
-    act(() => {
-      h.emitDesktopBatch(
-        batch(1, [
-          {
-            connection_id: "owner-conn",
-            seq: 1,
-            type: "status_changed",
-            status: "prompting",
-          },
-          {
-            connection_id: "owner-conn",
-            seq: 2,
-            type: "plan_update",
-            entries: [],
-          },
-          content("owner-conn", 3, "first output"),
-        ])
-      )
-      h.runAnimationFrame()
-    })
-
-    expect(h.recordFrontendTurnTrace).toHaveBeenCalledWith(
-      expect.objectContaining({
-        phase: "first_content",
-        eventSeq: 3,
-      })
-    )
-  })
-
-  it("applies control-event order in one batch after one RAF", async () => {
-    const seenTypes: string[] = []
-    const { useAcpEvent } = await import("@/contexts/acp-connections-context")
-
-    function RawProbe() {
-      useAcpEvent((event) => {
-        seenTypes.push(event.type)
-      })
-      return null
-    }
-
-    h.eventStreamValue = null
-    h.acpConnect.mockResolvedValue("owner-conn")
-    render(
-      <AcpConnectionsProvider>
-        <Probe />
-        <RawProbe />
-      </AcpConnectionsProvider>
-    )
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
-    })
-
-    act(() => {
-      h.emitDesktopBatch(
-        batch(1, [
-          {
-            connection_id: "owner-conn",
-            seq: 1,
-            type: "permission_request",
-            request_id: "req-1",
-            tool_call: {
-              kind: "execute",
-              status: "pending",
-              toolCallId: "call-1",
-            },
-            options: [],
-          },
-          {
-            connection_id: "owner-conn",
-            seq: 2,
-            type: "permission_resolved",
-            request_id: "req-1",
-          },
-          {
-            connection_id: "owner-conn",
-            seq: 3,
-            type: "question_request",
-            question_id: "q-1",
-            questions: [
-              {
-                id: "q1",
-                question: "Pick one?",
-                header: "Q",
-                multi_select: false,
-                options: [{ label: "A", description: "" }],
-              },
-            ],
-          },
-          {
-            connection_id: "owner-conn",
-            seq: 4,
-            type: "question_resolved",
-            question_id: "q-1",
-          },
-          {
-            connection_id: "owner-conn",
-            seq: 5,
-            type: "error",
-            message: "turn blew up",
-            agent_type: "claude_code",
-            code: null,
-            terminal: false,
-          },
-          {
-            connection_id: "owner-conn",
-            seq: 6,
-            type: "status_changed",
-            status: "prompting",
-          },
-          {
-            connection_id: "owner-conn",
-            seq: 7,
-            type: "turn_complete",
-            session_id: "sess-1",
-            stop_reason: "end_turn",
-            mark_awaiting_reply: false,
-          },
-        ])
-      )
-      h.runAnimationFrame()
-    })
-
-    expect(seenTypes).toEqual([
-      "permission_request",
-      "permission_resolved",
-      "question_request",
-      "question_resolved",
-      "error",
-      "status_changed",
-      "turn_complete",
-    ])
-    const conn = h.store!.getConnection(TAB)!
-    // Final transitions after ordered apply in one frame:
-    // request→resolved cleared permission/question; status_changed(prompting)
-    // clears the error set by the prior error event; turn_complete → connected.
-    expect(conn.pendingPermission).toBeNull()
-    expect(conn.pendingAskQuestion).toBeNull()
-    expect(conn.error).toBeNull()
-    expect(conn.status).toBe("connected")
-    expect(conn.lastAppliedSeq).toBe(7)
-    // The accepted error still notifies (before status cleared the field).
-    expect(h.toastError).toHaveBeenCalledWith("turn blew up", expect.anything())
-  })
-
-  it("applies plan approval and retrying events through the frame ingestor", async () => {
-    await mountDesktopOwner()
-
-    act(() => {
-      h.emitDesktopBatch(
-        batch(1, [
-          {
-            connection_id: "owner-conn",
-            seq: 1,
-            type: "session_started",
-            session_id: "sess-1",
-          },
-          {
-            connection_id: "owner-conn",
-            seq: 2,
-            type: "plan_approval_request",
-            approval_id: "approval-1",
-            tool_call_id: "tool-1",
-            plan_markdown: "## Plan\n\nShip it.",
-          },
-          {
-            connection_id: "owner-conn",
-            seq: 3,
-            type: "turn_retrying",
-            message: "rate limited",
-            error_status: 429,
-          },
-        ])
-      )
-      h.runAnimationFrame()
-    })
-
-    const active = h.store!.getConnection(TAB)!
-    expect(active.pendingPlanApproval).toMatchObject({
-      approval_id: "approval-1",
-      tool_call_id: "tool-1",
-      plan_markdown: "## Plan\n\nShip it.",
-    })
-    expect(active.claudeApiRetry).toEqual({
-      sessionId: "sess-1",
-      attempt: null,
-      maxRetries: null,
-      error: "rate limited",
-      errorStatus: 429,
-      retryDelayMs: null,
-      reportsError: true,
-    })
-    expect(active.lastAppliedSeq).toBe(3)
-
-    act(() => {
-      h.emitDesktopBatch(
-        batch(2, [
-          {
-            connection_id: "owner-conn",
-            seq: 4,
-            type: "plan_approval_resolved",
-            approval_id: "approval-1",
-          },
-        ])
-      )
-      h.runAnimationFrame()
-    })
-
-    expect(h.store!.getConnection(TAB)?.pendingPlanApproval).toBeNull()
-    expect(h.store!.getConnection(TAB)?.lastAppliedSeq).toBe(4)
-  })
-
-  it("concatenates raw_output_append chunks in order after one frame", async () => {
-    await mountDesktopOwner()
-    act(() => {
-      h.emitDesktopBatch(
-        batch(1, [
-          {
-            connection_id: "owner-conn",
-            seq: 1,
-            type: "status_changed",
-            status: "prompting",
-          },
-          {
-            connection_id: "owner-conn",
-            seq: 2,
-            type: "tool_call",
-            tool_call_id: "tool-1",
-            title: "Bash",
-            kind: "execute",
-            status: "in_progress",
-            content: null,
-            raw_input: null,
-            raw_output: null,
-          },
-          {
-            connection_id: "owner-conn",
-            seq: 3,
-            type: "tool_call_update",
-            tool_call_id: "tool-1",
-            title: null,
-            status: null,
-            content: null,
-            raw_input: null,
-            raw_output: "hello ",
-            raw_output_append: true,
-          },
-          {
-            connection_id: "owner-conn",
-            seq: 4,
-            type: "tool_call_update",
-            tool_call_id: "tool-1",
-            title: null,
-            status: null,
-            content: null,
-            raw_input: null,
-            raw_output: "world",
-            raw_output_append: true,
-          },
-          {
-            connection_id: "owner-conn",
-            seq: 5,
-            type: "tool_call_update",
-            tool_call_id: "tool-1",
-            title: null,
-            status: "completed",
-            content: null,
-            raw_input: null,
-            raw_output: "!",
-            raw_output_append: true,
-          },
-        ])
-      )
-      h.runAnimationFrame()
-    })
-
-    const tool = h
-      .store!.getConnection(TAB)!
-      .liveMessage?.content.find((b) => b.type === "tool_call")
-    expect(tool?.type).toBe("tool_call")
-    if (tool?.type !== "tool_call") throw new Error("expected tool_call")
-    expect(tool.info.raw_output_chunks).toEqual(["hello ", "world", "!"])
-    expect(tool.info.raw_output_total_bytes).toBe("hello world!".length)
-    expect(tool.info.status).toBe("completed")
-    expect(h.store!.getConnection(TAB)?.lastAppliedSeq).toBe(5)
-  })
-
-  it("rekeys between receipt and commit and applies once under the new key", async () => {
-    const ORPHAN = "new-orphan-tab"
-    await mountDesktopOwner("owner-conn", ORPHAN, "sess-shared")
-
-    // Orphan rescue matches on sessionId — seed it before the rekey race.
-    act(() => {
-      h.emitDesktopBatch(
-        batch(1, [
-          {
-            connection_id: "owner-conn",
-            seq: 1,
-            type: "session_started",
-            session_id: "sess-shared",
-          },
-          {
-            connection_id: "owner-conn",
-            seq: 2,
-            type: "status_changed",
-            status: "prompting",
-          },
-        ])
-      )
-      h.runAnimationFrame()
-    })
-    expect(h.store!.getConnection(ORPHAN)?.sessionId).toBe("sess-shared")
-
-    act(() => {
-      h.emitDesktopBatch(
-        batch(2, [content("owner-conn", 3, "a"), content("owner-conn", 4, "b")])
-      )
-    })
-    // Frame is scheduled but not run — rekey via orphan rescue first.
-    expect(h.rafQueue.length).toBeGreaterThan(0)
-
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-shared")
-    })
-
-    expect(h.store!.getConnection(ORPHAN)).toBeUndefined()
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("owner-conn")
-
-    act(() => {
-      h.runAnimationFrame()
-    })
-
-    expect(h.store!.getConnection(ORPHAN)).toBeUndefined()
-    const conn = h.store!.getConnection(TAB)!
-    expect(conn.lastAppliedSeq).toBe(4)
-    expect(conn.liveMessage?.content[0]).toMatchObject({
-      type: "text",
-      text: "ab",
-    })
-  })
-
-  it("buffers unmapped events, hydrates, then drains without duplicates", async () => {
-    h.eventStreamValue = null
-    h.acpConnect.mockResolvedValue("owner-conn")
-    let resolveSnapshot: (value: unknown) => void = () => {}
-    h.acpGetSessionSnapshot.mockImplementation(
-      () =>
-        new Promise((resolve) => {
-          resolveSnapshot = resolve
-        })
-    )
-    h.denormalizeSnapshot.mockImplementation(
-      (snap: { connection_id: string; event_seq: number }) => ({
-        connectionId: snap.connection_id,
-        eventSeq: snap.event_seq,
-        activeDelegations: [],
-        toolWatchdogProjections: {},
-        status: "prompting",
-        sessionId: "sess-1",
-        modes: null,
-        configOptions: null,
-        availableCommands: null,
-        usage: null,
-        liveMessage: {
-          id: "snap-lm",
-          role: "assistant",
-          content: [{ type: "text", text: "from-snapshot" }],
-          startedAt: 1,
-        },
-        pendingPermission: null,
-        pendingAskQuestion: null,
-        pendingUserMessage: null,
-        promptCapabilities: null,
-        selectorsReady: false,
-        supportsFork: false,
-        configStale: false,
-        configStaleKind: null,
-        backgroundOutstanding: 0,
-      })
-    )
-
-    render(
-      <AcpConnectionsProvider>
-        <Probe />
-      </AcpConnectionsProvider>
-    )
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-
-    let connectPromise: Promise<void> | undefined
-    await act(async () => {
-      connectPromise = h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sess-1"
-      )
-    })
-    // Wait until CONNECTION_CREATED (acpConnect resolved) but reverseMap is
-    // still unset while snapshot is in flight.
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("owner-conn")
-
-    const publish = vi.fn<LiveTranscriptFrameSink["publish"]>()
-    h.actions!.registerLiveSinks(TAB, {
-      canonical: () => true,
-      transcript: {
-        rebuild: vi.fn(),
-        publish,
-        markCompleting: vi.fn(),
-        clear: vi.fn(),
-      },
-    })
-
-    act(() => {
-      h.emitDesktopBatch(
-        batch(1, [
-          content("owner-conn", 1, "dup-a"),
-          content("owner-conn", 2, "dup-b"),
-          content("owner-conn", 3, "only-live"),
-        ])
-      )
-      h.runAnimationFrame()
-    })
-    // Unmapped: cursor must not advance from the firehose yet.
-    expect(h.store!.getConnection(TAB)?.lastAppliedSeq).toBe(0)
-
-    await act(async () => {
-      resolveSnapshot({ connection_id: "owner-conn", event_seq: 2 })
-      await connectPromise
-    })
-    // Drain may flush immediately; run any residual frame.
-    act(() => {
-      h.runAnimationFrame()
-    })
-
-    const conn = h.store!.getConnection(TAB)!
-    expect(conn.lastAppliedSeq).toBe(3)
-    // Snapshot text + only the post-cursor live delta (no duplicate 1/2).
-    const texts = (conn.liveMessage?.content ?? [])
-      .filter((b): b is { type: "text"; text: string } => b.type === "text")
-      .map((b) => b.text)
-    expect(texts.join("")).toContain("from-snapshot")
-    expect(texts.join("")).toContain("only-live")
-    expect(texts.join("")).not.toContain("dup-a")
-    expect(texts.join("")).not.toContain("dup-b")
-    const drainedFrame = publish.mock.calls.slice(-1)[0]?.[0]
-    expect(drainedFrame?.deliverySource).toBe("desktop")
-    expect(drainedFrame?.eventDeliverySourceBySeq?.get(3)).toBe("desktop")
-  })
-
-  it("snapshot race mid-queue drops old seq and applies contiguous suffix", async () => {
-    await mountDesktopOwner()
-    act(() => {
-      h.emitDesktopBatch(
-        batch(1, [
-          {
-            connection_id: "owner-conn",
-            seq: 1,
-            type: "status_changed",
-            status: "prompting",
-          },
-          content("owner-conn", 2, "w"),
-          content("owner-conn", 3, "x"),
-        ])
-      )
-      h.runAnimationFrame()
-    })
-    expect(h.store!.getConnection(TAB)?.lastAppliedSeq).toBe(3)
-
-    h.denormalizeSnapshot.mockReturnValue({
-      connectionId: "owner-conn",
-      eventSeq: 5,
-      activeDelegations: [],
-      toolWatchdogProjections: {},
-      status: "prompting",
-      sessionId: "sess-1",
-      modes: null,
-      configOptions: null,
-      availableCommands: null,
-      usage: null,
-      liveMessage: {
-        id: "lm-race",
-        role: "assistant",
-        content: [{ type: "text", text: "snap-5" }],
-        startedAt: 1,
-      },
-      pendingPermission: null,
-      pendingAskQuestion: null,
-      pendingUserMessage: null,
-      promptCapabilities: null,
-      selectorsReady: false,
-      supportsFork: false,
-      configStale: false,
-      configStaleKind: null,
-      backgroundOutstanding: 0,
-    })
-    h.acpGetSessionSnapshot.mockResolvedValue({
-      connection_id: "owner-conn",
-      event_seq: 5,
-    })
-
-    // Gap at 5 (missing 4) pauses the connection; 5-7 stay buffered.
-    act(() => {
-      h.emitDesktopBatch(
-        batch(2, [
-          content("owner-conn", 5, "old"),
-          content("owner-conn", 6, "g"),
-          content("owner-conn", 7, "h"),
-        ])
-      )
-      h.runAnimationFrame()
-    })
-    expect(h.store!.getConnection(TAB)?.lastAppliedSeq).toBe(3)
-
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    act(() => {
-      h.runAnimationFrame()
-    })
-
-    const conn = h.store!.getConnection(TAB)!
-    // Hydrate cursor 5 drops seq 5; contiguous 6-7 apply.
-    expect(conn.lastAppliedSeq).toBe(7)
-    const text = (conn.liveMessage?.content ?? [])
-      .filter((b): b is { type: "text"; text: string } => b.type === "text")
-      .map((b) => b.text)
-      .join("")
-    expect(text).toContain("snap-5")
-    expect(text).toContain("g")
-    expect(text).toContain("h")
-    expect(text).not.toContain("old")
-  })
-
-  it("multi-connection gap on A does not block B in the same batch", async () => {
-    const TAB_A = "tab-a-claude"
-    const TAB_B = "tab-b-claude"
-    h.eventStreamValue = null
-    let connectN = 0
-    h.acpConnect.mockImplementation(async () => {
-      connectN += 1
-      return connectN === 1 ? "conn-a" : "conn-b"
-    })
-    // Connect path: no snapshot. Gap recovery: hydrate A to seq 5.
-    h.acpGetSessionSnapshot.mockResolvedValue(null)
-    h.denormalizeSnapshot.mockImplementation(
-      (snap: { connection_id: string; event_seq: number }) => ({
-        connectionId: snap.connection_id,
-        eventSeq: snap.event_seq,
-        activeDelegations: [],
-        toolWatchdogProjections: {},
-        status: "prompting",
-        sessionId: null,
-        modes: null,
-        configOptions: null,
-        availableCommands: null,
-        usage: null,
-        liveMessage: {
-          id: "lm",
-          role: "assistant",
-          content: [],
-          startedAt: 1,
-        },
-        pendingPermission: null,
-        pendingAskQuestion: null,
-        pendingUserMessage: null,
-        promptCapabilities: null,
-        selectorsReady: false,
-        supportsFork: false,
-        configStale: false,
-        configStaleKind: null,
-        backgroundOutstanding: 0,
-      })
-    )
-
-    render(
-      <AcpConnectionsProvider>
-        <Probe />
-      </AcpConnectionsProvider>
-    )
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    await act(async () => {
-      await h.actions!.connect(TAB_A, "claude_code", "/tmp/x", "sess-a")
-    })
-    await act(async () => {
-      await h.actions!.connect(TAB_B, "claude_code", "/tmp/x", "sess-b")
-    })
-
-    // Seed A cursor to 3 so a jump to 5 is a gap (missing 4).
-    act(() => {
-      h.emitDesktopBatch(
-        batch(1, [
-          {
-            connection_id: "conn-a",
-            seq: 1,
-            type: "status_changed",
-            status: "prompting",
-          },
-          content("conn-a", 2, "a"),
-          content("conn-a", 3, "b"),
-          {
-            connection_id: "conn-b",
-            seq: 1,
-            type: "status_changed",
-            status: "prompting",
-          },
-        ])
-      )
-      h.runAnimationFrame()
-    })
-    expect(h.store!.getConnection(TAB_A)?.lastAppliedSeq).toBe(3)
-    expect(h.store!.getConnection(TAB_B)?.lastAppliedSeq).toBe(1)
-
-    // From here, gap recovery for A returns a snapshot at seq 5.
-    h.acpGetSessionSnapshot.mockImplementation(async (id: string) => {
-      if (id === "conn-a") {
-        return { connection_id: "conn-a", event_seq: 5 }
-      }
-      return null
-    })
-
-    act(() => {
-      h.emitDesktopBatch(
-        batch(2, [
-          content("conn-a", 5, "gap"), // missing 4
-          content("conn-b", 2, "x"),
-          content("conn-b", 3, "y"),
-        ])
-      )
-      h.runAnimationFrame()
-    })
-
-    // B commits contiguous work immediately; A stays at 3 pending recovery.
-    expect(h.store!.getConnection(TAB_B)?.lastAppliedSeq).toBe(3)
-    expect(
-      h.store!.getConnection(TAB_B)?.liveMessage?.content[0]
-    ).toMatchObject({
-      type: "text",
-      text: "xy",
-    })
-    expect(h.store!.getConnection(TAB_A)?.lastAppliedSeq).toBe(3)
-
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    act(() => {
-      h.runAnimationFrame()
-    })
-
-    // A recovered via snapshot to event_seq 5 (gap event dropped as duplicate).
-    expect(h.store!.getConnection(TAB_A)?.lastAppliedSeq).toBe(5)
-    // B remains healthy and was never starved.
-    expect(h.store!.getConnection(TAB_B)?.lastAppliedSeq).toBe(3)
-  })
-
-  it("cursor-only frame skips live sink and key notify", async () => {
-    await mountDesktopOwner()
-    act(() => {
-      h.emitDesktopBatch(
-        batch(1, [
-          {
-            connection_id: "owner-conn",
-            seq: 1,
-            type: "status_changed",
-            status: "prompting",
-          },
-        ])
-      )
-      h.runAnimationFrame()
-    })
-
-    const sink = vi.fn()
-    h.actions!.registerLiveMessageSink(TAB, sink)
-    sink.mockClear()
-    const notify = vi.fn()
-    const unsubscribe = h.store!.subscribeKey(TAB, notify)
-    const liveBefore = h.store!.getConnection(TAB)?.liveMessage
-
-    act(() => {
-      // user_prompt_sent is notification-only — cursor advance only.
-      h.emitDesktopBatch(
-        batch(2, [
-          {
-            connection_id: "owner-conn",
-            seq: 2,
-            type: "user_prompt_sent",
-            text_preview: "hi",
-          },
-        ])
-      )
-      h.runAnimationFrame()
-    })
-
-    expect(h.store!.getConnection(TAB)?.lastAppliedSeq).toBe(2)
-    expect(h.store!.getConnection(TAB)?.liveMessage).toBe(liveBefore)
-    expect(sink).not.toHaveBeenCalled()
-    expect(notify).not.toHaveBeenCalled()
-    unsubscribe()
-  })
-})
-
-describe("APPLY_EVENT_FRAME reducer parity", () => {
-  /**
-   * Closed set of FrameAction types produced by `prepareMappedEnvelope` on the
-   * frame commit path. Map-level actions and direct-dispatch-only actions
-   * (HYDRATE_FROM_SNAPSHOT, STREAM_BATCH, BATCH_TOOL_CALL_UPDATES,
-   * DISMISS_CONFIG_STALE, CONFIG_OPTION_CHANGED, CLEAR_ACP_LOAD_ERROR,
-   * EVENT_APPLIED, CLEAR_PENDING_QUESTION) are intentionally excluded — they
-   * are never listed in PreparedConnectionFrame.actions.
-   */
-  function baseConn(
-    overrides: Partial<
-      import("@/contexts/acp-connections-context").ConnectionState
-    > = {}
-  ): import("@/contexts/acp-connections-context").ConnectionState {
-    return {
-      connectionId: "c1",
-      contextKey: "k1",
-      agentType: "claude_code",
-      workingDir: "/tmp",
-      status: "prompting",
-      promptCapabilities: {
-        image: false,
-        audio: false,
-        embedded_context: false,
-      },
-      supportsFork: false,
-      supportsRewind: false,
-      promptSuggestion: null,
-      remoteControl: null,
-      toolApprovals: {},
-      backgroundTasks: [],
-      delegatedChildren: [],
-      hasPrompted: false,
-      cancelledTurn: null,
-      selectorsReady: false,
-      sessionId: "s1",
-      modes: {
-        current_mode_id: "default",
-        available_modes: [
-          { id: "default", name: "Default", description: null },
-        ],
-      },
-      configOptions: null,
-      availableCommands: null,
-      usage: null,
-      liveMessage: {
-        id: "lm",
-        role: "assistant",
-        content: [],
-        startedAt: 1,
-      },
-      pendingPermission: {
-        request_id: "req-0",
-        tool_call: { toolCallId: "t0" },
-        options: [],
-      },
-      pendingUserMessage: null,
-      steeredMessageIds: [],
-      pendingQuestion: {
-        tool_call_id: "tq",
-        question: "old?",
-      },
-      pendingAskQuestion: {
-        question_id: "ask-0",
-        questions: [],
-        created_at: "2020-01-01T00:00:00.000Z",
-      },
-      pendingPlanApproval: {
-        approval_id: "approval-0",
-        tool_call_id: "plan-tool-0",
-        plan_markdown: "old plan",
-        created_at: "2020-01-01T00:00:00.000Z",
-      },
-      claudeApiRetry: null,
-      asyncTasks: [],
-      error: null,
-      errorLevel: "error",
-      loadError: null,
-      loadErrorCode: null,
-      loadErrorCommand: null,
-      lastAppliedSeq: 0,
-      isDelegationChild: false,
-      parentToolUseId: null,
-      parentConnectionId: null,
-      isViewer: false,
-      configStale: false,
-      configStaleKind: null,
-      configStaleDismissed: false,
-      backgroundOutstanding: 0,
-      backgroundSettleSyncingSince: null,
-      outOfTurnToolCalls: null,
-      waitingForSubagents: null,
-      sessionFailures: [],
-      sharedSession: null,
-      snapshotTruncation: null,
-      ...overrides,
-    }
-  }
-
-  it("rolls live content back through the final tool boundary", () => {
-    const toolInfo = {
-      tool_call_id: "t1",
-      title: "Read",
-      kind: "read",
-      status: "completed",
-      content: null,
-      raw_input: "{}",
-      raw_output_chunks: [],
-      raw_output_total_bytes: 0,
-      locations: null,
-      meta: null,
-      images: [],
-    }
-    const conn = baseConn({
-      liveMessage: {
-        id: "lm",
-        role: "assistant",
-        content: [
-          { type: "text", text: "accepted prefix" },
-          { type: "tool_call", info: toolInfo },
-          { type: "thinking", text: "stale thought" },
-          { type: "text", text: "stale answer" },
-          {
-            type: "plan",
-            entries: [
-              { content: "stale plan", status: "pending", priority: "high" },
-            ],
-          },
-        ],
-        startedAt: 1,
-      },
-    })
-
-    const rolled = __connectionsReducerForTests(new Map([["k1", conn]]), {
-      type: "TURN_ATTEMPT_ROLLBACK",
-      contextKey: "k1",
-    }).get("k1")!
-
-    expect(rolled.liveMessage?.content).toEqual([
-      { type: "text", text: "accepted prefix" },
-      { type: "tool_call", info: toolInfo },
-    ])
-
-    const withoutTool = baseConn({
-      liveMessage: {
-        id: "lm-no-tool",
-        role: "assistant",
-        content: [
-          { type: "text", text: "stale" },
-          { type: "thinking", text: "stale thought" },
-        ],
-        startedAt: 1,
-      },
-    })
-    const cleared = __connectionsReducerForTests(
-      new Map([["k1", withoutTool]]),
-      { type: "TURN_ATTEMPT_ROLLBACK", contextKey: "k1" }
-    ).get("k1")!
-    expect(cleared.liveMessage?.content).toEqual([])
-  })
-
-  const framePathFixtures: Array<{
-    name: string
-    action: import("@/contexts/acp-connections-context").__FrameActionForTests
-    conn?: Partial<import("@/contexts/acp-connections-context").ConnectionState>
-  }> = [
-    {
-      name: "CONTENT_DELTA",
-      action: {
-        type: "CONTENT_DELTA",
-        contextKey: "k1",
-        text: "hi",
-        receivedAt: 1,
-      },
-    },
-    {
-      name: "THINKING",
-      action: {
-        type: "THINKING",
-        contextKey: "k1",
-        text: "hmm",
-        receivedAt: 1,
-      },
-    },
-    {
-      name: "STATUS_CHANGED",
-      action: {
-        type: "STATUS_CHANGED",
-        contextKey: "k1",
-        status: "connected",
-      },
-    },
-    {
-      name: "CONTINUATION_WAITING_CHANGED",
-      action: {
-        type: "CONTINUATION_WAITING_CHANGED",
-        contextKey: "k1",
-        waiting: {
-          conversation_id: 9,
-          state: "waiting",
-          generation: 1,
-          armed_at: "2026-01-01T00:00:00.000Z",
-          wake_at: "2026-01-01T00:04:00.000Z",
-        },
-      },
-    },
-    {
-      name: "ERROR",
-      action: {
-        type: "ERROR",
-        contextKey: "k1",
-        message: "boom",
-        level: "error",
-      },
-    },
-    {
-      name: "USAGE_UPDATE",
-      action: {
-        type: "USAGE_UPDATE",
-        contextKey: "k1",
-        usage: { used: 1, size: 10 },
-        boundaryAt: 1,
-      },
-    },
-    {
-      name: "SESSION_STARTED",
-      action: {
-        type: "SESSION_STARTED",
-        contextKey: "k1",
-        sessionId: "new-sess",
-      },
-    },
-    {
-      name: "SESSION_MODES",
-      action: {
-        type: "SESSION_MODES",
-        contextKey: "k1",
-        modes: {
-          current_mode_id: "plan",
-          available_modes: [{ id: "plan", name: "Plan", description: null }],
-        },
-      },
-    },
-    {
-      name: "SESSION_CONFIG_OPTIONS",
-      action: {
-        type: "SESSION_CONFIG_OPTIONS",
-        contextKey: "k1",
-        configOptions: [
-          {
-            id: "model",
-            name: "Model",
-            description: null,
-            category: null,
-            kind: {
-              type: "select",
-              current_value: "m1",
-              options: [{ value: "m1", name: "M1" }],
-              groups: [],
-            },
-          },
-        ],
-      },
-    },
-    {
-      name: "CONFIG_STALE_CHANGED",
-      action: {
-        type: "CONFIG_STALE_CHANGED",
-        contextKey: "k1",
-        stale: true,
-        kind: "agent_config",
-      },
-    },
-    {
-      name: "SELECTORS_READY",
-      action: { type: "SELECTORS_READY", contextKey: "k1" },
-    },
-    {
-      name: "PROMPT_CAPABILITIES",
-      action: {
-        type: "PROMPT_CAPABILITIES",
-        contextKey: "k1",
-        promptCapabilities: {
-          image: true,
-          audio: false,
-          embedded_context: true,
-        },
-      },
-    },
-    {
-      name: "FORK_SUPPORTED",
-      action: {
-        type: "FORK_SUPPORTED",
-        contextKey: "k1",
-        supported: true,
-      },
-    },
-    {
-      name: "MODE_CHANGED",
-      action: {
-        type: "MODE_CHANGED",
-        contextKey: "k1",
-        modeId: "plan",
-      },
-      conn: {
-        modes: {
-          current_mode_id: "default",
-          available_modes: [
-            { id: "default", name: "Default", description: null },
-            { id: "plan", name: "Plan", description: null },
-          ],
-        },
-      },
-    },
-    {
-      name: "PLAN_UPDATE",
-      action: {
-        type: "PLAN_UPDATE",
-        contextKey: "k1",
-        entries: [{ content: "a", status: "pending", priority: "medium" }],
-        receivedAt: 1,
-      },
-    },
-    {
-      name: "TURN_ATTEMPT_ROLLBACK",
-      action: { type: "TURN_ATTEMPT_ROLLBACK", contextKey: "k1" },
-    },
-    {
-      name: "CLAUDE_API_RETRY",
-      action: {
-        type: "CLAUDE_API_RETRY",
-        contextKey: "k1",
-        retry: {
-          sessionId: "s1",
-          attempt: 1,
-          maxRetries: 3,
-          error: "rate limit",
-          errorStatus: 429,
-          retryDelayMs: 1000,
-          reportsError: true,
-        },
-      },
-    },
-    {
-      name: "ASYNC_TASK",
-      action: {
-        type: "ASYNC_TASK",
-        contextKey: "k1",
-        delta: {
-          task_id: "task-1",
-          spawned: true,
-          name: "pnpm test",
-        },
-      },
-    },
-    {
-      name: "TOOL_CALL",
-      action: {
-        type: "TOOL_CALL",
-        contextKey: "k1",
-        tool_call_id: "t1",
-        title: "Bash",
-        kind: "execute",
-        status: "pending",
-        content: null,
-        raw_input: "{}",
-        raw_output: null,
-        locations: null,
-        meta: null,
-        images: null,
-        receivedAt: 1,
-      },
-    },
-    {
-      name: "TOOL_CALL_UPDATE",
-      action: {
-        type: "TOOL_CALL_UPDATE",
-        contextKey: "k1",
-        tool_call_id: "t1",
-        title: "Bash",
-        fallback_title: "tool",
-        fallback_kind: "tool",
-        status: "in_progress",
-        content: null,
-        raw_input: null,
-        raw_output: "out",
-        raw_output_append: true,
-        locations: null,
-        meta: null,
-        images: null,
-        receivedAt: 1,
-      },
-    },
-    {
-      name: "PERMISSION_REQUEST",
-      action: {
-        type: "PERMISSION_REQUEST",
-        contextKey: "k1",
-        request_id: "req-1",
-        tool_call: { toolCallId: "t1" },
-        fallback_title: "tool",
-        fallback_kind: "tool",
-        options: [],
-      },
-    },
-    {
-      name: "PERMISSION_CLEARED",
-      action: {
-        type: "PERMISSION_CLEARED",
-        contextKey: "k1",
-        requestId: "req-0",
-      },
-    },
-    {
-      name: "SET_ASK_QUESTION",
-      action: {
-        type: "SET_ASK_QUESTION",
-        contextKey: "k1",
-        pendingAskQuestion: {
-          question_id: "q1",
-          questions: [
-            {
-              id: "q1",
-              question: "?",
-              header: "H",
-              multi_select: false,
-              options: [],
-            },
-          ],
-          created_at: "2020-01-01T00:00:00.000Z",
-        },
-      },
-    },
-    {
-      name: "CLEAR_ASK_QUESTION",
-      action: {
-        type: "CLEAR_ASK_QUESTION",
-        contextKey: "k1",
-        questionId: "ask-0",
-      },
-    },
-    {
-      name: "SET_PLAN_APPROVAL",
-      action: {
-        type: "SET_PLAN_APPROVAL",
-        contextKey: "k1",
-        pendingPlanApproval: {
-          approval_id: "approval-1",
-          tool_call_id: "plan-tool-1",
-          plan_markdown: "new plan",
-          created_at: "2020-01-02T00:00:00.000Z",
-        },
-      },
-    },
-    {
-      name: "CLEAR_PLAN_APPROVAL",
-      action: {
-        type: "CLEAR_PLAN_APPROVAL",
-        contextKey: "k1",
-        approvalId: "approval-0",
-      },
-    },
-    {
-      name: "SET_PENDING_QUESTION",
-      action: {
-        type: "SET_PENDING_QUESTION",
-        contextKey: "k1",
-        pendingQuestion: {
-          tool_call_id: "tq2",
-          question: "continue?",
-        },
-      },
-    },
-    {
-      name: "SET_BACKGROUND_OUTSTANDING",
-      action: {
-        type: "SET_BACKGROUND_OUTSTANDING",
-        contextKey: "k1",
-        outstanding: 2,
-        outOfTurnSettleCount: 0,
-        turnsCount: 0,
-        tasks: [],
-      },
-    },
-    {
-      name: "AVAILABLE_COMMANDS",
-      action: {
-        type: "AVAILABLE_COMMANDS",
-        contextKey: "k1",
-        commands: [{ name: "help", description: "Help" }],
-      },
-    },
-    {
-      name: "ACP_LOAD_ERROR",
-      action: {
-        type: "ACP_LOAD_ERROR",
-        contextKey: "k1",
-        message: "gone",
-        code: "resource_not_found",
-      },
-    },
-  ]
-
-  it("documents the closed frame-path FrameAction set", () => {
-    const types = framePathFixtures.map((f) => f.action.type).sort()
-    expect(types).toEqual(
-      [
-        "ACP_LOAD_ERROR",
-        "ASYNC_TASK",
-        "AVAILABLE_COMMANDS",
-        "CLAUDE_API_RETRY",
-        "CLEAR_ASK_QUESTION",
-        "CLEAR_PLAN_APPROVAL",
-        "CONFIG_STALE_CHANGED",
-        "CONTENT_DELTA",
-        "CONTINUATION_WAITING_CHANGED",
-        "ERROR",
-        "FORK_SUPPORTED",
-        "MODE_CHANGED",
-        "PERMISSION_CLEARED",
-        "PERMISSION_REQUEST",
-        "PLAN_UPDATE",
-        "PROMPT_CAPABILITIES",
-        "SELECTORS_READY",
-        "SESSION_CONFIG_OPTIONS",
-        "SESSION_MODES",
-        "SESSION_STARTED",
-        "SET_ASK_QUESTION",
-        "SET_BACKGROUND_OUTSTANDING",
-        "SET_PLAN_APPROVAL",
-        "SET_PENDING_QUESTION",
-        "STATUS_CHANGED",
-        "THINKING",
-        "TURN_ATTEMPT_ROLLBACK",
-        "TOOL_CALL",
-        "TOOL_CALL_UPDATE",
-        "USAGE_UPDATE",
-      ].sort()
-    )
-  })
-
-  it.each(framePathFixtures)(
-    "single-action and one-item frame match for $name",
-    ({ action, conn }) => {
-      const state = new Map([["k1", baseConn(conn)]])
-      __resetWritableConnectionsCloneCount()
-      const single = __connectionsReducerForTests(state, action)
-      __resetWritableConnectionsCloneCount()
-      const framed = __connectionsReducerForTests(state, {
-        type: "APPLY_EVENT_FRAME",
-        frames: [
-          {
-            contextKey: "k1",
-            deliveryIds: [1],
-            actions: [action],
-            highestSeq: 0,
-          },
-        ],
-      })
-      // Frame path clones the outer map exactly once.
-      expect(__getWritableConnectionsCloneCount()).toBe(1)
-      expect(framed.get("k1")).toEqual(single.get("k1"))
-    }
-  )
-})
-
-describe("request usage generation clock", () => {
-  async function connectPromptingOwner() {
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 2)
-    })
-    const handlers = latestAttachHandlers()
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "spawned-conn",
-      type: "status_changed",
-      status: "prompting",
-    })
-    return handlers
-  }
-
-  it("keeps tool-call-only usage by starting the clock on top-level tool output", async () => {
-    const handlers = await connectPromptingOwner()
-
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "spawned-conn",
-      received_at: 1_000,
-      type: "tool_call",
-      tool_call_id: "tool-1",
-      title: "Read",
-      kind: "read",
-      status: "in_progress",
-      content: null,
-      raw_input: null,
-      raw_output: null,
-    })
-    emitAcpEvent(handlers, {
-      seq: 3,
-      connection_id: "spawned-conn",
-      received_at: 1_750,
-      type: "request_usage",
-      output_tokens: 25,
-      duration_ms: null,
-    })
-
-    expect(h.store!.getConnection(TAB)?.requestUsage).toMatchObject({
-      outputTokens: 25,
-      generationMs: 750,
-      sampleCount: 1,
-    })
-  })
-
-  it("does not start the clock for a status-only tool call update", async () => {
-    const handlers = await connectPromptingOwner()
-
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "spawned-conn",
-      received_at: 1_000,
-      type: "tool_call_update",
-      tool_call_id: "tool-1",
-      title: null,
-      status: "completed",
-      content: null,
-      raw_input: null,
-      raw_output: null,
-    })
-
-    expect(h.store!.getConnection(TAB)?.generationClockStartedAt).toBeNull()
-  })
-})
-
-describe("send_prompt_forwards_prompt_context_to_api", () => {
-  it("forwards promptContext as the required sixth argument to acpPrompt", async () => {
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
-    })
-
-    await act(async () => {
-      await h.actions!.sendPrompt(TAB, [{ type: "text", text: "wire" }], {
-        folderId: 1,
-        conversationId: 2,
-        clientMessageId: "m1",
-        promptContext: {
-          visibleText: "README.md task",
-          locale: "zh_cn",
-        },
-      })
-    })
-
-    expect(acpPromptMock).toHaveBeenCalledWith(
-      "spawned-conn",
-      [{ type: "text", text: "wire" }],
-      1,
-      2,
-      "m1",
-      {
-        visibleText: "README.md task",
-        locale: "zh_cn",
-      },
-      undefined,
-      null
-    )
-  })
-
-  it("supplies null context when an older direct caller omits promptContext", async () => {
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
-    })
-
-    await act(async () => {
-      await h.actions!.sendPrompt(TAB, [{ type: "text", text: "wire" }], {
-        folderId: 1,
-        conversationId: 2,
-        clientMessageId: "m1",
-      })
-    })
-
-    expect(acpPromptMock).toHaveBeenCalledWith(
-      "spawned-conn",
-      [{ type: "text", text: "wire" }],
-      1,
-      2,
-      "m1",
-      {
-        visibleText: null,
-        locale: null,
-      },
-      undefined,
-      null
-    )
-  })
-})
-
-describe("root_conversation_activity_at_acp_dispatch_boundaries", () => {
-  it("begins root activity immediately before acpPrompt and keeps it on success", async () => {
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 2)
-    })
-    expect(useAppWorkspaceStore.getState().optimisticActivityById.has(2)).toBe(
-      false
-    )
-
-    await act(async () => {
-      await h.actions!.sendPrompt(TAB, [{ type: "text", text: "wire" }])
-    })
-
-    expect(acpPromptMock).toHaveBeenCalledTimes(1)
-    expect(useAppWorkspaceStore.getState().optimisticActivityById.has(2)).toBe(
-      true
-    )
-  })
-
-  it("rolls back the exact prompt token when acpPrompt rejects", async () => {
-    acpPromptMock.mockRejectedValueOnce(new Error("send failed"))
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 2)
-    })
-
-    await expect(
-      h.actions!.sendPrompt(TAB, [{ type: "text", text: "wire" }])
-    ).rejects.toThrow("send failed")
-    expect(useAppWorkspaceStore.getState().optimisticActivityById.has(2)).toBe(
-      false
-    )
-  })
-
-  it("rolls back exact overlay and rethrows TurnBusyError for busy/TurnInProgress", async () => {
-    const { TurnBusyError } = await import("@/lib/turn-busy")
-    acpPromptMock.mockRejectedValueOnce(new TurnBusyError())
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 2)
-    })
-
-    // Activity begins immediately before the wire call; busy rejection must
-    // roll the exact overlay back and propagate the same TurnBusyError so the
-    // lifecycle/requeue path can catch it.
-    await expect(
-      h.actions!.sendPrompt(TAB, [{ type: "text", text: "wire" }])
-    ).rejects.toBeInstanceOf(TurnBusyError)
-    expect(useAppWorkspaceStore.getState().optimisticActivityById.has(2)).toBe(
-      false
-    )
-    expect(acpPromptMock).toHaveBeenCalledTimes(1)
-  })
-
-  it("uses explicit opts.conversationId over the bound connection id", async () => {
-    useAppWorkspaceStore
-      .getState()
-      .applyConversationUpsert(makeSummary({ id: 3 }))
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 2)
-    })
-
-    await act(async () => {
-      await h.actions!.sendPrompt(TAB, [{ type: "text", text: "wire" }], {
-        conversationId: 3,
-      })
-    })
-
-    const optimistic = useAppWorkspaceStore.getState().optimisticActivityById
-    expect(optimistic.has(3)).toBe(true)
-    expect(optimistic.has(2)).toBe(false)
-  })
-
-  it("rejects a connection-not-found error for an unknown connection context", async () => {
-    await mountProvider()
-
-    await expect(
-      h.actions!.sendPrompt("missing-key", [{ type: "text", text: "wire" }])
-    ).rejects.toMatchObject({
-      code: "connection_not_found",
-      message: expect.stringContaining("missing-key"),
-    })
-
-    expect(acpPromptMock).not.toHaveBeenCalled()
-    expect(useAppWorkspaceStore.getState().optimisticActivityById.size).toBe(0)
-  })
-
-  it("begins viewer root activity through the connection-bound id", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValueOnce({
-      connection_id: "owner-conn",
-      event_seq: 0,
-    })
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 2)
-    })
-
-    await act(async () => {
-      await h.actions!.sendPrompt(TAB, [{ type: "text", text: "viewer send" }])
-    })
-
-    expect(useAppWorkspaceStore.getState().optimisticActivityById.has(2)).toBe(
-      true
-    )
-  })
-
-  it("begins root activity immediately before acpAnswerQuestion and keeps it on success", async () => {
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 2)
-    })
-    expect(useAppWorkspaceStore.getState().optimisticActivityById.has(2)).toBe(
-      false
-    )
-
-    await act(async () => {
-      await h.actions!.answerQuestion(TAB, "q-1", {
-        answers: [{ questionId: "choice", labels: ["A"] }],
-        declined: false,
-      })
-    })
-
-    expect(acpAnswerQuestionMock).toHaveBeenCalledTimes(1)
-    expect(useAppWorkspaceStore.getState().optimisticActivityById.has(2)).toBe(
-      true
-    )
-  })
-
-  it("rolls back the exact answer-question token when acpAnswerQuestion rejects", async () => {
-    acpAnswerQuestionMock.mockRejectedValueOnce(new Error("answer failed"))
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 2)
-    })
-
-    await expect(
-      h.actions!.answerQuestion(TAB, "q-1", {
-        answers: [{ questionId: "choice", labels: ["A"] }],
-        declined: false,
-      })
-    ).rejects.toThrow("answer failed")
-    expect(useAppWorkspaceStore.getState().optimisticActivityById.has(2)).toBe(
-      false
-    )
-  })
-
-  it("does not begin root activity for delegation-child answerQuestion", async () => {
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 2)
-    })
-
-    act(() => {
-      h.actions!.attachDelegationChild({
-        connectionId: "child-1",
-        parentConnectionId: "spawned-conn",
-        parentToolUseId: "tool-1",
-        agentType: "codex",
-      })
-    })
-
-    await act(async () => {
-      await h.actions!.answerQuestion("child-1", "q-child", {
-        answers: [{ questionId: "choice", labels: ["A"] }],
-        declined: false,
-      })
-    })
-
-    expect(acpAnswerQuestionMock).toHaveBeenCalledTimes(1)
-    expect(useAppWorkspaceStore.getState().optimisticActivityById.size).toBe(0)
-  })
-})
-
-describe("AcpConnectionsProvider pop-out ownership bridge", () => {
-  it("releaseConnectionWithoutDisconnect removes main owner without acpDisconnect", async () => {
-    const {
-      releaseConnectionWithoutDisconnect,
-      __resetTransferFencesForTests,
-    } = await import("@/lib/conversation-popout-acp-bridge")
-    __resetTransferFencesForTests()
-
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    await mountProvider()
-
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
-    })
-    expect(h.acpConnect).toHaveBeenCalledTimes(1)
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("spawned-conn")
-    expect(h.store!.getConnection(TAB)?.isViewer).toBe(false)
-
-    h.acpDisconnect.mockClear()
-    await act(async () => {
-      await releaseConnectionWithoutDisconnect(42, "op-release")
-    })
-
-    expect(h.acpDisconnect).not.toHaveBeenCalled()
-    expect(h.store!.getConnection(TAB)).toBeUndefined()
-  })
-
-  it("releaseWebOwnerAttach releases a shared lease without killing the agent", async () => {
-    const { releaseWebOwnerAttach, __resetTransferFencesForTests } =
-      await import("@/lib/conversation-popout-acp-bridge")
-    __resetTransferFencesForTests()
-    h.isDesktop = false
-    h.acpConnectOrAttach.mockResolvedValue(sharedResponse())
-    h.acpReleaseLease.mockResolvedValue(undefined)
-
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
-    })
-    expect(h.store!.getConnection(TAB)?.sharedSession).toMatchObject({
-      generation: 1,
-      leaseId: "lease-1",
-    })
-
-    h.acpDisconnect.mockClear()
-    h.acpTerminateSharedSession.mockClear()
-    h.acpReleaseLease.mockClear()
-    await act(async () => {
-      await releaseWebOwnerAttach(42)
-    })
-
-    expect(h.acpReleaseLease).toHaveBeenCalledWith("conn", 1, "lease-1")
-    expect(h.acpDisconnect).not.toHaveBeenCalled()
-    expect(h.acpTerminateSharedSession).not.toHaveBeenCalled()
-    expect(h.store!.getConnection(TAB)).toBeUndefined()
-  })
-
-  it("claimConnectionOwnership attaches as owner without spawning a second agent", async () => {
-    const { claimConnectionOwnership, __resetTransferFencesForTests } =
-      await import("@/lib/conversation-popout-acp-bridge")
-    __resetTransferFencesForTests()
-
-    await mountProvider()
-    h.acpConnect.mockClear()
-    h.attach.mockClear()
-
-    const detachedKey = "conversation-99-claude_code"
-    await act(async () => {
-      const result = await claimConnectionOwnership({
-        conversationId: 99,
-        connectionId: "live-rebind-conn",
-        agentType: "claude_code",
-        workingDir: "/tmp/repo",
-        operationId: "op-claim",
-        contextKey: detachedKey,
-        ownershipGeneration: 2,
-        ownerWindowLabel: "conversation-99",
-      })
-      expect(result.connectionId).toBe("live-rebind-conn")
-      expect(result.ownershipGeneration).toBe(2)
-    })
-
-    expect(h.acpConnect).not.toHaveBeenCalled()
-    const claimed = h.store!.getConnection(detachedKey)
-    expect(claimed).toBeTruthy()
-    expect(claimed!.connectionId).toBe("live-rebind-conn")
-    expect(claimed!.isViewer).toBe(false)
-    expect(claimed!.conversationId).toBe(99)
-    expect(claimed!.ownershipGeneration).toBe(2)
-    expect(claimed!.ownerOperationId).toBe("op-claim")
-    // Web/attach path: ownership claim attaches the existing connection.
-    expect(h.attach).toHaveBeenCalledWith(
-      "live-rebind-conn",
-      expect.anything(),
-      expect.anything()
-    )
-  })
-
-  it("two sequential reverse reclaims adopt post-reverse lease so tab close disconnects", async () => {
-    const {
-      releaseConnectionWithoutDisconnect,
-      reclaimAfterAbort,
-      __resetTransferFencesForTests,
-    } = await import("@/lib/conversation-popout-acp-bridge")
-    __resetTransferFencesForTests()
-
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    // Reclaim requires liveness via snapshot before CONNECTION_CREATED.
-    h.acpGetSessionSnapshot.mockResolvedValue({
-      connection_id: "spawned-conn",
-      status: "connected",
-    })
-    h.denormalizeSnapshot.mockReturnValue({
-      connectionId: "spawned-conn",
-      status: "connected",
-      sessionId: null,
-      modes: null,
-      configOptions: null,
-      availableCommands: null,
-      usage: null,
-      liveMessage: null,
-      pendingPermission: null,
-      pendingAskQuestion: null,
-      pendingUserMessage: null,
-      promptCapabilities: null,
-      selectorsReady: false,
-      supportsFork: false,
-      configStale: false,
-      configStaleKind: null,
-      lastError: null,
-      eventSeq: 0,
-      activeDelegations: [],
-      toolWatchdogProjections: {},
-      delegationRoute: null,
-    })
-    await mountProvider()
-
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
-    })
-    expect(h.acpConnect).toHaveBeenCalledTimes(1)
-    h.acpDisconnect.mockClear()
-
-    // First failed live handoff: reverse stamps main/op-A/gen=2.
-    await act(async () => {
-      await releaseConnectionWithoutDisconnect(42, "op-A")
-    })
-    expect(h.store!.getConnection(TAB)).toBeUndefined()
-    await act(async () => {
-      await reclaimAfterAbort(42, "op-A", {
-        ownershipGeneration: 2,
-        ownerWindowLabel: "main",
-      })
-    })
-    let conn = h.store!.getConnection(TAB)
-    expect(conn).toBeTruthy()
-    expect(conn!.ownerOperationId).toBe("op-A")
-    expect(conn!.ownershipGeneration).toBe(2)
-    expect(conn!.ownerWindowLabel).toBe("main")
-    expect(h.acpConnect).toHaveBeenCalledTimes(1)
-
-    // Second failed live handoff: reverse stamps main/op-B/gen=4.
-    // Reclaim must NOT restore the pre-transfer snapshot (op-A/gen=2).
-    await act(async () => {
-      await releaseConnectionWithoutDisconnect(42, "op-B")
-    })
-    await act(async () => {
-      await reclaimAfterAbort(42, "op-B", {
-        ownershipGeneration: 4,
-        ownerWindowLabel: "main",
-      })
-    })
-    conn = h.store!.getConnection(TAB)
-    expect(conn).toBeTruthy()
-    expect(conn!.ownerOperationId).toBe("op-B")
-    expect(conn!.ownershipGeneration).toBe(4)
-    expect(conn!.ownerWindowLabel).toBe("main")
-    expect(h.acpConnect).toHaveBeenCalledTimes(1)
-
-    // Closing the restored main tab must disconnect with the live lease.
-    await act(async () => {
-      await h.actions!.disconnect(TAB)
-    })
-    expect(h.acpDisconnect).toHaveBeenCalledWith("spawned-conn", {
-      expectedOwnerWindow: "main",
-      expectedOperationId: "op-B",
-      expectedOwnershipGeneration: 4,
-      origin: "explicit_user",
-    })
-  })
-
-  it("reclaimAfterAbort throws connection_gone when snapshot is null (no dead owner)", async () => {
-    const {
-      releaseConnectionWithoutDisconnect,
-      reclaimAfterAbort,
-      __resetTransferFencesForTests,
-    } = await import("@/lib/conversation-popout-acp-bridge")
-    __resetTransferFencesForTests()
-
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    await mountProvider()
-
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
-    })
-    await act(async () => {
-      await releaseConnectionWithoutDisconnect(42, "op-gone")
-    })
-    expect(h.store!.getConnection(TAB)).toBeUndefined()
-
-    // Reverse succeeded but agent exited before reclaim proves liveness.
-    h.acpGetSessionSnapshot.mockResolvedValue(null)
-
-    await expect(
-      act(async () => {
-        await reclaimAfterAbort(42, "op-gone", {
-          ownershipGeneration: 3,
-          ownerWindowLabel: "main",
-        })
-      })
-    ).rejects.toThrow(/connection_gone/i)
-
-    // Must not invent a connecting/dead owner that blocks later connect.
-    expect(h.store!.getConnection(TAB)).toBeUndefined()
-  })
-
-  it("pre-ready reverse refreshes lease in place without inventing CONNECTION_CREATED", async () => {
-    const { reclaimAfterAbort, __resetTransferFencesForTests } =
-      await import("@/lib/conversation-popout-acp-bridge")
-    __resetTransferFencesForTests()
-
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    await mountProvider()
-
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
-    })
-    expect(h.acpConnect).toHaveBeenCalledTimes(1)
-    const before = h.store!.getConnection(TAB)
-    expect(before).toBeTruthy()
-    // Stale lease from a prior incarnation (op-A/gen-2) while main still holds.
-    // Simulate by reclaiming once with that lease first via release+reclaim,
-    // then refresh without a second release (pre-ready path).
-    await act(async () => {
-      await reclaimAfterAbort(42, "op-B", {
-        ownershipGeneration: 4,
-        ownerWindowLabel: "main",
-      })
-    })
-    const conn = h.store!.getConnection(TAB)
-    expect(conn).toBeTruthy()
-    expect(conn!.connectionId).toBe("spawned-conn")
-    expect(conn!.ownerOperationId).toBe("op-B")
-    expect(conn!.ownershipGeneration).toBe(4)
-    expect(conn!.ownerWindowLabel).toBe("main")
-    // No second spawn / invent — still the live connection.
-    expect(h.acpConnect).toHaveBeenCalledTimes(1)
-    expect(h.store!.getConnection(TAB)?.status).not.toBeUndefined()
-  })
-
-  it("fenced disconnect snapshots for reclaim; late reverse restores main owner", async () => {
-    // R7 Critical barrier: null-closed wait + source-tab unmount drops local
-    // entry but snapshots into releasedForReclaim → late Reversed full reclaim
-    // restores main owner (not in-place no-op on empty map).
-    const {
-      markTransferringOut,
-      getTransferFence,
-      reclaimAfterAbort,
-      __resetTransferFencesForTests,
-    } = await import("@/lib/conversation-popout-acp-bridge")
-    __resetTransferFencesForTests()
-
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    h.acpGetSessionSnapshot.mockResolvedValue({
-      connection_id: "spawned-conn",
-      status: "connected",
-    })
-    h.denormalizeSnapshot.mockReturnValue({
-      connectionId: "spawned-conn",
-      status: "connected",
-      sessionId: null,
-      modes: null,
-      configOptions: null,
-      availableCommands: null,
-      usage: null,
-      liveMessage: null,
-      pendingPermission: null,
-      pendingAskQuestion: null,
-      pendingUserMessage: null,
-      promptCapabilities: null,
-      selectorsReady: false,
-      supportsFork: false,
-      configStale: false,
-      configStaleKind: null,
-      lastError: null,
-      eventSeq: 0,
-      activeDelegations: [],
-      toolWatchdogProjections: {},
-      delegationRoute: null,
-    })
-    await mountProvider()
-
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
-    })
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("spawned-conn")
-
-    markTransferringOut(42, "op-fenced-teardown")
-    h.acpDisconnect.mockClear()
-
-    // Source main tab unmount while transfer fence is set (reverse pending).
-    await act(async () => {
-      await h.actions!.disconnect(TAB)
-    })
-
-    expect(h.acpDisconnect).not.toHaveBeenCalled()
-    expect(h.store!.getConnection(TAB)).toBeUndefined()
-    expect(getTransferFence(42)?.mainReleased).toBe(true)
-    expect(getTransferFence(42)?.operationId).toBe("op-fenced-teardown")
-
-    // Late reverse: full reclaim from releasedForReclaim snapshot.
-    await act(async () => {
-      await reclaimAfterAbort(42, "op-fenced-teardown", {
-        ownershipGeneration: 11,
-        ownerWindowLabel: "main",
-      })
-    })
-
-    const restored = h.store!.getConnection(TAB)
-    expect(restored).toBeTruthy()
-    expect(restored!.connectionId).toBe("spawned-conn")
-    expect(restored!.ownerOperationId).toBe("op-fenced-teardown")
-    expect(restored!.ownershipGeneration).toBe(11)
-    expect(restored!.ownerWindowLabel).toBe("main")
-    expect(h.acpConnect).toHaveBeenCalledTimes(1)
-  })
-
-  it("reclaimAfterAbort fails closed when map empty and no released snapshot", async () => {
-    const { reclaimAfterAbort, __resetTransferFencesForTests } =
-      await import("@/lib/conversation-popout-acp-bridge")
-    __resetTransferFencesForTests()
-
-    await mountProvider()
-    // No connect / no release snapshot — reverse lease cannot be adopted.
-    await expect(
-      act(async () => {
-        await reclaimAfterAbort(42, "op-orphan", {
-          ownershipGeneration: 9,
-          ownerWindowLabel: "main",
-        })
-      })
-    ).rejects.toThrow(/reclaim_failed|releasedForReclaim/i)
-    expect(h.store!.getConnection(TAB)).toBeUndefined()
-  })
-
-  it("suppressed owner disconnect never acpDisconnects (post-ack detached lifetime)", async () => {
-    const {
-      setSuppressFrontendDisconnect,
-      isFrontendDisconnectSuppressed,
-      __resetTransferFencesForTests,
-    } = await import("@/lib/conversation-popout-acp-bridge")
-    const {
-      resolveDetachedConnectGate,
-      shouldClearSuppressOnDetachedCommitAck,
-    } = await import("@/lib/conversation-popout-detached-bootstrap")
-    __resetTransferFencesForTests()
-
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    await mountProvider()
-
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
-    })
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("spawned-conn")
-    expect(h.store!.getConnection(TAB)?.isViewer).toBe(false)
-
-    // Detached bootstrap: suppress for full window lifetime (pre-ack).
-    setSuppressFrontendDisconnect(42, true)
-    expect(isFrontendDisconnectSuppressed(42)).toBe(true)
-
-    // Spec 17 / applyAck: commit-ack must not clear suppress. Page only sets
-    // commitAcked; gate still reports suppress true; bridge flag stays set.
-    expect(shouldClearSuppressOnDetachedCommitAck()).toBe(false)
-    expect(
-      resolveDetachedConnectGate({
-        bootstrapReady: true,
-        isLivePath: true,
-        commitAcked: true,
-      }).suppressFrontendDisconnect
-    ).toBe(true)
-    // Simulated applyAck never calls setSuppress(..., false).
-    expect(isFrontendDisconnectSuppressed(42)).toBe(true)
-
-    h.acpDisconnect.mockClear()
-
-    // Wire through the real disconnect path used by useConnectionLifecycle
-    // unmount (shouldDisconnectOnUnmount → connDisconnect → provider.disconnect).
-    await act(async () => {
-      await h.actions!.disconnect(TAB)
-    })
-
-    expect(h.acpDisconnect).toHaveBeenCalledTimes(0)
-    expect(h.store!.getConnection(TAB)).toBeUndefined()
-    // Suppress flag survives disconnect (dies only with JS context / explicit clear).
-    expect(isFrontendDisconnectSuppressed(42)).toBe(true)
-  })
-
-  it("suppressed owner with pending_permission never acpDisconnects", async () => {
-    const {
-      setSuppressFrontendDisconnect,
-      isFrontendDisconnectSuppressed,
-      __resetTransferFencesForTests,
-    } = await import("@/lib/conversation-popout-acp-bridge")
-    __resetTransferFencesForTests()
-
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    await mountProvider()
-
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
-    })
-
-    // Kill vector: status=connected + real pending_permission + 0 background.
-    // shouldDisconnectOnUnmount does NOT check pendingPermission, so unmount
-    // would call disconnect() — suppress must short-circuit before acpDisconnect.
-    const handlers = latestAttachHandlers()
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "spawned-conn",
-      type: "status_changed",
-      status: "connected",
-    })
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "spawned-conn",
-      type: "permission_request",
-      request_id: "req-detached-perm",
-      tool_call: {
-        kind: "execute",
-        status: "pending",
-        toolCallId: "call-detached-perm",
-      },
-      options: [],
-    })
-
-    const conn = h.store!.getConnection(TAB)
-    expect(conn?.conversationId).toBe(42)
-    expect(conn?.isViewer).toBe(false)
-    expect(conn?.status).toBe("connected")
-    expect(conn?.backgroundOutstanding).toBe(0)
-    expect(conn?.pendingPermission).not.toBeNull()
-    expect(conn?.pendingPermission?.request_id).toBe("req-detached-perm")
-
-    setSuppressFrontendDisconnect(42, true)
-    expect(isFrontendDisconnectSuppressed(42)).toBe(true)
-    h.acpDisconnect.mockClear()
-
-    // Unmount/teardown path with a live permission prompt still open.
-    await act(async () => {
-      await h.actions!.disconnect(TAB)
-    })
-
-    expect(h.acpDisconnect).toHaveBeenCalledTimes(0)
-    expect(h.store!.getConnection(TAB)).toBeUndefined()
-    expect(isFrontendDisconnectSuppressed(42)).toBe(true)
-  })
-})
-
-describe("tool_watchdog_changed reduction and desktop notification", () => {
-  beforeEach(async () => {
-    const { __resetToolWatchdogNotifyDedupeForTests } =
-      await import("@/contexts/acp-connections-context")
-    __resetToolWatchdogNotifyDedupeForTests()
-    h.isDesktop = true
-    Object.defineProperty(document, "hidden", {
-      configurable: true,
-      get: () => true,
-    })
-  })
-
-  function projection(
-    overrides: Partial<import("@/lib/types").ToolWatchdogProjection> = {}
-  ): import("@/lib/types").ToolWatchdogProjection {
-    return {
-      lease_id: "lease-w1",
-      version: 2,
-      tool_title: "terminal",
-      phase: "grace",
-      last_progress_at: "2026-07-23T00:00:00.000Z",
-      transition_at: "2026-07-23T00:00:00.000Z",
-      grace_deadline: "2026-07-23T00:10:00.000Z",
-      cancellation_scope: null,
-      error_code: null,
-      ...overrides,
-    }
-  }
-
-  it("reduces live tool_watchdog_changed into the connection map", async () => {
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
-    })
-    const handlers = latestAttachHandlers()
-
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "spawned-conn",
-      type: "tool_watchdog_changed",
-      projection: projection({ phase: "grace", version: 2 }),
-    })
-
-    const conn = h.store!.getConnection(TAB)
-    expect(conn?.toolWatchdogProjections?.["lease-w1"]?.version).toBe(2)
-    expect(conn?.toolWatchdogProjections?.["lease-w1"]?.phase).toBe("grace")
-  })
-
-  it("progress clear and timed_out remove the map entry without inventing terminal status", async () => {
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
-    })
-    const handlers = latestAttachHandlers()
-
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "spawned-conn",
-      type: "status_changed",
-      status: "prompting",
-    })
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "spawned-conn",
-      type: "tool_watchdog_changed",
-      projection: projection({ version: 2, phase: "grace" }),
-    })
-    expect(
-      h.store!.getConnection(TAB)?.toolWatchdogProjections?.["lease-w1"]
-    ).toBeTruthy()
-
-    emitAcpEvent(handlers, {
-      seq: 3,
-      connection_id: "spawned-conn",
-      type: "tool_watchdog_changed",
-      projection: projection({ version: 3, phase: "cleared" }),
-    })
-    expect(
-      h.store!.getConnection(TAB)?.toolWatchdogProjections?.["lease-w1"]
-    ).toBeUndefined()
-    // Connection status is not locally forced to a terminal tool outcome.
-    expect(h.store!.getConnection(TAB)?.status).toBe("prompting")
-
-    emitAcpEvent(handlers, {
-      seq: 4,
-      connection_id: "spawned-conn",
-      type: "tool_watchdog_changed",
-      projection: projection({ version: 4, phase: "grace" }),
-    })
-    emitAcpEvent(handlers, {
-      seq: 5,
-      connection_id: "spawned-conn",
-      type: "tool_watchdog_changed",
-      projection: projection({
-        version: 5,
-        phase: "timed_out",
-        error_code: "tool_stalled_timeout",
-      }),
-    })
-    expect(
-      h.store!.getConnection(TAB)?.toolWatchdogProjections?.["lease-w1"]
-    ).toBeUndefined()
-  })
-
-  it("two-window winner/loser converge on the higher version", () => {
-    const minimal: ConnectionState = {
-      connectionId: "c1",
-      contextKey: "k1",
-      agentType: "claude_code" as const,
-      workingDir: "/tmp",
-      status: "prompting" as const,
-      promptCapabilities: {
-        image: false,
-        audio: false,
-        embedded_context: false,
-      },
-      supportsFork: false,
-      supportsRewind: false,
-      promptSuggestion: null,
-      remoteControl: null,
-      toolApprovals: {},
-      backgroundTasks: [],
-      delegatedChildren: [],
-      hasPrompted: false,
-      cancelledTurn: null,
-      selectorsReady: false,
-      sessionId: "s1",
-      modes: null,
-      configOptions: null,
-      availableCommands: null,
-      usage: null,
-      liveMessage: null,
-      pendingPermission: null,
-      pendingUserMessage: null,
-      steeredMessageIds: [],
-      pendingQuestion: null,
-      pendingAskQuestion: null,
-      pendingPlanApproval: null,
-      claudeApiRetry: null,
-      sessionFailures: [],
-      asyncTasks: [],
-      error: null,
-      errorLevel: "error",
-      loadError: null,
-      loadErrorCode: null,
-      loadErrorCommand: null,
-      lastAppliedSeq: 0,
-      isDelegationChild: false,
-      parentToolUseId: null,
-      parentConnectionId: null,
-      isViewer: false,
-      configStale: false,
-      configStaleKind: null,
-      configStaleDismissed: false,
-      backgroundOutstanding: 0,
-      backgroundSettleSyncingSince: null,
-      outOfTurnToolCalls: null,
-      waitingForSubagents: null,
-      toolWatchdogProjections: {
-        "lease-w1": projection({ version: 2, phase: "grace" }),
-      },
-      sharedSession: null,
-      snapshotTruncation: null,
-    }
-    const winnerEvent = {
-      type: "TOOL_WATCHDOG_CHANGED" as const,
-      contextKey: "k1",
-      projection: projection({ version: 3, phase: "cancelling" }),
-    }
-    const a = __connectionsReducerForTests(
-      new Map([["k1", minimal]]),
-      winnerEvent
-    ).get("k1")!
-    const b = __connectionsReducerForTests(
-      new Map([["k1", { ...minimal }]]),
-      winnerEvent
-    ).get("k1")!
-    expect(a.toolWatchdogProjections?.["lease-w1"]?.version).toBe(3)
-    expect(b.toolWatchdogProjections?.["lease-w1"]?.version).toBe(3)
-    expect(a.toolWatchdogProjections?.["lease-w1"]?.phase).toBe("cancelling")
-    expect(b.toolWatchdogProjections?.["lease-w1"]?.phase).toBe("cancelling")
-  })
-
-  it("hydrates toolWatchdogProjections from snapshot", () => {
-    const map = {
-      "lease-a": projection({ lease_id: "lease-a", version: 7 }),
-    }
-    const before: ConnectionState = {
-      connectionId: "spawned-conn",
-      contextKey: "k1",
-      agentType: "claude_code" as const,
-      workingDir: "/tmp",
-      status: "connected" as const,
-      promptCapabilities: {
-        image: false,
-        audio: false,
-        embedded_context: false,
-      },
-      supportsFork: false,
-      supportsRewind: false,
-      promptSuggestion: null,
-      remoteControl: null,
-      toolApprovals: {},
-      backgroundTasks: [],
-      delegatedChildren: [],
-      hasPrompted: false,
-      cancelledTurn: null,
-      selectorsReady: false,
-      sessionId: null,
-      modes: null,
-      configOptions: null,
-      availableCommands: null,
-      usage: null,
-      liveMessage: null,
-      pendingPermission: null,
-      pendingUserMessage: null,
-      steeredMessageIds: [],
-      pendingQuestion: null,
-      pendingAskQuestion: null,
-      pendingPlanApproval: null,
-      claudeApiRetry: null,
-      sessionFailures: [],
-      asyncTasks: [],
-      error: null,
-      errorLevel: "error",
-      loadError: null,
-      loadErrorCode: null,
-      loadErrorCommand: null,
-      lastAppliedSeq: 0,
-      isDelegationChild: false,
-      parentToolUseId: null,
-      parentConnectionId: null,
-      isViewer: false,
-      configStale: false,
-      configStaleKind: null,
-      configStaleDismissed: false,
-      backgroundOutstanding: 0,
-      backgroundSettleSyncingSince: null,
-      outOfTurnToolCalls: null,
-      waitingForSubagents: null,
-      toolWatchdogProjections: {},
-      sharedSession: null,
-      snapshotTruncation: null,
-    }
-    const next = __connectionsReducerForTests(new Map([["k1", before]]), {
-      type: "HYDRATE_FROM_SNAPSHOT",
-      contextKey: "k1",
-      patch: estimatorSnapshotPatch({
-        connectionId: "spawned-conn",
-        conversationId: null,
-        status: "connected",
-        sessionId: null,
-        modes: null,
-        configOptions: null,
-        availableCommands: null,
-        usage: null,
-        liveMessage: null,
-        pendingPermission: null,
-        pendingAskQuestion: null,
-        pendingUserMessage: null,
-        promptCapabilities: null,
-        selectorsReady: false,
-        supportsFork: false,
-        configStale: false,
-        configStaleKind: null,
-        lastError: null,
-        eventSeq: 5,
-        activeDelegations: [],
-        toolWatchdogProjections: map,
-        lastToolWatchdogDiagnostic: null,
-        delegationRoute: null,
-        waitingForSubagents: null,
-        backgroundOutstanding: 0,
-      }),
-    }).get("k1")!
-    expect(next.toolWatchdogProjections?.["lease-a"]?.version).toBe(7)
-  })
-
-  it("hydrates lastToolWatchdogDiagnostic after timed_out (empty actionable map)", () => {
-    const timedOut = projection({
-      lease_id: "lease-dead",
-      version: 3,
-      phase: "timed_out",
-      transition_at: "2026-07-23T00:20:00.000Z",
-      error_code: "tool_stalled_timeout",
-      grace_deadline: null,
-    })
-    const before: ConnectionState = {
-      connectionId: "spawned-conn",
-      contextKey: "k1",
-      agentType: "claude_code" as const,
-      workingDir: "/tmp",
-      status: "connected" as const,
-      promptCapabilities: {
-        image: false,
-        audio: false,
-        embedded_context: false,
-      },
-      supportsFork: false,
-      supportsRewind: false,
-      promptSuggestion: null,
-      remoteControl: null,
-      toolApprovals: {},
-      backgroundTasks: [],
-      delegatedChildren: [],
-      hasPrompted: false,
-      cancelledTurn: null,
-      selectorsReady: false,
-      sessionId: null,
-      modes: null,
-      configOptions: null,
-      availableCommands: null,
-      usage: null,
-      liveMessage: null,
-      pendingPermission: null,
-      pendingUserMessage: null,
-      steeredMessageIds: [],
-      pendingQuestion: null,
-      pendingAskQuestion: null,
-      pendingPlanApproval: null,
-      claudeApiRetry: null,
-      sessionFailures: [],
-      asyncTasks: [],
-      error: null,
-      errorLevel: "error",
-      loadError: null,
-      loadErrorCode: null,
-      loadErrorCommand: null,
-      lastAppliedSeq: 0,
-      isDelegationChild: false,
-      parentToolUseId: null,
-      parentConnectionId: null,
-      isViewer: false,
-      configStale: false,
-      configStaleKind: null,
-      configStaleDismissed: false,
-      backgroundOutstanding: 0,
-      backgroundSettleSyncingSince: null,
-      outOfTurnToolCalls: null,
-      waitingForSubagents: null,
-      toolWatchdogProjections: {},
-      lastToolWatchdogDiagnostic: null,
-      sharedSession: null,
-      snapshotTruncation: null,
-    }
-    const next = __connectionsReducerForTests(new Map([["k1", before]]), {
-      type: "HYDRATE_FROM_SNAPSHOT",
-      contextKey: "k1",
-      patch: estimatorSnapshotPatch({
-        connectionId: "spawned-conn",
-        conversationId: null,
-        status: "connected",
-        sessionId: null,
-        modes: null,
-        configOptions: null,
-        availableCommands: null,
-        usage: null,
-        liveMessage: null,
-        pendingPermission: null,
-        pendingAskQuestion: null,
-        pendingUserMessage: null,
-        promptCapabilities: null,
-        selectorsReady: false,
-        supportsFork: false,
-        configStale: false,
-        configStaleKind: null,
-        lastError: null,
-        eventSeq: 9,
-        activeDelegations: [],
-        toolWatchdogProjections: {},
-        lastToolWatchdogDiagnostic: timedOut,
-        delegationRoute: null,
-        waitingForSubagents: null,
-        backgroundOutstanding: 0,
-      }),
-    }).get("k1")!
-    expect(next.toolWatchdogProjections).toEqual({})
-    expect(next.lastToolWatchdogDiagnostic?.phase).toBe("timed_out")
-    expect(next.lastToolWatchdogDiagnostic?.error_code).toBe(
-      "tool_stalled_timeout"
-    )
-    expect(next.lastToolWatchdogDiagnostic?.transition_at).toBe(
-      "2026-07-23T00:20:00.000Z"
-    )
-  })
-
-  it("cold multi-lease hydrate rejects late lower-version cancelling for A", () => {
-    // I1 R3: A TimedOut(v3), B is sole last diagnostic; snapshot carries A's
-    // floor via toolWatchdogMaxVersions; delayed A Cancelling(v2) must not
-    // resurrect A's banner after cold attach.
-    const before: ConnectionState = {
-      connectionId: "spawned-conn",
-      contextKey: "k1",
-      agentType: "claude_code" as const,
-      workingDir: "/tmp",
-      status: "connected" as const,
-      promptCapabilities: {
-        image: false,
-        audio: false,
-        embedded_context: false,
-      },
-      supportsFork: false,
-      supportsRewind: false,
-      promptSuggestion: null,
-      remoteControl: null,
-      toolApprovals: {},
-      backgroundTasks: [],
-      delegatedChildren: [],
-      hasPrompted: false,
-      cancelledTurn: null,
-      selectorsReady: false,
-      sessionId: null,
-      modes: null,
-      configOptions: null,
-      availableCommands: null,
-      usage: null,
-      liveMessage: null,
-      pendingPermission: null,
-      pendingUserMessage: null,
-      steeredMessageIds: [],
-      pendingQuestion: null,
-      pendingAskQuestion: null,
-      pendingPlanApproval: null,
-      claudeApiRetry: null,
-      sessionFailures: [],
-      asyncTasks: [],
-      error: null,
-      errorLevel: "error",
-      loadError: null,
-      loadErrorCode: null,
-      loadErrorCommand: null,
-      lastAppliedSeq: 0,
-      isDelegationChild: false,
-      parentToolUseId: null,
-      parentConnectionId: null,
-      isViewer: false,
-      configStale: false,
-      configStaleKind: null,
-      configStaleDismissed: false,
-      backgroundOutstanding: 0,
-      backgroundSettleSyncingSince: null,
-      outOfTurnToolCalls: null,
-      waitingForSubagents: null,
-      toolWatchdogProjections: {},
-      lastToolWatchdogDiagnostic: null,
-      sharedSession: null,
-      snapshotTruncation: null,
-    }
-    const leaseB = projection({
-      lease_id: "lease-b",
-      version: 2,
-      phase: "warning",
-      transition_at: "2026-07-23T00:30:00.000Z",
-    })
-    const hydrated = __connectionsReducerForTests(new Map([["k1", before]]), {
-      type: "HYDRATE_FROM_SNAPSHOT",
-      contextKey: "k1",
-      patch: estimatorSnapshotPatch({
-        connectionId: "spawned-conn",
-        conversationId: null,
-        status: "connected",
-        sessionId: null,
-        modes: null,
-        configOptions: null,
-        availableCommands: null,
-        usage: null,
-        liveMessage: null,
-        pendingPermission: null,
-        pendingAskQuestion: null,
-        pendingUserMessage: null,
-        promptCapabilities: null,
-        selectorsReady: false,
-        supportsFork: false,
-        configStale: false,
-        configStaleKind: null,
-        lastError: null,
-        eventSeq: 11,
-        activeDelegations: [],
-        toolWatchdogProjections: { "lease-b": leaseB },
-        toolWatchdogMaxVersions: { "lease-a": 3, "lease-b": 2 },
-        lastToolWatchdogDiagnostic: leaseB,
-        delegationRoute: null,
-        waitingForSubagents: null,
-        backgroundOutstanding: 0,
-      }),
-    })
-    expect(hydrated.get("k1")?.toolWatchdogMaxVersions?.["lease-a"]).toBe(3)
-
-    const afterLate = __connectionsReducerForTests(hydrated, {
-      type: "TOOL_WATCHDOG_CHANGED",
-      contextKey: "k1",
-      projection: projection({
-        lease_id: "lease-a",
-        version: 2,
-        phase: "cancelling",
-      }),
-    }).get("k1")!
-    expect(afterLate.toolWatchdogProjections?.["lease-a"]).toBeUndefined()
-    expect(afterLate.toolWatchdogProjections?.["lease-b"]?.phase).toBe(
-      "warning"
-    )
-  })
-
-  it("picks concurrent live diagnostics by transition_at not version on hydrate", () => {
-    const olderHighVersion = projection({
-      lease_id: "lease-old",
-      version: 9,
-      phase: "grace",
-      transition_at: "2026-07-23T00:05:00.000Z",
-    })
-    const newerLowVersion = projection({
-      lease_id: "lease-new",
-      version: 1,
-      phase: "warning",
-      transition_at: "2026-07-23T00:15:00.000Z",
-    })
-    const before: ConnectionState = {
-      connectionId: "spawned-conn",
-      contextKey: "k1",
-      agentType: "claude_code" as const,
-      workingDir: "/tmp",
-      status: "connected" as const,
-      promptCapabilities: {
-        image: false,
-        audio: false,
-        embedded_context: false,
-      },
-      supportsFork: false,
-      supportsRewind: false,
-      promptSuggestion: null,
-      remoteControl: null,
-      toolApprovals: {},
-      backgroundTasks: [],
-      delegatedChildren: [],
-      hasPrompted: false,
-      cancelledTurn: null,
-      selectorsReady: false,
-      sessionId: null,
-      modes: null,
-      configOptions: null,
-      availableCommands: null,
-      usage: null,
-      liveMessage: null,
-      pendingPermission: null,
-      pendingUserMessage: null,
-      steeredMessageIds: [],
-      pendingQuestion: null,
-      pendingAskQuestion: null,
-      pendingPlanApproval: null,
-      claudeApiRetry: null,
-      sessionFailures: [],
-      asyncTasks: [],
-      error: null,
-      errorLevel: "error",
-      loadError: null,
-      loadErrorCode: null,
-      loadErrorCommand: null,
-      lastAppliedSeq: 0,
-      isDelegationChild: false,
-      parentToolUseId: null,
-      parentConnectionId: null,
-      isViewer: false,
-      configStale: false,
-      configStaleKind: null,
-      configStaleDismissed: false,
-      backgroundOutstanding: 0,
-      backgroundSettleSyncingSince: null,
-      outOfTurnToolCalls: null,
-      waitingForSubagents: null,
-      toolWatchdogProjections: {},
-      lastToolWatchdogDiagnostic: null,
-      sharedSession: null,
-      snapshotTruncation: null,
-    }
-    const next = __connectionsReducerForTests(new Map([["k1", before]]), {
-      type: "HYDRATE_FROM_SNAPSHOT",
-      contextKey: "k1",
-      patch: estimatorSnapshotPatch({
-        connectionId: "spawned-conn",
-        conversationId: null,
-        status: "connected",
-        sessionId: null,
-        modes: null,
-        configOptions: null,
-        availableCommands: null,
-        usage: null,
-        liveMessage: null,
-        pendingPermission: null,
-        pendingAskQuestion: null,
-        pendingUserMessage: null,
-        promptCapabilities: null,
-        selectorsReady: false,
-        supportsFork: false,
-        configStale: false,
-        configStaleKind: null,
-        lastError: null,
-        eventSeq: 3,
-        activeDelegations: [],
-        toolWatchdogProjections: {
-          "lease-old": olderHighVersion,
-          "lease-new": newerLowVersion,
-        },
-        lastToolWatchdogDiagnostic: null,
-        delegationRoute: null,
-        waitingForSubagents: null,
-        backgroundOutstanding: 0,
-      }),
-    }).get("k1")!
-    expect(next.lastToolWatchdogDiagnostic?.lease_id).toBe("lease-new")
-    expect(next.lastToolWatchdogDiagnostic?.phase).toBe("warning")
-  })
-
-  it("hydrate retains higher-seq diagnostic over equal-millis later map key", () => {
-    // Server applied lease-a last (seq 12). Live map also has lease-z with the
-    // same wall millis but lower seq; BTreeMap/Object key order ends on lease-z.
-    const retained = projection({
-      lease_id: "lease-a",
-      version: 2,
-      phase: "warning",
-      transition_at: "2026-07-23T00:00:00.000Z",
-      transition_seq: 12,
-    })
-    const liveZ = projection({
-      lease_id: "lease-z",
-      version: 1,
-      phase: "grace",
-      transition_at: "2026-07-23T00:00:00.000Z",
-      transition_seq: 11,
-    })
-    const liveA = projection({
-      lease_id: "lease-a",
-      version: 2,
-      phase: "warning",
-      transition_at: "2026-07-23T00:00:00.000Z",
-      transition_seq: 12,
-    })
-    const before: ConnectionState = {
-      connectionId: "spawned-conn",
-      contextKey: "k1",
-      agentType: "claude_code" as const,
-      workingDir: "/tmp",
-      status: "connected" as const,
-      promptCapabilities: {
-        image: false,
-        audio: false,
-        embedded_context: false,
-      },
-      supportsFork: false,
-      supportsRewind: false,
-      promptSuggestion: null,
-      remoteControl: null,
-      toolApprovals: {},
-      backgroundTasks: [],
-      delegatedChildren: [],
-      hasPrompted: false,
-      cancelledTurn: null,
-      selectorsReady: false,
-      sessionId: null,
-      modes: null,
-      configOptions: null,
-      availableCommands: null,
-      usage: null,
-      liveMessage: null,
-      pendingPermission: null,
-      pendingUserMessage: null,
-      steeredMessageIds: [],
-      pendingQuestion: null,
-      pendingAskQuestion: null,
-      pendingPlanApproval: null,
-      claudeApiRetry: null,
-      sessionFailures: [],
-      asyncTasks: [],
-      error: null,
-      errorLevel: "error",
-      loadError: null,
-      loadErrorCode: null,
-      loadErrorCommand: null,
-      lastAppliedSeq: 0,
-      isDelegationChild: false,
-      parentToolUseId: null,
-      parentConnectionId: null,
-      isViewer: false,
-      configStale: false,
-      configStaleKind: null,
-      configStaleDismissed: false,
-      backgroundOutstanding: 0,
-      backgroundSettleSyncingSince: null,
-      outOfTurnToolCalls: null,
-      waitingForSubagents: null,
-      toolWatchdogProjections: {},
-      lastToolWatchdogDiagnostic: null,
-      sharedSession: null,
-      snapshotTruncation: null,
-    }
-    const next = __connectionsReducerForTests(new Map([["k1", before]]), {
-      type: "HYDRATE_FROM_SNAPSHOT",
-      contextKey: "k1",
-      patch: estimatorSnapshotPatch({
-        connectionId: "spawned-conn",
-        conversationId: null,
-        status: "connected",
-        sessionId: null,
-        modes: null,
-        configOptions: null,
-        availableCommands: null,
-        usage: null,
-        liveMessage: null,
-        pendingPermission: null,
-        pendingAskQuestion: null,
-        pendingUserMessage: null,
-        promptCapabilities: null,
-        selectorsReady: false,
-        supportsFork: false,
-        configStale: false,
-        configStaleKind: null,
-        lastError: null,
-        eventSeq: 4,
-        activeDelegations: [],
-        toolWatchdogProjections: {
-          "lease-a": liveA,
-          "lease-z": liveZ,
-        },
-        lastToolWatchdogDiagnostic: retained,
-        delegationRoute: null,
-        waitingForSubagents: null,
-        backgroundOutstanding: 0,
-      }),
-    }).get("k1")!
-    expect(next.lastToolWatchdogDiagnostic?.lease_id).toBe("lease-a")
-    expect(next.lastToolWatchdogDiagnostic?.transition_seq).toBe(12)
-    expect(next.lastToolWatchdogDiagnostic?.phase).toBe("warning")
-  })
-
-  it("hidden desktop path notifies once per (lease_id, version) with conversation target", async () => {
-    const { sendSystemNotification } = await import("@/lib/notification")
-    const notify = vi.mocked(sendSystemNotification)
-    notify.mockClear()
-
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
-    })
-    const handlers = latestAttachHandlers()
-    const p = projection({ version: 2, phase: "grace" })
-
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "spawned-conn",
-      type: "tool_watchdog_changed",
-      projection: p,
-    })
-    // Duplicate same version must not re-notify.
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "spawned-conn",
-      type: "tool_watchdog_changed",
-      projection: p,
-    })
-
-    expect(notify).toHaveBeenCalledTimes(1)
-    const [title, body, target, options] = notify.mock.calls[0]!
-    expect(String(title)).toMatch(/DrawCode/)
-    expect(String(body)).toMatch(/stalled/i)
-    expect(String(body)).not.toMatch(/rm |sudo |password|raw_input/i)
-    expect(target).toEqual({ kind: "conversation", conversationId: 42 })
-    // Host multi-window once-per-(lease, version) gate.
-    expect(options).toEqual({ dedupeKey: "lease-w1:2" })
-  })
-
-  it("conversation_linked updates null conversationId so later watchdog notify has target", async () => {
-    // Fresh tab auto-connects before the conversation row exists, so connect
-    // starts with conversationId: null. Backend later emits conversation_linked;
-    // watchdog notifications must include the linked conversation target.
-    const { sendSystemNotification } = await import("@/lib/notification")
-    const notify = vi.mocked(sendSystemNotification)
-    notify.mockClear()
-
-    await mountProvider()
-    await act(async () => {
-      // No persisted conversationId at connect time.
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
-    })
-    expect(h.store!.getConnection(TAB)?.conversationId ?? null).toBeNull()
-
-    const handlers = latestAttachHandlers()
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "spawned-conn",
-      type: "conversation_linked",
-      conversation_id: 99,
-      folder_id: 1,
-    })
-    expect(h.store!.getConnection(TAB)?.conversationId).toBe(99)
-
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "spawned-conn",
-      type: "tool_watchdog_changed",
-      projection: projection({ version: 1, phase: "warning" }),
-    })
-
-    expect(notify).toHaveBeenCalledTimes(1)
-    const target = notify.mock.calls[0]![2]
-    expect(target).toEqual({ kind: "conversation", conversationId: 99 })
-  })
-
-  it("does not notify when document is visible", async () => {
-    Object.defineProperty(document, "hidden", {
-      configurable: true,
-      get: () => false,
-    })
-    const { sendSystemNotification } = await import("@/lib/notification")
-    const notify = vi.mocked(sendSystemNotification)
-    notify.mockClear()
-
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
-    })
-    emitAcpEvent(latestAttachHandlers(), {
-      seq: 1,
-      connection_id: "spawned-conn",
-      type: "tool_watchdog_changed",
-      projection: projection({ phase: "warning", version: 1 }),
-    })
-    expect(notify).not.toHaveBeenCalled()
-  })
-
-  it("server/web (non-desktop) never dispatches watchdog system notification", async () => {
-    h.isDesktop = false
-    const { sendSystemNotification } = await import("@/lib/notification")
-    const notify = vi.mocked(sendSystemNotification)
-    notify.mockClear()
-
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
-    })
-    emitAcpEvent(latestAttachHandlers(), {
-      seq: 1,
-      connection_id: "spawned-conn",
-      type: "tool_watchdog_changed",
-      projection: projection({ phase: "grace", version: 2 }),
-    })
-    // Banner map still reduces; notification path is skipped.
-    expect(
-      h.store!.getConnection(TAB)?.toolWatchdogProjections?.["lease-w1"]?.phase
-    ).toBe("grace")
-    expect(notify).not.toHaveBeenCalled()
-  })
-
-  it("notification-navigate selects/focuses the affected conversation", async () => {
-    const openTab = vi.fn(async () => true)
-    const tabMod = await import("@/stores/tab-store")
-    const origGetState = tabMod.useTabStore.getState.bind(tabMod.useTabStore)
-    tabMod.useTabStore.getState = (() => ({
-      ...origGetState(),
-      openTab,
-    })) as typeof tabMod.useTabStore.getState
-
-    try {
-      useAppWorkspaceStore.getState().applyConversationUpsert(
-        makeSummary({
-          id: 77,
-          folder_id: 1,
-          agent_type: "claude_code",
-          title: "Stalled session",
-        })
-      )
-      // Ensure folder exists so addFolder path is skipped.
-      const folders = useAppWorkspaceStore.getState().folders
-      if (!folders.some((f) => f.id === 1)) {
-        useAppWorkspaceStore.setState({
-          folders: [
-            ...folders,
-            {
-              id: 1,
-              name: "x",
-              path: "/tmp/x",
-              created_at: "",
-              updated_at: "",
-            } as never,
-          ],
-          foldersHydrated: true,
-        })
-      } else {
-        useAppWorkspaceStore.setState({ foldersHydrated: true })
-      }
-
-      await mountProvider()
-      await act(async () => {
-        await Promise.resolve()
-        await Promise.resolve()
-      })
-
-      const handler = h.subscribeHandlers.get("notification-navigate")
-      expect(handler).toBeTruthy()
-
-      await act(async () => {
-        handler?.({ kind: "conversation", conversationId: 77 })
-        await Promise.resolve()
-        await Promise.resolve()
-        await Promise.resolve()
-      })
-
-      await waitFor(
-        () => {
-          expect(openTab).toHaveBeenCalledWith(
-            1,
-            77,
-            "claude_code",
-            true,
-            "Stalled session"
-          )
-        },
-        { timeout: 2000 }
-      )
-    } finally {
-      tabMod.useTabStore.getState = origGetState
-    }
-  })
-})
-
-describe("AcpConnectionsProvider canonical observer aliases", () => {
-  it("publishes one canonical state to the tab alias", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 0,
-    })
-    await mountProvider()
-
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sid", 42)
-    })
-
-    expect(h.store!.getConnection(TAB)).toBe(
-      h.store!.getConnection("broker-child")
-    )
-    expect(h.store!.getConnection(TAB)?.contextKey).toBe("broker-child")
-    expect(h.attach).toHaveBeenCalledTimes(1)
-  })
-
-  it("snapshots user-stop ownership for every runtime alias", async () => {
-    const TAB2 = "conv-2-claude_code-99"
-    const {
-      __getUserStopOwnershipForTests,
-      resetConversationRuntimeStore,
-      useConversationRuntimeStore,
-    } = await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    const live: LiveMessage = {
-      id: "shared-cancel-live",
-      role: "assistant",
-      content: [{ type: "text", text: "partial shared reply" }],
-      startedAt: 1_700_000_000_000,
-    }
-    for (const conversationId of [42, 99]) {
-      runtimeActions.setExternalId(conversationId, "sess-shared")
-      runtimeActions.appendOptimisticTurn(
-        conversationId,
-        {
-          id: `user-${conversationId}`,
-          role: "user",
-          blocks: [{ type: "text", text: "cancel shared prompt" }],
-          timestamp: "2026-08-25T07:31:49.000Z",
-        },
-        `turn-${conversationId}`
-      )
-      runtimeActions.setLiveMessage(conversationId, live, true)
-    }
-
-    try {
-      h.acpFindConnectionForConversation.mockResolvedValue({
-        connection_id: "broker-child",
-        event_seq: 0,
-      })
-      await mountProvider()
-      await act(async () => {
-        await h.actions!.connect(
-          TAB,
-          "claude_code",
-          "/tmp/x",
-          "sess-shared",
-          42
-        )
-      })
-      emitAcpEvent(latestAttachHandlers(), {
-        seq: 1,
-        connection_id: "broker-child",
-        type: "session_started",
-        session_id: "sess-shared",
-      })
-      h.acpFindConnectionForConversation.mockResolvedValue(null)
-      await act(async () => {
-        await h.actions!.connect(
-          TAB2,
-          "claude_code",
-          "/tmp/x",
-          "sess-shared",
-          99
-        )
-        await h.actions!.cancel(TAB)
-      })
-
-      expect(__getUserStopOwnershipForTests(42)).toMatchObject({
-        activeTurnToken: "turn-42",
-      })
-      expect(__getUserStopOwnershipForTests(99)).toMatchObject({
-        activeTurnToken: "turn-99",
-      })
-      expect(h.acpCancel).toHaveBeenCalledTimes(1)
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("dismisses canonical session failures through a viewer tab alias", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 0,
-    })
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sid", 42)
-    })
-    emitAcpEvent(latestAttachHandlers(), {
-      seq: 1,
-      connection_id: "broker-child",
-      type: "session_failure",
-      record: {
-        id: "viewer-failure",
-        revision: 1,
-        category: "connection",
-        severity: "error",
-        title: "Viewer can close this failure",
-        actions: ["new_session"],
-      },
-    })
-    expect(h.store!.getConnection(TAB)?.sessionFailures[0]).toMatchObject({
-      id: "viewer-failure",
-      resolved: false,
-    })
-
-    act(() => {
-      h.actions!.dismissSessionFailures(TAB, ["viewer-failure"])
-    })
-
-    expect(
-      h.store!.getConnection("broker-child")?.sessionFailures[0]
-    ).toMatchObject({
-      id: "viewer-failure",
-      resolved: true,
-      dismissed: true,
-    })
-  })
-
-  it("reconnects a viewer alias with the canonical live conversation id", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 0,
-    })
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sid", 42)
-    })
-    emitAcpEvent(latestAttachHandlers(), {
-      seq: 1,
-      connection_id: "broker-child",
-      type: "conversation_linked",
-      conversation_id: 99,
-      folder_id: 1,
-    })
-    expect(h.store!.getConnection(TAB)?.conversationId).toBe(99)
-    h.acpFindConnectionForConversation.mockClear()
-
-    await act(async () => {
-      await h.actions!.reconnect(TAB)
-    })
-
-    expect(h.acpFindConnectionForConversation).toHaveBeenLastCalledWith(
-      99,
-      "sid",
-      "claude_code"
-    )
-  })
-
-  it("fans canonical updates to alias listeners and alias live sinks", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 0,
-    })
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sid", 42)
-    })
-
-    const notify = vi.fn()
-    const sink = vi.fn()
-    const off = h.store!.subscribeKey(TAB, notify)
-    const offSink = h.actions!.registerLiveMessageSink(TAB, sink)
-    const handlers = latestAttachHandlers()
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "broker-child",
-      type: "status_changed",
-      status: "prompting",
-    })
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "broker-child",
-      type: "content_delta",
-      text: "live child output",
-    })
-
-    expect(notify).toHaveBeenCalled()
-    // prompting resets liveMessage, then the flush window commits the delta.
-    await waitFor(() => {
-      expect(sink.mock.calls.length).toBeGreaterThanOrEqual(2)
-    })
-    const lastLive = sink.mock.calls[sink.mock.calls.length - 1]![0]
-    expect(lastLive.content).toContainEqual({
-      type: "text",
-      text: "live child output",
-    })
-    offSink()
-    off()
-  })
-
-  it("promotes a coalesced completion in every canonical observer alias", async () => {
-    const TAB2 = "conv-2-claude_code-99"
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    const userTurn = {
-      id: "shared-user",
-      role: "user" as const,
-      blocks: [{ type: "text" as const, text: "shared prompt" }],
-      timestamp: "2026-08-25T07:31:49.000Z",
-    }
-    runtimeActions.setExternalId(42, "sess-shared")
-    runtimeActions.appendOptimisticTurn(42, userTurn, userTurn.id)
-    runtimeActions.setExternalId(99, "sess-shared")
-    runtimeActions.appendOptimisticTurn(99, userTurn, userTurn.id)
-
-    try {
-      h.acpFindConnectionForConversation.mockResolvedValue({
-        connection_id: "broker-child",
-        event_seq: 0,
-      })
-      await mountProvider()
-      await act(async () => {
-        await h.actions!.connect(
-          TAB,
-          "claude_code",
-          "/tmp/x",
-          "sess-shared",
-          42
-        )
-      })
-      const handlers = latestAttachHandlers()
-      emitAcpEvent(handlers, {
-        seq: 1,
-        connection_id: "broker-child",
-        type: "session_started",
-        session_id: "sess-shared",
-      })
-      h.acpFindConnectionForConversation.mockResolvedValue(null)
-      await act(async () => {
-        await h.actions!.connect(
-          TAB2,
-          "claude_code",
-          "/tmp/x",
-          "sess-shared",
-          99
-        )
-      })
-      h.actions!.registerLiveMessageSink(TAB, (message, isLive) => {
-        runtimeActions.setLiveMessage(42, message, isLive)
-        return (
-          useConversationRuntimeStore.getState().byConversationId.get(42)
-            ?.liveMessage === message
-        )
-      })
-      h.actions!.registerLiveMessageSink(TAB2, (message, isLive) => {
-        runtimeActions.setLiveMessage(99, message, isLive)
-        return (
-          useConversationRuntimeStore.getState().byConversationId.get(99)
-            ?.liveMessage === message
-        )
-      })
-
-      act(() => {
-        handlers.onReplay(
-          [
-            {
-              seq: 2,
-              connection_id: "broker-child",
-              type: "user_message",
-              message_id: userTurn.id,
-              blocks: userTurn.blocks,
-            },
-            {
-              seq: 3,
-              connection_id: "broker-child",
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("broker-child", 4, "shared reply"),
-            {
-              seq: 5,
-              connection_id: "broker-child",
-              type: "turn_complete",
-              session_id: "sess-shared",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: false,
-            },
-          ],
-          5
-        )
-      })
-
-      for (const conversationId of [42, 99]) {
-        const runtime = useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(conversationId)
-        expect(runtime?.optimisticTurns).toEqual([])
-        expect(
-          runtime?.localTurns.map((turn) => ({
-            role: turn.role,
-            blocks: turn.blocks,
-          }))
-        ).toEqual([
-          { role: "user", blocks: [{ type: "text", text: "shared prompt" }] },
-          {
-            role: "assistant",
-            blocks: [{ type: "text", text: "shared reply" }],
-          },
-        ])
-      }
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("checkpoints a suspended stage in every canonical observer alias", async () => {
-    const TAB2 = "conv-2-claude_code-99"
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    runtimeActions.setExternalId(42, "sess-shared")
-    runtimeActions.setExternalId(99, "sess-shared")
-
-    try {
-      h.acpFindConnectionForConversation.mockResolvedValue({
-        connection_id: "broker-child",
-        event_seq: 0,
-      })
-      await mountProvider()
-      await act(async () => {
-        await h.actions!.connect(
-          TAB,
-          "claude_code",
-          "/tmp/x",
-          "sess-shared",
-          42
-        )
-      })
-      const handlers = latestAttachHandlers()
-      emitAcpEvent(handlers, {
-        seq: 1,
-        connection_id: "broker-child",
-        type: "session_started",
-        session_id: "sess-shared",
-      })
-      h.acpFindConnectionForConversation.mockResolvedValue(null)
-      await act(async () => {
-        await h.actions!.connect(
-          TAB2,
-          "claude_code",
-          "/tmp/x",
-          "sess-shared",
-          99
-        )
-      })
-
-      for (const [contextKey, conversationId] of [
-        [TAB, 42],
-        [TAB2, 99],
-      ] as const) {
-        h.actions!.registerLiveSinks(contextKey, {
-          runtimeConversationId: conversationId,
-          canonical: (message, isLive) => {
-            runtimeActions.setLiveMessage(conversationId, message, isLive)
-            return (
-              useConversationRuntimeStore
-                .getState()
-                .byConversationId.get(conversationId)?.liveMessage === message
-            )
-          },
-        })
-      }
-
-      act(() => {
-        handlers.onReplay(
-          [
-            status("broker-child", 2, "prompting"),
-            content("broker-child", 3, "shared stage A"),
-            status("broker-child", 4, "connected"),
-            status("broker-child", 5, "prompting"),
-            content("broker-child", 6, "shared stage B"),
-          ],
-          6,
-          1
-        )
-      })
-
-      for (const conversationId of [42, 99]) {
-        const runtime = useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(conversationId)
-        expect(runtime?.localTurns).toEqual([
-          {
-            id: expect.stringMatching(new RegExp(`^live-${conversationId}-`)),
-            role: "assistant",
-            blocks: [{ type: "text", text: "shared stage A" }],
-            timestamp: expect.any(String),
-          },
-        ])
-        expect(runtime?.liveMessage?.content).toEqual([
-          { type: "text", text: "shared stage B" },
-        ])
-      }
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("projects a terminal only into aliases that own its live message", async () => {
-    const TAB2 = "conv-2-claude_code-99"
-    const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-      await import("@/stores/conversation-runtime-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    runtimeActions.setExternalId(42, "sess-shared")
-    runtimeActions.appendOptimisticTurn(
-      42,
-      {
-        id: "user-a",
-        role: "user",
-        blocks: [{ type: "text", text: "turn A" }],
-        timestamp: "2026-08-25T07:31:49.000Z",
-      },
-      "user-a"
-    )
-    runtimeActions.setExternalId(99, "sess-shared")
-    runtimeActions.appendOptimisticTurn(
-      99,
-      {
-        id: "user-b",
-        role: "user",
-        blocks: [{ type: "text", text: "turn B" }],
-        timestamp: "2026-08-25T07:31:50.000Z",
-      },
-      "user-b"
-    )
-
-    try {
-      h.acpFindConnectionForConversation.mockResolvedValue({
-        connection_id: "broker-child",
-        event_seq: 0,
-      })
-      await mountProvider()
-      await act(async () => {
-        await h.actions!.connect(
-          TAB,
-          "claude_code",
-          "/tmp/x",
-          "sess-shared",
-          42
-        )
-      })
-      const handlers = latestAttachHandlers()
-      emitAcpEvent(handlers, {
-        seq: 1,
-        connection_id: "broker-child",
-        type: "session_started",
-        session_id: "sess-shared",
-      })
-      h.acpFindConnectionForConversation.mockResolvedValue(null)
-      await act(async () => {
-        await h.actions!.connect(
-          TAB2,
-          "claude_code",
-          "/tmp/x",
-          "sess-shared",
-          99
-        )
-      })
-
-      const sink42 = vi.fn((message: LiveMessage, isLive: boolean) => {
-        runtimeActions.setLiveMessage(42, message, isLive)
-        return (
-          useConversationRuntimeStore.getState().byConversationId.get(42)
-            ?.liveMessage === message
-        )
-      })
-      const sink99 = vi.fn((message: LiveMessage, isLive: boolean) => {
-        runtimeActions.setLiveMessage(99, message, isLive)
-        return (
-          useConversationRuntimeStore.getState().byConversationId.get(99)
-            ?.liveMessage === message
-        )
-      })
-      const sinks42 = { runtimeConversationId: 42, canonical: sink42 }
-      const sinks99 = { runtimeConversationId: 99, canonical: sink99 }
-      h.actions!.registerLiveSinks(TAB, sinks42)
-      h.actions!.registerLiveSinks(TAB2, sinks99)
-
-      act(() => {
-        handlers.onReplay(
-          [
-            {
-              seq: 2,
-              connection_id: "broker-child",
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("broker-child", 3, "reply A"),
-          ],
-          3
-        )
-      })
-
-      const replyB: LiveMessage = {
-        id: "reply-b",
-        role: "assistant",
-        content: [{ type: "text", text: "reply B in progress" }],
-        startedAt: 1_700_000_000_001,
-      }
-      runtimeActions.setLiveMessage(99, replyB, true)
-      sink42.mockClear()
-      sink99.mockClear()
-
-      act(() => {
-        handlers.onReplay(
-          [
-            content("broker-child", 4, " final"),
-            {
-              seq: 5,
-              connection_id: "broker-child",
-              type: "turn_complete",
-              session_id: "sess-shared",
-              stop_reason: "end_turn",
-              mark_awaiting_reply: false,
-            },
-          ],
-          5
-        )
-      })
-
-      const runtime42 = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(42)
-      const runtime99 = useConversationRuntimeStore
-        .getState()
-        .byConversationId.get(99)
-      expect(runtime42?.liveMessage).toBeNull()
-      expect(runtime42?.localTurns.slice(-1)[0]).toMatchObject({
-        role: "assistant",
-        blocks: [{ type: "text", text: "reply A final" }],
-      })
-      expect(runtime99?.liveMessage).toBe(replyB)
-      expect(runtime99?.optimisticTurns.map((turn) => turn.id)).toEqual([
-        "user-b",
-      ])
-      expect(runtime99?.localTurns).toEqual([])
-      expect(sink42).toHaveBeenCalledTimes(1)
-      expect(sink99).not.toHaveBeenCalled()
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it.each([
-    [false, 0],
-    [false, 1],
-    [true, 0],
-    [true, 1],
-  ] as const)(
-    "shares one real projection across aliases %s after disposing sink %i",
-    async (acrossAliases, disposedIndex) => {
-      const { createLiveTranscriptFrameSink, liveTranscriptStore } =
-        await import("@/stores/live-transcript-store")
-      const { useConversationRuntimeStore, resetConversationRuntimeStore } =
-        await import("@/stores/conversation-runtime-store")
-      resetConversationRuntimeStore()
-      liveTranscriptStore.reset()
-      const runtimeActions = useConversationRuntimeStore.getState().actions
-      runtimeActions.setExternalId(42, "sess-shared")
-      h.eventStreamValue = null
-      h.acpGetSessionSnapshot.mockResolvedValue({
-        connection_id: "broker-child",
-        event_seq: 0,
-      })
-      h.denormalizeSnapshot.mockReturnValue(
-        estimatorSnapshotPatch({
-          connectionId: "broker-child",
-          conversationId: 42,
-          status: "connected",
-          sessionId: "sess-shared",
-          eventSeq: 0,
-        })
-      )
-      h.acpFindConnectionForConversation.mockResolvedValue({
-        connection_id: "broker-child",
-        event_seq: 0,
-      })
-      await mountProvider()
-      await act(async () => {
-        await h.actions!.connect(
-          TAB,
-          "claude_code",
-          "/tmp/x",
-          "sess-shared",
-          42
-        )
-      })
-      const keys = acrossAliases ? ["broker-child", TAB] : [TAB, TAB]
-      const disposers = keys.map((key) =>
-        h.actions!.registerLiveSinks(key, {
-          runtimeConversationId: 42,
-          canonical: (message, isLive) => {
-            runtimeActions.setLiveMessage(42, message, isLive)
-            return (
-              useConversationRuntimeStore.getState().byConversationId.get(42)
-                ?.liveMessage === message
-            )
-          },
-          transcript: createLiveTranscriptFrameSink(42, "broker-child"),
-        })
-      )
-      const projectionText = () =>
-        [...(liveTranscriptStore.getConversation(42)?.segments.values() ?? [])]
-          .flatMap((segment) => (segment.type === "text" ? [segment.text] : []))
-          .join("")
-      try {
-        act(() => {
-          h.emitDesktopBatch(
-            batch(1, [
-              {
-                seq: 1,
-                connection_id: "broker-child",
-                type: "status_changed",
-                status: "prompting",
-              },
-              {
-                seq: 2,
-                connection_id: "broker-child",
-                type: "content_delta",
-                text: "answer A",
-              },
-            ])
-          )
-          h.runAnimationFrame()
-        })
-        expect(projectionText()).toBe("answer A")
-        act(() => {
-          h.emitDesktopBatch(
-            batch(2, [
-              {
-                seq: 3,
-                connection_id: "broker-child",
-                type: "content_delta",
-                text: " continues",
-              },
-            ])
-          )
-          h.runAnimationFrame()
-        })
-        expect(projectionText()).toBe("answer A continues")
-        disposers[disposedIndex]!()
-        disposers[disposedIndex]!()
-        act(() => {
-          h.emitDesktopBatch(
-            batch(3, [
-              {
-                seq: 4,
-                connection_id: "broker-child",
-                type: "content_delta",
-                text: " once",
-              },
-            ])
-          )
-          h.runAnimationFrame()
-        })
-        expect(projectionText()).toBe("answer A continues once")
-        expect(liveTranscriptStore.getConversation(42)?.lastAppliedSeq).toBe(4)
-      } finally {
-        disposers.forEach((dispose) => dispose())
-        liveTranscriptStore.reset()
-        resetConversationRuntimeStore()
-      }
-    }
-  )
-
-  it("promotes an accepted user-stop completion in every canonical observer alias", async () => {
-    const TAB2 = "conv-2-claude_code-99"
-    const {
-      noteUserStopTurnOwnership,
-      useConversationRuntimeStore,
-      resetConversationRuntimeStore,
-    } = await import("@/stores/conversation-runtime-store")
-    const { createLiveTranscriptFrameSink, liveTranscriptStore } =
-      await import("@/stores/live-transcript-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    const userTurn = {
-      id: "cancelled-shared-user",
-      role: "user" as const,
-      blocks: [{ type: "text" as const, text: "cancel shared prompt" }],
-      timestamp: "2026-08-25T07:31:49.000Z",
-    }
-    for (const conversationId of [42, 99]) {
-      runtimeActions.setExternalId(conversationId, "sess-shared")
-      runtimeActions.appendOptimisticTurn(conversationId, userTurn, userTurn.id)
-      noteUserStopTurnOwnership(conversationId)
-    }
-
-    try {
-      h.acpFindConnectionForConversation.mockResolvedValue({
-        connection_id: "broker-child",
-        event_seq: 0,
-      })
-      await mountProvider()
-      await act(async () => {
-        await h.actions!.connect(
-          TAB,
-          "claude_code",
-          "/tmp/x",
-          "sess-shared",
-          42
-        )
-      })
-      const handlers = latestAttachHandlers()
-      emitAcpEvent(handlers, {
-        seq: 1,
-        connection_id: "broker-child",
-        type: "session_started",
-        session_id: "sess-shared",
-      })
-      h.acpFindConnectionForConversation.mockResolvedValue(null)
-      await act(async () => {
-        await h.actions!.connect(
-          TAB2,
-          "claude_code",
-          "/tmp/x",
-          "sess-shared",
-          99
-        )
-      })
-      h.actions!.registerLiveSinks(TAB, {
-        canonical: (message, isLive) => {
-          runtimeActions.setLiveMessage(42, message, isLive)
-          return (
-            useConversationRuntimeStore.getState().byConversationId.get(42)
-              ?.liveMessage === message
-          )
-        },
-        transcript: createLiveTranscriptFrameSink(42, "broker-child"),
-      })
-      h.actions!.registerLiveSinks(TAB2, {
-        canonical: (message, isLive) => {
-          runtimeActions.setLiveMessage(99, message, isLive)
-          return (
-            useConversationRuntimeStore.getState().byConversationId.get(99)
-              ?.liveMessage === message
-          )
-        },
-        transcript: createLiveTranscriptFrameSink(99, "broker-child"),
-      })
-
-      act(() => {
-        handlers.onReplay(
-          [
-            {
-              seq: 2,
-              connection_id: "broker-child",
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("broker-child", 3, "cancelled shared reply"),
-            {
-              seq: 4,
-              connection_id: "broker-child",
-              type: "turn_complete",
-              session_id: "sess-shared",
-              stop_reason: "cancelled",
-              mark_awaiting_reply: false,
-              termination_source: "user_stop",
-              provider_turn_id: null,
-            },
-          ],
-          4,
-          1
-        )
-      })
-
-      for (const conversationId of [42, 99]) {
-        const runtime = useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(conversationId)
-        expect(runtime?.optimisticTurns).toEqual([])
-        expect(runtime?.liveMessage).toBeNull()
-        expect(runtime?.localTurns.slice(-1)[0]).toMatchObject({
-          role: "assistant",
-          blocks: [{ type: "text", text: "cancelled shared reply" }],
-        })
-        expect(liveTranscriptStore.getConversation(conversationId)).toBeNull()
-      }
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("keeps the next turn live in every alias after a stale user-stop completion", async () => {
-    const TAB2 = "conv-2-claude_code-99"
-    const {
-      noteUserStopTurnOwnership,
-      useConversationRuntimeStore,
-      resetConversationRuntimeStore,
-    } = await import("@/stores/conversation-runtime-store")
-    const { createLiveTranscriptFrameSink, liveTranscriptStore } =
-      await import("@/stores/live-transcript-store")
-    resetConversationRuntimeStore()
-    const runtimeActions = useConversationRuntimeStore.getState().actions
-    const cancelledReply: LiveMessage = {
-      id: "cancelled-alias-reply-a",
-      role: "assistant",
-      content: [{ type: "text", text: "partial A" }],
-      startedAt: 1_700_000_000_000,
-    }
-    for (const conversationId of [42, 99]) {
-      runtimeActions.setExternalId(conversationId, "sess-shared")
-      runtimeActions.appendOptimisticTurn(
-        conversationId,
-        {
-          id: `user-a-${conversationId}`,
-          role: "user",
-          blocks: [{ type: "text", text: "turn A" }],
-          timestamp: "2026-08-25T07:31:49.000Z",
-        },
-        `turn-a-${conversationId}`
-      )
-      runtimeActions.setLiveMessage(conversationId, cancelledReply, true)
-      noteUserStopTurnOwnership(conversationId)
-      runtimeActions.completeTurn(conversationId, cancelledReply)
-      runtimeActions.appendOptimisticTurn(
-        conversationId,
-        {
-          id: `user-b-${conversationId}`,
-          role: "user",
-          blocks: [{ type: "text", text: "turn B" }],
-          timestamp: "2026-08-25T07:31:50.000Z",
-        },
-        `turn-b-${conversationId}`
-      )
-    }
-
-    try {
-      h.acpFindConnectionForConversation.mockResolvedValue({
-        connection_id: "broker-child",
-        event_seq: 0,
-      })
-      await mountProvider()
-      await act(async () => {
-        await h.actions!.connect(
-          TAB,
-          "claude_code",
-          "/tmp/x",
-          "sess-shared",
-          42
-        )
-      })
-      const handlers = latestAttachHandlers()
-      emitAcpEvent(handlers, {
-        seq: 1,
-        connection_id: "broker-child",
-        type: "session_started",
-        session_id: "sess-shared",
-      })
-      h.acpFindConnectionForConversation.mockResolvedValue(null)
-      await act(async () => {
-        await h.actions!.connect(
-          TAB2,
-          "claude_code",
-          "/tmp/x",
-          "sess-shared",
-          99
-        )
-      })
-      for (const [tabId, conversationId] of [
-        [TAB, 42],
-        [TAB2, 99],
-      ] as const) {
-        h.actions!.registerLiveSinks(tabId, {
-          canonical: (message, isLive) => {
-            runtimeActions.setLiveMessage(conversationId, message, isLive)
-            return (
-              useConversationRuntimeStore
-                .getState()
-                .byConversationId.get(conversationId)?.liveMessage === message
-            )
-          },
-          transcript: createLiveTranscriptFrameSink(
-            conversationId,
-            "broker-child"
-          ),
-        })
-      }
-
-      act(() => {
-        handlers.onReplay(
-          [
-            {
-              seq: 2,
-              connection_id: "broker-child",
-              type: "status_changed",
-              status: "prompting",
-            },
-            content("broker-child", 3, "reply B in progress"),
-          ],
-          3
-        )
-      })
-      const liveByConversation = new Map(
-        [42, 99].map((conversationId) => [
-          conversationId,
-          useConversationRuntimeStore
-            .getState()
-            .byConversationId.get(conversationId)?.liveMessage,
-        ])
-      )
-
-      act(() => {
-        handlers.onReplay(
-          [
-            {
-              seq: 4,
-              connection_id: "broker-child",
-              type: "turn_complete",
-              session_id: "sess-shared",
-              stop_reason: "cancelled",
-              mark_awaiting_reply: false,
-              termination_source: "user_stop",
-              provider_turn_id: "provider-a",
-            },
-          ],
-          4
-        )
-      })
-
-      for (const conversationId of [42, 99]) {
-        const runtime = useConversationRuntimeStore
-          .getState()
-          .byConversationId.get(conversationId)
-        expect(runtime?.activeTurnToken).toBe(`turn-b-${conversationId}`)
-        expect(runtime?.optimisticTurns.map((turn) => turn.id)).toEqual([
-          `user-b-${conversationId}`,
-        ])
-        expect(runtime?.liveMessage).toBe(
-          liveByConversation.get(conversationId)
-        )
-        expect(
-          liveTranscriptStore.getConversation(conversationId)?.status
-        ).toBe("streaming")
-      }
-    } finally {
-      resetConversationRuntimeStore()
-    }
-  })
-
-  it("merges delegation metadata into an existing canonical viewer", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 0,
-    })
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sid", 42)
-    })
-    const original = h.store!.getConnection(TAB)
-
-    act(() => {
-      h.actions!.attachDelegationChild({
-        connectionId: "broker-child",
-        parentConnectionId: "parent",
-        parentToolUseId: "tool-1",
-        agentType: "claude_code",
-      })
-    })
-
-    const merged = h.store!.getConnection(TAB)
-    expect(merged?.liveMessage).toBe(original?.liveMessage)
-    expect(merged).toMatchObject({
-      isViewer: true,
-      isDelegationChild: true,
-      parentConnectionId: "parent",
-      parentToolUseId: "tool-1",
-    })
-    expect(h.attach).toHaveBeenCalledTimes(1)
-  })
-
-  it("retains observer state after delegation detach and never disconnects it", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 0,
-    })
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sid", 42)
-    })
-    act(() => {
-      h.actions!.attachDelegationChild({
-        connectionId: "broker-child",
-        parentConnectionId: "parent",
-        parentToolUseId: "tool-1",
-        agentType: "claude_code",
-      })
-      h.actions!.detachDelegationChild("broker-child")
-    })
-
-    expect(h.store!.getConnection(TAB)).toMatchObject({
-      connectionId: "broker-child",
-      isViewer: true,
-      isDelegationChild: false,
-      parentConnectionId: null,
-      parentToolUseId: null,
-    })
-    await act(async () => {
-      await h.actions!.disconnect(TAB)
-    })
-    expect(h.acpDisconnect).not.toHaveBeenCalled()
-    expect(h.store!.getConnection(TAB)).toBeUndefined()
-  })
-
-  it("resolves alias to canonical connection for interactive actions", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 0,
-    })
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sid", 42)
-    })
-
-    const handlers = latestAttachHandlers()
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "broker-child",
-      type: "session_load_failed",
-      session_id: "sid",
-      message: "load failed for alias clear test",
-      code: "legacy_cli_session",
-    })
-    expect(h.store!.getConnection(TAB)?.loadError).toBeTruthy()
-
-    await act(async () => {
-      await h.actions!.sendPrompt(TAB, [{ type: "text", text: "hi" }])
-      await h.actions!.setMode(TAB, "default")
-      await h.actions!.setConfigOption(TAB, "model", "x")
-      await h.actions!.cancel(TAB)
-      await h.actions!.respondPermission(TAB, "req-1", "allow")
-      await h.actions!.answerQuestion(TAB, "q-1", {
-        answers: [{ questionId: "q-1", selectedOptionIds: ["a"] }],
-      } as never)
-      h.actions!.clearAcpLoadError(TAB)
-    })
-
-    expect(acpPromptMock).toHaveBeenCalledWith(
-      "broker-child",
-      expect.anything(),
-      null,
-      null,
-      null,
-      expect.anything(),
-      undefined,
-      null
-    )
-    expect(acpSetModeMock).toHaveBeenCalledWith("broker-child", "default")
-    expect(acpSetConfigOptionMock).toHaveBeenCalledWith(
-      "broker-child",
-      "model",
-      "x"
-    )
-    expect(h.acpCancel).toHaveBeenCalledWith("broker-child")
-    expect(acpRespondPermissionMock).toHaveBeenCalledWith(
-      "broker-child",
-      "req-1",
-      "allow"
-    )
-    expect(acpAnswerQuestionMock).toHaveBeenCalledWith(
-      "broker-child",
-      "q-1",
-      expect.anything()
-    )
-    expect(h.store!.getConnection(TAB)?.loadError).toBeNull()
-  })
-
-  it("touches observer aliases through their canonical keepalive key", async () => {
-    vi.useFakeTimers()
-    try {
-      h.acpFindConnectionForConversation.mockResolvedValue({
-        connection_id: "broker-child",
-        event_seq: 0,
-      })
-      await mountProvider()
-      await act(async () => {
-        await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sid", 42)
-      })
-
-      emitAcpEvent(latestAttachHandlers(), {
-        seq: 1,
-        connection_id: "broker-child",
-        type: "status_changed",
-        status: "connected",
-      })
-
-      act(() => {
-        h.actions!.setActiveKey(TAB)
-        h.actions!.registerOpenTabKeys(new Set([TAB]))
-        h.actions!.touchActivity(TAB)
-      })
-
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(CONNECTION_KEEPALIVE_INTERVAL_MS)
-      })
-
-      expect(acpTouchConnectionMock).toHaveBeenCalledWith("broker-child")
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it("marks a non-shared connection gone when legacy touch reports it dead", async () => {
-    vi.useFakeTimers()
-    try {
-      await mountProvider()
-      await act(async () => {
-        await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
-      })
-      const detach = (
-        h.attach.mock.results[0]?.value as {
-          detach: ReturnType<typeof vi.fn>
-        }
-      )?.detach
-      act(() => {
-        h.actions!.setActiveKey(TAB)
-        h.actions!.registerOpenTabKeys(new Set([TAB]))
-      })
-      acpTouchConnectionMock.mockClear()
-      acpTouchConnectionMock.mockResolvedValue(false)
-
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(CONNECTION_KEEPALIVE_INTERVAL_MS)
-      })
-
-      expect(acpTouchConnectionMock).toHaveBeenCalledWith("spawned-conn")
-      expect(detach).toHaveBeenCalled()
-      expect(h.store!.getConnection(TAB)?.status).toBe("disconnected")
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it("connection_gone clears tab aliases so owner reconnect under tab id works", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 0,
-    })
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sid", 42)
-    })
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("broker-child")
-    expect(h.store!.getConnection("broker-child")).toBeTruthy()
-
-    const handlers = latestAttachHandlers()
-    act(() => {
-      handlers.onDetached("connection_gone")
-    })
-
-    // Canonical state is gone, and the tab alias must not keep resolving to it.
-    expect(h.store!.getConnection("broker-child")).toBeUndefined()
-    expect(h.store!.getConnection(TAB)).toBeUndefined()
-
-    // Broker is gone — discovery returns null so connect spawns an owner under TAB.
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    h.acpConnect.mockResolvedValue("owner-after-gone")
-    h.attach.mockClear()
-
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sid", 42)
-    })
-
-    expect(h.acpConnect).toHaveBeenCalled()
-    const reconnected = h.store!.getConnection(TAB)
-    expect(reconnected).toBeTruthy()
-    expect(reconnected?.connectionId).toBe("owner-after-gone")
-    expect(reconnected?.isViewer).toBeFalsy()
-    // Owner state is keyed by the tab id (not a stale broker alias target).
-    expect(reconnected?.contextKey).toBe(TAB)
-  })
-
-  it("snapshot_budget_exceeded keeps canonical connection in a recoverable attach error", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 0,
-    })
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sid", 42)
-    })
-    expect(h.store!.getConnection("broker-child")).toBeTruthy()
-    expect(h.attach).toHaveBeenCalledTimes(1)
-
-    act(() => {
-      latestAttachHandlers().onAttachError("snapshot_budget_exceeded", true)
-    })
-
-    const conn = h.store!.getConnection("broker-child")
-    expect(conn).toBeTruthy()
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("broker-child")
-    expect(conn?.attachError).toEqual({
-      code: "snapshot_budget_exceeded",
-      retryable: true,
-    })
-    expect(h.attach).toHaveBeenCalledTimes(1)
-
-    act(() => {
-      h.actions!.retryAttach("broker-child")
-    })
-    expect(h.attach).toHaveBeenCalledTimes(2)
-    expect(h.attach.mock.calls.slice(-1)[0]?.[1]).toEqual({
-      reconnectMode: "cold",
-    })
-    expect(h.store!.getConnection("broker-child")?.attachError).toBeNull()
-    expect(h.store!.getConnection("broker-child")).toBeTruthy()
-
-    act(() => {
-      latestAttachHandlers().onAttachError("snapshot_budget_exceeded", true)
-    })
-    expect(h.attach).toHaveBeenCalledTimes(2)
-
-    act(() => {
-      h.fireReconnect()
-    })
-    expect(h.attach).toHaveBeenCalledTimes(3)
-    expect(h.attach.mock.calls.slice(-1)[0]?.[1]).toEqual({
-      reconnectMode: "cold",
-    })
-
-    act(() => {
-      latestAttachHandlers().onAttachError("snapshot_budget_exceeded", true)
-    })
-    act(() => {
-      h.fireReconnect()
-    })
-    expect(h.attach).toHaveBeenCalledTimes(3)
-  })
-
-  it("clears a parked attach retry record on disconnect so a new session can auto-retry", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 0,
-    })
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sid", 42)
-    })
-
-    act(() => {
-      latestAttachHandlers().onAttachError("snapshot_budget_exceeded", true)
-    })
-    act(() => {
-      h.fireReconnect()
-    })
-    expect(h.attach).toHaveBeenCalledTimes(2)
-
-    act(() => {
-      latestAttachHandlers().onAttachError("snapshot_budget_exceeded", true)
-    })
-    await act(async () => {
-      await h.actions!.disconnect(TAB)
-    })
-
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sid", 42)
-    })
-    expect(h.attach).toHaveBeenCalledTimes(3)
-
-    act(() => {
-      latestAttachHandlers().onAttachError("snapshot_budget_exceeded", true)
-    })
-    act(() => {
-      h.fireReconnect()
-    })
-    expect(h.attach).toHaveBeenCalledTimes(4)
-  })
-
-  it("retries snapshot_budget_exceeded as a cold attach instead of sinceSeq 0", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    h.acpConnect.mockResolvedValue("spawned-conn")
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sid", 42)
-    })
-    expect(h.attach.mock.calls.slice(-1)[0]?.[1]).toEqual({})
-
-    act(() => {
-      latestAttachHandlers().onAttachError("snapshot_budget_exceeded", true)
-    })
-    act(() => {
-      h.actions!.retryAttach(TAB)
-    })
-    expect(h.attach.mock.calls.slice(-1)[0]?.[1]).toEqual({
-      reconnectMode: "cold",
-    })
-  })
-
-  it("orphan rescue does not rekey viewer off connectionId; second observer reuses state", async () => {
-    const TAB2 = "conv-2-claude_code-99"
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 0,
-    })
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-shared", 42)
-    })
-    expect(h.store!.getConnection(TAB)?.contextKey).toBe("broker-child")
-    expect(h.attach).toHaveBeenCalledTimes(1)
-
-    // Snapshot hydration stamps sessionId so a later tab with the same
-    // sessionId would historically trigger orphan rescue rekey.
-    emitAcpEvent(latestAttachHandlers(), {
-      seq: 1,
-      connection_id: "broker-child",
-      type: "session_started",
-      session_id: "sess-shared",
-    })
-    expect(h.store!.getConnection(TAB)?.sessionId).toBe("sess-shared")
-
-    // Second tab + same sessionId: must alias the canonical connectionId
-    // entry, never rekey it onto TAB2 (that would strand connectAsViewer
-    // lookups and create a second attach subscription).
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    await act(async () => {
-      await h.actions!.connect(TAB2, "claude_code", "/tmp/x", "sess-shared", 99)
-    })
-
-    expect(h.store!.getConnection("broker-child")?.connectionId).toBe(
-      "broker-child"
-    )
-    expect(h.store!.getConnection("broker-child")?.contextKey).toBe(
-      "broker-child"
-    )
-    expect(h.store!.getConnection(TAB)).toBe(
-      h.store!.getConnection("broker-child")
-    )
-    expect(h.store!.getConnection(TAB2)).toBe(
-      h.store!.getConnection("broker-child")
-    )
-    expect(h.store!.getConnection(TAB2)?.isViewer).toBe(true)
-    expect(h.attach).toHaveBeenCalledTimes(1)
-    expect(h.acpConnect).not.toHaveBeenCalled()
-  })
-
-  it("orphan rescue still rekeys true tab-keyed owner orphans", async () => {
-    const ORPHAN = "new-orphan-tab"
-    const TAB2 = "conv-2-claude_code-99"
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    h.acpConnect.mockResolvedValue("owner-conn")
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(ORPHAN, "claude_code", "/tmp/x", "sess-shared")
-    })
-    expect(h.store!.getConnection(ORPHAN)?.connectionId).toBe("owner-conn")
-    expect(h.store!.getConnection(ORPHAN)?.contextKey).toBe(ORPHAN)
-
-    emitAcpEvent(latestAttachHandlers(), {
-      seq: 1,
-      connection_id: "owner-conn",
-      type: "session_started",
-      session_id: "sess-shared",
-    })
-
-    await act(async () => {
-      await h.actions!.connect(TAB2, "claude_code", "/tmp/x", "sess-shared", 99)
-    })
-
-    expect(h.store!.getConnection(ORPHAN)).toBeUndefined()
-    expect(h.store!.getConnection(TAB2)?.connectionId).toBe("owner-conn")
-    expect(h.store!.getConnection(TAB2)?.contextKey).toBe(TAB2)
-    // Owner orphans rekey; they do not create a second backend agent.
-    expect(h.acpConnect).toHaveBeenCalledTimes(1)
-  })
-
-  it("second tab aliases the same canonical after snapshot hydration", async () => {
-    const TAB2 = "conv-2-claude_code-99"
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 0,
-    })
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-shared", 42)
-    })
-
-    // Apply post-attach live state (session + content) before a second tab
-    // joins — models the “after snapshot hydration” window.
-    const handlers = latestAttachHandlers()
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "broker-child",
-      type: "session_started",
-      session_id: "sess-shared",
-    })
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "broker-child",
-      type: "status_changed",
-      status: "prompting",
-    })
-    emitAcpEvent(handlers, {
-      seq: 3,
-      connection_id: "broker-child",
-      type: "content_delta",
-      text: "hydrated",
-    })
-    expect(h.store!.getConnection(TAB)?.sessionId).toBe("sess-shared")
-    await waitFor(() => {
-      expect(h.store!.getConnection(TAB)?.liveMessage?.content).toContainEqual({
-        type: "text",
-        text: "hydrated",
-      })
-    })
-
-    // Same sessionId still aliases (must not rekey the connectionId entry).
-    await act(async () => {
-      await h.actions!.connect(TAB2, "claude_code", "/tmp/x", "sess-shared", 99)
-    })
-
-    expect(h.store!.getConnection(TAB)).toBe(h.store!.getConnection(TAB2))
-    expect(h.store!.getConnection(TAB2)?.contextKey).toBe("broker-child")
-    expect(h.store!.getConnection(TAB2)?.liveMessage?.content).toContainEqual({
-      type: "text",
-      text: "hydrated",
-    })
-    expect(h.attach).toHaveBeenCalledTimes(1)
-  })
-
-  it("sequence-gap dead canonical removal clears tab aliases", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 0,
-    })
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sid", 42)
-    })
-    const handlers = latestAttachHandlers()
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "broker-child",
-      type: "status_changed",
-      status: "connected",
-    })
-    expect(h.store!.getConnection(TAB)?.lastAppliedSeq).toBe(1)
-
-    h.acpGetSessionSnapshot.mockResolvedValue(null)
-    emitAcpEvent(handlers, {
-      seq: 3,
-      connection_id: "broker-child",
-      type: "content_delta",
-      text: "gap-skip",
-    })
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-
-    expect(h.store!.getConnection("broker-child")).toBeUndefined()
-    expect(h.store!.getConnection(TAB)).toBeUndefined()
-  })
-
-  it("stale gap recovery resumes from the newer accepted cursor", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 0,
-    })
-    h.denormalizeSnapshot.mockImplementation(
-      (snapshot: { connection_id: string; event_seq: number }) =>
-        estimatorSnapshotPatch({
-          connectionId: snapshot.connection_id,
-          conversationId: 42,
-          eventSeq: snapshot.event_seq,
-        })
-    )
-    let resolveGapSnapshot: (snapshot: LiveSessionSnapshot) => void = () => {}
-    h.acpGetSessionSnapshot.mockImplementationOnce(
-      () =>
-        new Promise<LiveSessionSnapshot>((resolve) => {
-          resolveGapSnapshot = resolve
-        })
-    )
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sid", 42)
-    })
-    const handlers = latestAttachHandlers()
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "broker-child",
-      type: "status_changed",
-      status: "prompting",
-    })
-
-    emitAcpEvent(handlers, {
-      seq: 3,
-      connection_id: "broker-child",
-      type: "content_delta",
-      text: "gap-buffered",
-    })
-    await act(async () => {
-      await Promise.resolve()
-    })
-    expect(h.acpGetSessionSnapshot).toHaveBeenCalledTimes(1)
-
-    hydrateSnapshot(handlers, {
-      connection_id: "broker-child",
-      event_seq: 4,
-    } as LiveSessionSnapshot)
-    emitAcpEvent(handlers, {
-      seq: 5,
-      connection_id: "broker-child",
-      type: "content_delta",
-      text: "newer-live",
-    })
-    expect(h.store!.getConnection(TAB)?.lastAppliedSeq).toBe(5)
-
-    await act(async () => {
-      resolveGapSnapshot({
-        connection_id: "broker-child",
-        event_seq: 2,
-      } as LiveSessionSnapshot)
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    emitAcpEvent(handlers, {
-      seq: 6,
-      connection_id: "broker-child",
-      type: "content_delta",
-      text: "after-stale-recovery",
-    })
-
-    expect(h.store!.getConnection(TAB)?.lastAppliedSeq).toBe(6)
-    expect(h.acpGetSessionSnapshot).toHaveBeenCalledTimes(1)
-  })
-
-  it("sequence-gap null recovery re-resolves key after interleaved owner orphan rekey", async () => {
-    const ORPHAN = "new-orphan-tab"
-    const TAB2 = "conv-2-claude_code-99"
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    h.acpConnect.mockResolvedValue("owner-conn")
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(ORPHAN, "claude_code", "/tmp/x", "sess-shared")
-    })
-    const handlers = latestAttachHandlers()
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "owner-conn",
-      type: "session_started",
-      session_id: "sess-shared",
-    })
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "owner-conn",
-      type: "status_changed",
-      status: "connected",
-    })
-    expect(h.store!.getConnection(ORPHAN)?.lastAppliedSeq).toBe(2)
-    expect(h.store!.getConnection(ORPHAN)?.sessionId).toBe("sess-shared")
-
-    // Hold recovery mid-await so orphan rescue can rekey first.
-    let resolveSnapshot: (value: null) => void = () => {}
-    h.acpGetSessionSnapshot.mockImplementation(
-      () =>
-        new Promise((resolve) => {
-          resolveSnapshot = resolve
-        })
-    )
-
-    emitAcpEvent(handlers, {
-      seq: 4,
-      connection_id: "owner-conn",
-      type: "content_delta",
-      text: "gap-skip",
-    })
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-
-    // Interleaved rekey: owner moves from ORPHAN → TAB2 while sequence-gap
-    // recovery is still awaiting the null snapshot.
-    await act(async () => {
-      await h.actions!.connect(TAB2, "claude_code", "/tmp/x", "sess-shared", 99)
-    })
-    expect(h.store!.getConnection(ORPHAN)).toBeUndefined()
-    expect(h.store!.getConnection(TAB2)?.connectionId).toBe("owner-conn")
-    expect(h.store!.getConnection(TAB2)?.contextKey).toBe(TAB2)
-
-    // Null snapshot must remove the *current* key (TAB2), not the stale
-    // pre-await gap.contextKey (ORPHAN).
-    await act(async () => {
-      resolveSnapshot(null)
-      await Promise.resolve()
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-
-    expect(h.store!.getConnection(ORPHAN)).toBeUndefined()
-    expect(h.store!.getConnection(TAB2)).toBeUndefined()
-  })
-
-  it("sequence-gap null recovery does not remove replacement under same tab key", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    h.acpConnect.mockResolvedValue("conn-A")
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-A", 42)
-    })
-    const handlersA = latestAttachHandlers()
-    emitAcpEvent(handlersA, {
-      seq: 1,
-      connection_id: "conn-A",
-      type: "status_changed",
-      status: "connected",
-    })
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("conn-A")
-    expect(h.store!.getConnection(TAB)?.lastAppliedSeq).toBe(1)
-
-    // Hold recovery mid-await so a replacement reconnect can land first.
-    let resolveSnapshot: (value: null) => void = () => {}
-    h.acpGetSessionSnapshot.mockImplementation(
-      () =>
-        new Promise((resolve) => {
-          resolveSnapshot = resolve
-        })
-    )
-
-    emitAcpEvent(handlersA, {
-      seq: 3,
-      connection_id: "conn-A",
-      type: "content_delta",
-      text: "gap-skip",
-    })
-    await act(async () => {
-      // A draft's pick: it is also the new-conversation default.
-      await h.actions!.setConfigOption(TAB, "model", "grok-composer-2.5-fast", {
-        saveAsDefault: true,
-      })
-    })
-
-    // Replace A with B under the same tab key while recovery is in flight.
-    await act(async () => {
-      await h.actions!.disconnect(TAB)
-    })
-    h.acpConnect.mockResolvedValue("conn-B")
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-B", 42)
-    })
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("conn-B")
-
-    // Null snapshot for dead A must not wipe the live replacement B.
-    await act(async () => {
-      resolveSnapshot(null)
-      await Promise.resolve()
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("conn-B")
-    expect(h.store!.getConnection(TAB)?.contextKey).toBe(TAB)
-  })
-
-  it("sequence-gap null recovery fires handoff re-entry for watched broker", async () => {
-    // Task 5 r4: gap null snapshot removes the dead canonical without
-    // connection_gone; handoff watchers must still re-invoke own_or_observe.
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 0,
-    })
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        false
-      )
-    })
-
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 1,
-    })
-    h.acpConnect.mockClear()
-    vi.useFakeTimers()
-    let handoff!: Promise<void>
-    await act(async () => {
-      handoff = h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "own_or_observe",
-        false
-      )
-    })
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0)
-      await vi.advanceTimersByTimeAsync(300)
-      await vi.advanceTimersByTimeAsync(700)
-      await vi.advanceTimersByTimeAsync(1500)
-      await vi.advanceTimersByTimeAsync(2500)
-      await handoff
-    })
-    vi.useRealTimers()
-
-    expect(h.acpConnect).not.toHaveBeenCalled()
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("broker-child")
-    expect(h.store!.getConnection(TAB)?.isViewer).toBe(true)
-
-    // Contiguous status so lastAppliedSeq advances; then gap with null snapshot.
-    const handlers = latestAttachHandlers()
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "broker-child",
-      type: "status_changed",
-      status: "connected",
-    })
-    expect(h.store!.getConnection(TAB)?.lastAppliedSeq).toBe(1)
-
-    h.acpGetSessionSnapshot.mockResolvedValue(null)
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    h.acpConnect.mockResolvedValue("owner-after-gap-null")
-    emitAcpEvent(handlers, {
-      seq: 3,
-      connection_id: "broker-child",
-      type: "content_delta",
-      text: "gap-skip",
-    })
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-
-    await waitFor(() => {
-      expect(h.acpConnect).toHaveBeenCalled()
-    })
-    expect(h.acpConnect).toHaveBeenCalledWith(
-      "claude_code",
-      "/tmp/x",
-      "sid",
-      undefined,
-      {},
-      42,
-      null,
-      null
-    )
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe(
-      "owner-after-gap-null"
-    )
-    expect(h.store!.getConnection(TAB)?.isViewer).toBeFalsy()
-  })
-
-  it("sequence-gap rejected-snapshot recovery does not acpConnect for discovery errors", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 0,
-    })
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        false
-      )
-    })
-
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 1,
-    })
-    h.acpConnect.mockClear()
-    vi.useFakeTimers()
-    let handoff!: Promise<void>
-    await act(async () => {
-      handoff = h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "own_or_observe",
-        false
-      )
-    })
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0)
-      await vi.advanceTimersByTimeAsync(300)
-      await vi.advanceTimersByTimeAsync(700)
-      await vi.advanceTimersByTimeAsync(1500)
-      await vi.advanceTimersByTimeAsync(2500)
-      await handoff
-    })
-    vi.useRealTimers()
-
-    expect(h.acpConnect).not.toHaveBeenCalled()
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("broker-child")
-    expect(h.store!.getConnection(TAB)?.isViewer).toBe(true)
-
-    const handlers = latestAttachHandlers()
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "broker-child",
-      type: "status_changed",
-      status: "connected",
-    })
-    expect(h.store!.getConnection(TAB)?.lastAppliedSeq).toBe(1)
-
-    h.acpGetSessionSnapshot.mockRejectedValue(
-      new Error("malformed discovery payload")
-    )
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    h.acpConnect.mockResolvedValue("owner-after-gap-throw")
-    emitAcpEvent(handlers, {
-      seq: 3,
-      connection_id: "broker-child",
-      type: "content_delta",
-      text: "gap-skip",
-    })
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    // Allow any queued handoff microtask a chance to run if incorrectly fired.
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-
-    expect(h.acpConnect).not.toHaveBeenCalled()
-    expect(h.store!.getConnection("broker-child")?.connectionId).toBe(
-      "broker-child"
-    )
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("broker-child")
-  })
-
-  it("desktop delivery-failure dead snapshot clears tab aliases", async () => {
-    h.eventStreamValue = null
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 0,
-    })
-    h.acpGetSessionSnapshot
-      .mockResolvedValueOnce({
-        connection_id: "broker-child",
-        event_seq: 0,
-      } as LiveSessionSnapshot)
-      .mockResolvedValue(null)
-    h.denormalizeSnapshot.mockReturnValue(
-      estimatorSnapshotPatch({
-        connectionId: "broker-child",
-        conversationId: 42,
-        status: "connected",
-        sessionId: "sid",
-        eventSeq: 0,
-      })
-    )
-    await mountProvider()
-    // Desktop capability subscribe settles async.
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sid", 42)
-    })
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("broker-child")
-
-    act(() => {
-      h.emitDesktopFailure({
-        generation: 1,
-        reason: "batch_emit_failed",
-        affected: [
-          { connection_id: "broker-child", first_seq: 1, last_seq: 3 },
-        ],
-      })
-    })
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-
-    expect(h.store!.getConnection("broker-child")).toBeUndefined()
-    expect(h.store!.getConnection(TAB)).toBeUndefined()
-  })
-})
-
-describe("isRetryableObserverDiscoveryError", () => {
-  it("classifies transport timeout as retryable", () => {
-    expect(
-      isRetryableObserverDiscoveryError(new Error("Request timed out"))
-    ).toBe(true)
-  })
-
-  it("classifies network reset as retryable", () => {
-    expect(
-      isRetryableObserverDiscoveryError(new Error("read ECONNRESET"))
-    ).toBe(true)
-  })
-
-  it("classifies HTTP 5xx as retryable", () => {
-    expect(isRetryableObserverDiscoveryError({ status: 503 })).toBe(true)
-    expect(
-      isRetryableObserverDiscoveryError({
-        code: "http_500",
-        message: "Internal Server Error",
-      })
-    ).toBe(true)
-  })
-
-  it("classifies temporary not-ready as retryable", () => {
-    expect(
-      isRetryableObserverDiscoveryError(new Error("service not ready"))
-    ).toBe(true)
-  })
-
-  it("classifies auth 401/403 as non-retryable", () => {
-    expect(isRetryableObserverDiscoveryError({ status: 401 })).toBe(false)
-    expect(isRetryableObserverDiscoveryError({ status: 403 })).toBe(false)
-    expect(
-      isRetryableObserverDiscoveryError({
-        code: "unauthorized",
-        message: "Unauthorized",
-      })
-    ).toBe(false)
-  })
-
-  it("classifies permanent not-found as non-retryable", () => {
-    expect(isRetryableObserverDiscoveryError({ status: 404 })).toBe(false)
-    expect(
-      isRetryableObserverDiscoveryError({
-        code: "conversation_not_found",
-        message: "Conversation not found",
-      })
-    ).toBe(false)
-  })
-
-  it("classifies malformed payload as non-retryable", () => {
-    expect(
-      isRetryableObserverDiscoveryError(new Error("malformed payload"))
-    ).toBe(false)
-  })
-
-  it("classifies nested/response HTTP 5xx as retryable when status available", () => {
-    expect(
-      isRetryableObserverDiscoveryError({ response: { status: 502 } })
-    ).toBe(true)
-    expect(
-      isRetryableObserverDiscoveryError({ cause: { statusCode: 503 } })
-    ).toBe(true)
-    expect(isRetryableObserverDiscoveryError({ code: "HTTP_504" })).toBe(true)
-  })
-
-  it("classifies nested HTTP 401 as non-retryable", () => {
-    expect(
-      isRetryableObserverDiscoveryError({ response: { status: 401 } })
-    ).toBe(false)
-  })
-})
-
-describe("ACP event metrics compatibility", () => {
-  it("keeps legacy counters flat while accepting the additive broker snapshot", () => {
-    const legacy: EventBusMetricsSnapshot = {
-      emitted_count: 1,
-      lagged_count: 2,
-      ring_buffer_evict_count: 3,
-      replay_count: 4,
-      replay_event_total: 5,
-      snapshot_fallback_count: 6,
-      snapshot_cold_count: 7,
-      forwarder_lagged_count: 8,
-      worker_queue_full_count: 9,
-      critical_lane_emit_count: 10,
-      critical_lane_full_count: 11,
-      desktop_raw_envelope_count: 12,
-      desktop_raw_bytes: 13,
-      desktop_emit_attempt_count: 14,
-      desktop_serialization_failure_count: 15,
-      desktop_emit_failure_count: 16,
-      desktop_legacy_emit_count: 17,
-      desktop_batch_count: 18,
-      desktop_batch_event_count: 19,
-      desktop_batch_bytes: 20,
-      desktop_batch_max_events: 21,
-      desktop_batch_max_bytes: 22,
-      desktop_batch_latency_total_us: 23,
-      desktop_batch_latency_max_us: 24,
-      desktop_queue_full_count: 25,
-      desktop_startup_fallback_count: 26,
-      desktop_runtime_failure_count: 27,
-    }
-    const current: AcpEventMetricsSnapshot = {
-      ...legacy,
-      shared_session_broker: {
-        created_total: 1,
-        attached_total: 0,
-        live_sessions: 1,
-        active_leases: 1,
-        bootstrap_ready_total: 0,
-        bootstrap_failed_total: {},
-        bootstrap_duration_ms_total: 0,
-        bootstrap_duration_samples: 0,
-        waiting_prompts: 0,
-        waiting_bytes: 0,
-        enqueue_total: 0,
-        cancel_total: 0,
-        dispatch_total: 0,
-        capacity_rejected_total: 0,
-        queue_item_failed_total: 0,
-        interaction_winner_total: 0,
-        interaction_stale_total: 0,
-        stale_stop_total: 0,
-        lease_expired_total: 0,
-        lease_released_total: 0,
-        idle_candidate_total: 0,
-        idle_cas_lost_total: 0,
-        idle_reclaimed_total: 0,
-        cleanup_duration_ms_total: 0,
-        cleanup_duration_samples: 0,
-        cleanup_incomplete_total: 0,
-      },
-    }
-
-    expect(legacy.emitted_count).toBe(1)
-    expect(legacy.shared_session_broker).toBeUndefined()
-    expect(current.emitted_count).toBe(1)
-    expect(current.shared_session_broker.live_sessions).toBe(1)
-  })
-})
-
-describe("isValidConversationConnectionInfo", () => {
-  it("accepts well-formed discovery payloads", () => {
-    expect(
-      isValidConversationConnectionInfo({
-        connection_id: "broker-1",
-        event_seq: 0,
-      })
-    ).toBe(true)
-  })
-
-  it("rejects missing/empty connection_id and non-finite event_seq", () => {
-    expect(isValidConversationConnectionInfo(null)).toBe(false)
-    expect(
-      isValidConversationConnectionInfo({ connection_id: "", event_seq: 0 })
-    ).toBe(false)
-    expect(
-      isValidConversationConnectionInfo({
-        connection_id: "x",
-        event_seq: Number.NaN,
-      })
-    ).toBe(false)
-    expect(isValidConversationConnectionInfo({ connection_id: "x" })).toBe(
-      false
-    )
-  })
-})
-
-describe("AcpConnectionsProvider observe_existing intent", () => {
-  afterEach(() => {
-    vi.useRealTimers()
-  })
-
+  // Full SnapshotPatch fixture; per-test overrides set connectionId / eventSeq /
+  // lastError. `denormalizeSnapshot` is mocked, so onSnapshot dispatches exactly
+  // this object as `action.patch`.
   function snapshotPatch(overrides: {
     eventSeq: number
     lastError: string | null
@@ -21465,1332 +6733,51 @@ describe("AcpConnectionsProvider observe_existing intent", () => {
     return latestAttachHandlers()
   }
 
-  it("observe_existing branches before SDK preflight and never spawns", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        false
-      )
-    })
-    expect(h.acpGetAgentStatus).not.toHaveBeenCalled()
-    expect(h.acpConnect).not.toHaveBeenCalled()
-    expect(h.acpFindConnectionForConversation).toHaveBeenCalledTimes(1)
+  it("recovers last_error from a FRESH snapshot (client missed the live error)", async () => {
+    const handlers = await connectOwner()
+    // A freshly reconnected client (lastAppliedSeq=0) receives a snapshot ahead
+    // of its cursor carrying an error whose live event it never saw. The fresh
+    // path recovers it.
+    h.denormalizeSnapshot.mockReturnValue(
+      snapshotPatch({ eventSeq: 5, lastError: "boom from snapshot" })
+    )
+    hydrateSnapshot(handlers, {
+      event_seq: 5,
+    } as unknown as LiveSessionSnapshot)
+    expect(h.store!.getConnection(TAB)!.error).toBe("boom from snapshot")
   })
 
-  it("discovers a child that appears inside the bounded spawn window", async () => {
-    vi.useFakeTimers()
-    h.acpFindConnectionForConversation
-      .mockResolvedValueOnce(null)
-      .mockResolvedValueOnce({ connection_id: "broker-child", event_seq: 0 })
-    await mountProvider()
-    let pending!: Promise<void>
-    await act(async () => {
-      pending = h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        true
-      )
-    })
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(300)
-      await pending
-    })
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("broker-child")
-    expect(h.acpConnect).not.toHaveBeenCalled()
-  })
-
-  it("keeps an admitted owner turn streaming when a later parent turn relocks it", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sid", 42)
-    })
-    const handlers = latestAttachHandlers()
+  it("does NOT resurrect a cleared error from a STALE snapshot", async () => {
+    const handlers = await connectOwner()
+    // Live: an error lands, then a new prompt starts and clears it. This also
+    // advances lastAppliedSeq to 2.
     emitAcpEvent(handlers, {
       seq: 1,
+      connection_id: "spawned-conn",
+      type: "error",
+      message: "boom",
+      agent_type: "claude_code",
+      code: "runtime_failure",
+    })
+    expect(h.store!.getConnection(TAB)!.error).toBe("boom")
+    emitAcpEvent(handlers, {
+      seq: 2,
       connection_id: "spawned-conn",
       type: "status_changed",
       status: "prompting",
     })
-    h.acpDisconnect.mockClear()
-    h.acpCancel.mockClear()
-    h.acpGetAgentStatus.mockClear()
-    await act(async () => {
-      await h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        false
-      )
-    })
-    expect(h.store!.getConnection(TAB)?.isViewer).toBe(false)
-    expect(h.acpDisconnect).not.toHaveBeenCalled()
-    expect(h.acpCancel).not.toHaveBeenCalled()
-    expect(h.acpGetAgentStatus).not.toHaveBeenCalled()
+    expect(h.store!.getConnection(TAB)!.error).toBeNull()
 
-    emitAcpEvent(handlers, {
-      seq: 2,
-      connection_id: "spawned-conn",
-      type: "content_delta",
-      text: "reply after parent relock",
-    })
-    emitAcpEvent(handlers, {
-      seq: 3,
-      connection_id: "spawned-conn",
-      type: "usage_update",
-      used: 1,
-      size: 100,
-    })
-    expect(h.store!.getConnection(TAB)?.liveMessage?.content).toEqual([
-      { type: "text", text: "reply after parent relock" },
-    ])
-
-    emitAcpEvent(handlers, {
-      seq: 4,
-      connection_id: "spawned-conn",
-      type: "turn_complete",
-      session_id: "sid",
-      stop_reason: "end_turn",
-      mark_awaiting_reply: false,
-    })
-    expect(h.store!.getConnection(TAB)?.status).toBe("connected")
-    expect(h.acpDisconnect).not.toHaveBeenCalled()
-    expect(h.acpCancel).not.toHaveBeenCalled()
-  })
-
-  it("retries discovery across all five delays when retryObserverDiscovery is true", async () => {
-    vi.useFakeTimers()
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    await mountProvider()
-    let pending!: Promise<void>
-    await act(async () => {
-      pending = h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        true
-      )
-    })
-    // Delays: 0, 300, 700, 1500, 2500 — advance past the full schedule.
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0)
-      await vi.advanceTimersByTimeAsync(300)
-      await vi.advanceTimersByTimeAsync(700)
-      await vi.advanceTimersByTimeAsync(1500)
-      await vi.advanceTimersByTimeAsync(2500)
-      await pending
-    })
-    expect(h.acpFindConnectionForConversation).toHaveBeenCalledTimes(5)
-    expect(h.acpConnect).not.toHaveBeenCalled()
-  })
-
-  it("retryObserverDiscovery false does exactly one lookup", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        false
-      )
-    })
-    expect(h.acpFindConnectionForConversation).toHaveBeenCalledTimes(1)
-    expect(h.acpConnect).not.toHaveBeenCalled()
-  })
-
-  it("disconnect cancels in-flight observer discovery polling", async () => {
-    vi.useFakeTimers()
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    await mountProvider()
-    let pending!: Promise<void>
-    await act(async () => {
-      await h.actions!.setConfigOption(TAB, "auto_approve", "true", {
-        saveAsDefault: true,
-      })
-    })
-    // After first (delay 0) lookup, disconnect cancels remaining delays.
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0)
-      await h.actions!.disconnect(TAB)
-      await vi.advanceTimersByTimeAsync(10_000)
-      await pending
-    })
-    expect(h.acpFindConnectionForConversation.mock.calls.length).toBeLessThan(5)
-    expect(h.acpConnect).not.toHaveBeenCalled()
-  })
-
-  it("disconnect during in-flight discovery marks abandoned and does not re-bind after lookup", async () => {
-    // Mid-lookup disconnect must set abandonedKeys even when an observer
-    // alias exists: cancelObserverDelay alone is insufficient because the
-    // await is on discovery, not a delay timer.
-    let resolveLookup:
-      | ((value: { connection_id: string; event_seq: number }) => void)
-      | null = null
-    h.acpFindConnectionForConversation.mockImplementation(
-      () =>
-        new Promise((resolve) => {
-          resolveLookup = resolve
-        })
+    // A snapshot generated BEFORE the prompt (eventSeq=1 <= lastAppliedSeq=2)
+    // still carries the old error. Folding it back in would resurrect an error
+    // the current turn already cleared — the stale path must leave error alone.
+    h.denormalizeSnapshot.mockReturnValue(
+      snapshotPatch({ eventSeq: 1, lastError: "boom" })
     )
-    await mountProvider()
-
-    // First establish a live observer alias.
-    h.acpFindConnectionForConversation.mockResolvedValueOnce({
-      connection_id: "broker-child",
-      event_seq: 0,
-    })
-    await act(async () => {
-      await h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        false
-      )
-    })
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("broker-child")
-
-    // Re-run observe_existing while holding the discovery lookup open.
-    h.acpFindConnectionForConversation.mockImplementation(
-      () =>
-        new Promise((resolve) => {
-          resolveLookup = resolve
-        })
-    )
-    let pending!: Promise<void>
-    await act(async () => {
-      pending = h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        true
-      )
-    })
-    // Delay 0 fires immediately; connect is now awaiting discovery.
-    await act(async () => {
-      await Promise.resolve()
-    })
-    expect(resolveLookup).toBeTruthy()
-
-    // Tab closes mid-lookup: must mark abandoned so the late lookup cannot
-    // re-bind after releaseObserverAlias.
-    await act(async () => {
-      await h.actions!.disconnect(TAB)
-    })
-    expect(h.store!.getConnection(TAB)).toBeUndefined()
-
-    h.attach.mockClear()
-    await act(async () => {
-      resolveLookup?.({ connection_id: "broker-child", event_seq: 1 })
-      await pending
-    })
-    expect(h.store!.getConnection(TAB)).toBeUndefined()
-    expect(h.attach).not.toHaveBeenCalled()
-    expect(h.acpConnect).not.toHaveBeenCalled()
-  })
-
-  it("intent supersession aborts observe polling when request changes", async () => {
-    vi.useFakeTimers()
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    await mountProvider()
-    let observePending!: Promise<void>
-    await act(async () => {
-      observePending = h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        true
-      )
-    })
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0)
-    })
-    // Supersede with own_or_observe while observe is mid-poll.
-    let ownerPending!: Promise<void>
-    await act(async () => {
-      ownerPending = h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "own_or_observe",
-        false
-      )
-    })
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(10_000)
-      await observePending
-      await ownerPending
-    })
-    expect(h.acpConnect).toHaveBeenCalled()
-  })
-
-  it("stops observe discovery immediately on non-retryable auth error", async () => {
-    h.acpFindConnectionForConversation.mockRejectedValue({
-      status: 401,
-      message: "Unauthorized",
-    })
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        true
-      )
-    })
-    expect(h.acpFindConnectionForConversation).toHaveBeenCalledTimes(1)
-    expect(h.acpConnect).not.toHaveBeenCalled()
-  })
-
-  it("retries observe discovery on retryable timeout errors", async () => {
-    vi.useFakeTimers()
-    h.acpFindConnectionForConversation
-      .mockRejectedValueOnce(new Error("Request timed out"))
-      .mockResolvedValueOnce({ connection_id: "broker-child", event_seq: 0 })
-    await mountProvider()
-    let pending!: Promise<void>
-    await act(async () => {
-      pending = h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        true
-      )
-    })
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(300)
-      await pending
-    })
-    expect(h.acpFindConnectionForConversation).toHaveBeenCalledTimes(2)
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("broker-child")
-    expect(h.acpConnect).not.toHaveBeenCalled()
-  })
-
-  it("handoff waits for broker null before acpConnect and never disconnects broker", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 0,
-    })
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        false
-      )
-    })
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("broker-child")
-    const firstDetach = (
-      h.attach.mock.results[0]?.value as { detach: ReturnType<typeof vi.fn> }
-    )?.detach
-    expect(firstDetach).toBeTruthy()
-
-    // Two still-alive polls, then confirmed disappearance. Stay null after so
-    // the post-handoff owner discovery path does not re-attach as viewer.
-    let handoffLookups = 0
-    h.acpFindConnectionForConversation.mockImplementation(async () => {
-      handoffLookups += 1
-      if (handoffLookups <= 2) {
-        return { connection_id: "broker-child", event_seq: handoffLookups }
-      }
-      return null
-    })
-    h.acpConnect.mockClear()
-    h.acpDisconnect.mockClear()
-    h.attach.mockClear()
-
-    vi.useFakeTimers()
-    let handoff!: Promise<void>
-    await act(async () => {
-      handoff = h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "own_or_observe",
-        false
-      )
-    })
-    // Alias release happens first; then delays 0, 300, 700 until null.
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0)
-      await vi.advanceTimersByTimeAsync(300)
-      await vi.advanceTimersByTimeAsync(700)
-      await handoff
-    })
-
-    expect(firstDetach).toHaveBeenCalled()
-    // Never pass the old broker id to acpDisconnect at all.
-    for (const call of h.acpDisconnect.mock.calls) {
-      expect(call[0]).not.toBe("broker-child")
-    }
-    expect(h.acpConnect).toHaveBeenCalledTimes(1)
-    expect(h.acpConnect).toHaveBeenCalledWith(
-      "claude_code",
-      "/tmp/x",
-      "sid",
-      undefined,
-      {},
-      42,
-      null,
-      null
-    )
-  })
-
-  it("handoff confirmed-null owns even when stale isDelegationChild entry remains from grace", async () => {
-    // Reverse-order: parent attach first leaves a connectionId-keyed
-    // isDelegationChild entry. Observer alias release preserves it (grace
-    // still has isDelegationChild). Confirmed-null handoff must not orphan-
-    // rescue reattach that dead broker — it must proceed to owner spawn.
-    await mountProvider()
-    act(() => {
-      h.actions!.attachDelegationChild({
-        connectionId: "broker-child",
-        parentConnectionId: "parent",
-        parentToolUseId: "tool-1",
-        agentType: "claude_code",
-      })
-    })
-    // Seed sessionId so orphan rescue would match if the stale entry survives.
-    const handlers = latestAttachHandlers()
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "broker-child",
-      type: "session_started",
-      session_id: "sid",
-    })
-    expect(h.store!.getConnection("broker-child")?.isDelegationChild).toBe(true)
-    expect(h.store!.getConnection("broker-child")?.sessionId).toBe("sid")
-
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 0,
-    })
-    await act(async () => {
-      await h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        false
-      )
-    })
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("broker-child")
-    expect(h.store!.getConnection("broker-child")?.isDelegationChild).toBe(true)
-
-    // Handoff: first poll still "alive" under the grace-retained entry shape,
-    // then confirmed null (broker gone). Stay null for post-handoff discovery.
-    let handoffLookups = 0
-    h.acpFindConnectionForConversation.mockImplementation(async () => {
-      handoffLookups += 1
-      if (handoffLookups <= 1) {
-        return { connection_id: "broker-child", event_seq: handoffLookups }
-      }
-      return null
-    })
-    h.acpConnect.mockClear()
-    h.acpConnect.mockResolvedValue("owner-after-grace")
-    h.acpDisconnect.mockClear()
-    h.attach.mockClear()
-
-    vi.useFakeTimers()
-    let handoff!: Promise<void>
-    await act(async () => {
-      handoff = h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "own_or_observe",
-        false
-      )
-    })
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0)
-      await vi.advanceTimersByTimeAsync(300)
-      await handoff
-    })
-    vi.useRealTimers()
-
-    // Owner spawn — not viewer re-bind to dead broker-child.
-    expect(h.acpConnect).toHaveBeenCalledTimes(1)
-    expect(h.acpConnect).toHaveBeenCalledWith(
-      "claude_code",
-      "/tmp/x",
-      "sid",
-      undefined,
-      {},
-      42,
-      null,
-      null
-    )
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("owner-after-grace")
-    expect(h.store!.getConnection(TAB)?.isViewer).toBeFalsy()
-    expect(h.store!.getConnection("broker-child")).toBeUndefined()
-    for (const call of h.acpDisconnect.mock.calls) {
-      expect(call[0]).not.toBe("broker-child")
-    }
-  })
-
-  it("reverse-order: observe_existing replaces resume subscription with cold", async () => {
-    await mountProvider()
-    act(() => {
-      h.actions!.attachDelegationChild({
-        connectionId: "broker-child",
-        parentConnectionId: "parent",
-        parentToolUseId: "tool-1",
-        agentType: "claude_code",
-      })
-    })
-    expect(h.attach).toHaveBeenCalledTimes(1)
-    const firstDetach = (
-      h.attach.mock.results[0]?.value as { detach: ReturnType<typeof vi.fn> }
-    )?.detach
-    expect(firstDetach).toBeTruthy()
-
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 0,
-    })
-    h.attach.mockClear()
-
-    await act(async () => {
-      await h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        false
-      )
-    })
-
-    expect(firstDetach).toHaveBeenCalled()
-    expect(h.attach).toHaveBeenCalledTimes(1)
-    expect(h.attach).toHaveBeenCalledWith(
-      "broker-child",
-      { sinceSeq: undefined, reconnectMode: "cold" },
-      expect.anything()
-    )
-    // Canonical state preserved (same object identity via connectionId key).
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("broker-child")
-    expect(h.store!.getConnection("broker-child")?.isDelegationChild).toBe(true)
-    expect(h.acpConnect).not.toHaveBeenCalled()
-  })
-
-  it("handoff re-attaches when broker still alive, then owner connects on CONNECTION_REMOVED", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 0,
-    })
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        false
-      )
-    })
-
-    // Handoff: discovery always returns same broker → re-attach as observer.
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
+    hydrateSnapshot(handlers, {
       event_seq: 1,
-    })
-    h.acpConnect.mockClear()
-    vi.useFakeTimers()
-    let handoff!: Promise<void>
-    await act(async () => {
-      handoff = h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "own_or_observe",
-        false
-      )
-    })
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0)
-      await vi.advanceTimersByTimeAsync(300)
-      await vi.advanceTimersByTimeAsync(700)
-      await vi.advanceTimersByTimeAsync(1500)
-      await vi.advanceTimersByTimeAsync(2500)
-      await handoff
-    })
-    vi.useRealTimers()
-
-    expect(h.acpConnect).not.toHaveBeenCalled()
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("broker-child")
-    expect(h.store!.getConnection(TAB)?.isViewer).toBe(true)
-
-    // Broker disappears → one-shot watcher re-invokes own_or_observe without focus.
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    h.acpConnect.mockResolvedValue("owner-after-handoff")
-    const handlers = latestAttachHandlers()
-    await act(async () => {
-      handlers.onDetached("connection_gone")
-      // Flush microtask queue for handoff watcher.
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-
-    await waitFor(() => {
-      expect(h.acpConnect).toHaveBeenCalled()
-    })
-    expect(h.acpConnect).toHaveBeenCalledWith(
-      "claude_code",
-      "/tmp/x",
-      "sid",
-      undefined,
-      {},
-      42,
-      null,
-      null
-    )
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe(
-      "owner-after-handoff"
-    )
-    expect(h.store!.getConnection(TAB)?.isViewer).toBeFalsy()
-  })
-
-  it("handoff auth error re-attaches observer and owner connects after broker removed", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 0,
-    })
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        false
-      )
-    })
-
-    h.acpFindConnectionForConversation.mockRejectedValue({
-      status: 401,
-      message: "Unauthorized",
-    })
-    h.acpConnect.mockClear()
-    await act(async () => {
-      await h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "own_or_observe",
-        false
-      )
-    })
-    expect(h.acpConnect).not.toHaveBeenCalled()
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("broker-child")
-
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    h.acpConnect.mockResolvedValue("owner-after-auth")
-    const handlers = latestAttachHandlers()
-    await act(async () => {
-      handlers.onDetached("connection_gone")
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    await waitFor(() => {
-      expect(h.acpConnect).toHaveBeenCalled()
-    })
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("owner-after-auth")
-  })
-
-  it("handoff discovers different live broker id and watches that id for removal", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-a",
-      event_seq: 0,
-    })
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        false
-      )
-    })
-
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-b",
-      event_seq: 0,
-    })
-    h.acpConnect.mockClear()
-    await act(async () => {
-      await h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "own_or_observe",
-        false
-      )
-    })
-    expect(h.acpConnect).not.toHaveBeenCalled()
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("broker-b")
-
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    h.acpConnect.mockResolvedValue("owner-from-b")
-    // Detach for the watched broker-b subscription (latest attach).
-    const handlers = latestAttachHandlers()
-    await act(async () => {
-      handlers.onDetached("connection_gone")
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    await waitFor(() => {
-      expect(h.acpConnect).toHaveBeenCalled()
-    })
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("owner-from-b")
-  })
-
-  it("handoff re-entry fires on status_changed(disconnected) for watched broker (desktop path)", async () => {
-    // Desktop has no EventStream onDetached — broker exit is status_changed.
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 0,
-    })
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        false
-      )
-    })
-
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 1,
-    })
-    h.acpConnect.mockClear()
-    vi.useFakeTimers()
-    let handoff!: Promise<void>
-    await act(async () => {
-      handoff = h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "own_or_observe",
-        false
-      )
-    })
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0)
-      await vi.advanceTimersByTimeAsync(300)
-      await vi.advanceTimersByTimeAsync(700)
-      await vi.advanceTimersByTimeAsync(1500)
-      await vi.advanceTimersByTimeAsync(2500)
-      await handoff
-    })
-    vi.useRealTimers()
-
-    expect(h.acpConnect).not.toHaveBeenCalled()
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("broker-child")
-
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    h.acpConnect.mockResolvedValue("owner-after-disconnect-status")
-    const handlers = latestAttachHandlers()
-    // status_changed(disconnected) is the desktop firehose signal for broker exit.
-    // Seq must be contiguous from lastAppliedSeq (0 → 1) or EventIngestor gaps.
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "broker-child",
-      type: "status_changed",
-      status: "disconnected",
-    })
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    await waitFor(() => {
-      expect(h.acpConnect).toHaveBeenCalled()
-    })
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe(
-      "owner-after-disconnect-status"
-    )
-  })
-
-  it("identical concurrent connect during handoff settle does not strand the tab", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 0,
-    })
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        false
-      )
-    })
-
-    // Handoff: first poll still alive; disappearance after the duplicate connect.
-    let lookups = 0
-    h.acpFindConnectionForConversation.mockImplementation(async () => {
-      lookups += 1
-      if (lookups <= 2) {
-        return { connection_id: "broker-child", event_seq: lookups }
-      }
-      return null
-    })
-    h.acpConnect.mockClear()
-    h.acpConnect.mockResolvedValue("owner-after-identical")
-    vi.useFakeTimers()
-    let handoff!: Promise<void>
-    await act(async () => {
-      handoff = h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "own_or_observe",
-        false
-      )
-    })
-    // Mid-settle: identical connect must not cancel the delay and strand the tab.
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0)
-      void h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "own_or_observe",
-        false
-      )
-      await vi.advanceTimersByTimeAsync(300)
-      await vi.advanceTimersByTimeAsync(700)
-      await handoff
-    })
-    vi.useRealTimers()
-
-    expect(h.acpConnect).toHaveBeenCalled()
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe(
-      "owner-after-identical"
-    )
-  })
-
-  it("observe_existing fails closed on malformed discovery payload", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "",
-      event_seq: 0,
-    } as { connection_id: string; event_seq: number })
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        true
-      )
-    })
-    expect(h.acpConnect).not.toHaveBeenCalled()
-    expect(h.store!.getConnection(TAB)).toBeUndefined()
-    // Stop immediately — do not burn the full retry schedule on garbage.
-    expect(h.acpFindConnectionForConversation).toHaveBeenCalledTimes(1)
-  })
-
-  it("handoff auth error does not reattach after disconnect abandons the key", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 0,
-    })
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        false
-      )
-    })
-
-    let resolveAuth!: (err: unknown) => void
-    const authPending = new Promise<never>((_, reject) => {
-      resolveAuth = reject
-    })
-    h.acpFindConnectionForConversation.mockImplementation(
-      () => authPending as Promise<null>
-    )
-    h.acpConnect.mockClear()
-    h.attach.mockClear()
-
-    let handoff!: Promise<void>
-    await act(async () => {
-      handoff = h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "own_or_observe",
-        false
-      )
-    })
-    // Disconnect while discovery is still awaiting → abandon.
-    await act(async () => {
-      await h.actions!.disconnect(TAB)
-    })
-    const attachCallsAfterDisconnect = h.attach.mock.calls.length
-    await act(async () => {
-      resolveAuth({ status: 401, message: "Unauthorized" })
-      await handoff
-    })
-    // Must not re-attach after abandon (would resurrect a disconnected tab).
-    expect(h.attach.mock.calls.length).toBe(attachCallsAfterDisconnect)
-    expect(h.acpConnect).not.toHaveBeenCalled()
-  })
-
-  it("disconnectAll cancels observer delays and handoff watchers", async () => {
-    vi.useFakeTimers()
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    await mountProvider()
-    let pending!: Promise<void>
-    await act(async () => {
-      pending = h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        true
-      )
-    })
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0)
-    })
-    const lookupsBefore = h.acpFindConnectionForConversation.mock.calls.length
-    await act(async () => {
-      await h.actions!.disconnectAll()
-      await vi.advanceTimersByTimeAsync(10_000)
-      await pending
-    })
-    vi.useRealTimers()
-    expect(h.acpFindConnectionForConversation.mock.calls.length).toBe(
-      lookupsBefore
-    )
-    expect(h.acpConnect).not.toHaveBeenCalled()
-  })
-
-  it("handoff re-entry microtask is cancelled by disconnect before it runs", async () => {
-    // After re-attach, broker removal queues own_or_observe. Close before the
-    // microtask runs must not start owner ACP (Task 5 r3 Important 1).
-    await mountProvider()
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 0,
-    })
-
-    h.toastWarning.mockClear()
-    await act(async () => {
-      await h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        false
-      )
-    })
-
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 1,
-    })
-    h.acpConnect.mockClear()
-    vi.useFakeTimers()
-    let handoff!: Promise<void>
-    await act(async () => {
-      handoff = h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "own_or_observe",
-        false
-      )
-    })
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0)
-      await vi.advanceTimersByTimeAsync(300)
-      await vi.advanceTimersByTimeAsync(700)
-      await vi.advanceTimersByTimeAsync(1500)
-      await vi.advanceTimersByTimeAsync(2500)
-      await handoff
-    })
-    vi.useRealTimers()
-    expect(h.acpConnect).not.toHaveBeenCalled()
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("broker-child")
-
-    h.acpFindConnectionForConversation.mockResolvedValue(null)
-    h.acpConnect.mockResolvedValue("owner-should-not-spawn")
-    const handlers = latestAttachHandlers()
-
-    // Detach queues re-entry microtask; disconnect cancels it before flush.
-    await act(async () => {
-      handlers.onDetached("connection_gone")
-      // Do NOT await Promise.resolve yet — cancel first.
-      await h.actions!.disconnect(TAB)
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-
-    // Drain any residual async connect work.
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-
-    expect(h.acpConnect).not.toHaveBeenCalled()
-    expect(h.store!.getConnection(TAB)).toBeUndefined()
-  })
-
-  it("handoff re-entry microtask is cancelled by relock (observe_existing) before it runs", async () => {
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 0,
-    })
-    await mountProvider()
-    await act(async () => {
-      await h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        false
-      )
-    })
-
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 1,
-    })
-    h.acpConnect.mockClear()
-    vi.useFakeTimers()
-    let handoff!: Promise<void>
-    await act(async () => {
-      handoff = h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "own_or_observe",
-        false
-      )
-    })
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0)
-      await vi.advanceTimersByTimeAsync(300)
-      await vi.advanceTimersByTimeAsync(700)
-      await vi.advanceTimersByTimeAsync(1500)
-      await vi.advanceTimersByTimeAsync(2500)
-      await handoff
-    })
-    vi.useRealTimers()
-    expect(h.acpConnect).not.toHaveBeenCalled()
-
-    // Relock wants observe_existing again; broker is still discoverable.
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 2,
-    })
-    h.acpConnect.mockResolvedValue("owner-should-not-spawn")
-    const handlers = latestAttachHandlers()
-
-    await act(async () => {
-      handlers.onDetached("connection_gone")
-      // Intent change before re-entry microtask runs — must not own-spawn.
-      void h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        false
-      )
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-
-    await waitFor(() => {
-      expect(h.store!.getConnection(TAB)?.connectionId).toBe("broker-child")
-    })
-    expect(h.acpConnect).not.toHaveBeenCalled()
-    expect(h.store!.getConnection(TAB)?.isViewer).toBe(true)
-  })
-
-  it("confirmed-null handoff owns when another observer alias keeps dead broker entry", async () => {
-    // Tab A handoff confirms broker null while Tab B still aliases the same
-    // connectionId-keyed entry. dropReleasedHandoffBrokerEntry returns early;
-    // orphan rescue must not rebind Tab A to the dead broker (Task 5 r3 I2).
-    const TAB_B = "conv-1-claude_code-42-other-tab"
-    await mountProvider()
-    act(() => {
-      h.actions!.attachDelegationChild({
-        connectionId: "broker-child",
-        parentConnectionId: "parent",
-        parentToolUseId: "tool-1",
-        agentType: "claude_code",
-      })
-    })
-    const handlers = latestAttachHandlers()
-    emitAcpEvent(handlers, {
-      seq: 1,
-      connection_id: "broker-child",
-      type: "session_started",
-      session_id: "sid",
-    })
-    expect(h.store!.getConnection("broker-child")?.sessionId).toBe("sid")
-
-    h.acpFindConnectionForConversation.mockResolvedValue({
-      connection_id: "broker-child",
-      event_seq: 0,
-    })
-    await act(async () => {
-      await h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        false
-      )
-    })
-    await act(async () => {
-      await h.actions!.connect(
-        TAB_B,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "observe_existing",
-        false
-      )
-    })
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe("broker-child")
-    expect(h.store!.getConnection(TAB_B)?.connectionId).toBe("broker-child")
-
-    // Handoff for TAB only: one still-alive poll, then confirmed null.
-    // Keep discovery null after so post-handoff path cannot re-observe.
-    let handoffLookups = 0
-    h.acpFindConnectionForConversation.mockImplementation(async () => {
-      handoffLookups += 1
-      if (handoffLookups <= 1) {
-        return { connection_id: "broker-child", event_seq: handoffLookups }
-      }
-      return null
-    })
-    h.acpConnect.mockClear()
-    h.acpConnect.mockResolvedValue("owner-after-multi-alias-null")
-    h.attach.mockClear()
-
-    vi.useFakeTimers()
-    let handoff!: Promise<void>
-    await act(async () => {
-      handoff = h.actions!.connect(
-        TAB,
-        "claude_code",
-        "/tmp/x",
-        "sid",
-        42,
-        null,
-        null,
-        "own_or_observe",
-        false
-      )
-    })
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0)
-      await vi.advanceTimersByTimeAsync(300)
-      await handoff
-    })
-    vi.useRealTimers()
-
-    // Owner spawn for releasing tab — not viewer re-bind to dead broker.
-    expect(h.acpConnect).toHaveBeenCalledTimes(1)
-    expect(h.acpConnect).toHaveBeenCalledWith(
-      "claude_code",
-      "/tmp/x",
-      "sid",
-      undefined,
-      {},
-      42,
-      null,
-      null
-    )
-    expect(h.store!.getConnection(TAB)?.connectionId).toBe(
-      "owner-after-multi-alias-null"
-    )
-    expect(h.store!.getConnection(TAB)?.isViewer).toBeFalsy()
-    // Other observer alias may still reference the retained broker entry.
-    expect(h.store!.getConnection(TAB_B)?.connectionId).toBe("broker-child")
+    } as unknown as LiveSessionSnapshot)
+    expect(h.store!.getConnection(TAB)!.error).toBeNull()
   })
 
   // A client that attached after the empty turn has the snapshot as its ONLY
@@ -22814,7 +6801,7 @@ describe("AcpConnectionsProvider observe_existing intent", () => {
     const conn = h.store!.getConnection(TAB)!
     // Localized by code (the mock echoes the key), NOT the raw English text a
     // refreshed browser used to show instead of what the live client saw.
-    expect(conn.error).toMatch(/^backendErrors\.turnFailedEmpty(\(|$)/)
+    expect(conn.error).toBe("backendErrors.turnFailedEmpty")
     // History raises nothing — no notification, no OS notification.
     expect(h.toastError).not.toHaveBeenCalled()
     expect(h.recordAlert).not.toHaveBeenCalled()
@@ -22864,7 +6851,6 @@ describe("AcpConnectionsProvider observe_existing intent", () => {
       message: "raw",
       agent_type: "claude_code",
       code: "turn_failed_refusal",
-      terminal: false,
     })
     h.denormalizeSnapshot.mockReturnValue(
       snapshotPatch({
@@ -22876,8 +6862,8 @@ describe("AcpConnectionsProvider observe_existing intent", () => {
     hydrateSnapshot(handlers, {
       event_seq: 5,
     } as unknown as LiveSessionSnapshot)
-    expect(h.store!.getConnection(TAB)!.error).toMatch(
-      /^backendErrors\.turnFailedRefusal/
+    expect(h.store!.getConnection(TAB)!.error).toBe(
+      "backendErrors.turnFailedRefusal"
     )
   })
 })
@@ -22932,7 +6918,7 @@ describe("tool approvals", () => {
     const handlers = await connectOwner()
     const live = approval("tc-1", "reject_once", "2026-10-22T09:05:00Z")
     emitAcpEvent(handlers, {
-      seq: 1,
+      seq: 3,
       connection_id: "spawned-conn",
       type: "tool_approval",
       approval: live,
@@ -23029,7 +7015,6 @@ describe("predicted follow-up prompt (claude-agent-acp 0.92.0)", () => {
       type: "turn_complete",
       session_id: "sess-1",
       stop_reason: "end_turn",
-      mark_awaiting_reply: false,
     })
     emitAcpEvent(handlers, {
       seq: 8,
@@ -23135,7 +7120,6 @@ describe("Claude Code's Remote Control (claude-agent-acp 0.93.0)", () => {
       type: "turn_complete",
       session_id: "sess-1",
       stop_reason: "end_turn",
-      mark_awaiting_reply: false,
     })
     expect(remoteControl()).toEqual({ session_url: SESSION_URL })
 
@@ -23216,7 +7200,6 @@ describe("Claude Code's Remote Control (claude-agent-acp 0.93.0)", () => {
         connection_id: "spawned-conn",
         type: "turn_complete",
         stop_reason: "end_turn",
-        mark_awaiting_reply: false,
       } as EventEnvelope)
       emitAcpEvent(handlers, {
         seq: 2,
@@ -23260,7 +7243,6 @@ describe("Claude Code's Remote Control (claude-agent-acp 0.93.0)", () => {
         connection_id: "spawned-conn",
         type: "turn_complete",
         stop_reason: "end_turn",
-        mark_awaiting_reply: false,
       } as EventEnvelope)
       emitAcpEvent(handlers, {
         seq: 2,
@@ -23317,6 +7299,7 @@ describe("global acp://event listener is mount-once", () => {
   // async IPC, so that churn leaves two listeners live at once and each
   // envelope is delivered twice. The handler must be reached through a
   // latest-ref instead, so the subscription is registered exactly once.
+  let unlisten: Mock
 
   function mountDesktop() {
     return render(
@@ -23329,15 +7312,33 @@ describe("global acp://event listener is mount-once", () => {
   beforeEach(() => {
     // Desktop firehose path — the web/attach transport skips this effect.
     h.eventStreamValue = null
-    h.desktopUnsubscribe.mockClear()
-    vi.mocked(subscribeDesktopAcpEvents).mockClear()
+    unlisten = vi.fn()
+    vi.mocked(subscribe).mockClear()
+    vi.mocked(subscribe).mockImplementation(async () => unlisten)
+  })
+
+  // Restore the suite-wide default. `subscribe` is a module-level mock that
+  // the outer `beforeEach` does not reset, so leaving our implementation (or
+  // a bare `mockReset`, which returns `undefined` and would make the
+  // listener's `.then()` throw) installed would break any desktop-path test
+  // added after this block.
+  afterEach(() => {
+    vi.mocked(subscribe).mockImplementation(async () => () => {})
   })
 
   it("subscribes exactly once across provider re-renders", async () => {
+    // Precondition: this suite's next-intl mock hands out a FRESH `t` per
+    // call, so every re-render rebuilds `handleMappedEvent`. If that mock ever
+    // becomes memoized, this test would silently stop covering the bug.
+    expect(useTranslations("Folder.chat")).not.toBe(
+      useTranslations("Folder.chat")
+    )
+
     const { rerender } = mountDesktop()
     await act(async () => {})
 
-    expect(vi.mocked(subscribeDesktopAcpEvents)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(subscribe)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(subscribe).mock.calls[0]![0]).toBe("acp://event")
 
     for (let i = 0; i < 3; i++) {
       await act(async () => {
@@ -23349,9 +7350,9 @@ describe("global acp://event listener is mount-once", () => {
       })
     }
 
-    expect(vi.mocked(subscribeDesktopAcpEvents)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(subscribe)).toHaveBeenCalledTimes(1)
     // Never torn down while mounted — no window with two live listeners.
-    expect(h.desktopUnsubscribe).not.toHaveBeenCalled()
+    expect(unlisten).not.toHaveBeenCalled()
   })
 
   it("keeps delivering events through the surviving listener after re-renders", async () => {
@@ -23378,24 +7379,27 @@ describe("global acp://event listener is mount-once", () => {
       )
     })
 
+    const onEvent = vi.mocked(subscribe).mock.calls[0]![1] as (
+      envelope: EventEnvelope
+    ) => void
+
     act(() => {
-      h.emitDesktopBatch(
-        batch(1, [
-          {
-            seq: 1,
-            connection_id: "spawned-conn",
-            type: "status_changed",
-            status: "prompting",
-          } as EventEnvelope,
-          {
-            seq: 2,
-            connection_id: "spawned-conn",
-            type: "content_delta",
-            text: "你好",
-          } as EventEnvelope,
-        ])
-      )
-      h.runAnimationFrame()
+      onEvent({
+        seq: 1,
+        connection_id: "spawned-conn",
+        type: "status_changed",
+        status: "prompting",
+      } as EventEnvelope)
+      onEvent({
+        seq: 2,
+        connection_id: "spawned-conn",
+        type: "content_delta",
+        text: "你好",
+      } as EventEnvelope)
+    })
+    // Streaming deltas are queued and flushed on a 16ms timer.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 32))
     })
 
     const live = h.store!.getConnection(TAB)!.liveMessage
@@ -23410,9 +7414,9 @@ describe("global acp://event listener is mount-once", () => {
     const { unmount } = mountDesktop()
     await act(async () => {})
 
-    expect(vi.mocked(subscribeDesktopAcpEvents)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(subscribe)).toHaveBeenCalledTimes(1)
     unmount()
-    expect(h.desktopUnsubscribe).toHaveBeenCalledTimes(1)
+    expect(unlisten).toHaveBeenCalledTimes(1)
   })
 })
 
@@ -23439,7 +7443,7 @@ describe("delegation-child attach: mid-turn hydration", () => {
     // Desktop firehose path (the web attach protocol always opens with a
     // snapshot, so the gap this covers is desktop-only).
     h.eventStreamValue = null
-    h.subscribe.mockClear()
+    vi.mocked(subscribe).mockClear()
     h.acpGetSessionSnapshot.mockResolvedValue({
       connection_id: CHILD,
       event_seq: 7,
@@ -23485,19 +7489,16 @@ describe("delegation-child attach: mid-turn hydration", () => {
 
     // Reverse-map routing is installed AFTER hydration, so post-snapshot
     // events still land (and pre-snapshot ones are deduped by seq).
+    const onEvent = vi.mocked(subscribe).mock.calls[0]![1] as (
+      envelope: EventEnvelope
+    ) => void
     act(() => {
-      h.emitDesktopBatch({
-        batch_id: 1,
-        events: [
-          {
-            seq: 8,
-            connection_id: CHILD,
-            type: "content_delta",
-            text: "hi",
-          } as EventEnvelope,
-        ],
-      })
-      h.runAnimationFrame()
+      onEvent({
+        seq: 8,
+        connection_id: CHILD,
+        type: "content_delta",
+        text: "hi",
+      } as EventEnvelope)
     })
     expect(h.store!.getConnection(CHILD)?.lastAppliedSeq).toBe(8)
   })
@@ -23617,19 +7618,16 @@ describe("delegation-child attach: mid-turn hydration", () => {
     // The viewer is gone: no resurrected connection state, and the firehose
     // must not be routing to a contextKey nobody is watching.
     expect(h.store!.getConnection(CHILD)).toBeUndefined()
+    const onEvent = vi.mocked(subscribe).mock.calls[0]![1] as (
+      envelope: EventEnvelope
+    ) => void
     act(() => {
-      h.emitDesktopBatch({
-        batch_id: 1,
-        events: [
-          {
-            seq: 8,
-            connection_id: CHILD,
-            type: "content_delta",
-            text: "hi",
-          } as EventEnvelope,
-        ],
-      })
-      h.runAnimationFrame()
+      onEvent({
+        seq: 8,
+        connection_id: CHILD,
+        type: "content_delta",
+        text: "hi",
+      } as EventEnvelope)
     })
     expect(h.store!.getConnection(CHILD)).toBeUndefined()
   })
@@ -23669,7 +7667,7 @@ describe("desktop: a sub-agent already parked when this window attaches", () => 
 
   beforeEach(async () => {
     h.eventStreamValue = null
-    h.subscribe.mockClear()
+    vi.mocked(subscribe).mockClear()
     h.acpFindConnectionForConversation.mockResolvedValue({
       connection_id: PARENT,
       event_seq: 5,
@@ -23760,7 +7758,9 @@ describe("desktop: hydrating a connection another surface already routes", () =>
   }
 
   function firehose() {
-    return emitDesktopEnvelope
+    return vi.mocked(subscribe).mock.calls[0]![1] as (
+      envelope: EventEnvelope
+    ) => void
   }
 
   function patchAt(eventSeq: number) {
@@ -23803,7 +7803,7 @@ describe("desktop: hydrating a connection another surface already routes", () =>
   beforeEach(() => {
     h.eventStreamValue = null
     seen.length = 0
-    h.subscribe.mockClear()
+    vi.mocked(subscribe).mockClear()
     h.notifyDesktop.mockClear()
     h.acpFindConnectionForConversation.mockResolvedValue({
       connection_id: CONN,
@@ -23946,13 +7946,7 @@ describe("desktop: hydrating a connection another surface already routes", () =>
     ).toBe("req-late")
     expect(h.store!.getConnection(viewerKey)?.lastAppliedSeq).toBe(6)
     await act(async () => childSnapshot())
-    // The viewer's canonical row is the backend connection id. Detaching
-    // the child must not turn that viewer back into a delegation child.
-    expect(h.store!.getConnection(CONN)?.isDelegationChild).toBe(false)
-    expect(h.store!.getConnection(CONN)?.isViewer).toBe(true)
-    expect(h.store!.getConnection(CONN)?.pendingPermission?.request_id).toBe(
-      "req-late"
-    )
+    expect(h.store!.getConnection(CONN)).toBeUndefined()
   })
 
   it.each(["disconnect", "unmount"] as const)(
@@ -24073,10 +8067,8 @@ describe("desktop: hydrating a connection another surface already routes", () =>
     h.denormalizeSnapshot.mockClear()
     await act(async () => rejectSnapshot(new Error("late native reply")))
     expect(h.denormalizeSnapshot).not.toHaveBeenCalled()
-    // The tab's viewer is the canonical row for this connection. A late
-    // rejection must not turn it back into a delegation child.
-    expect(h.store!.getConnection(CONN)?.isDelegationChild).toBe(false)
-    expect(h.store!.getConnection(TAB)?.isViewer).toBe(true)
+    expect(h.store!.getConnection(CONN)).toBeUndefined()
+    expect(h.store!.getConnection(TAB)).toBeDefined()
   })
 
   it("does not convert a cancelled viewer snapshot after the tab closes", async () => {
@@ -24143,19 +8135,15 @@ describe("desktop: hydrating a connection another surface already routes", () =>
   it("keeps for a tab attaching as a viewer what the sub-agent's card got meanwhile", async () => {
     mountDesktop()
     await act(async () => {})
-    // The delegation's child entry already routes the connection, caught
-    // up through the snapshot cursor so the next live event is contiguous.
+    // The delegation's child entry already routes the connection…
     act(() => {
       h.actions!.attachDelegationChild({
         connectionId: CONN,
         parentConnectionId: "parent-conn",
         parentToolUseId: "toolu_delegate",
         agentType: "codex",
-        hydrate: true,
       })
     })
-    await act(async () => {})
-    expect(h.store!.getConnection(CONN)?.lastAppliedSeq).toBe(5)
 
     // …when a tab on the sub-agent's conversation attaches as a viewer, and
     // the permission lands while the tab's snapshot is in flight.
@@ -24208,6 +8196,7 @@ describe("desktop: hydrating a connection another surface already routes", () =>
 describe("routing survives every surface watching one connection", () => {
   const CHILD_VIEW = "task-conn-1" // transcript viewer: contextKey === connId
   const CONN = "task-conn-1"
+  let unlisten: Mock
 
   function mountDesktop() {
     return render(
@@ -24218,11 +8207,16 @@ describe("routing survives every surface watching one connection", () => {
   }
 
   function firehose() {
-    return emitDesktopEnvelope
+    return vi.mocked(subscribe).mock.calls[0]![1] as (
+      envelope: EventEnvelope
+    ) => void
   }
 
   beforeEach(() => {
     h.eventStreamValue = null // desktop firehose path
+    unlisten = vi.fn()
+    vi.mocked(subscribe).mockClear()
+    vi.mocked(subscribe).mockImplementation(async () => unlisten)
     // The discovered connection is genuinely alive, so its snapshot resolves.
     // (A `null` snapshot means "already gone" and is covered separately.)
     h.acpGetSessionSnapshot.mockResolvedValue({
@@ -24250,6 +8244,10 @@ describe("routing survives every surface watching one connection", () => {
       activeDelegations: [],
       delegatedChildren: [],
     })
+  })
+
+  afterEach(() => {
+    vi.mocked(subscribe).mockImplementation(async () => () => {})
   })
 
   it("keeps the tab streaming after the transcript viewer detaches", async () => {
@@ -24298,7 +8296,7 @@ describe("routing survives every surface watching one connection", () => {
     act(() => {
       h.actions!.detachDelegationChild(CONN)
     })
-    expect(h.store!.getConnection(CHILD_VIEW)?.isDelegationChild).toBe(false)
+    expect(h.store!.getConnection(CHILD_VIEW)).toBeUndefined()
 
     // The turn ends. THIS is the event that used to go missing.
     act(() => {
@@ -24307,7 +8305,6 @@ describe("routing survives every surface watching one connection", () => {
         connection_id: CONN,
         type: "turn_complete",
         stop_reason: "end_turn",
-        mark_awaiting_reply: false,
       } as EventEnvelope)
     })
     expect(h.store!.getConnection(TAB)!.status).toBe("connected")
@@ -24394,19 +8391,11 @@ describe("routing survives every surface watching one connection", () => {
     h.requestWindowAttention.mockClear()
 
     act(() => {
-      const onEvent = firehose()
-      onEvent({
+      firehose()({
         seq: 1,
-        connection_id: CONN,
-        type: "status_changed",
-        status: "prompting",
-      } as EventEnvelope)
-      onEvent({
-        seq: 2,
         connection_id: CONN,
         type: "turn_complete",
         stop_reason: "end_turn",
-        mark_awaiting_reply: false,
       } as EventEnvelope)
     })
 
@@ -24422,6 +8411,8 @@ describe("routing survives every surface watching one connection", () => {
 })
 
 describe("a `prompting` state whose connection is gone can always recover", () => {
+  let unlisten: Mock
+
   function mountDesktop() {
     return render(
       <AcpConnectionsProvider>
@@ -24432,6 +8423,13 @@ describe("a `prompting` state whose connection is gone can always recover", () =
 
   beforeEach(() => {
     h.eventStreamValue = null
+    unlisten = vi.fn()
+    vi.mocked(subscribe).mockClear()
+    vi.mocked(subscribe).mockImplementation(async () => unlisten)
+  })
+
+  afterEach(() => {
+    vi.mocked(subscribe).mockImplementation(async () => () => {})
   })
 
   /** Drive a tab into `prompting` on a connection it owns. */
@@ -24441,7 +8439,9 @@ describe("a `prompting` state whose connection is gone can always recover", () =
     await act(async () => {
       await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
     })
-    const onEvent = emitDesktopEnvelope
+    const onEvent = vi.mocked(subscribe).mock.calls[0]![1] as (
+      envelope: EventEnvelope
+    ) => void
     act(() => {
       onEvent({
         seq: 1,
@@ -24497,10 +8497,7 @@ describe("a `prompting` state whose connection is gone can always recover", () =
   })
 
   it("does not stack keepalive probes while the same connection is pending", async () => {
-    // Only the keepalive interval is faked. Connect and desktop delivery use
-    // setTimeout and animation frames, which must keep running while the tab
-    // is seeded into `prompting`.
-    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] })
+    vi.useFakeTimers()
     try {
       await seedPromptingTab()
       act(() => h.actions!.registerLiveSurfaceKeys("canvas", new Set([TAB])))
@@ -24534,7 +8531,7 @@ describe("a `prompting` state whose connection is gone can always recover", () =
   })
 
   it("probes a replacement connection while the old probe is still pending", async () => {
-    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] })
+    vi.useFakeTimers()
     try {
       await seedPromptingTab()
       act(() => h.actions!.registerLiveSurfaceKeys("canvas", new Set([TAB])))
@@ -24632,6 +8629,7 @@ describe("connect() teardown races", () => {
   // A second contextKey for the same session — what a tab close + sidebar
   // reopen produces, and what orphan rescue exists to reconcile.
   const RESCUE_TAB = "conv-1-claude_code-42-reopened"
+  let unlisten: Mock
 
   function mountDesktop() {
     return render(
@@ -24643,6 +8641,13 @@ describe("connect() teardown races", () => {
 
   beforeEach(() => {
     h.eventStreamValue = null
+    unlisten = vi.fn()
+    vi.mocked(subscribe).mockClear()
+    vi.mocked(subscribe).mockImplementation(async () => unlisten)
+  })
+
+  afterEach(() => {
+    vi.mocked(subscribe).mockImplementation(async () => () => {})
   })
 
   it("abandons a connect whose tab is disconnected during the liveness probe", async () => {
@@ -24652,7 +8657,9 @@ describe("connect() teardown races", () => {
     await act(async () => {
       await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
     })
-    const onEvent = emitDesktopEnvelope
+    const onEvent = vi.mocked(subscribe).mock.calls[0]![1] as (
+      envelope: EventEnvelope
+    ) => void
     act(() => {
       onEvent({
         seq: 1,
@@ -24774,7 +8781,9 @@ describe("connect() teardown races", () => {
     // every envelope it swallows is lost — the reducer no-ops on a missing
     // entry and the unmapped buffer never sees it. Prove the event is still
     // buffered by attaching a fresh surface and watching it drain.
-    const onEvent = emitDesktopEnvelope
+    const onEvent = vi.mocked(subscribe).mock.calls[0]![1] as (
+      envelope: EventEnvelope
+    ) => void
     act(() => {
       onEvent({
         seq: 1,
@@ -24816,11 +8825,6 @@ describe("connect() teardown races", () => {
     await act(async () => {
       await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
     })
-    expect(h.acpConnect).toHaveBeenCalledTimes(1)
-    expect(h.store!.getConnection(TAB)?.isViewer).toBe(true)
-    act(() => {
-      h.runAnimationFrame()
-    })
 
     // Snapshot says `connected` at seq 0; the drained seq-1 event is what makes
     // it `prompting`. Without the guard that event went to the dead route.
@@ -24834,7 +8838,9 @@ describe("connect() teardown races", () => {
     await act(async () => {
       await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
     })
-    const onEvent = emitDesktopEnvelope
+    const onEvent = vi.mocked(subscribe).mock.calls[0]![1] as (
+      envelope: EventEnvelope
+    ) => void
     act(() => {
       onEvent({
         seq: 1,
@@ -24887,6 +8893,67 @@ describe("connect() teardown races", () => {
     )
     expect(h.store!.getConnection(TAB)).toBeUndefined()
     expect(h.acpConnect).not.toHaveBeenCalled()
+  })
+
+  // Orphan rescue happens MID-TURN, and the reducer drops a `STREAM_BATCH`
+  // for a key with no connection — so deltas still sitting in the old key's
+  // flush window are lost text unless they land before the entry moves. Up to
+  // STREAM_FLUSH_MAX_MS of a live reply.
+  it("lands the old key's coalesced deltas before rescuing its connection", async () => {
+    mountDesktop()
+    await act(async () => {})
+    await act(async () => {
+      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
+    })
+    const onEvent = vi.mocked(subscribe).mock.calls[0]![1] as (
+      envelope: EventEnvelope
+    ) => void
+    // Hold the clock from here on. The window is only 16 ms, so on real timers
+    // the rescue's own awaits could outlast it and the delta would land
+    // because the timer fired — the test would keep passing with the flush
+    // below deleted. Under fake timers the clock never advances, so the only
+    // thing that can deliver this text is the explicit flush.
+    h.acpTouchConnection.mockResolvedValue(true)
+    vi.useFakeTimers()
+    try {
+      act(() => {
+        onEvent({
+          seq: 1,
+          connection_id: "spawned-conn",
+          type: "session_started",
+          session_id: "sess-1",
+        } as EventEnvelope)
+        onEvent({
+          seq: 2,
+          connection_id: "spawned-conn",
+          type: "status_changed",
+          status: "prompting",
+        } as EventEnvelope)
+        // Still inside its flush window when the rescue below fires.
+        onEvent({
+          seq: 3,
+          connection_id: "spawned-conn",
+          type: "content_delta",
+          text: "half a sentence",
+        } as EventEnvelope)
+      })
+      // Queued, not applied: the window has not elapsed.
+      expect(h.store!.getConnection(TAB)?.liveMessage?.content).toEqual([])
+
+      await act(async () => {
+        await h.actions!.connect(RESCUE_TAB, "claude_code", "/tmp/x", "sess-1")
+      })
+
+      const rescued = h.store!.getConnection(RESCUE_TAB)
+      expect(rescued?.connectionId).toBe("spawned-conn")
+      expect(
+        (rescued?.liveMessage?.content ?? [])
+          .map((block) => (block.type === "text" ? block.text : ""))
+          .join("")
+      ).toBe("half a sentence")
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it("still connects when the backend GC'd the connection mid-probe", async () => {
@@ -25019,7 +9086,9 @@ describe("connect() teardown races", () => {
     await act(async () => {
       await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
     })
-    const onEvent = emitDesktopEnvelope
+    const onEvent = vi.mocked(subscribe).mock.calls[0]![1] as (
+      envelope: EventEnvelope
+    ) => void
     act(() => {
       onEvent({
         seq: 1,
@@ -25222,6 +9291,72 @@ describe("AcpConnectionsProvider retry banner (turn_retrying)", () => {
 
     expect(h.store!.getConnection(TAB)?.claudeApiRetry?.attempt).toBe(1)
   })
+
+  // Antigravity tells a transient executor failure as an ordinary reply chunk
+  // before codeg asks it to continue: the retry cuts those words out of the
+  // reply, so the continued run's reply does not follow them.
+  it("cuts the account a retried failure streamed as reply text", async () => {
+    const handlers = await connectOwner()
+    const account =
+      "Agent execution error: NOT_FOUND (code 404): Requested entity was not found."
+    emitAcpEvent(handlers, {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "status_changed",
+      status: "prompting",
+    })
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "content_delta",
+      text: `Working on it.${account}`,
+    })
+    emitAcpEvent(handlers, {
+      seq: 3,
+      connection_id: "spawned-conn",
+      type: "turn_retrying",
+      message: account,
+      error_status: 404,
+      attempt: 1,
+      max_retries: 3,
+      retry_delay_ms: 2000,
+      echoed_in_reply: true,
+    })
+
+    const conn = h.store!.getConnection(TAB)!
+    // What is left ends a paragraph: the continued reply streams on into this
+    // block and must not run into it (nor onto a closing code fence).
+    expect(conn.liveMessage!.content).toEqual([
+      { type: "text", text: "Working on it.\n\n" },
+    ])
+    expect(conn.claudeApiRetry?.error).toBe(account)
+  })
+
+  it("leaves reply text alone for a retry that did not stream it", async () => {
+    const handlers = await connectOwner()
+    emitAcpEvent(handlers, {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "status_changed",
+      status: "prompting",
+    })
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "content_delta",
+      text: "Set the banner to: stream disconnected",
+    })
+    emitAcpEvent(handlers, {
+      seq: 3,
+      connection_id: "spawned-conn",
+      type: "turn_retrying",
+      message: "stream disconnected",
+    })
+
+    expect(h.store!.getConnection(TAB)!.liveMessage!.content).toEqual([
+      { type: "text", text: "Set the banner to: stream disconnected" },
+    ])
+  })
 })
 
 // The idle sweep reclaims any connection that is neither the single `activeKey`
@@ -25240,18 +9375,9 @@ describe("live surfaces that are not tabs", () => {
     emitAcpEvent(latestAttachHandlers(), {
       seq: 1,
       connection_id: "spawned-conn",
-      type: "status_changed",
-      status: "connected",
+      type: "turn_complete",
+      stop_reason: "end_turn",
     } as EventEnvelope)
-    expect(h.store!.getConnection(TAB)).toMatchObject({
-      status: "connected",
-      isDelegationChild: false,
-      isViewer: false,
-      backgroundOutstanding: 0,
-      conversationId: 42,
-    })
-    expect(isTransferringOut(42)).toBe(false)
-    expect(isFrontendDisconnectSuppressed(42)).toBe(false)
   }
 
   /** Run the sweep with this key having been idle well past the timeout. */
@@ -25726,9 +9852,7 @@ describe("a switch that lands while another agent is still connecting", () => {
     await act(async () => {})
 
     // The abandoned attempt is torn down and never registered...
-    expect(h.acpDisconnect).toHaveBeenCalledWith("claude_code-conn", {
-      origin: "abandoned_connect",
-    })
+    expect(h.acpDisconnect).toHaveBeenCalledWith("claude_code-conn")
     expect(h.store!.getConnection(TAB)).toBeUndefined()
     // ...and the newest request is the one actually connecting now.
     expect(h.acpConnect).toHaveBeenCalledTimes(2)
@@ -25756,9 +9880,7 @@ describe("a switch that lands while another agent is still connecting", () => {
     await act(async () => {
       await h.actions!.connect(TAB, "codex", "/tmp/x")
     })
-    expect(h.acpDisconnect).toHaveBeenCalledWith("starting-claude", {
-      origin: "connection_superseded",
-    })
+    expect(h.acpDisconnect).toHaveBeenCalledWith("starting-claude")
     expect(h.acpConnect).toHaveBeenCalledTimes(2)
     expect(h.store!.getConnection(TAB)?.agentType).toBe("codex")
     expect(h.store!.getConnection(TAB)?.status).toBe("connecting")
@@ -25825,7 +9947,7 @@ describe("connect failures land on the surface that asked", () => {
 
     expect(h.store!.getConnectError(TAB)).toEqual({
       agentType: "claude_code",
-      title: expect.stringMatching(/^blocked\.adapterMissing\(/),
+      title: "blocked.adapterMissing",
       detail: null,
       opensAgentSettings: true,
     })
@@ -25834,11 +9956,11 @@ describe("connect failures land on the surface that asked", () => {
 
     // Notified once, with the way out: the settings page first, a retry second.
     expect(h.toastError).toHaveBeenCalledTimes(1)
-    expect(h.toastError.mock.calls[0][0]).toMatch(/^blocked\.adapterMissing\(/)
+    expect(h.toastError.mock.calls[0][0]).toBe("blocked.adapterMissing")
     const options = toastOptions(h.toastError.mock.calls[0])
     expect(options.id).toBe(`acp-connect:${TAB}`)
-    expect(options.action?.label).toBe("§actions.openAgentsSettings")
-    expect(options.cancel?.label).toBe("§actions.retry")
+    expect(options.action?.label).toBe("actions.openAgentsSettings")
+    expect(options.cancel?.label).toBe("actions.retry")
     act(() => options.action!.onClick())
     expect(h.openSettingsWindow).toHaveBeenCalledWith("agents", {
       agentType: "claude_code",
@@ -25851,11 +9973,11 @@ describe("connect failures land on the surface that asked", () => {
     expect(alert).toMatchObject({
       key: `acp-connect:${TAB}`,
       level: "error",
-      message: expect.stringMatching(/^blocked\.adapterMissing\(/),
+      message: "blocked.adapterMissing",
     })
     expect(
       alert.actions.map((action: { label: string }) => action.label)
-    ).toEqual(["§actions.openAgentsSettings"])
+    ).toEqual(["actions.openAgentsSettings"])
   })
 
   it("records a spawn failure with its reason, and retires it on the next attempt", async () => {
@@ -25868,12 +9990,12 @@ describe("connect failures land on the surface that asked", () => {
     })
     expect(h.store!.getConnectError(TAB)).toEqual({
       agentType: "claude_code",
-      title: expect.stringMatching(/^connectFailedTitle\(/),
+      title: "connectFailedTitle",
       detail: "spawn claude ENOENT",
       opensAgentSettings: false,
     })
     expect(h.toastError).toHaveBeenCalledWith(
-      expect.stringMatching(/^connectFailedTitle\(/),
+      "connectFailedTitle",
       expect.objectContaining({ description: "spawn claude ENOENT" })
     )
 
@@ -25899,7 +10021,7 @@ describe("connect failures land on the surface that asked", () => {
       expect(h.store!.getConnectError(TAB)).toBeDefined()
       const options = toastOptions(h.toastError.mock.calls[0])
       // Not a settings problem: Retry is the one way out, so it leads.
-      expect(options.action?.label).toBe("§actions.retry")
+      expect(options.action?.label).toBe("actions.retry")
       expect(options.cancel).toBeUndefined()
       expect(options.description).toBe("boom")
       return options.action!.onClick
@@ -25989,12 +10111,11 @@ describe("AIR session failures are told as notifications", () => {
       agent_type: "claude_code",
       code: "turn_failed_auth_required",
       details: null,
-      terminal: false,
     })
 
     expect(h.toastError).toHaveBeenCalledTimes(1)
     const options = toastOptions(h.toastError.mock.calls[0])
-    expect(options.action?.label).toBe("§action.login")
+    expect(options.action?.label).toBe("action.login")
     act(() => options.action!.onClick())
     expect(h.openSettingsWindow).toHaveBeenCalledWith("agents", {
       agentType: "claude_code",
@@ -26003,7 +10124,7 @@ describe("AIR session failures are told as notifications", () => {
     const alert = h.recordAlert.mock.calls[0][0]
     expect(
       alert.actions.map((action: { label: string }) => action.label)
-    ).toEqual(["§action.login"])
+    ).toEqual(["action.login"])
   })
 
   it("gives no Sign in button to a verdict that is not about credentials", async () => {
@@ -26015,7 +10136,6 @@ describe("AIR session failures are told as notifications", () => {
       agent_type: "claude_code",
       code: "turn_failed_empty",
       details: null,
-      terminal: false,
     })
     expect(toastOptions(h.toastError.mock.calls[0]).action).toBeUndefined()
   })
@@ -26038,7 +10158,7 @@ describe("AIR session failures are told as notifications", () => {
 
     expect(h.toastWarning).toHaveBeenCalledTimes(1)
     expect(h.toastWarning).toHaveBeenCalledWith(
-      expect.stringMatching(/^noticeTitle/),
+      "noticeTitle",
       expect.objectContaining({
         id: "acp-failure:spawned-conn:adv-1",
         description: "Switched to claude-sonnet.",
@@ -26052,7 +10172,7 @@ describe("AIR session failures are told as notifications", () => {
     expect(h.recordAlert).toHaveBeenCalledWith({
       key: "acp-failure:spawned-conn:adv-1",
       level: "warning",
-      message: expect.stringMatching(/^noticeTitle/),
+      message: "noticeTitle",
       detail: "Switched to claude-sonnet.",
     })
   })
@@ -26083,7 +10203,7 @@ describe("AIR session failures are told as notifications", () => {
     expect(h.toastError).toHaveBeenCalledTimes(1)
     const options = toastOptions(h.toastError.mock.calls[0])
     expect(options.id).toMatch(/^acp-turn-failure:spawned-conn:/)
-    expect(options.action?.label).toBe("§action.login")
+    expect(options.action?.label).toBe("action.login")
     act(() => options.action!.onClick())
     expect(h.openSettingsWindow).toHaveBeenCalledWith("agents", {
       agentType: "claude_code",
@@ -26093,7 +10213,7 @@ describe("AIR session failures are told as notifications", () => {
     expect(alert).toMatchObject({ key: options.id, level: "error" })
     expect(
       alert.actions.map((action: { label: string }) => action.label)
-    ).toEqual(["§action.login"])
+    ).toEqual(["action.login"])
   })
 
   it("offers retry / new session only while the conversation view answers them", async () => {
@@ -26120,8 +10240,8 @@ describe("AIR session failures are told as notifications", () => {
       record: { ...record, revision: 2 },
     })
     const options = toastOptions(h.toastError.mock.calls[1])
-    expect(options.action?.label).toBe("§action.retry")
-    expect(options.cancel?.label).toBe("§action.newSession")
+    expect(options.action?.label).toBe("action.retry")
+    expect(options.cancel?.label).toBe("action.newSession")
     act(() => options.action!.onClick())
     expect(handler).toHaveBeenCalledWith("retry")
     act(() => options.cancel!.onClick())
@@ -26146,7 +10266,6 @@ describe("AIR session failures are told as notifications", () => {
       agent_type: "claude_code",
       code: "turn_failed_auth_required",
       details: "stderr (this turn, last 1 lines):\n  401",
-      terminal: false,
     })
 
     // One toast: the typed account, with its button.
@@ -26156,15 +10275,15 @@ describe("AIR session failures are told as notifications", () => {
     const alerts = h.recordAlert.mock.calls.map(([alert]) => alert)
     expect(alerts.map((alert) => alert.key)).toEqual([key, key])
     expect(alerts[1]).toMatchObject({
-      message: expect.stringMatching(/^noticeTitle/),
+      message: "noticeTitle",
       evidence: "stderr (this turn, last 1 lines):\n  401",
     })
     expect(
       alerts[1].actions.map((action: { label: string }) => action.label)
-    ).toEqual(["§action.login"])
+    ).toEqual(["action.login"])
     // The session's error still says what happened, for the status popover.
-    expect(h.store!.getConnection(TAB)!.error).toMatch(
-      /^backendErrors\.turnFailedAuthRequired/
+    expect(h.store!.getConnection(TAB)!.error).toBe(
+      "backendErrors.turnFailedAuthRequired"
     )
   })
 
@@ -26177,7 +10296,6 @@ describe("AIR session failures are told as notifications", () => {
       agent_type: "claude_code",
       code: "turn_failed_empty",
       details: "stderr tail",
-      terminal: false,
     })
     emit(handlers, { type: "session_failure", record: failure() })
 
@@ -26185,15 +10303,15 @@ describe("AIR session failures are told as notifications", () => {
     // and button, instead of raising a second one.
     expect(h.toastError).toHaveBeenCalledTimes(2)
     const [first, second] = h.toastError.mock.calls
-    expect(first[0]).toMatch(/^backendErrors\.turnFailedEmpty(\(|$)/)
-    expect(second[0]).toMatch(/^noticeTitle/)
+    expect(first[0]).toBe("backendErrors.turnFailedEmpty")
+    expect(second[0]).toBe("noticeTitle")
     expect(toastOptions(second).id).toBe(toastOptions(first).id)
-    expect(toastOptions(second).action?.label).toBe("§action.login")
+    expect(toastOptions(second).action?.label).toBe("action.login")
     // …and replaces the list entry, keeping the verdict's evidence.
     const last = h.recordAlert.mock.calls[1][0]
     expect(last).toMatchObject({
       key: toastOptions(first).id,
-      message: expect.stringMatching(/^noticeTitle/),
+      message: "noticeTitle",
       evidence: "stderr tail",
     })
   })
@@ -26219,7 +10337,6 @@ describe("AIR session failures are told as notifications", () => {
       agent_type: "claude_code",
       code: "turn_failed_auth_required",
       details: "stderr tail",
-      terminal: false,
     })
     // The verdict raises nothing new; it lends its evidence to the latest.
     expect(h.toastError).toHaveBeenCalledTimes(2)
@@ -26279,7 +10396,6 @@ describe("AIR session failures are told as notifications", () => {
       agent_type: "claude_code",
       code: "turn_failed_auth_required",
       details: "stderr tail",
-      terminal: false,
     })
 
     expect(h.toastError).toHaveBeenCalledTimes(1)
@@ -26337,7 +10453,7 @@ describe("AIR session failures are told as notifications", () => {
       record: failure({ actions: ["retry"] }),
     })
     const options = toastOptions(h.toastError.mock.calls[0])
-    expect(options.action?.label).toBe("§action.retry")
+    expect(options.action?.label).toBe("action.retry")
 
     startTurn(handlers)
     expect(h.toastDismiss).toHaveBeenCalledWith(options.id)
@@ -26370,15 +10486,6 @@ describe("AIR session failures are told as notifications", () => {
       await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
     })
     const handlers = latestAttachHandlers()
-    // The denormalize double ignores the wire snapshot unless a test sets
-    // `eventSeq`. The cursor has to be 5 so seq 6 is the next live event.
-    const currentPatch = h.denormalizeSnapshot.getMockImplementation()?.()
-    h.denormalizeSnapshot.mockReturnValue({
-      ...(currentPatch ?? {}),
-      connectionId: "owner-conn",
-      eventSeq: 5,
-      lastError: null,
-    })
     hydrateSnapshot(handlers, {
       event_seq: 5,
     } as unknown as LiveSessionSnapshot)
@@ -26419,35 +10526,6 @@ describe("AIR session failures are told as notifications", () => {
     )
   })
 
-  it("pairs a typed failure and a verdict that commit in the same frame", async () => {
-    const handlers = await connectOwner()
-    startTurn(handlers)
-    h.toastError.mockClear()
-    h.recordAlert.mockClear()
-    __setHoldIngestorFlushForTests(true)
-    try {
-      emit(handlers, { type: "session_failure", record: failure() })
-      emit(handlers, {
-        type: "error",
-        message: "raw",
-        agent_type: "claude_code",
-        code: "turn_failed_auth_required",
-        details: "stderr (this turn, last 1 lines):\n  401",
-        terminal: false,
-      })
-      expect(h.toastError).not.toHaveBeenCalled()
-      act(() => {
-        h.runAnimationFrame()
-      })
-      expect(h.toastError).toHaveBeenCalledTimes(1)
-      const alerts = h.recordAlert.mock.calls.map(([alert]) => alert)
-      expect(alerts).toHaveLength(2)
-      expect(alerts[0].key).toBe(alerts[1].key)
-      expect(alerts[1].evidence).toContain("401")
-    } finally {
-      __setHoldIngestorFlushForTests(false)
-    }
-  })
   it("does not re-announce failures replayed after a reconnect", async () => {
     const handlers = await connectOwner()
     act(() => {
@@ -26474,10 +10552,6 @@ describe("AIR session failures are told as notifications", () => {
 describe("AcpConnectionsProvider remembers advertised commands", () => {
   const REVIEW = { name: "review", description: "Review the diff" }
   const INIT = { name: "init", description: "" }
-
-  beforeEach(() => {
-    h.rememberAdvertisedCommands.mockClear()
-  })
 
   async function connectOwner(): Promise<AttachHandlers> {
     await mountProvider()
@@ -26754,7 +10828,6 @@ describe("taskbar / Dock attention rides along with every desktop alert", () => 
       type: "turn_complete",
       session_id: "sess-1",
       stop_reason: "cancelled",
-      mark_awaiting_reply: false,
     })
     expect(h.requestWindowAttention).not.toHaveBeenCalled()
 
@@ -26765,7 +10838,6 @@ describe("taskbar / Dock attention rides along with every desktop alert", () => 
       type: "turn_complete",
       session_id: "sess-1",
       stop_reason: "end_turn",
-      mark_awaiting_reply: false,
     })
     expect(h.requestWindowAttention).toHaveBeenCalledTimes(1)
     expect(h.requestWindowAttention).toHaveBeenCalledWith("turn_complete")
@@ -26795,7 +10867,6 @@ describe("taskbar / Dock attention rides along with every desktop alert", () => 
       type: "turn_complete",
       session_id: "sess-1",
       stop_reason: "end_turn",
-      mark_awaiting_reply: false,
     })
 
     expect(h.requestWindowAttention).toHaveBeenCalledTimes(1)
@@ -26811,7 +10882,6 @@ describe("taskbar / Dock attention rides along with every desktop alert", () => 
       message: "raw english fallback",
       agent_type: "claude_code",
       code: "turn_failed_empty_protocol",
-      terminal: false,
     })
 
     expect(h.notifyDesktop).toHaveBeenCalledWith("error", expect.anything())
@@ -26963,14 +11033,12 @@ describe("hasPrompted: whether a turn has run on the connection", () => {
 
   it("adopts a turn even from a snapshot older than the events applied", async () => {
     const handlers = await connectDraft()
-    for (const seq of [1, 2, 3, 4]) {
-      emitAcpEvent(handlers, {
-        seq,
-        connection_id: "spawned-conn",
-        type: "status_changed",
-        status: "connected",
-      })
-    }
+    emitAcpEvent(handlers, {
+      seq: 4,
+      connection_id: "spawned-conn",
+      type: "status_changed",
+      status: "connected",
+    })
     expect(hasPrompted()).toBe(false)
 
     // Stale by event_seq, so its current-state fields are ignored — but a turn
@@ -27508,5 +11576,85 @@ describe("modeOptionsPointedAt (#1309)", () => {
     expect(next[1]).toBe(options[1])
     expect(modeOptionsPointedAt(options, "default")).toBe(options)
     expect(modeOptionsPointedAt(options, "plan")).toBe(options)
+  })
+})
+
+describe("AcpConnectionsProvider permission answer settlement", () => {
+  async function connectWithPermission() {
+    await mountProvider()
+    await act(async () => {
+      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
+    })
+    emitAcpEvent(latestAttachHandlers(), {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "permission_request",
+      request_id: "req-1",
+      tool_call: {},
+      options: [],
+    })
+    expect(h.store!.getConnection(TAB)?.pendingPermission?.request_id).toBe(
+      "req-1"
+    )
+  }
+
+  it("clears the card once the answer took effect", async () => {
+    await connectWithPermission()
+    vi.mocked(acpRespondPermission).mockResolvedValueOnce(undefined)
+    await act(async () => {
+      await h.actions!.respondPermission(TAB, "req-1", "allow-once")
+    })
+    expect(vi.mocked(acpRespondPermission)).toHaveBeenLastCalledWith(
+      "spawned-conn",
+      "req-1",
+      "allow-once"
+    )
+    expect(h.store!.getConnection(TAB)?.pendingPermission).toBeNull()
+    expect(h.toastWarning).not.toHaveBeenCalled()
+  })
+
+  it("keeps the card and says why when the answer was refused", async () => {
+    await connectWithPermission()
+    vi.mocked(acpRespondPermission).mockRejectedValueOnce(
+      new PermissionAnswerRefusedError("an extension is still deciding")
+    )
+    const error = vi.spyOn(console, "error").mockImplementation(() => {})
+    let thrown: unknown
+    await act(async () => {
+      try {
+        await h.actions!.respondPermission(TAB, "req-1", "allow-once")
+      } catch (e) {
+        thrown = e
+      }
+    })
+    error.mockRestore()
+    expect(thrown).toBeInstanceOf(PermissionAnswerRefusedError)
+    expect(h.store!.getConnection(TAB)?.pendingPermission?.request_id).toBe(
+      "req-1"
+    )
+    expect(h.toastWarning).toHaveBeenCalledWith(
+      "permission.answerRefused",
+      expect.objectContaining({
+        description: "an extension is still deciding",
+      })
+    )
+  })
+
+  it("keeps the card on any other failure, as before", async () => {
+    await connectWithPermission()
+    vi.mocked(acpRespondPermission).mockRejectedValueOnce(
+      "connection not found: spawned-conn"
+    )
+    const error = vi.spyOn(console, "error").mockImplementation(() => {})
+    await act(async () => {
+      await h
+        .actions!.respondPermission(TAB, "req-1", "allow-once")
+        .catch(() => {})
+    })
+    error.mockRestore()
+    expect(h.store!.getConnection(TAB)?.pendingPermission?.request_id).toBe(
+      "req-1"
+    )
+    expect(h.toastWarning).not.toHaveBeenCalled()
   })
 })

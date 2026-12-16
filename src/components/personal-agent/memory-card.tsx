@@ -34,10 +34,10 @@ import {
   type ChipTone,
   type OutcomeTone,
 } from "./outcome-line"
+import { CardActions } from "./ignored-actions"
 import {
   CardMessage,
   SHEET_TITLE,
-  SheetActions,
   SheetNote,
   SheetPart,
   str,
@@ -181,6 +181,7 @@ export function MemoryCard({ item }: { item: NoticeItem }) {
       actions={{ rowId: row.id, text: row.body || null, at: row.created_at }}
     >
       <CardMessage
+        tone="violet"
         data-pa-memory-card={tidy ? undefined : state}
         data-pa-tidy-card={tidy ? state : undefined}
         head={
@@ -269,7 +270,7 @@ export function MemoryCard({ item }: { item: NoticeItem }) {
             ) : null}
           </div>
         ) : null}
-        <SheetActions>
+        <CardActions rowId={row.id} waiting={tidy && state === "draft"}>
           {tidy && state === "draft" ? (
             <>
               <Button
@@ -317,7 +318,7 @@ export function MemoryCard({ item }: { item: NoticeItem }) {
             )}
             {showDiff ? t("hideDiff") : t("showDiff")}
           </Button>
-        </SheetActions>
+        </CardActions>
         {failed ? (
           <SheetNote>
             <p role="alert" className="break-words text-destructive">

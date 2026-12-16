@@ -13,15 +13,8 @@ use super::session_bridge::SessionBridge;
 use super::session_commands;
 use super::types::{ChannelMessageTarget, IncomingCommand, InteractiveMessage, RichMessage};
 use crate::acp::manager::ConnectionManager;
-use crate::commands::delegation::DelegationRuntimeSettings;
 use crate::db::service::{app_metadata_service, chat_channel_message_log_service};
 use crate::web::event_bridge::EventEmitter;
-
-/// Carries live runtime settings used when chat commands launch ACP sessions.
-#[derive(Clone)]
-pub struct ChatCommandRuntimeContext {
-    pub runtime: DelegationRuntimeSettings,
-}
 
 const COMMAND_PREFIX_KEY: &str = "chat_command_prefix";
 const DEFAULT_COMMAND_PREFIX: &str = "/";
@@ -74,7 +67,6 @@ impl CommandConfigCache {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn spawn_command_dispatcher(
     mut command_rx: mpsc::Receiver<IncomingCommand>,
     manager: ChatChannelManager,
@@ -83,13 +75,17 @@ pub fn spawn_command_dispatcher(
     conn_mgr: ConnectionManager,
     emitter: EventEmitter,
     bridge: Arc<Mutex<SessionBridge>>,
-    runtime_ctx: ChatCommandRuntimeContext,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut config = CommandConfigCache::new();
-        let runtime = runtime_ctx.runtime;
+        // `/approve` and `/deny` replies waiting for their connection to
+        // settle the answer (see `DispatchResponse::settlement`). Each ends
+        // when its connection settles or goes away; whatever is still
+        // running when the dispatcher stops is aborted with it.
+        let mut settling = tokio::task::JoinSet::new();
 
         while let Some(cmd) = command_rx.recv().await {
+            while settling.try_join_next().is_some() {}
             let text = cmd.command_text.trim();
             tracing::info!(
                 "[ChatChannel] received command from channel={} sender={}: {:?}",
@@ -112,7 +108,7 @@ pub fn spawn_command_dispatcher(
 
             config.refresh_if_needed(&db_conn).await;
 
-            let response = dispatch_command(
+            let mut response = dispatch_command(
                 text,
                 &config.prefix,
                 &db_conn,
@@ -126,9 +122,31 @@ pub fn spawn_command_dispatcher(
                 &cmd.target,
                 cmd.callback_data.as_deref(),
                 config.lang,
-                &runtime,
             )
             .await;
+
+            // The answer is already with its connection, in command order;
+            // waiting for it to settle (the reply depends on it) happens off
+            // this loop, which every channel's commands go through.
+            if let Some(submitted) = response.settlement.take() {
+                let db = db_conn.clone();
+                let manager = manager.clone_ref();
+                let channel_id = cmd.channel_id;
+                let command_text = text.to_string();
+                let target = response.target.clone();
+                settling.spawn(async move {
+                    let message = submitted.finish(&db).await;
+                    send_dispatch_message(
+                        &db,
+                        &manager,
+                        channel_id,
+                        &command_text,
+                        DispatchMessage::Rich(message),
+                        target,
+                    )
+                    .await;
+                });
+            }
 
             if response.message.is_none()
                 && response.extra_messages.is_empty()
@@ -151,7 +169,10 @@ pub fn spawn_command_dispatcher(
 
             if let Some(action) = response.post_action {
                 if let Some((message, target)) =
-                    session_commands::handle_post_action(action, &db_conn, &conn_mgr, &bridge).await
+                    session_commands::handle_post_action(
+                        action, &db_conn, &conn_mgr, &bridge, &emitter,
+                    )
+                    .await
                 {
                     send_dispatch_message(
                         &db_conn,
@@ -165,6 +186,7 @@ pub fn spawn_command_dispatcher(
                 }
             }
         }
+        settling.shutdown().await;
     })
 }
 
@@ -227,7 +249,6 @@ async fn dispatch_command(
     target: &ChannelMessageTarget,
     callback_data: Option<&str>,
     lang: Lang,
-    runtime: &DelegationRuntimeSettings,
 ) -> DispatchResponse {
     if let Some(data) = callback_data {
         return DispatchResponse::current(
@@ -235,6 +256,7 @@ async fn dispatch_command(
             target,
         );
     }
+
     // Strip prefix; if text doesn't start with it, try as follow-up
     let without_prefix = match text.strip_prefix(prefix) {
         Some(rest) => rest,
@@ -254,7 +276,6 @@ async fn dispatch_command(
                         conn_mgr,
                         emitter,
                         bridge,
-                        runtime,
                         data_dir,
                         lang,
                         prefix,
@@ -280,7 +301,6 @@ async fn dispatch_command(
                         conn_mgr,
                         emitter,
                         bridge,
-                        runtime,
                         data_dir,
                         lang,
                         prefix,
@@ -357,7 +377,7 @@ async fn dispatch_command(
         "task" | "do" => {
             let result = session_commands::handle_task(
                 db, args, channel_id, sender_id, target, manager, conn_mgr, emitter, bridge, lang,
-                prefix, runtime, data_dir,
+                prefix, data_dir,
             )
             .await;
             DispatchResponse {
@@ -369,6 +389,7 @@ async fn dispatch_command(
                     .map(|(message, target)| (DispatchMessage::Rich(message), target))
                     .collect(),
                 post_action: result.post_action,
+                settlement: None,
             }
         }
         "sessions" => DispatchResponse::current(
@@ -379,7 +400,7 @@ async fn dispatch_command(
         "resume" => DispatchResponse::current(
             session_commands::handle_resume(
                 db, args, channel_id, sender_id, target, manager, conn_mgr, emitter, bridge, lang,
-                prefix, runtime, data_dir,
+                prefix, data_dir,
             )
             .await,
             target,
@@ -393,16 +414,16 @@ async fn dispatch_command(
         ),
         "approve" => {
             let always = args.eq_ignore_ascii_case("always");
-            DispatchResponse::current(
-                session_commands::handle_permission_response(
+            DispatchResponse::permission(
+                session_commands::submit_permission_response(
                     true, always, db, channel_id, sender_id, target, conn_mgr, bridge, lang,
                 )
                 .await,
                 target,
             )
         }
-        "deny" => DispatchResponse::current(
-            session_commands::handle_permission_response(
+        "deny" => DispatchResponse::permission(
+            session_commands::submit_permission_response(
                 false, false, db, channel_id, sender_id, target, conn_mgr, bridge, lang,
             )
             .await,
@@ -422,6 +443,10 @@ struct DispatchResponse {
     target: ChannelMessageTarget,
     extra_messages: Vec<(DispatchMessage, ChannelMessageTarget)>,
     post_action: Option<session_commands::CommandPostAction>,
+    /// A `/approve` or `/deny` answer handed to its connection: the reply,
+    /// to `target`, comes once the connection settles it, from a task of its
+    /// own (`spawn_command_dispatcher`).
+    settlement: Option<session_commands::SubmittedPermissionResponse>,
 }
 
 impl DispatchResponse {
@@ -431,6 +456,23 @@ impl DispatchResponse {
             target: target.clone(),
             extra_messages: Vec::new(),
             post_action: None,
+            settlement: None,
+        }
+    }
+
+    /// `/approve` and `/deny`: the reply now, or once the answer settles.
+    fn permission(
+        step: session_commands::PermissionResponseStep,
+        target: &ChannelMessageTarget,
+    ) -> Self {
+        match step {
+            session_commands::PermissionResponseStep::Replied(message) => {
+                Self::current(message, target)
+            }
+            session_commands::PermissionResponseStep::Submitted(submitted) => Self {
+                settlement: Some(submitted),
+                ..Self::none(target)
+            },
         }
     }
 
@@ -450,6 +492,7 @@ impl DispatchResponse {
             target: target.clone(),
             extra_messages: Vec::new(),
             post_action: None,
+            settlement: None,
         }
     }
 
@@ -459,6 +502,7 @@ impl DispatchResponse {
             target: target.clone(),
             extra_messages: Vec::new(),
             post_action: None,
+            settlement: None,
         }
     }
 }
@@ -534,7 +578,6 @@ mod tests {
             &target,
             Some(&format!("cfg:folder:{folder_id}")),
             Lang::En,
-            &DelegationRuntimeSettings::default(),
         )
         .await;
         let ctx = sender_context_service::get_or_create(&db.conn, channel_id, "sender-1")
@@ -566,7 +609,6 @@ mod tests {
             &target,
             None,
             Lang::En,
-            &DelegationRuntimeSettings::default(),
         )
         .await;
 

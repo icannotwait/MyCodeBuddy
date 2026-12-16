@@ -2,13 +2,14 @@ pub mod auth;
 pub mod browser_bridge;
 pub mod browser_tunnel;
 pub mod compression;
-pub mod event_bridge;
+pub use codeg_core::web::event_bridge;
 pub mod handlers;
 pub mod port_probe;
 pub mod proxy_auth;
 pub mod router;
 pub mod shutdown;
 pub mod socket_inherit;
+pub use codeg_core::web::upload_limit;
 pub mod ws;
 pub mod ws_attach;
 
@@ -52,10 +53,6 @@ fn normalize_web_service_host(raw: &str) -> Option<&'static str> {
 }
 
 pub struct WebServerState {
-    inner: Arc<WebServerStateInner>,
-}
-
-pub(crate) struct WebServerStateInner {
     handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     shutdown_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// Coordinates shutdown of live WebSocket handlers. Sticky flag +
@@ -71,15 +68,6 @@ pub(crate) struct WebServerStateInner {
     /// specific bind makes the other interfaces' IPs unreachable.
     host: Mutex<String>,
     running: std::sync::atomic::AtomicBool,
-    completion_authorizations: Arc<auth::CompletionAuthorizationRegistry>,
-}
-
-impl Clone for WebServerState {
-    fn clone(&self) -> Self {
-        Self {
-            inner: Arc::clone(&self.inner),
-        }
-    }
 }
 
 impl Default for WebServerState {
@@ -91,25 +79,20 @@ impl Default for WebServerState {
 impl WebServerState {
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(WebServerStateInner {
-                handle: Mutex::new(None),
-                shutdown_tx: Mutex::new(None),
-                shutdown_signal: Arc::new(ShutdownSignal::new()),
-                port: AtomicU16::new(0),
-                token: Mutex::new(String::new()),
-                host: Mutex::new("0.0.0.0".to_string()),
-                running: std::sync::atomic::AtomicBool::new(false),
-                completion_authorizations: Arc::new(
-                    auth::CompletionAuthorizationRegistry::default(),
-                ),
-            }),
+            handle: Mutex::new(None),
+            shutdown_tx: Mutex::new(None),
+            shutdown_signal: Arc::new(ShutdownSignal::new()),
+            port: AtomicU16::new(0),
+            token: Mutex::new(String::new()),
+            host: Mutex::new("0.0.0.0".to_string()),
+            running: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     /// Handle to the shutdown coordinator. Exposed so binaries / external
     /// callers (e.g. `codeg-server`) can pass it to `build_router`.
     pub fn shutdown_signal(&self) -> Arc<ShutdownSignal> {
-        self.inner.shutdown_signal.clone()
+        self.shutdown_signal.clone()
     }
 
     /// Mark the server as running from outside the Tauri command path.
@@ -120,21 +103,17 @@ impl WebServerState {
     /// owns the serve task itself, not this state. `stop_web_server`
     /// uses that absence to detect web mode and reject the call.
     pub fn mark_externally_running(&self, host: String, port: u16, token: String) {
-        self.inner.port.store(port, Ordering::Relaxed);
-        *self.inner.token.lock().unwrap() = token;
-        *self.inner.host.lock().unwrap() = host;
-        self.inner.running.store(true, Ordering::Release);
+        self.port.store(port, Ordering::Relaxed);
+        *self.token.lock().unwrap() = token;
+        *self.host.lock().unwrap() = host;
+        self.running.store(true, Ordering::Release);
     }
 
     /// True when the serve task is owned externally (e.g. by `codeg-server`
     /// `axum::serve` in standalone mode), in which case stop/start through
     /// this state must be a no-op.
     pub fn is_externally_managed(&self) -> bool {
-        self.inner.handle.lock().unwrap().is_none() && self.inner.running.load(Ordering::Acquire)
-    }
-
-    pub fn completion_authorizations(&self) -> Arc<auth::CompletionAuthorizationRegistry> {
-        self.inner.completion_authorizations.clone()
+        self.handle.lock().unwrap().is_none() && self.running.load(Ordering::Acquire)
     }
 }
 
@@ -635,12 +614,11 @@ pub(crate) async fn do_start_web_server_with_state(
     let ws = &app_state.web_server_state;
 
     // Atomically claim the running flag; concurrent starts see AlreadyExists.
-    ws.inner
-        .running
+    ws.running
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .map_err(|_| AppCommandError::new(AppErrorCode::AlreadyExists, ERR_ALREADY_RUNNING))?;
     let mut guard = RunningGuard {
-        running: &ws.inner.running,
+        running: &ws.running,
         armed: true,
     };
 
@@ -691,8 +669,8 @@ pub(crate) async fn do_start_web_server_with_state(
 
     // Reset before any handler subscribes, so a leftover signal from the
     // previous cycle cannot make a new handler exit immediately.
-    ws.inner.shutdown_signal.reset();
-    let shutdown_signal = ws.inner.shutdown_signal.clone();
+    ws.shutdown_signal.reset();
+    let shutdown_signal = ws.shutdown_signal.clone();
 
     // Sweep abandoned upload staging files from any previous run. Safe to
     // call before binding the listener; only touches `<uploads_root>/.tmp/`.
@@ -722,11 +700,11 @@ pub(crate) async fn do_start_web_server_with_state(
         }
     });
 
-    *ws.inner.handle.lock().unwrap() = Some(handle);
-    *ws.inner.shutdown_tx.lock().unwrap() = Some(shutdown_tx);
-    ws.inner.port.store(actual_port, Ordering::Relaxed);
-    *ws.inner.token.lock().unwrap() = token.clone();
-    *ws.inner.host.lock().unwrap() = advertised_host.clone();
+    *ws.handle.lock().unwrap() = Some(handle);
+    *ws.shutdown_tx.lock().unwrap() = Some(shutdown_tx);
+    ws.port.store(actual_port, Ordering::Relaxed);
+    *ws.token.lock().unwrap() = token.clone();
+    *ws.host.lock().unwrap() = advertised_host.clone();
     // running already true from compare_exchange; disarm guard so it doesn't flip back.
     guard.disarm();
 
@@ -783,25 +761,21 @@ pub fn describe_ports(ports: &[u16]) -> String {
     let contiguous = ports.windows(2).all(|w| w[1] == w[0] + 1);
     match (ports.first(), ports.last()) {
         (Some(first), Some(last)) if contiguous && ports.len() > 2 => format!("{first}-{last}"),
-        _ => ports
-            .iter()
-            .map(|p| p.to_string())
-            .collect::<Vec<_>>()
-            .join(", "),
+        _ => ports.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", "),
     }
 }
 
 pub(crate) async fn do_stop_web_server(state: &WebServerState) {
     // The bridge listeners belong to this web service: no API, no grants.
     browser_bridge::configure(None);
-    let handle_opt = state.inner.handle.lock().unwrap().take();
-    let shutdown_tx = state.inner.shutdown_tx.lock().unwrap().take();
+    let handle_opt = state.handle.lock().unwrap().take();
+    let shutdown_tx = state.shutdown_tx.lock().unwrap().take();
 
     // Trigger first: sticky flag means any handshake completing during
     // the stop window also exits, not just currently-waiting handlers.
     // Without this, hyper's graceful drain would wait for live WS
     // connections and we'd always fall through to the abort branch.
-    state.inner.shutdown_signal.trigger();
+    state.shutdown_signal.trigger();
 
     // Signal graceful shutdown so axum stops accepting new connections
     // and drops the listening socket once the serve future resolves.
@@ -824,20 +798,20 @@ pub(crate) async fn do_stop_web_server(state: &WebServerState) {
 
     // Only release the running flag after the listener is guaranteed dropped,
     // so a concurrent start() cannot race into a bind() while the old socket lingers.
-    state.inner.port.store(0, Ordering::Relaxed);
-    *state.inner.token.lock().unwrap() = String::new();
-    *state.inner.host.lock().unwrap() = "0.0.0.0".to_string();
-    state.inner.running.store(false, Ordering::Release);
+    state.port.store(0, Ordering::Relaxed);
+    *state.token.lock().unwrap() = String::new();
+    *state.host.lock().unwrap() = "0.0.0.0".to_string();
+    state.running.store(false, Ordering::Release);
     tracing::info!("[WEB] Web server stopped");
 }
 
 pub(crate) fn do_get_web_server_status(state: &WebServerState) -> Option<WebServerInfo> {
-    if !state.inner.running.load(Ordering::Relaxed) {
+    if !state.running.load(Ordering::Relaxed) {
         return None;
     }
-    let port = state.inner.port.load(Ordering::Relaxed);
-    let host = state.inner.host.lock().unwrap().clone();
-    let token = state.inner.token.lock().unwrap().clone();
+    let port = state.port.load(Ordering::Relaxed);
+    let host = state.host.lock().unwrap().clone();
+    let token = state.token.lock().unwrap().clone();
     let addresses = addresses_for_bind(&host, port);
     Some(WebServerInfo {
         port,
@@ -878,12 +852,11 @@ pub(crate) async fn do_start_web_server_tauri(
     let ws = state;
 
     // Atomically claim the running flag; concurrent starts see AlreadyExists.
-    ws.inner
-        .running
+    ws.running
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .map_err(|_| AppCommandError::new(AppErrorCode::AlreadyExists, ERR_ALREADY_RUNNING))?;
     let mut guard = RunningGuard {
-        running: &ws.inner.running,
+        running: &ws.running,
         armed: true,
     };
 
@@ -933,11 +906,11 @@ pub(crate) async fn do_start_web_server_tauri(
         // The service and access the desktop built at startup, so a CLI
         // reaching this web service and one on the loopback see the same runs.
         cli_runs: app
-            .state::<Arc<crate::cli_run::CliRunService>>()
+            .state::<Arc<crate::cli_run::service::CliRunService>>()
             .inner()
             .clone(),
         cli_access: app
-            .state::<Arc<crate::cli_run::CliAccess>>()
+            .state::<Arc<crate::cli_run::listener::CliAccess>>()
             .inner()
             .clone(),
         db: crate::db::AppDatabase {
@@ -961,8 +934,6 @@ pub(crate) async fn do_start_web_server_tauri(
         data_dir: crate::paths::resolve_effective_data_dir(
             &app.path().app_data_dir().unwrap_or_default(),
         ),
-        // Clone the desktop-managed registry so HTTP handlers and direct Tauri
-        // commands observe the same exclusion set.
         internal_sessions: app
             .state::<Arc<crate::auto_title::InternalAgentSessionRegistry>>()
             .inner()
@@ -976,18 +947,26 @@ pub(crate) async fn do_start_web_server_tauri(
             .inner()
             .clone(),
         conversation_experience_gate: app
-            .state::<Arc<crate::commands::conversation_experience::ConversationExperienceMutationGate>>()
+            .state::<Arc<
+                crate::commands::conversation_experience::ConversationExperienceMutationGate,
+            >>()
             .inner()
             .clone(),
-        // Clone the desktop-managed registry so HTTP handlers and direct Tauri
-        // commands observe the same limit epoch and live jobs.
         reference_search_registry: app
             .state::<Arc<crate::reference_search::ReferenceSearchRegistry>>()
             .inner()
             .clone(),
-        web_server_state: (*app.state::<WebServerState>()).clone(),
-        chat_channel_manager: (*app.state::<crate::chat_channel::manager::ChatChannelManager>())
-            .clone_ref(),
+        web_server_state: WebServerState::new(), // placeholder; not used by handlers
+        // Reuse the manager Tauri registered and started, NOT a fresh one: a
+        // fresh `ChatChannelManager` has an empty channel registry, so every
+        // handler that renames a bound chat thread (`update_conversation_title`,
+        // the import/scan/list title refreshes) would fail with `NotFound` and
+        // silently never retry — the DB has already converged by then. Falls
+        // back to a standalone manager only if the state is somehow absent.
+        chat_channel_manager: app
+            .try_state::<crate::chat_channel::manager::ChatChannelManager>()
+            .map(|state| state.inner().clone_ref())
+            .unwrap_or_else(crate::app_state::default_chat_channel_manager),
         workspace_transfer: app
             .try_state::<Arc<crate::workspace_transfer::WorkspaceTransferManager>>()
             .map(|state| state.inner().clone())
@@ -1000,16 +979,10 @@ pub(crate) async fn do_start_web_server_tauri(
             .state::<crate::pet_state_mapper::PetStateHandle>()
             .inner()
             .clone(),
-        // Reuse the live broker / runtime settings / token registry / socket
-        // path from the Tauri-managed state so HTTP-side delegation commands
-        // target the same listener and watch channel the desktop process is
-        // already running.
-        delegation_broker: app
-            .state::<Arc<crate::acp::delegation::broker::DelegationBroker>>()
-            .inner()
-            .clone(),
         continuation_coordinator: app
-            .state::<Arc<crate::acp::delegation::continuation::coordinator::DelegationContinuationCoordinator>>()
+            .state::<Arc<
+                crate::acp::delegation::continuation::coordinator::DelegationContinuationCoordinator,
+            >>()
             .inner()
             .clone(),
         delegation_metrics: app
@@ -1024,12 +997,19 @@ pub(crate) async fn do_start_web_server_tauri(
             .state::<crate::commands::delegation::DelegationRuntimeSettings>()
             .inner()
             .clone(),
-        delegation_tokens: app
-            .state::<Arc<crate::acp::delegation::listener::TokenRegistry>>()
-            .inner()
-            .clone(),
         delegation_leases: app
             .state::<Arc<crate::acp::delegation::lease::CompanionLeaseRegistry>>()
+            .inner()
+            .clone(),
+        // Reuse the live broker / token registry / socket path from the
+        // Tauri-managed state so HTTP-side delegation commands target the
+        // same listener the desktop process is already running.
+        delegation_broker: app
+            .state::<Arc<crate::acp::delegation::broker::DelegationBroker>>()
+            .inner()
+            .clone(),
+        delegation_tokens: app
+            .state::<Arc<crate::acp::delegation::listener::TokenRegistry>>()
             .inner()
             .clone(),
         delegation_socket_path: app
@@ -1086,11 +1066,23 @@ pub(crate) async fn do_start_web_server_tauri(
             .try_state::<Arc<crate::roundtable::RoundtableSlot>>()
             .map(|slot| slot.inner().clone())
             .unwrap_or_else(|| Arc::new(crate::roundtable::RoundtableSlot::new())),
+        // The desktop's own switch, so a flip over HTTP moves the one the
+        // extension host follows.
+        extensions_switch: app
+            .state::<crate::commands::experimental::ExtensionsSwitch>()
+            .inner()
+            .clone(),
+        // The desktop's own extension host (built in `setup` before the web
+        // service can start), so both transports drive the same one.
+        extensions: app
+            .state::<Arc<crate::extensions::ExtensionHost>>()
+            .inner()
+            .clone(),
     });
 
     // See do_start_web_server_with_state for rationale on the reset.
-    ws.inner.shutdown_signal.reset();
-    let shutdown_signal = ws.inner.shutdown_signal.clone();
+    ws.shutdown_signal.reset();
+    let shutdown_signal = ws.shutdown_signal.clone();
 
     // Sweep abandoned upload staging files. See the matching call in
     // `do_start_web_server_with_state` for rationale. Quota log/validate
@@ -1127,11 +1119,11 @@ pub(crate) async fn do_start_web_server_tauri(
         }
     });
 
-    *ws.inner.handle.lock().unwrap() = Some(handle);
-    *ws.inner.shutdown_tx.lock().unwrap() = Some(shutdown_tx);
-    ws.inner.port.store(actual_port, Ordering::Relaxed);
-    *ws.inner.token.lock().unwrap() = token.clone();
-    *ws.inner.host.lock().unwrap() = advertised_host.clone();
+    *ws.handle.lock().unwrap() = Some(handle);
+    *ws.shutdown_tx.lock().unwrap() = Some(shutdown_tx);
+    ws.port.store(actual_port, Ordering::Relaxed);
+    *ws.token.lock().unwrap() = token.clone();
+    *ws.host.lock().unwrap() = advertised_host.clone();
     // running already true from compare_exchange; disarm guard so it doesn't flip back.
     guard.disarm();
     // One place for every desktop start: the Settings command, the status-bar
@@ -1219,7 +1211,9 @@ pub async fn probe_web_service_port(
 
 #[cfg(test)]
 mod local_address_tests {
-    use super::{addresses_for_bind, advertise_host, get_local_addresses, is_advertisable_ipv4};
+    use super::{
+        addresses_for_bind, advertise_host, get_local_addresses, is_advertisable_ipv4,
+    };
     use std::net::{Ipv4Addr, SocketAddr};
 
     #[test]
@@ -1229,7 +1223,7 @@ mod local_address_tests {
         assert!(!is_advertisable_ipv4(Ipv4Addr::LOCALHOST)); // 127.0.0.1
         assert!(!is_advertisable_ipv4(Ipv4Addr::new(169, 254, 3, 4))); // link-local
         assert!(!is_advertisable_ipv4(Ipv4Addr::UNSPECIFIED)); // 0.0.0.0
-                                                               // Accepted: ordinary private/LAN addresses the user may want to share.
+        // Accepted: ordinary private/LAN addresses the user may want to share.
         assert!(is_advertisable_ipv4(Ipv4Addr::new(192, 168, 1, 5)));
         assert!(is_advertisable_ipv4(Ipv4Addr::new(10, 0, 0, 4)));
         assert!(is_advertisable_ipv4(Ipv4Addr::new(172, 16, 0, 9)));
@@ -1289,10 +1283,7 @@ mod local_address_tests {
         );
         // A wildcard bind stays wildcard, so addresses_for_bind still enumerates.
         assert_eq!(
-            advertise_host(
-                Some("0.0.0.0:3080".parse::<SocketAddr>().unwrap()),
-                "0.0.0.0"
-            ),
+            advertise_host(Some("0.0.0.0:3080".parse::<SocketAddr>().unwrap()), "0.0.0.0"),
             "0.0.0.0"
         );
         // End to end: a `localhost` config advertises only loopback, never LAN.

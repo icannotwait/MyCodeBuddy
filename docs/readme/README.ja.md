@@ -48,6 +48,25 @@
 <tr>
 <td width="50%" valign="middle">
 
+### パーソナルアシスタント
+
+独自のペルソナと記憶を持つアシスタント。専用ページで話したり、どの会話でも `@` で呼べます。仕事を割り振り、PR まで見届けます。
+
+[ドキュメント →](https://docs.codeg.app/guide/assistants) · [設定 →](https://docs.codeg.app/guide/assistant-preferences)
+
+</td>
+<td width="50%" valign="middle">
+
+- **仕事を割り振り**、結果を確認
+- **PR を見張り**、レビュー指摘を伝達
+- エージェントの**質問に代わりに回答**
+- **朝のブリーフ**で状況を報告
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="middle">
+
 ### すべてのエージェントを、ひとつのインターフェースで
 
 20 種のエージェントを内蔵し、ほかの ACP エージェントも公開レジストリまたはその distribution JSON から加えられます。Codeg はそのすべてと Agent Client Protocol で通信するので、どれも目を凝らして読むターミナルではなく、同じリッチな会話 — ツールカード、ライブ diff、計画、権限の確認 — として表示されます。
@@ -203,6 +222,28 @@ git diff | codeg-cli -a codex \
 
 </td>
 </tr>
+<tr>
+<td width="50%" valign="middle">
+
+### 拡張機能
+
+Codeg にパネル、コマンド、テーマ、フックを追加し、エージェントに新しいツールを提供。拡張センター、npm、GitHub からインストールできます。
+
+[ドキュメント →](https://docs.codeg.app/guide/extensions) · [拡張機能を作る →](https://docs.codeg.app/reference/extensions/) · [エージェントに書かせる →](https://docs.codeg.app/reference/extensions/#let-an-agent-write-it)
+
+</td>
+<td width="50%" valign="middle">
+
+```bash
+codeg-cli extension init my-board \
+  --template panel --id acme.my-board
+cd my-board
+npm install && npm run build
+codeg-cli extension dev dist
+```
+
+</td>
+</tr>
 </table>
 
 **このほかにも：**
@@ -269,7 +310,7 @@ Codeg はすべてのエージェントと [Agent Client Protocol](https://agent
 # or:
 irm https://raw.githubusercontent.com/icannotwait/MyCodeBuddy/main/uninstall-server.ps1 | iex
 
-.\install.ps1 -Version v0.51.1-mycodebuddy.1
+.\install.ps1 -Version v0.55.0-mycodebuddy.1
 # or:
 irm https://raw.githubusercontent.com/icannotwait/MyCodeBuddy/main/install.ps1 | iex
 $env:CODEG_STATIC_DIR="$env:LOCALAPPDATA\codeg-server\web"; codeg-server

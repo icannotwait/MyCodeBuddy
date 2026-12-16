@@ -12,90 +12,18 @@ use super::session_bridge::{ActiveSession, SessionBridge};
 use super::types::{
     ButtonStyle, ChannelMessageTarget, InteractiveMessage, MessageButton, MessageLevel, RichMessage,
 };
-use crate::acp::error::AcpError;
 use crate::acp::manager::ConnectionManager;
 use crate::acp::registry::all_acp_agents;
 use crate::acp::types::{PermissionAnswerOrigin, PermissionOptionInfo, PromptInputBlock};
-use crate::auto_title::{
-    user_launch_context_from_db, ConnectionLaunchContext, ConnectionPurpose, PromptCaptureContext,
-};
-use crate::commands::delegation::DelegationRuntimeSettings;
 use crate::db::entities::{chat_channel_thread_binding, conversation};
 use crate::db::service::{
-    app_metadata_service, conversation_service, folder_service, sender_context_service,
-    thread_binding_service,
+    conversation_service, folder_service, sender_context_service, thread_binding_service,
 };
 use crate::db::AppDatabase;
 use crate::models::agent::AgentType;
 use crate::models::conversation::DbConversationSummary;
 use crate::models::folder::FolderDetail;
-use crate::models::system::AppLocale;
 use crate::web::event_bridge::EventEmitter;
-
-const MESSAGE_LANGUAGE_KEY: &str = "chat_message_language";
-
-/// Resolve the channel's `AppLocale`: configured chat message language when
-/// valid, otherwise persisted system language (then English via settings load).
-pub(crate) async fn resolve_channel_app_locale(db: &DatabaseConnection) -> AppLocale {
-    if let Ok(Some(raw)) = app_metadata_service::get_value(db, MESSAGE_LANGUAGE_KEY).await {
-        if let Some(lang) = Lang::parse_strict(&raw) {
-            return i18n::lang_to_app_locale(lang);
-        }
-    }
-    user_launch_context_from_db(db)
-        .await
-        .inherited_locale
-        .unwrap_or(AppLocale::En)
-}
-
-/// Chat root/resume launch context: User purpose + resolved channel locale.
-pub(crate) async fn channel_launch_context_from_db(
-    db: &DatabaseConnection,
-) -> ConnectionLaunchContext {
-    ConnectionLaunchContext {
-        purpose: ConnectionPurpose::User,
-        inherited_locale: Some(resolve_channel_app_locale(db).await),
-        delegation_can_spawn_child: false,
-        personal_agent: false,
-    }
-}
-
-/// Database-aware linked send for chat producers: authoritative conversation
-/// folder, exact visible text, and resolved channel locale.
-///
-/// Uses [`ConnectionManager::send_prompt_linked_background`] so chat keeps
-/// mandatory routes on while `mark_awaiting_reply=false` (same policy as the
-/// former unlinked `send_prompt_background` path).
-pub(crate) async fn send_prompt_linked_for_chat(
-    db: &DatabaseConnection,
-    conn_mgr: &ConnectionManager,
-    connection_id: &str,
-    conversation_id: i32,
-    text: &str,
-) -> Result<(), AcpError> {
-    let conv = conversation_service::get_by_id(db, conversation_id)
-        .await
-        .map_err(|e| AcpError::protocol(e.to_string()))?;
-    let locale = resolve_channel_app_locale(db).await;
-    let app_db = AppDatabase { conn: db.clone() };
-    let blocks = vec![PromptInputBlock::Text {
-        text: text.to_string(),
-    }];
-    conn_mgr
-        .send_prompt_linked_background(
-            &app_db,
-            connection_id,
-            blocks,
-            Some(conv.folder_id),
-            Some(conversation_id),
-            Some(PromptCaptureContext::new(
-                Some(text.to_string()),
-                Some(locale),
-            )),
-        )
-        .await
-        .map(|_| ())
-}
 
 pub struct FollowupRequest<'a> {
     pub db: &'a DatabaseConnection,
@@ -106,7 +34,6 @@ pub struct FollowupRequest<'a> {
     pub conn_mgr: &'a ConnectionManager,
     pub emitter: &'a EventEmitter,
     pub bridge: &'a Arc<Mutex<SessionBridge>>,
-    pub runtime: &'a DelegationRuntimeSettings,
     pub data_dir: &'a Path,
     pub lang: Lang,
     pub prefix: &'a str,
@@ -133,6 +60,7 @@ impl CommandMessageResult {
 pub enum CommandPostAction {
     SendLinkedPrompt {
         connection_id: String,
+        folder_id: i32,
         conversation_id: i32,
         text: String,
         channel_id: i32,
@@ -509,7 +437,6 @@ pub async fn handle_task(
     bridge: &Arc<Mutex<SessionBridge>>,
     lang: Lang,
     prefix: &str,
-    runtime: &DelegationRuntimeSettings,
     data_dir: &Path,
 ) -> CommandMessageResult {
     if task_description.is_empty() {
@@ -569,12 +496,15 @@ pub async fn handle_task(
         }
     };
 
-    if let Err(e) = build_chat_session_runtime_env(db, agent_type, None, data_dir).await {
-        return CommandMessageResult::current_target(
-            RichMessage::error(format!("{}{e}", i18n::failed_to_start_agent_label(lang))),
-            target,
-        );
-    }
+    let runtime_env = match build_chat_session_runtime_env(db, agent_type, None, data_dir).await {
+        Ok(env) => env,
+        Err(e) => {
+            return CommandMessageResult::current_target(
+                RichMessage::error(format!("{}{e}", i18n::failed_to_start_agent_label(lang))),
+                target,
+            );
+        }
+    };
 
     let mut session_target = target.clone();
     if target.is_telegram_general_topic() {
@@ -594,8 +524,9 @@ pub async fn handle_task(
         }
     }
 
-    // 4. Create conversation record
-    let conv = match conversation_service::create(
+    // 4. Create conversation record (extensions hear of it as a new
+    // conversation from this chat channel)
+    let conv = match crate::commands::conversation_ops::create_chat_channel_conversation_core(
         db,
         folder_id,
         agent_type,
@@ -616,58 +547,31 @@ pub async fn handle_task(
         }
     };
 
-    // 5. Spawn ACP agent with a real one-shot route resolution against the
-    // live runtime snapshot and the just-created conversation row.
-    let app_db = AppDatabase { conn: db.clone() };
-    let runtime_snap = runtime.snapshot();
-    let launch_inputs = match crate::acp::terminal_context::build_acp_launch_inputs(
-        &app_db,
-        agent_type,
-        None,
-        data_dir,
-        crate::acp::terminal_context::AcpRouteRequest::root(Some(conv.id), None),
-        &runtime_snap,
-    )
-    .await
-    {
-        Ok(inputs) => inputs,
-        Err(e) => {
-            return CommandMessageResult::current_target(
-                RichMessage::error(format!("{}{e}", i18n::failed_to_start_agent_label(lang))),
-                target,
-            );
-        }
-    };
-    let launch_context = channel_launch_context_from_db(db).await;
+    // 5. Spawn ACP agent
     let owner_label = owner_label_for(channel_id, sender_id, &session_target);
     let connection_id = match conn_mgr
         .spawn_agent(
+            crate::acp::ext_launch::LaunchPurpose::Session,
             agent_type,
             Some(folder.path.clone()),
             None,
-            launch_inputs,
+            runtime_env,
             owner_label,
             emitter.clone(),
             None,
             BTreeMap::new(),
-            launch_context,
-            None,
-            None,
         )
         .await
     {
         Ok(id) => id,
         Err(e) => {
-            // Clean up the conversation record and broadcast the exact patch.
-            if let Ok(patch) = conversation_service::update_status_with_patch(
+            // Clean up the conversation record
+            let _ = conversation_service::update_status(
                 db,
                 conv.id,
                 conversation::ConversationStatus::Cancelled,
             )
-            .await
-            {
-                crate::commands::conversations::emit_conversation_state(emitter, patch);
-            }
+            .await;
             return CommandMessageResult::current_target(
                 RichMessage::error(format!("{}{e}", i18n::failed_to_start_agent_label(lang))),
                 target,
@@ -714,7 +618,6 @@ pub async fn handle_task(
             connection_id: connection_id.clone(),
             agent_type,
             content_buffer: String::new(),
-            content_checkpoint_len: 0,
             tool_calls: Vec::new(),
             tool_call_inputs: std::collections::HashMap::new(),
             delegation_rendered: std::collections::HashSet::new(),
@@ -755,6 +658,7 @@ pub async fn handle_task(
         extra_responses,
         post_action: Some(CommandPostAction::SendLinkedPrompt {
             connection_id,
+            folder_id,
             conversation_id: conv.id,
             text: task_description.to_string(),
             channel_id,
@@ -770,10 +674,12 @@ pub async fn handle_post_action(
     db: &DatabaseConnection,
     conn_mgr: &ConnectionManager,
     bridge: &Arc<Mutex<SessionBridge>>,
+    emitter: &EventEmitter,
 ) -> Option<(RichMessage, ChannelMessageTarget)> {
     match action {
         CommandPostAction::SendLinkedPrompt {
             connection_id,
+            folder_id,
             conversation_id,
             text,
             channel_id,
@@ -781,10 +687,23 @@ pub async fn handle_post_action(
             response_target,
             lang,
         } => {
-            if let Err(e) =
-                send_prompt_linked_for_chat(db, conn_mgr, &connection_id, conversation_id, &text)
-                    .await
+            if let Err(e) = send_chat_prompt_linked(
+                db,
+                conn_mgr,
+                &connection_id,
+                folder_id,
+                conversation_id,
+                &text,
+            )
+            .await
             {
+                // Refused by an extension: whether the session `/task` started
+                // for this prompt is still untouched, read before the teardown.
+                let unused = if matches!(e, crate::acp::error::AcpError::PromptDenied(_)) {
+                    unused_session(conn_mgr, &connection_id).await
+                } else {
+                    None
+                };
                 bridge.lock().await.remove(&connection_id);
                 if response_target.is_telegram_forum_topic() {
                     if let Ok(Some(binding)) =
@@ -796,6 +715,52 @@ pub async fn handle_post_action(
                     let _ = sender_context_service::clear_session(db, channel_id, &sender_id).await;
                 }
                 let _ = conn_mgr.cancel(db, &connection_id).await;
+                // Refused by an extension before anything changed (plan §7.3):
+                // while nothing else used its session, the row `/task` created
+                // for this prompt holds nothing, so it goes rather than staying
+                // behind as an empty cancelled task, and so does the topic's
+                // binding to it (the topic then asks for a new `/task`, as an
+                // unbound one does). Otherwise it is cancelled, as before.
+                if let crate::acp::error::AcpError::PromptDenied(reason) = &e {
+                    // Checked again after the teardown's awaits: a send that
+                    // took the session meanwhile keeps the row.
+                    let still = match unused {
+                        Some(_) => unused_session(conn_mgr, &connection_id).await,
+                        None => None,
+                    };
+                    let discarded = match unused.filter(|before| still.as_ref() == Some(before)) {
+                        Some(own_session) => {
+                            crate::commands::conversations::discard_refused_conversation(
+                                emitter,
+                                db,
+                                conversation_id,
+                                own_session.as_deref(),
+                            )
+                            .await
+                        }
+                        None => false,
+                    };
+                    if !discarded {
+                        let _ = conversation_service::update_status(
+                            db,
+                            conversation_id,
+                            conversation::ConversationStatus::Cancelled,
+                        )
+                        .await;
+                    } else if response_target.is_telegram_forum_topic() {
+                        if let Ok(Some(binding)) =
+                            thread_binding_service::get_by_target(db, &response_target).await
+                        {
+                            if binding.conversation_id == conversation_id {
+                                let _ =
+                                    chat_channel_thread_binding::Entity::delete_by_id(binding.id)
+                                        .exec(db)
+                                        .await;
+                            }
+                        }
+                    }
+                    return Some((prompt_denied_message(lang, reason), response_target));
+                }
                 let _ = conversation_service::update_status(
                     db,
                     conversation_id,
@@ -928,7 +893,6 @@ pub async fn handle_resume(
     bridge: &Arc<Mutex<SessionBridge>>,
     lang: Lang,
     prefix: &str,
-    runtime: &DelegationRuntimeSettings,
     data_dir: &Path,
 ) -> RichMessage {
     if args.is_empty() {
@@ -977,9 +941,8 @@ pub async fn handle_resume(
             return RichMessage::error(format!("{}{e}", i18n::failed_to_start_agent_label(lang)));
         }
     };
-    let runtime_snapshot = runtime.snapshot();
 
-    // Spawn agent with session_id for resume.
+    // Spawn agent with session_id for resume
     let owner_label = owner_label_for(channel_id, sender_id, target);
     // The conversation's own stored selection is replayed (codeg#1179).
     let connection_id = match crate::commands::acp::spawn_with_conversation_selection(
@@ -989,7 +952,6 @@ pub async fn handle_resume(
         Some(folder.path.clone()),
         conv.external_id.clone(),
         runtime_env,
-        &runtime_snapshot,
         owner_label,
         emitter.clone(),
         Some(conv.id),
@@ -1014,7 +976,6 @@ pub async fn handle_resume(
             connection_id: connection_id.clone(),
             agent_type: conv.agent_type,
             content_buffer: String::new(),
-            content_checkpoint_len: 0,
             tool_calls: Vec::new(),
             tool_call_inputs: std::collections::HashMap::new(),
             delegation_rendered: std::collections::HashSet::new(),
@@ -1100,6 +1061,16 @@ pub async fn handle_cancel(
     // Remove from bridge
     bridge.lock().await.remove(&session_ref.connection_id);
 
+    // Update conversation status
+    if let Some(conv_id) = session_ref.conversation_id {
+        let _ = conversation_service::update_status(
+            db,
+            conv_id,
+            conversation::ConversationStatus::Cancelled,
+        )
+        .await;
+    }
+
     // Clear session from context
     if let Some(binding_id) = session_ref.binding_id {
         let _ = thread_binding_service::clear_connection(db, binding_id).await;
@@ -1112,6 +1083,183 @@ pub async fn handle_cancel(
 
 // ── /approve, /deny ──
 
+/// An IM `/approve` or `/deny` whose answer the connection has taken and
+/// will settle. [`Self::finish`] waits for the settlement, then does what
+/// depends on it and builds the reply.
+///
+/// The command dispatcher serves every channel and sender from one loop, so
+/// it runs [`Self::finish`] on a task of its own: a connection busy awaiting
+/// an agent RPC must not hold up everyone else's commands.
+pub struct SubmittedPermissionResponse {
+    pending: crate::acp::ext_permission::PendingSettlement,
+    approve: bool,
+    always: bool,
+    channel_id: i32,
+    sender_id: String,
+    tool_description: String,
+    lang: Lang,
+}
+
+/// What [`submit_permission_response`] did.
+pub enum PermissionResponseStep {
+    /// Nothing was sent to a connection; this is the reply.
+    Replied(RichMessage),
+    /// The answer was handed to the connection, in command order.
+    Submitted(SubmittedPermissionResponse),
+}
+
+/// The first half of [`handle_permission_response`]: finds the pending
+/// request, picks the one-time option and hands the answer to the
+/// connection, without waiting for it to settle. Run it in the dispatcher's
+/// own loop, so answers reach their connections in the order the commands
+/// came in.
+#[allow(clippy::too_many_arguments)]
+pub async fn submit_permission_response(
+    approve: bool,
+    always: bool,
+    db: &DatabaseConnection,
+    channel_id: i32,
+    sender_id: &str,
+    target: &ChannelMessageTarget,
+    conn_mgr: &ConnectionManager,
+    bridge: &Arc<Mutex<SessionBridge>>,
+    lang: Lang,
+) -> PermissionResponseStep {
+    let session_ref = match command_session_ref(db, bridge, channel_id, sender_id, target).await {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return PermissionResponseStep::Replied(RichMessage::info(i18n::no_active_session(
+                lang,
+            )));
+        }
+        Err(e) => {
+            return PermissionResponseStep::Replied(RichMessage::error(format!(
+                "{}{e}",
+                i18n::failed_to_load_context_label(lang)
+            )));
+        }
+    };
+
+    let (pending, option_id) = {
+        let mut bridge_guard = bridge.lock().await;
+        let session = match bridge_guard.get_mut(&session_ref.connection_id) {
+            Some(s) => s,
+            None => {
+                if let Some(binding_id) = session_ref.binding_id {
+                    let _ = thread_binding_service::clear_connection(db, binding_id).await;
+                }
+                return PermissionResponseStep::Replied(RichMessage::info(
+                    i18n::no_active_session_found(lang),
+                ));
+            }
+        };
+        let Some(pending) = session.permission_pending.take() else {
+            return PermissionResponseStep::Replied(RichMessage::info(
+                i18n::no_pending_permission(lang),
+            ));
+        };
+        // A one-time answer, found by kind: see `allow_once_in`.
+        let option = if approve {
+            PermissionOptionInfo::allow_once_in(&pending.options)
+        } else {
+            PermissionOptionInfo::reject_once_in(&pending.options)
+        };
+        let Some(option_id) = option.map(|o| o.option_id.clone()) else {
+            // Left waiting, for the card in codeg or the other command.
+            session.permission_pending = Some(pending);
+            return PermissionResponseStep::Replied(RichMessage::info(if approve {
+                i18n::no_allow_once_option(lang)
+            } else {
+                i18n::no_reject_once_option(lang)
+            }));
+        };
+        (pending, option_id)
+    };
+
+    match conn_mgr
+        .submit_permission_answer(
+            &session_ref.connection_id,
+            &pending.request_id,
+            &option_id,
+            PermissionAnswerOrigin::ChatChannel,
+        )
+        .await
+    {
+        Ok(settlement) => PermissionResponseStep::Submitted(SubmittedPermissionResponse {
+            pending: settlement,
+            approve,
+            always,
+            channel_id,
+            sender_id: sender_id.to_string(),
+            tool_description: pending.tool_description,
+            lang,
+        }),
+        Err(e) => PermissionResponseStep::Replied(RichMessage::error(format!(
+            "{}{e}",
+            i18n::failed_permission_response_label(lang)
+        ))),
+    }
+}
+
+impl SubmittedPermissionResponse {
+    /// The second half of [`handle_permission_response`]: waits for the
+    /// connection to settle the answer, saves `auto_approve` for
+    /// `/approve always` only when it settled, and returns the reply.
+    ///
+    /// Ends when the connection settles the answer or goes away (its loop
+    /// drops the reply: `ProcessExited`).
+    pub async fn finish(self, db: &DatabaseConnection) -> RichMessage {
+        let lang = self.lang;
+        match self.pending.settled().await {
+            Ok(crate::acp::ext_permission::PermissionSettlement::Settled) => {}
+            // Answered first elsewhere, withdrawn, or ended with its turn: this
+            // answer did nothing, so nothing that depends on it happens either.
+            Ok(crate::acp::ext_permission::PermissionSettlement::NotFound) => {
+                return RichMessage::info(i18n::no_pending_permission(lang));
+            }
+            Ok(crate::acp::ext_permission::PermissionSettlement::InvalidState { reason }) => {
+                return RichMessage::error(format!(
+                    "{}{reason}",
+                    i18n::failed_permission_response_label(lang)
+                ));
+            }
+            Err(e) => {
+                return RichMessage::error(format!(
+                    "{}{e}",
+                    i18n::failed_permission_response_label(lang)
+                ));
+            }
+        }
+
+        // Update auto_approve if requested
+        if self.always && self.approve {
+            let _ = sender_context_service::update_auto_approve(
+                db,
+                self.channel_id,
+                &self.sender_id,
+                true,
+            )
+            .await;
+        }
+
+        let action = if self.approve {
+            i18n::approved_label(lang)
+        } else {
+            i18n::denied_label(lang)
+        };
+
+        let mut msg = RichMessage::info(format!("{}: {}", action, self.tool_description));
+        if self.always && self.approve {
+            msg = msg.with_field("", i18n::auto_approve_enabled(lang));
+        }
+        msg.with_title(i18n::permission_response_title(lang))
+    }
+}
+
+/// `/approve` and `/deny` from start to reply: [`submit_permission_response`]
+/// then [`SubmittedPermissionResponse::finish`]. Waits for the settlement, so
+/// do not call it from a loop shared with other connections (the command
+/// dispatcher splits the two halves instead).
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_permission_response(
     approve: bool,
@@ -1124,79 +1272,14 @@ pub async fn handle_permission_response(
     bridge: &Arc<Mutex<SessionBridge>>,
     lang: Lang,
 ) -> RichMessage {
-    let session_ref = match command_session_ref(db, bridge, channel_id, sender_id, target).await {
-        Ok(Some(s)) => s,
-        Ok(None) => {
-            return RichMessage::info(i18n::no_active_session(lang));
-        }
-        Err(e) => {
-            return RichMessage::error(format!("{}{e}", i18n::failed_to_load_context_label(lang)));
-        }
-    };
-
-    let (pending, option_id) = {
-        let mut bridge_guard = bridge.lock().await;
-        let session = match bridge_guard.get_mut(&session_ref.connection_id) {
-            Some(s) => s,
-            None => {
-                if let Some(binding_id) = session_ref.binding_id {
-                    let _ = thread_binding_service::clear_connection(db, binding_id).await;
-                }
-                return RichMessage::info(i18n::no_active_session_found(lang));
-            }
-        };
-        let Some(pending) = session.permission_pending.take() else {
-            return RichMessage::info(i18n::no_pending_permission(lang));
-        };
-        // A one-time answer, found by kind: see `allow_once_in`.
-        let option = if approve {
-            PermissionOptionInfo::allow_once_in(&pending.options)
-        } else {
-            PermissionOptionInfo::reject_once_in(&pending.options)
-        };
-        let Some(option_id) = option.map(|o| o.option_id.clone()) else {
-            // Left waiting, for the card in codeg or the other command.
-            session.permission_pending = Some(pending);
-            return RichMessage::info(if approve {
-                i18n::no_allow_once_option(lang)
-            } else {
-                i18n::no_reject_once_option(lang)
-            });
-        };
-        (pending, option_id)
-    };
-
-    if let Err(e) = conn_mgr
-        .respond_permission_from(
-            &session_ref.connection_id,
-            &pending.request_id,
-            &option_id,
-            PermissionAnswerOrigin::ChatChannel,
-        )
-        .await
+    match submit_permission_response(
+        approve, always, db, channel_id, sender_id, target, conn_mgr, bridge, lang,
+    )
+    .await
     {
-        return RichMessage::error(format!(
-            "{}{e}",
-            i18n::failed_permission_response_label(lang)
-        ));
+        PermissionResponseStep::Replied(message) => message,
+        PermissionResponseStep::Submitted(submitted) => submitted.finish(db).await,
     }
-
-    // Update auto_approve if requested
-    if always && approve {
-        let _ = sender_context_service::update_auto_approve(db, channel_id, sender_id, true).await;
-    }
-
-    let action = if approve {
-        i18n::approved_label(lang)
-    } else {
-        i18n::denied_label(lang)
-    };
-
-    let mut msg = RichMessage::info(format!("{}: {}", action, pending.tool_description));
-    if always && approve {
-        msg = msg.with_field("", i18n::auto_approve_enabled(lang));
-    }
-    msg.with_title(i18n::permission_response_title(lang))
 }
 
 // ── follow-up (non-command text) ──
@@ -1234,39 +1317,36 @@ pub async fn handle_followup(req: FollowupRequest<'_>) -> RichMessage {
 
     let connection_id = session_ref.connection_id;
 
-    // Check the connection exists in the bridge and take its authoritative
-    // conversation id for linked prompt capture.
-    let conversation_id = {
-        let bridge_guard = req.bridge.lock().await;
-        bridge_guard
-            .get(&connection_id)
-            .map(|session| session.conversation_id)
-    };
-    let Some(conversation_id) = conversation_id else {
-        if let Some(binding_id) = session_ref.binding_id {
-            let _ = thread_binding_service::clear_connection(req.db, binding_id).await;
-        } else {
-            let _ =
-                sender_context_service::clear_session(req.db, req.channel_id, req.sender_id).await;
-        }
-        return RichMessage::info(i18n::session_connection_lost(req.lang, req.prefix));
-    };
-
-    if let Err(e) = send_prompt_linked_for_chat(
-        req.db,
-        req.conn_mgr,
-        &connection_id,
-        conversation_id,
-        req.text,
-    )
-    .await
+    // Check connection exists in bridge
     {
+        let bridge_guard = req.bridge.lock().await;
+        if bridge_guard.get(&connection_id).is_none() {
+            // Connection lost, clear context
+            drop(bridge_guard);
+            if let Some(binding_id) = session_ref.binding_id {
+                let _ = thread_binding_service::clear_connection(req.db, binding_id).await;
+            } else {
+                let _ =
+                    sender_context_service::clear_session(req.db, req.channel_id, req.sender_id)
+                        .await;
+            }
+            return RichMessage::info(i18n::session_connection_lost(req.lang, req.prefix));
+        }
+    }
+
+    // Send prompt to agent
+    if let Err(e) = send_chat_prompt(req.conn_mgr, &connection_id, req.text).await {
         // A turn is already in flight on this (shared) connection — another
         // client, or a previous prompt still running. This is transient: the
         // connection is alive, so do NOT tear down the bridge/session. Tell the
         // user to retry once the current turn finishes.
         if matches!(e, crate::acp::error::AcpError::TurnInProgress) {
             return RichMessage::info(i18n::agent_busy_retry(req.lang).to_string());
+        }
+        // An extension refused the message before anything changed: the
+        // session is as it was, so it stays bound. Say why.
+        if let crate::acp::error::AcpError::PromptDenied(reason) = &e {
+            return prompt_denied_message(req.lang, reason);
         }
         // Otherwise the connection may have died — clean up.
         req.bridge.lock().await.remove(&connection_id);
@@ -1343,9 +1423,6 @@ async fn send_followup_to_session(
     session_ref: CommandSessionRef,
 ) -> RichMessage {
     let connection_id = session_ref.connection_id;
-    let Some(conversation_id) = session_ref.conversation_id else {
-        return RichMessage::info(i18n::session_connection_lost(req.lang, req.prefix));
-    };
     {
         let bridge_guard = req.bridge.lock().await;
         if bridge_guard.get(&connection_id).is_none() {
@@ -1361,17 +1438,12 @@ async fn send_followup_to_session(
         }
     }
 
-    if let Err(e) = send_prompt_linked_for_chat(
-        req.db,
-        req.conn_mgr,
-        &connection_id,
-        conversation_id,
-        req.text,
-    )
-    .await
-    {
+    if let Err(e) = send_chat_prompt(req.conn_mgr, &connection_id, req.text).await {
         if matches!(e, crate::acp::error::AcpError::TurnInProgress) {
             return RichMessage::info(i18n::agent_busy_retry(req.lang).to_string());
+        }
+        if let crate::acp::error::AcpError::PromptDenied(reason) = &e {
+            return prompt_denied_message(req.lang, reason);
         }
         req.bridge.lock().await.remove(&connection_id);
         if let Some(binding_id) = session_ref.binding_id {
@@ -1406,7 +1478,6 @@ async fn resume_topic_binding_and_send_followup(
         req.target,
         req.conn_mgr,
         req.emitter,
-        req.runtime,
         req.data_dir,
     )
     .await
@@ -1423,7 +1494,6 @@ async fn resume_topic_binding_and_send_followup(
         connection_id: connection_id.clone(),
         agent_type: conv.agent_type,
         content_buffer: String::new(),
-        content_checkpoint_len: 0,
         tool_calls: Vec::new(),
         tool_call_inputs: std::collections::HashMap::new(),
         delegation_rendered: std::collections::HashSet::new(),
@@ -1456,13 +1526,48 @@ async fn resume_topic_binding_and_send_followup(
         req.db,
         req.channel_id,
         req.sender_id,
-        Some(folder.id),
+        Some(conv.folder_id),
     )
     .await;
 
-    if let Err(e) =
-        send_prompt_linked_for_chat(req.db, req.conn_mgr, &connection_id, conv.id, req.text).await
+    if let Err(e) = send_chat_prompt_linked(
+        req.db,
+        req.conn_mgr,
+        &connection_id,
+        folder.id,
+        conv.id,
+        req.text,
+    )
+    .await
     {
+        // Refused by an extension: nothing changed, and the reply says why.
+        // The topic lets go of the connection as on any failure, so the next
+        // message resumes afresh through a linked send (its admission names
+        // the conversation and folder again); the topic stays bound. Only a
+        // connection still untouched — started for this resume — is
+        // cancelled: one the resume reused (a tab's, an earlier chat
+        // session's) may be running someone else's turn.
+        if let crate::acp::error::AcpError::PromptDenied(reason) = &e {
+            let untouched = unused_session(req.conn_mgr, &connection_id).await.is_some();
+            req.bridge.lock().await.remove(&connection_id);
+            let _ = thread_binding_service::clear_connection(req.db, binding.id).await;
+            if untouched {
+                let _ = req.conn_mgr.cancel(req.db, &connection_id).await;
+            }
+            return prompt_denied_message(req.lang, reason);
+        }
+        // With extensions on, a message refused on a busy reused connection
+        // comes back here on its next try (above, the topic let go of the
+        // connection): a turn still running there is someone else's, so it
+        // is not stopped — the topic lets go again and the user retries, as
+        // on a busy follow-up. Extensions off: as it always was.
+        if matches!(e, crate::acp::error::AcpError::TurnInProgress)
+            && crate::acp::prompt_admission::enabled()
+        {
+            req.bridge.lock().await.remove(&connection_id);
+            let _ = thread_binding_service::clear_connection(req.db, binding.id).await;
+            return RichMessage::info(i18n::agent_busy_retry(req.lang).to_string());
+        }
         req.bridge.lock().await.remove(&connection_id);
         let _ = thread_binding_service::clear_connection(req.db, binding.id).await;
         let _ = req.conn_mgr.cancel(req.db, &connection_id).await;
@@ -1481,7 +1586,7 @@ async fn resume_topic_binding_and_send_followup(
 async fn list_recent_sessions(db: &DatabaseConnection, lang: Lang, prefix: &str) -> RichMessage {
     let recent = match conversation::Entity::find()
         .filter(conversation::Column::DeletedAt.is_null())
-        .order_by_desc(conversation::Column::UpdatedAt)
+        .order_by_desc(conversation::Column::CreatedAt)
         .limit(10)
         .all(db)
         .await
@@ -1506,7 +1611,7 @@ async fn list_recent_sessions(db: &DatabaseConnection, lang: Lang, prefix: &str)
     for conv in &recent {
         let title = conv.title.as_deref().unwrap_or(i18n::untitled(lang));
         let agent = &conv.agent_type;
-        let time = conv.updated_at.format("%m-%d %H:%M");
+        let time = conv.created_at.format("%m-%d %H:%M");
         body.push_str(&format!("#{} [{}] {} ({})\n", conv.id, agent, title, time,));
     }
 
@@ -1628,7 +1733,6 @@ async fn spawn_chat_connection_for_conversation(
     target: &ChannelMessageTarget,
     conn_mgr: &ConnectionManager,
     emitter: &EventEmitter,
-    runtime: &DelegationRuntimeSettings,
     data_dir: &Path,
 ) -> Result<(String, FolderDetail), String> {
     let folder = folder_service::get_folder_by_id(db, conv.folder_id)
@@ -1639,7 +1743,6 @@ async fn spawn_chat_connection_for_conversation(
         build_chat_session_runtime_env(db, conv.agent_type, conv.external_id.as_deref(), data_dir)
             .await
             .map_err(|e| e.to_string())?;
-    let runtime_snapshot = runtime.snapshot();
     let owner_label = owner_label_for(channel_id, sender_id, target);
     // The conversation's own stored selection is replayed (codeg#1179).
     let connection_id = crate::commands::acp::spawn_with_conversation_selection(
@@ -1649,7 +1752,6 @@ async fn spawn_chat_connection_for_conversation(
         Some(folder.path.clone()),
         conv.external_id.clone(),
         runtime_env,
-        &runtime_snapshot,
         owner_label,
         emitter.clone(),
         Some(conv.id),
@@ -1660,6 +1762,74 @@ async fn spawn_chat_connection_for_conversation(
     .map_err(|e| e.to_string())?;
 
     Ok((connection_id, folder))
+}
+
+/// The session `connection_id` runs, while it is still untouched: no send
+/// linked the connection to a row and no turn ran or runs on it. `Some` with
+/// its session id (which the subscriber may already have bound the `/task`
+/// row to, `SessionStarted`), or `Some(None)` before it has one; `None` once
+/// anything used it, or when the connection is gone.
+async fn unused_session(
+    conn_mgr: &ConnectionManager,
+    connection_id: &str,
+) -> Option<Option<String>> {
+    let state = conn_mgr.get_state(connection_id).await?;
+    let s = state.read().await;
+    let unused = s.conversation_id.is_none() && !s.turn_in_flight && s.turns_completed == 0;
+    let session = s.external_id.clone();
+    drop(s);
+    unused.then_some(session)
+}
+
+/// What the user is told when an extension refused their message (plan §7.3):
+/// the refusal and its reason. Informational, like a busy turn — nothing was
+/// sent and the session is untouched.
+fn prompt_denied_message(lang: Lang, reason: &str) -> RichMessage {
+    RichMessage::info(format!("{}{reason}", i18n::prompt_denied_label(lang)))
+}
+
+async fn send_chat_prompt(
+    conn_mgr: &ConnectionManager,
+    connection_id: &str,
+    text: &str,
+) -> Result<(), crate::acp::error::AcpError> {
+    conn_mgr
+        .send_prompt(
+            connection_id,
+            vec![PromptInputBlock::Text {
+                text: text.to_string(),
+            }],
+            crate::acp::prompt_admission::PromptSource::chat_channel(),
+        )
+        .await
+        .and_then(crate::acp::types::PromptSendOutcome::into_result)
+        .map(|_| ())
+}
+
+async fn send_chat_prompt_linked(
+    db: &DatabaseConnection,
+    conn_mgr: &ConnectionManager,
+    connection_id: &str,
+    folder_id: i32,
+    conversation_id: i32,
+    text: &str,
+) -> Result<(), crate::acp::error::AcpError> {
+    conn_mgr
+        .send_prompt_linked_with_message_id(
+            &AppDatabase { conn: db.clone() },
+            connection_id,
+            vec![PromptInputBlock::Text {
+                text: text.to_string(),
+            }],
+            Some(folder_id),
+            Some(conversation_id),
+            None,
+            None,
+            crate::acp::prompt_admission::PromptSource::chat_channel(),
+        )
+        .await
+        .and_then(crate::acp::types::PromptSendOutcome::into_result)
+        .map(|_| ())
 }
 
 fn topic_has_active_session(lang: Lang, prefix: &str) -> String {
@@ -1774,7 +1944,7 @@ fn parse_agent_type(name: &str) -> Option<AgentType> {
     // Built-in names are snake_case; accept the spaced/dashed spellings a user
     // is likely to type ("Claude Code", "claude-code").
     let normalized = trimmed.to_lowercase().replace([' ', '-'], "_");
-    match AgentType::from_untrusted_wire(&normalized) {
+    match AgentType::from_wire(&normalized) {
         Some(agent) if !agent.is_custom() => Some(agent),
         _ => None,
     }
@@ -1806,792 +1976,411 @@ mod tests {
     use super::*;
     use crate::acp::connection::ConnectionCommand;
     use crate::chat_channel::session_bridge::PendingPermission;
-    use crate::db::service::sender_context_service;
+    use crate::db::service::{agent_setting_service, chat_channel_service, sender_context_service};
     use crate::db::test_helpers::{fresh_in_memory_db, seed_conversation, seed_folder};
 
-    mod fork_regressions {
-        use super::super::*;
-        use crate::acp::manager::ConnectionManager;
-        use crate::auto_title::{
-            enable_title_api_for_test, title_key, ConnectionPurpose, PromptCaptureContext,
-        };
-        use crate::commands::system_settings::SYSTEM_LANGUAGE_SETTINGS_KEY;
-        use crate::db::entities::auto_title_job;
-        use crate::db::service::{
-            app_metadata_service, conversation_service, sender_context_service,
-        };
-        use crate::db::test_helpers;
-        use crate::models::system::{AppLocale, LanguageMode, SystemLanguageSettings};
-        use crate::web::event_bridge::EventEmitter;
-        use sea_orm::EntityTrait;
-        use std::collections::{HashMap, HashSet};
-        use std::path::PathBuf;
-        use std::sync::Arc;
-        use std::time::Instant;
-        use tokio::sync::Mutex;
-
-        #[test]
-        fn lang_to_app_locale_maps_all_ten_languages() {
-            let cases = [
-                (Lang::En, AppLocale::En),
-                (Lang::ZhCn, AppLocale::ZhCn),
-                (Lang::ZhTw, AppLocale::ZhTw),
-                (Lang::Ja, AppLocale::Ja),
-                (Lang::Ko, AppLocale::Ko),
-                (Lang::Es, AppLocale::Es),
-                (Lang::De, AppLocale::De),
-                (Lang::Fr, AppLocale::Fr),
-                (Lang::Pt, AppLocale::Pt),
-                (Lang::Ar, AppLocale::Ar),
-            ];
-            for (lang, expected) in cases {
-                assert_eq!(
-                    i18n::lang_to_app_locale(lang),
-                    expected,
-                    "lang {lang:?} → AppLocale"
-                );
-            }
-        }
-
-        #[tokio::test]
-        async fn channel_locale_prefers_configured_message_language() {
-            let db = test_helpers::fresh_in_memory_db().await;
-            app_metadata_service::upsert_value(
-                &db.conn,
-                SYSTEM_LANGUAGE_SETTINGS_KEY,
-                &serde_json::to_string(&SystemLanguageSettings {
-                    mode: LanguageMode::Manual,
-                    language: AppLocale::Ko,
-                })
-                .expect("serialize"),
-            )
-            .await
-            .expect("system language");
-            app_metadata_service::upsert_value(&db.conn, "chat_message_language", "zh-cn")
-                .await
-                .expect("channel language");
-
-            let locale = resolve_channel_app_locale(&db.conn).await;
-            assert_eq!(locale, AppLocale::ZhCn);
-
-            let launch = channel_launch_context_from_db(&db.conn).await;
-            assert_eq!(launch.purpose, ConnectionPurpose::User);
-            assert_eq!(launch.inherited_locale, Some(AppLocale::ZhCn));
-        }
-
-        #[tokio::test]
-        async fn channel_locale_falls_back_to_system_when_missing_or_invalid() {
-            let db = test_helpers::fresh_in_memory_db().await;
-            app_metadata_service::upsert_value(
-                &db.conn,
-                SYSTEM_LANGUAGE_SETTINGS_KEY,
-                &serde_json::to_string(&SystemLanguageSettings {
-                    mode: LanguageMode::Manual,
-                    language: AppLocale::Fr,
-                })
-                .expect("serialize"),
-            )
-            .await
-            .expect("system language");
-
-            // Missing channel language → system Fr.
-            assert_eq!(
-                resolve_channel_app_locale(&db.conn).await,
-                AppLocale::Fr,
-                "missing channel language falls back to system language"
-            );
-
-            // Invalid channel language → system Fr (not forced English).
-            app_metadata_service::upsert_value(&db.conn, "chat_message_language", "klingon")
-                .await
-                .expect("invalid channel language");
-            assert_eq!(
-                resolve_channel_app_locale(&db.conn).await,
-                AppLocale::Fr,
-                "invalid channel language falls back to system language"
-            );
-        }
-
-        /// Resume launch policy loads channel locale and does not enroll a new job.
-        #[tokio::test]
-        async fn resume_launch_gets_channel_locale_without_enrolling_title_job() {
-            let db = test_helpers::fresh_in_memory_db().await;
-            let _suite = title_key::test_hooks::SuiteGuard::enter();
-            enable_title_api_for_test(&db.conn).await;
-            app_metadata_service::upsert_value(
-                &db.conn,
-                SYSTEM_LANGUAGE_SETTINGS_KEY,
-                &serde_json::to_string(&SystemLanguageSettings {
-                    mode: LanguageMode::Manual,
-                    language: AppLocale::En,
-                })
-                .expect("serialize"),
-            )
-            .await
-            .expect("system language");
-            app_metadata_service::upsert_value(&db.conn, "chat_message_language", "ko")
-                .await
-                .expect("channel language");
-
-            let folder_id = test_helpers::seed_folder(&db, "/tmp/chat-resume-locale").await;
-            let conv = conversation_service::create(
-                &db.conn,
-                folder_id,
-                AgentType::ClaudeCode,
-                Some("existing".into()),
-                None,
-            )
-            .await
-            .expect("existing conversation");
-            let jobs_before = auto_title_job::Entity::find()
-                .all(&db.conn)
-                .await
-                .expect("jobs");
-            assert_eq!(jobs_before.len(), 1, "create enrolls exactly one job");
-
-            // Production resume/task launch helper — no create, no enroll.
-            let launch = channel_launch_context_from_db(&db.conn).await;
-            assert_eq!(launch.purpose, ConnectionPurpose::User);
-            assert_eq!(
-                launch.inherited_locale,
-                Some(AppLocale::Ko),
-                "resume/root launch must inherit channel locale"
-            );
-
-            let jobs_after = auto_title_job::Entity::find()
-                .all(&db.conn)
-                .await
-                .expect("jobs");
-            assert_eq!(
-                jobs_after.len(),
-                1,
-                "launch context resolution must not enroll a new title job"
-            );
-            assert_eq!(jobs_after[0].conversation_id, conv.id);
-        }
-
-        /// Follow-up uses the conversation row's folder, not the sender's current folder.
-        #[tokio::test]
-        async fn followup_uses_conversation_folder_not_sender_current_folder() {
-            use crate::db::entities::chat_channel;
-            use chrono::Utc;
-            use sea_orm::{ActiveModelTrait, ActiveValue::NotSet, Set};
-
-            let db = test_helpers::fresh_in_memory_db().await;
-            let _suite = title_key::test_hooks::SuiteGuard::enter();
-            enable_title_api_for_test(&db.conn).await;
-            app_metadata_service::upsert_value(&db.conn, "chat_message_language", "de")
-                .await
-                .expect("channel language");
-
-            let auth_folder = test_helpers::seed_folder(&db, "/tmp/chat-auth-folder").await;
-            let other_folder = test_helpers::seed_folder(&db, "/tmp/chat-other-folder").await;
-            let conv = conversation_service::create(
-                &db.conn,
-                auth_folder,
-                AgentType::ClaudeCode,
-                Some("linked".into()),
-                None,
-            )
-            .await
-            .expect("conversation in auth folder");
-
-            let now = Utc::now();
-            let channel = chat_channel::ActiveModel {
-                id: NotSet,
-                name: Set("test-channel".into()),
-                channel_type: Set("telegram".into()),
-                enabled: Set(true),
-                config_json: Set("{}".into()),
-                event_filter_json: Set(None),
-                daily_report_enabled: Set(false),
-                daily_report_time: Set(None),
-                created_at: Set(now),
-                updated_at: Set(now),
-            }
-            .insert(&db.conn)
-            .await
-            .expect("seed chat channel");
-            let channel_id = channel.id;
-            let sender_id = "sender-1";
-            // Sender switched to a different folder after the conversation was created.
-            sender_context_service::update_folder(
-                &db.conn,
-                channel_id,
-                sender_id,
-                Some(other_folder),
-            )
-            .await
-            .expect("sender folder");
-            sender_context_service::update_session(
-                &db.conn,
-                channel_id,
-                sender_id,
-                Some(conv.id),
-                Some("follow-conn".into()),
-            )
-            .await
-            .expect("sender session");
-
-            let target = ChannelMessageTarget::channel(channel_id);
-            let bridge = Arc::new(Mutex::new(SessionBridge::new()));
-            bridge.lock().await.register(
-                "follow-conn".into(),
-                ActiveSession {
-                    channel_id,
-                    sender_id: sender_id.into(),
-                    target: target.clone(),
-                    conversation_id: conv.id,
-                    connection_id: "follow-conn".into(),
-                    agent_type: AgentType::ClaudeCode,
-                    content_buffer: String::new(),
-                    content_checkpoint_len: 0,
-                    tool_calls: Vec::new(),
-                    tool_call_inputs: HashMap::new(),
-                    delegation_rendered: HashSet::new(),
-                    last_flushed: Instant::now(),
-                    pending_prompt: None,
-                    permission_pending: None,
-                },
-            );
-
-            let mgr = ConnectionManager::new();
-            let mut cmd_rx = mgr
-                .insert_test_connection_live(
-                    "follow-conn",
-                    AgentType::ClaudeCode,
-                    Some(PathBuf::from("/tmp/chat-auth-folder")),
-                    EventEmitter::Noop,
-                )
-                .await;
-            {
-                let state = mgr.get_state("follow-conn").await.unwrap();
-                let mut s = state.write().await;
-                // Unlinked until first linked send (resume-style).
-                s.conversation_id = None;
-                s.folder_id = None;
-                s.purpose = ConnectionPurpose::User;
-                s.effective_locale = AppLocale::En;
-            }
-
-            let follow_text = "continue with the plan";
-            let runtime = DelegationRuntimeSettings::default();
-            let msg = handle_followup(FollowupRequest {
-                db: &db.conn,
-                text: follow_text,
-                channel_id,
-                sender_id,
-                target: &target,
-                conn_mgr: &mgr,
-                emitter: &EventEmitter::Noop,
-                bridge: &bridge,
-                runtime: &runtime,
-                data_dir: Path::new("/tmp/chat-followup-data"),
-                lang: Lang::De,
-                prefix: "/",
-            })
-            .await;
-            assert_eq!(
-                msg.level,
-                MessageLevel::Info,
-                "follow-up should succeed, got {msg:?}"
-            );
-
-            {
-                let state = mgr.get_state("follow-conn").await.unwrap();
-                let s = state.read().await;
-                assert_eq!(s.conversation_id, Some(conv.id));
-                assert_eq!(
-                    s.folder_id,
-                    Some(auth_folder),
-                    "conversation row folder wins over sender current folder {other_folder}"
-                );
-                assert_ne!(s.folder_id, Some(other_folder));
-            }
-
-            let job = auto_title_job::Entity::find_by_id(conv.id)
-                .one(&db.conn)
-                .await
-                .expect("query")
-                .expect("job");
-            assert_eq!(job.first_user_text.as_deref(), Some(follow_text));
-            assert_eq!(job.locale.as_deref(), Some("de"));
-
-            // Drain: ensure a prompt was enqueued (send reached manager).
-            let mut saw_prompt = false;
-            let mut mark_awaiting_reply = None;
-            while let Ok(cmd) = cmd_rx.try_recv() {
-                if let crate::acp::connection::ConnectionCommand::Prompt {
-                    mark_awaiting_reply: mark,
-                    ..
-                } = cmd
-                {
-                    saw_prompt = true;
-                    mark_awaiting_reply = Some(mark);
-                }
-            }
-            assert!(saw_prompt, "follow-up must enqueue a Prompt command");
-            assert_eq!(
-                mark_awaiting_reply,
-                Some(false),
-                "chat follow-up must keep mark_awaiting_reply=false (background linked send)"
-            );
-
-            // No conversation should have been created in the sender's other folder.
-            let in_other = conversation_service::list_by_folder(
-                &db.conn,
-                other_folder,
-                None,
-                None,
-                None,
-                None,
-            )
-            .await
-            .expect("list other folder");
-            assert!(
-                in_other.is_empty(),
-                "sender current folder must not receive a redirected conversation"
-            );
-
-            // Capture constructor shape required by chat producers.
-            let capture = PromptCaptureContext::new(Some(follow_text.into()), Some(AppLocale::De));
-            assert_eq!(capture.visible_text.as_deref(), Some(follow_text));
-            assert_eq!(capture.locale, Some(AppLocale::De));
-        }
+    async fn seed_chat_channel(db: &crate::db::AppDatabase) -> i32 {
+        chat_channel_service::create(
+            &db.conn,
+            "Telegram test".to_string(),
+            "telegram".to_string(),
+            serde_json::json!({ "chat_id": "-100123", "topic_mode": true }).to_string(),
+            true,
+            false,
+            None,
+        )
+        .await
+        .expect("seed chat channel")
+        .id
     }
 
-    mod topic_mode {
-        use super::super::*;
-        use crate::acp::connection::ConnectionCommand;
-        use crate::db::service::{
-            agent_setting_service, chat_channel_service, sender_context_service,
+    #[tokio::test]
+    async fn callback_folder_selection_updates_sender_context() {
+        let db = fresh_in_memory_db().await;
+        let channel_id = seed_chat_channel(&db).await;
+        let folder_id = seed_folder(&db, "/tmp/codeg-callback-folder").await;
+
+        let message = handle_callback(
+            &db.conn,
+            &format!("cfg:folder:{folder_id}"),
+            channel_id,
+            "sender-1",
+            Lang::En,
+            "/",
+        )
+        .await;
+        let ctx = sender_context_service::get_or_create(&db.conn, channel_id, "sender-1")
+            .await
+            .expect("context");
+
+        assert_eq!(ctx.current_folder_id, Some(folder_id));
+        assert_eq!(message.title.as_deref(), Some("Folder Selected"));
+    }
+
+    #[tokio::test]
+    async fn callback_agent_selection_updates_sender_context() {
+        let db = fresh_in_memory_db().await;
+        let channel_id = seed_chat_channel(&db).await;
+
+        let message = handle_callback(
+            &db.conn,
+            "cfg:agent:codex",
+            channel_id,
+            "sender-1",
+            Lang::En,
+            "/",
+        )
+        .await;
+        let ctx = sender_context_service::get_or_create(&db.conn, channel_id, "sender-1")
+            .await
+            .expect("context");
+
+        assert_eq!(ctx.current_agent_type.as_deref(), Some("codex"));
+        assert_eq!(message.title.as_deref(), Some("Agent Selected"));
+    }
+
+    #[tokio::test]
+    async fn folder_picker_button_label_separates_index_and_name() {
+        let db = fresh_in_memory_db().await;
+        let channel_id = seed_chat_channel(&db).await;
+        seed_folder(&db, "/tmp/codeg-picker-label").await;
+
+        let message = handle_folder_picker(&db.conn, channel_id, "sender-1", Lang::En, "/").await;
+        let SessionCommandMessage::Interactive(message) = message else {
+            panic!("folder picker should return interactive message");
         };
-        use crate::db::test_helpers::{fresh_in_memory_db, seed_conversation, seed_folder};
 
-        pub(super) async fn seed_chat_channel(db: &crate::db::AppDatabase) -> i32 {
-            chat_channel_service::create(
-                &db.conn,
-                "Telegram test".to_string(),
-                "telegram".to_string(),
-                serde_json::json!({ "chat_id": "-100123", "topic_mode": true }).to_string(),
-                true,
-                false,
-                None,
-            )
-            .await
-            .expect("seed chat channel")
-            .id
-        }
+        assert_eq!(message.buttons[0].label, "1. codeg-picker-label");
+    }
 
-        #[tokio::test]
-        async fn callback_folder_selection_updates_sender_context() {
-            let db = fresh_in_memory_db().await;
-            let channel_id = seed_chat_channel(&db).await;
-            let folder_id = seed_folder(&db, "/tmp/codeg-callback-folder").await;
-
-            let message = handle_callback(
-                &db.conn,
-                &format!("cfg:folder:{folder_id}"),
-                channel_id,
-                "sender-1",
-                Lang::En,
-                "/",
-            )
-            .await;
-            let ctx = sender_context_service::get_or_create(&db.conn, channel_id, "sender-1")
-                .await
-                .expect("context");
-
-            assert_eq!(ctx.current_folder_id, Some(folder_id));
-            assert_eq!(message.title.as_deref(), Some("Folder Selected"));
-        }
-
-        #[tokio::test]
-        async fn callback_agent_selection_updates_sender_context() {
-            let db = fresh_in_memory_db().await;
-            let channel_id = seed_chat_channel(&db).await;
-
-            let message = handle_callback(
-                &db.conn,
-                "cfg:agent:codex",
-                channel_id,
-                "sender-1",
-                Lang::En,
-                "/",
-            )
-            .await;
-            let ctx = sender_context_service::get_or_create(&db.conn, channel_id, "sender-1")
-                .await
-                .expect("context");
-
-            assert_eq!(ctx.current_agent_type.as_deref(), Some("codex"));
-            assert_eq!(message.title.as_deref(), Some("Agent Selected"));
-        }
-
-        #[tokio::test]
-        async fn folder_picker_button_label_separates_index_and_name() {
-            let db = fresh_in_memory_db().await;
-            let channel_id = seed_chat_channel(&db).await;
-            seed_folder(&db, "/tmp/codeg-picker-label").await;
-
-            let message =
-                handle_folder_picker(&db.conn, channel_id, "sender-1", Lang::En, "/").await;
-            let SessionCommandMessage::Interactive(message) = message else {
-                panic!("folder picker should return interactive message");
-            };
-
-            assert_eq!(message.buttons[0].label, "1. codeg-picker-label");
-        }
-
-        #[tokio::test]
-        async fn sessions_in_general_topic_do_not_mark_sender_context_session_current() {
-            let db = fresh_in_memory_db().await;
-            let channel_id = seed_chat_channel(&db).await;
-            let folder_id = seed_folder(&db, "/tmp/codeg-topic-general").await;
-            let legacy_conv = seed_conversation(&db, folder_id, AgentType::Codex).await;
-            let _other_conv = seed_conversation(&db, folder_id, AgentType::OpenCode).await;
-            sender_context_service::update_folder(
-                &db.conn,
-                channel_id,
-                "sender-1",
-                Some(folder_id),
-            )
+    #[tokio::test]
+    async fn sessions_in_general_topic_do_not_mark_sender_context_session_current() {
+        let db = fresh_in_memory_db().await;
+        let channel_id = seed_chat_channel(&db).await;
+        let folder_id = seed_folder(&db, "/tmp/codeg-topic-general").await;
+        let legacy_conv = seed_conversation(&db, folder_id, AgentType::Codex).await;
+        let _other_conv = seed_conversation(&db, folder_id, AgentType::OpenCode).await;
+        sender_context_service::update_folder(&db.conn, channel_id, "sender-1", Some(folder_id))
             .await
             .expect("folder context");
-            sender_context_service::update_session(
-                &db.conn,
-                channel_id,
-                "sender-1",
-                Some(legacy_conv),
-                Some("legacy-connection".to_string()),
-            )
-            .await
-            .expect("session context");
+        sender_context_service::update_session(
+            &db.conn,
+            channel_id,
+            "sender-1",
+            Some(legacy_conv),
+            Some("legacy-connection".to_string()),
+        )
+        .await
+        .expect("session context");
 
-            let message = handle_sessions(
-                &db.conn,
-                channel_id,
-                "sender-1",
-                &ChannelMessageTarget::telegram_general(channel_id, "-100123"),
-                Lang::En,
-                "/",
-            )
-            .await;
+        let message = handle_sessions(
+            &db.conn,
+            channel_id,
+            "sender-1",
+            &ChannelMessageTarget::telegram_general(channel_id, "-100123"),
+            Lang::En,
+            "/",
+        )
+        .await;
 
-            assert!(!message.body.contains("[*]"));
-        }
+        assert!(!message.body.contains("[*]"));
+    }
 
-        #[tokio::test]
-        async fn sessions_in_forum_topic_mark_bound_conversation_not_sender_context() {
-            let db = fresh_in_memory_db().await;
-            let channel_id = seed_chat_channel(&db).await;
-            let folder_id = seed_folder(&db, "/tmp/codeg-topic-bound").await;
-            let legacy_conv = seed_conversation(&db, folder_id, AgentType::Codex).await;
-            let topic_conv = seed_conversation(&db, folder_id, AgentType::OpenCode).await;
-            sender_context_service::update_folder(
-                &db.conn,
-                channel_id,
-                "sender-1",
-                Some(folder_id),
-            )
+    #[tokio::test]
+    async fn sessions_in_forum_topic_mark_bound_conversation_not_sender_context() {
+        let db = fresh_in_memory_db().await;
+        let channel_id = seed_chat_channel(&db).await;
+        let folder_id = seed_folder(&db, "/tmp/codeg-topic-bound").await;
+        let legacy_conv = seed_conversation(&db, folder_id, AgentType::Codex).await;
+        let topic_conv = seed_conversation(&db, folder_id, AgentType::OpenCode).await;
+        sender_context_service::update_folder(&db.conn, channel_id, "sender-1", Some(folder_id))
             .await
             .expect("folder context");
-            sender_context_service::update_session(
-                &db.conn,
+        sender_context_service::update_session(
+            &db.conn,
+            channel_id,
+            "sender-1",
+            Some(legacy_conv),
+            Some("legacy-connection".to_string()),
+        )
+        .await
+        .expect("session context");
+        let target = ChannelMessageTarget::telegram_forum_topic(channel_id, "-100123", "2");
+        thread_binding_service::upsert_for_target(
+            &db.conn,
+            &target,
+            "telegram",
+            topic_conv,
+            Some("topic-connection".to_string()),
+            "sender-1",
+            Some("Topic session".to_string()),
+        )
+        .await
+        .expect("thread binding");
+
+        let message =
+            handle_sessions(&db.conn, channel_id, "sender-1", &target, Lang::En, "/").await;
+
+        assert!(message.body.contains(&format!("(#{topic_conv}) [*]")));
+        assert!(!message.body.contains(&format!("(#{legacy_conv}) [*]")));
+    }
+
+    #[tokio::test]
+    async fn resume_rejects_active_topic_even_for_same_conversation() {
+        let db = fresh_in_memory_db().await;
+        let channel_id = seed_chat_channel(&db).await;
+        let folder_id = seed_folder(&db, "/tmp/codeg-topic-resume-active").await;
+        let conv_id = seed_conversation(&db, folder_id, AgentType::Codex).await;
+        let target = ChannelMessageTarget::telegram_forum_topic(channel_id, "-100123", "2");
+        let bridge = Arc::new(Mutex::new(SessionBridge::new()));
+        bridge.lock().await.register(
+            "active-connection".to_string(),
+            ActiveSession {
                 channel_id,
-                "sender-1",
-                Some(legacy_conv),
-                Some("legacy-connection".to_string()),
-            )
+                sender_id: "sender-1".to_string(),
+                target: target.clone(),
+                conversation_id: conv_id,
+                connection_id: "active-connection".to_string(),
+                agent_type: AgentType::Codex,
+                content_buffer: String::new(),
+                tool_calls: Vec::new(),
+                tool_call_inputs: std::collections::HashMap::new(),
+                delegation_rendered: std::collections::HashSet::new(),
+                last_flushed: Instant::now(),
+                pending_prompt: None,
+                permission_pending: None,
+            },
+        );
+
+        let message = handle_resume(
+            &db.conn,
+            &conv_id.to_string(),
+            channel_id,
+            "sender-1",
+            &target,
+            &ChatChannelManager::new(),
+            &ConnectionManager::new(),
+            &EventEmitter::Noop,
+            &bridge,
+            Lang::En,
+            "/",
+            std::path::Path::new("/tmp/codeg-topic-resume-data"),
+        )
+        .await;
+
+        assert!(message.body.contains("already has an active session"));
+        assert_eq!(bridge.lock().await.all_sessions().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn permission_response_clears_stale_topic_binding_connection() {
+        let db = fresh_in_memory_db().await;
+        let channel_id = seed_chat_channel(&db).await;
+        let folder_id = seed_folder(&db, "/tmp/codeg-topic-stale-permission").await;
+        let conv_id = seed_conversation(&db, folder_id, AgentType::Codex).await;
+        let target = ChannelMessageTarget::telegram_forum_topic(channel_id, "-100123", "2");
+        let binding = thread_binding_service::upsert_for_target(
+            &db.conn,
+            &target,
+            "telegram",
+            conv_id,
+            Some("missing-connection".to_string()),
+            "sender-1",
+            Some("Topic session".to_string()),
+        )
+        .await
+        .expect("thread binding");
+        let bridge = Arc::new(Mutex::new(SessionBridge::new()));
+
+        let message = handle_permission_response(
+            true,
+            false,
+            &db.conn,
+            channel_id,
+            "sender-1",
+            &target,
+            &ConnectionManager::new(),
+            &bridge,
+            Lang::En,
+        )
+        .await;
+        let refreshed = thread_binding_service::get_by_target(&db.conn, &target)
             .await
-            .expect("session context");
-            let target = ChannelMessageTarget::telegram_forum_topic(channel_id, "-100123", "2");
-            thread_binding_service::upsert_for_target(
-                &db.conn,
-                &target,
-                "telegram",
-                topic_conv,
-                Some("topic-connection".to_string()),
-                "sender-1",
-                Some("Topic session".to_string()),
-            )
-            .await
-            .expect("thread binding");
+            .expect("load binding")
+            .expect("binding exists");
 
-            let message =
-                handle_sessions(&db.conn, channel_id, "sender-1", &target, Lang::En, "/").await;
+        assert_eq!(refreshed.id, binding.id);
+        assert!(refreshed.connection_id.is_none());
+        assert!(message.body.contains("No active session"));
+    }
 
-            assert!(message.body.contains(&format!("(#{topic_conv}) [*]")));
-            assert!(!message.body.contains(&format!("(#{legacy_conv}) [*]")));
-        }
-
-        #[tokio::test]
-        async fn resume_rejects_active_topic_even_for_same_conversation() {
-            let db = fresh_in_memory_db().await;
-            let channel_id = seed_chat_channel(&db).await;
-            let folder_id = seed_folder(&db, "/tmp/codeg-topic-resume-active").await;
-            let conv_id = seed_conversation(&db, folder_id, AgentType::Codex).await;
-            let target = ChannelMessageTarget::telegram_forum_topic(channel_id, "-100123", "2");
-            let bridge = Arc::new(Mutex::new(SessionBridge::new()));
-            bridge.lock().await.register(
-                "active-connection".to_string(),
-                ActiveSession {
-                    channel_id,
-                    sender_id: "sender-1".to_string(),
-                    target: target.clone(),
-                    conversation_id: conv_id,
-                    connection_id: "active-connection".to_string(),
-                    agent_type: AgentType::Codex,
-                    content_buffer: String::new(),
-                    content_checkpoint_len: 0,
-                    tool_calls: Vec::new(),
-                    tool_call_inputs: std::collections::HashMap::new(),
-                    delegation_rendered: std::collections::HashSet::new(),
-                    last_flushed: Instant::now(),
-                    pending_prompt: None,
-                    permission_pending: None,
-                },
-            );
-
-            let message = handle_resume(
-                &db.conn,
-                &conv_id.to_string(),
-                channel_id,
-                "sender-1",
-                &target,
-                &ChatChannelManager::new(),
-                &ConnectionManager::new(),
-                &EventEmitter::Noop,
-                &bridge,
-                Lang::En,
-                "/",
-                &DelegationRuntimeSettings::default(),
-                std::path::Path::new("/tmp/codeg-topic-resume-data"),
-            )
-            .await;
-
-            assert!(message.body.contains("already has an active session"));
-            assert_eq!(bridge.lock().await.all_sessions().count(), 1);
-        }
-
-        #[tokio::test]
-        async fn permission_response_clears_stale_topic_binding_connection() {
-            let db = fresh_in_memory_db().await;
-            let channel_id = seed_chat_channel(&db).await;
-            let folder_id = seed_folder(&db, "/tmp/codeg-topic-stale-permission").await;
-            let conv_id = seed_conversation(&db, folder_id, AgentType::Codex).await;
-            let target = ChannelMessageTarget::telegram_forum_topic(channel_id, "-100123", "2");
-            let binding = thread_binding_service::upsert_for_target(
-                &db.conn,
-                &target,
-                "telegram",
-                conv_id,
-                Some("missing-connection".to_string()),
-                "sender-1",
-                Some("Topic session".to_string()),
-            )
-            .await
-            .expect("thread binding");
-            let bridge = Arc::new(Mutex::new(SessionBridge::new()));
-
-            let message = handle_permission_response(
-                true,
-                false,
-                &db.conn,
-                channel_id,
-                "sender-1",
-                &target,
-                &ConnectionManager::new(),
-                &bridge,
-                Lang::En,
-            )
-            .await;
-            let refreshed = thread_binding_service::get_by_target(&db.conn, &target)
-                .await
-                .expect("load binding")
-                .expect("binding exists");
-
-            assert_eq!(refreshed.id, binding.id);
-            assert!(refreshed.connection_id.is_none());
-            assert!(message.body.contains("No active session"));
-        }
-
-        #[tokio::test]
-        async fn task_uses_agent_settings_before_spawning() {
-            let db = fresh_in_memory_db().await;
-            let channel_id = seed_chat_channel(&db).await;
-            let folder_id = seed_folder(&db, "/tmp/codeg-topic-disabled-agent").await;
-            sender_context_service::update_folder(
-                &db.conn,
-                channel_id,
-                "sender-1",
-                Some(folder_id),
-            )
+    #[tokio::test]
+    async fn task_uses_agent_settings_before_spawning() {
+        let db = fresh_in_memory_db().await;
+        let channel_id = seed_chat_channel(&db).await;
+        let folder_id = seed_folder(&db, "/tmp/codeg-topic-disabled-agent").await;
+        sender_context_service::update_folder(&db.conn, channel_id, "sender-1", Some(folder_id))
             .await
             .expect("folder context");
-            sender_context_service::update_agent(
-                &db.conn,
-                channel_id,
-                "sender-1",
-                Some("codex".to_string()),
-            )
-            .await
-            .expect("agent context");
-            agent_setting_service::ensure_defaults(
-                &db.conn,
-                &[agent_setting_service::AgentDefaultInput {
-                    agent_type: AgentType::Codex,
-                    registry_id: "codex".to_string(),
-                    default_sort_order: 0,
-                }],
-            )
-            .await
-            .expect("agent defaults");
-            agent_setting_service::update(
-                &db.conn,
-                AgentType::Codex,
-                agent_setting_service::AgentSettingsUpdate {
-                    enabled: false,
-                    env_json: None,
-                    binding:
-                        crate::db::service::agent_setting_service::ProviderBindingColumns::none(),
-                },
-            )
-            .await
-            .expect("disable agent");
-            let bridge = Arc::new(Mutex::new(SessionBridge::new()));
-            let target = ChannelMessageTarget::telegram_general(channel_id, "-100123");
+        sender_context_service::update_agent(
+            &db.conn,
+            channel_id,
+            "sender-1",
+            Some("codex".to_string()),
+        )
+        .await
+        .expect("agent context");
+        agent_setting_service::ensure_defaults(
+            &db.conn,
+            &[agent_setting_service::AgentDefaultInput {
+                agent_type: AgentType::Codex,
+                registry_id: "codex".to_string(),
+                default_sort_order: 0,
+            }],
+        )
+        .await
+        .expect("agent defaults");
+        agent_setting_service::update(
+            &db.conn,
+            AgentType::Codex,
+            agent_setting_service::AgentSettingsUpdate {
+                enabled: false,
+                env_json: None,
+                binding: crate::db::service::agent_setting_service::ProviderBindingColumns::none(),
+            },
+        )
+        .await
+        .expect("disable agent");
+        let bridge = Arc::new(Mutex::new(SessionBridge::new()));
+        let target = ChannelMessageTarget::telegram_general(channel_id, "-100123");
 
-            let result = handle_task(
-                &db.conn,
-                "use saved model config",
-                channel_id,
-                "sender-1",
-                &target,
-                &ChatChannelManager::new(),
-                &ConnectionManager::new(),
-                &EventEmitter::Noop,
-                &bridge,
-                Lang::En,
-                "/",
-                &DelegationRuntimeSettings::default(),
-                std::path::Path::new("/tmp/codeg-topic-disabled-agent-data"),
-            )
-            .await;
+        let result = handle_task(
+            &db.conn,
+            "use saved model config",
+            channel_id,
+            "sender-1",
+            &target,
+            &ChatChannelManager::new(),
+            &ConnectionManager::new(),
+            &EventEmitter::Noop,
+            &bridge,
+            Lang::En,
+            "/",
+            std::path::Path::new("/tmp/codeg-topic-disabled-agent-data"),
+        )
+        .await;
 
-            assert!(result.message.body.contains("disabled in settings"));
-            assert_eq!(bridge.lock().await.all_sessions().count(), 0);
-        }
+        assert!(result.message.body.contains("disabled in settings"));
+        assert_eq!(bridge.lock().await.all_sessions().count(), 0);
+    }
 
-        #[tokio::test]
-        async fn linked_chat_prompt_enqueues_initial_task_prompt() {
-            let db = fresh_in_memory_db().await;
-            let folder_id = seed_folder(&db, "/tmp/codeg-topic-linked-prompt").await;
-            let conv_id = seed_conversation(&db, folder_id, AgentType::OpenCode).await;
-            let conn_mgr = ConnectionManager::new();
-            let mut rx = conn_mgr
-                .insert_test_connection_live(
-                    "conn-linked",
-                    AgentType::OpenCode,
-                    Some(std::path::PathBuf::from("/tmp/codeg-topic-linked-prompt")),
-                    EventEmitter::Noop,
-                )
-                .await;
-
-            send_prompt_linked_for_chat(
-                &db.conn,
-                &conn_mgr,
+    #[tokio::test]
+    async fn linked_chat_prompt_enqueues_initial_task_prompt() {
+        let db = fresh_in_memory_db().await;
+        let folder_id = seed_folder(&db, "/tmp/codeg-topic-linked-prompt").await;
+        let conv_id = seed_conversation(&db, folder_id, AgentType::OpenCode).await;
+        let conn_mgr = ConnectionManager::new();
+        let mut rx = conn_mgr
+            .insert_test_connection_live(
                 "conn-linked",
-                conv_id,
-                "first task prompt",
+                AgentType::OpenCode,
+                Some(std::path::PathBuf::from("/tmp/codeg-topic-linked-prompt")),
+                EventEmitter::Noop,
             )
-            .await
-            .expect("linked prompt send");
-
-            let command = rx.recv().await.expect("prompt command");
-            let ConnectionCommand::Prompt { blocks, .. } = command else {
-                panic!("expected prompt command");
-            };
-            assert!(matches!(
-                &blocks[0],
-                PromptInputBlock::Text { text } if text == "first task prompt"
-            ));
-        }
-
-        #[tokio::test]
-        async fn topic_followup_uses_active_bound_session() {
-            let db = fresh_in_memory_db().await;
-            let channel_id = seed_chat_channel(&db).await;
-            let folder_id = seed_folder(&db, "/tmp/codeg-topic-followup-active").await;
-            let conv_id = seed_conversation(&db, folder_id, AgentType::OpenCode).await;
-            let target = ChannelMessageTarget::telegram_forum_topic(channel_id, "-100123", "2");
-            thread_binding_service::upsert_for_target(
-                &db.conn,
-                &target,
-                "telegram",
-                conv_id,
-                Some("conn-followup".to_string()),
-                "sender-1",
-                Some("Topic session".to_string()),
-            )
-            .await
-            .expect("thread binding");
-            let conn_mgr = ConnectionManager::new();
-            let mut rx = conn_mgr
-                .insert_test_connection_live(
-                    "conn-followup",
-                    AgentType::OpenCode,
-                    Some(std::path::PathBuf::from("/tmp/codeg-topic-followup-active")),
-                    EventEmitter::Noop,
-                )
-                .await;
-            let bridge = Arc::new(Mutex::new(SessionBridge::new()));
-            bridge.lock().await.register(
-                "conn-followup".to_string(),
-                ActiveSession {
-                    channel_id,
-                    sender_id: "sender-1".to_string(),
-                    target: target.clone(),
-                    conversation_id: conv_id,
-                    connection_id: "conn-followup".to_string(),
-                    agent_type: AgentType::OpenCode,
-                    content_buffer: String::new(),
-                    content_checkpoint_len: 0,
-                    tool_calls: Vec::new(),
-                    tool_call_inputs: std::collections::HashMap::new(),
-                    delegation_rendered: std::collections::HashSet::new(),
-                    last_flushed: Instant::now(),
-                    pending_prompt: None,
-                    permission_pending: None,
-                },
-            );
-
-            let message = handle_followup(FollowupRequest {
-                db: &db.conn,
-                text: "continue task",
-                channel_id,
-                sender_id: "sender-1",
-                target: &target,
-                conn_mgr: &conn_mgr,
-                emitter: &EventEmitter::Noop,
-                bridge: &bridge,
-                runtime: &DelegationRuntimeSettings::default(),
-                data_dir: std::path::Path::new("/tmp/codeg-topic-followup-data"),
-                lang: Lang::En,
-                prefix: "/",
-            })
             .await;
 
-            assert_eq!(message.body, i18n::message_sent(Lang::En));
-            let command = rx.recv().await.expect("prompt command");
-            let ConnectionCommand::Prompt { blocks, .. } = command else {
-                panic!("expected prompt command");
-            };
-            assert!(matches!(
-                &blocks[0],
-                PromptInputBlock::Text { text } if text == "continue task"
-            ));
-        }
+        send_chat_prompt_linked(
+            &db.conn,
+            &conn_mgr,
+            "conn-linked",
+            folder_id,
+            conv_id,
+            "first task prompt",
+        )
+        .await
+        .expect("linked prompt send");
+
+        let command = rx.recv().await.expect("prompt command");
+        let ConnectionCommand::Prompt { blocks, .. } = command else {
+            panic!("expected prompt command");
+        };
+        assert!(matches!(
+            &blocks[0],
+            PromptInputBlock::Text { text } if text == "first task prompt"
+        ));
+    }
+
+    #[tokio::test]
+    async fn topic_followup_uses_active_bound_session() {
+        let db = fresh_in_memory_db().await;
+        let channel_id = seed_chat_channel(&db).await;
+        let folder_id = seed_folder(&db, "/tmp/codeg-topic-followup-active").await;
+        let conv_id = seed_conversation(&db, folder_id, AgentType::OpenCode).await;
+        let target = ChannelMessageTarget::telegram_forum_topic(channel_id, "-100123", "2");
+        thread_binding_service::upsert_for_target(
+            &db.conn,
+            &target,
+            "telegram",
+            conv_id,
+            Some("conn-followup".to_string()),
+            "sender-1",
+            Some("Topic session".to_string()),
+        )
+        .await
+        .expect("thread binding");
+        let conn_mgr = ConnectionManager::new();
+        let mut rx = conn_mgr
+            .insert_test_connection_live(
+                "conn-followup",
+                AgentType::OpenCode,
+                Some(std::path::PathBuf::from("/tmp/codeg-topic-followup-active")),
+                EventEmitter::Noop,
+            )
+            .await;
+        let bridge = Arc::new(Mutex::new(SessionBridge::new()));
+        bridge.lock().await.register(
+            "conn-followup".to_string(),
+            ActiveSession {
+                channel_id,
+                sender_id: "sender-1".to_string(),
+                target: target.clone(),
+                conversation_id: conv_id,
+                connection_id: "conn-followup".to_string(),
+                agent_type: AgentType::OpenCode,
+                content_buffer: String::new(),
+                tool_calls: Vec::new(),
+                tool_call_inputs: std::collections::HashMap::new(),
+                delegation_rendered: std::collections::HashSet::new(),
+                last_flushed: Instant::now(),
+                pending_prompt: None,
+                permission_pending: None,
+            },
+        );
+
+        let message = handle_followup(FollowupRequest {
+            db: &db.conn,
+            text: "continue task",
+            channel_id,
+            sender_id: "sender-1",
+            target: &target,
+            conn_mgr: &conn_mgr,
+            emitter: &EventEmitter::Noop,
+            bridge: &bridge,
+            data_dir: std::path::Path::new("/tmp/codeg-topic-followup-data"),
+            lang: Lang::En,
+            prefix: "/",
+        })
+        .await;
+
+        assert_eq!(message.body, i18n::message_sent(Lang::En));
+        let command = rx.recv().await.expect("prompt command");
+        let ConnectionCommand::Prompt { blocks, .. } = command else {
+            panic!("expected prompt command");
+        };
+        assert!(matches!(
+            &blocks[0],
+            PromptInputBlock::Text { text } if text == "continue task"
+        ));
     }
 
     #[test]
@@ -2689,7 +2478,7 @@ mod tests {
         tokio::sync::mpsc::Receiver<ConnectionCommand>,
         Arc<Mutex<SessionBridge>>,
     ) {
-        let channel_id = topic_mode::seed_chat_channel(db).await;
+        let channel_id = seed_chat_channel(db).await;
         let folder_id = seed_folder(db, "/tmp/codeg-chat-permission").await;
         let conv_id = seed_conversation(db, folder_id, AgentType::ClaudeCode).await;
         sender_context_service::update_session(
@@ -2733,7 +2522,6 @@ mod tests {
                     options,
                     sent_message_id: None,
                 }),
-                content_checkpoint_len: 0,
             },
         );
         (channel_id, target, conn_mgr, rx, bridge)
@@ -2746,6 +2534,7 @@ mod tests {
                 request_id,
                 option_id,
                 origin,
+                reply: _,
             }) => {
                 assert_eq!(origin, PermissionAnswerOrigin::ChatChannel);
                 assert_eq!(request_id, "req-1");
@@ -2753,6 +2542,30 @@ mod tests {
             }
             Ok(_) => panic!("expected a permission response"),
             Err(_) => None,
+        }
+    }
+
+    /// Plays the connection for the answer `/approve` or `/deny` sends: waits
+    /// for it, settles it as `settlement`, and returns its option. The command
+    /// waits for the settlement, so this runs beside it (`tokio::join!`).
+    async fn settle_answer(
+        rx: &mut tokio::sync::mpsc::Receiver<ConnectionCommand>,
+        settlement: crate::acp::ext_permission::PermissionSettlement,
+    ) -> Option<String> {
+        match rx.recv().await {
+            Some(ConnectionCommand::RespondPermission {
+                request_id,
+                option_id,
+                origin,
+                reply,
+            }) => {
+                assert_eq!(origin, PermissionAnswerOrigin::ChatChannel);
+                assert_eq!(request_id, "req-1");
+                let _ = reply.send(settlement);
+                Some(option_id)
+            }
+            Some(_) => panic!("expected a permission response"),
+            None => None,
         }
     }
 
@@ -2773,20 +2586,25 @@ mod tests {
         let (channel_id, target, conn_mgr, mut rx, bridge) =
             pending_permission_session(&db, decline_first_options()).await;
 
-        handle_permission_response(
-            false,
-            false,
-            &db.conn,
-            channel_id,
-            "sender-1",
-            &target,
-            &conn_mgr,
-            &bridge,
-            Lang::En,
-        )
-        .await;
+        let (_, answered) = tokio::join!(
+            handle_permission_response(
+                false,
+                false,
+                &db.conn,
+                channel_id,
+                "sender-1",
+                &target,
+                &conn_mgr,
+                &bridge,
+                Lang::En,
+            ),
+            settle_answer(
+                &mut rx,
+                crate::acp::ext_permission::PermissionSettlement::Settled
+            ),
+        );
 
-        assert_eq!(answered_option(&mut rx).as_deref(), Some("reject"));
+        assert_eq!(answered.as_deref(), Some("reject"));
         assert_eq!(pending_request_id(&bridge).await, None);
     }
 
@@ -2798,21 +2616,61 @@ mod tests {
         let (channel_id, target, conn_mgr, mut rx, bridge) =
             pending_permission_session(&db, decline_first_options()).await;
 
-        handle_permission_response(
-            true,
-            false,
-            &db.conn,
-            channel_id,
-            "sender-1",
-            &target,
-            &conn_mgr,
-            &bridge,
-            Lang::En,
-        )
-        .await;
+        let (_, answered) = tokio::join!(
+            handle_permission_response(
+                true,
+                false,
+                &db.conn,
+                channel_id,
+                "sender-1",
+                &target,
+                &conn_mgr,
+                &bridge,
+                Lang::En,
+            ),
+            settle_answer(
+                &mut rx,
+                crate::acp::ext_permission::PermissionSettlement::Settled
+            ),
+        );
 
-        assert_eq!(answered_option(&mut rx).as_deref(), Some("allow-once"));
+        assert_eq!(answered.as_deref(), Some("allow-once"));
         assert_eq!(pending_request_id(&bridge).await, None);
+    }
+
+    #[tokio::test]
+    async fn approve_always_that_did_not_settle_turns_nothing_on() {
+        // The request was answered first in codeg (or withdrawn) before the
+        // command reached it: `/approve always` took no effect, so neither
+        // does the auto-approve it would have switched on.
+        let db = fresh_in_memory_db().await;
+        let (channel_id, target, conn_mgr, mut rx, bridge) =
+            pending_permission_session(&db, decline_first_options()).await;
+
+        let (reply, answered) = tokio::join!(
+            handle_permission_response(
+                true,
+                true,
+                &db.conn,
+                channel_id,
+                "sender-1",
+                &target,
+                &conn_mgr,
+                &bridge,
+                Lang::En,
+            ),
+            settle_answer(
+                &mut rx,
+                crate::acp::ext_permission::PermissionSettlement::NotFound
+            ),
+        );
+
+        assert_eq!(answered.as_deref(), Some("allow-once"));
+        assert_eq!(reply.body, i18n::no_pending_permission(Lang::En));
+        let ctx = sender_context_service::get_or_create(&db.conn, channel_id, "sender-1")
+            .await
+            .unwrap();
+        assert!(!ctx.auto_approve);
     }
 
     #[tokio::test]
@@ -2883,5 +2741,18 @@ mod tests {
         assert_eq!(answered_option(&mut rx), None);
         assert_eq!(pending_request_id(&bridge).await.as_deref(), Some("req-1"));
         assert_eq!(reply.body, i18n::no_reject_once_option(Lang::En));
+    }
+
+    #[test]
+    fn a_refused_message_is_an_info_reply_with_the_extensions_reason() {
+        let reply = prompt_denied_message(Lang::En, "no tickets in prompts");
+        assert_eq!(reply.level, MessageLevel::Info);
+        assert_eq!(
+            reply.body,
+            format!(
+                "{}no tickets in prompts",
+                i18n::prompt_denied_label(Lang::En)
+            )
+        );
     }
 }

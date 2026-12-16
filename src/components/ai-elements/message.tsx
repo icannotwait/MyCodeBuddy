@@ -1,12 +1,7 @@
 "use client"
 
 import type { UIMessage } from "ai"
-import type {
-  ComponentProps,
-  HTMLAttributes,
-  ReactElement,
-  RefObject,
-} from "react"
+import type { ComponentProps, HTMLAttributes, ReactElement } from "react"
 
 import { Button } from "@/components/ui/button"
 import { ButtonGroup, ButtonGroupText } from "@/components/ui/button-group"
@@ -16,7 +11,6 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip"
-import { scheduleIdleWork } from "@/lib/scheduling/idle-work"
 import { cn } from "@/lib/utils"
 import { useTranslations } from "next-intl"
 import { ChevronLeftIcon, ChevronRightIcon } from "lucide-react"
@@ -27,7 +21,6 @@ import {
   useContext,
   useEffect,
   useMemo,
-  useRef,
   useState,
 } from "react"
 import {
@@ -35,8 +28,6 @@ import {
   defaultRehypePlugins,
   defaultRemarkPlugins,
 } from "streamdown"
-import { GrokSessionImage } from "./grok-session-image"
-import { useGrokSessionImageScope } from "./grok-session-image-context"
 import { markdownLinkComponents } from "./markdown-link"
 import { messageBlockComponents, useAssistantReply } from "./json-render-pre"
 import { useChatHtmlEnabled } from "@/lib/chat-html-prefs"
@@ -45,23 +36,17 @@ import { scrollportComponents } from "./markdown-scrollport"
 import { maskLiteralSpans } from "./markdown-mask"
 import { normalizeInlineDollarMath } from "./inline-dollar-math"
 import { rehypePluginsAllowingCodeg } from "./rehype-allow-codeg"
-import { remarkAutolinkLocalPaths } from "./remark-autolink-local-paths"
 import { remarkTrimCjkAutolinkTail } from "./remark-cjk-autolink-tail"
+import { remarkInlineCodeHttpLinks } from "./remark-inline-code-http-links"
 import { withRelativeFileLinks } from "./rehype-relative-file-links"
 import { remarkRewriteFileUriLinks } from "./remark-file-uri-links"
-import {
-  detectHeavyPlugins,
-  MATH_FENCE_PAD,
-  policyFor,
-  type RichContentState,
-  useStreamdownPlugins,
-} from "./streamdown-plugins"
 import { remarkRestoreWindowsPaths } from "./remark-windows-paths"
 import { remarkLocalImages } from "./remark-local-images"
 import { rehypeListDirection } from "./rehype-list-direction"
 import { markdownLocalImageComponents } from "./markdown-local-image"
 import { markdownImageComponents } from "./markdown-image-zoom"
 import { rehypeLinkedImages } from "./rehype-linked-images"
+import { MATH_FENCE_PAD, useStreamdownPlugins } from "./streamdown-plugins"
 
 export type MessageProps = HTMLAttributes<HTMLDivElement> & {
   from: UIMessage["role"]
@@ -374,10 +359,7 @@ export const MessageBranchPage = ({
 // use it — they render as plain text + reference badges via PlainTextWithBadges
 // (see message/plain-text-with-badges.tsx) — so the former user-only `softBreaks`
 // / `/slash`-badging hooks were removed.
-export type { RichContentState }
 export type MessageResponseProps = ComponentProps<typeof Streamdown> & {
-  richContentState?: RichContentState
-  autolinkLocalPaths?: boolean
   /** Extend parsing while retaining the shared Markdown pipeline. */
   additionalRemarkPlugins?: ComponentProps<typeof Streamdown>["remarkPlugins"]
 }
@@ -506,102 +488,23 @@ const remarkPlugins = [
   remarkLocalImages,
   remarkRewriteFileUriLinks,
   remarkTrimCjkAutolinkTail,
-]
-
-const remarkPluginsWithLocalPaths = [
-  ...Object.values(defaultRemarkPlugins),
-  // Link only the tree CommonMark produced. Restore lossy Windows separators
-  // afterwards so a repair can improve visible text without turning a path
-  // whose markup was already consumed into an unsafe partial link.
-  remarkAutolinkLocalPaths,
-  remarkRestoreWindowsPaths,
-  remarkLocalImages,
-  remarkRewriteFileUriLinks,
-  remarkTrimCjkAutolinkTail,
-]
-
-// Grok session images are retagged in rehype after harden. remarkLocalImages
-// would consume those nodes first and the scoped pipeline would never see them.
-const remarkPluginsForGrokSessionImages = [
-  ...Object.values(defaultRemarkPlugins),
-  remarkRestoreWindowsPaths,
-  remarkRewriteFileUriLinks,
-  remarkTrimCjkAutolinkTail,
-]
-
-const remarkPluginsForGrokSessionImagesWithLocalPaths = [
-  ...Object.values(defaultRemarkPlugins),
-  remarkAutolinkLocalPaths,
-  remarkRestoreWindowsPaths,
-  remarkRewriteFileUriLinks,
-  remarkTrimCjkAutolinkTail,
+  // After remarkTrimCjkAutolinkTail: a url the backticks delimit is never
+  // trimmed like a bare autolink literal.
+  remarkInlineCodeHttpLinks,
 ]
 
 // Streamdown's default rehype pipeline strips `codeg://` reference hrefs in
 // sanitization (rendering them as "[blocked]"); re-derive it so they survive to
 // MarkdownLink → ReferenceBadge. See rehype-allow-codeg for the full rationale.
+// …and relative local links (`./a.md`, `src/a.md`, `~/a.md`) keep their href
+// through harden, which would otherwise flatten them to a root path or block
+// them. See rehype-relative-file-links.
 const rehypePlugins = [
   ...rehypePluginsAllowingCodeg(withRelativeFileLinks(defaultRehypePlugins)),
   rehypeListDirection,
   // Last, so it sees the links sanitize and harden kept.
   rehypeLinkedImages,
 ]
-const grokSessionImageRehypePlugins = [
-  ...rehypePluginsAllowingCodeg(withRelativeFileLinks(defaultRehypePlugins), {
-    grokSessionImages: true,
-  }),
-  rehypeListDirection,
-]
-
-type StreamdownComponents = NonNullable<
-  ComponentProps<typeof Streamdown>["components"]
->
-
-const linkComponents = {
-  ...markdownLinkComponents,
-  ...markdownLocalImageComponents,
-  ...messageBlockComponents,
-} as StreamdownComponents
-const grokSessionImageComponents = {
-  ...linkComponents,
-  "codeg-grok-session-image": GrokSessionImage,
-} as StreamdownComponents
-
-/**
- * Observe whether an element is near the viewport (with a 600px root margin).
- * When `enabled` is false, reports nearViewport immediately so callers can skip
- * observer setup. Without IntersectionObserver (some WebViews), falls back to
- * a cancellable idle schedule.
- */
-function useNearViewport(enabled: boolean): {
-  ref: RefObject<HTMLDivElement | null>
-  nearViewport: boolean
-} {
-  const ref = useRef<HTMLDivElement>(null)
-  const [observedNearViewport, setObservedNearViewport] = useState(false)
-  useEffect(() => {
-    if (!enabled) return
-    const element = ref.current
-    if (!element) return
-    if (typeof IntersectionObserver !== "function") {
-      return scheduleIdleWork(() => setObservedNearViewport(true), {
-        timeoutMs: 1_000,
-      })
-    }
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          setObservedNearViewport(true)
-          observer.disconnect()
-        }
-      },
-      { rootMargin: "600px 0px" }
-    )
-    observer.observe(element)
-    return () => observer.disconnect()
-  }, [enabled])
-  return { ref, nearViewport: !enabled || observedNearViewport }
-}
 
 /**
  * How finished Markdown renders. Streamdown defaults to `mode="streaming"` +
@@ -654,16 +557,12 @@ export const LIVE_REMEND = {
 function MessageResponseImpl({
   className,
   children,
-  richContentState = "complete",
-  autolinkLocalPaths = false,
   // Finished content by default; a live turn opts back into remend by passing
   // `mode="streaming" parseIncompleteMarkdown`. See FINISHED_MODE above.
   mode = FINISHED_MODE,
   parseIncompleteMarkdown = FINISHED_PARSE_INCOMPLETE_MARKDOWN,
   remend,
   additionalRemarkPlugins,
-  remarkPlugins: callerRemarkPlugins,
-  rehypePlugins: callerRehypePlugins,
   ...props
 }: MessageResponseProps) {
   const inReply = useAssistantReply()
@@ -678,104 +577,71 @@ function MessageResponseImpl({
         : children,
     [children, htmlEnabled, mode, processHtml]
   )
-  const text = typeof normalized === "string" ? normalized : undefined
-  const needsMermaid =
-    typeof text === "string" && detectHeavyPlugins(text).mermaid
-  const { ref, nearViewport } = useNearViewport(
-    richContentState === "complete" && needsMermaid
+  const plugins = useStreamdownPlugins(
+    typeof normalized === "string" ? normalized : undefined
   )
-  const policy = policyFor(richContentState, nearViewport)
-  const plugins = useStreamdownPlugins(text, policy)
-  const grokScope = useGrokSessionImageScope()
-  const selectedRehypePlugins = grokScope
-    ? grokSessionImageRehypePlugins
-    : rehypePlugins
-  const selectedAppComponents = grokScope
-    ? grokSessionImageComponents
-    : linkComponents
-  const components = useMemo(
-    () => ({
-      ...markdownLocalImageComponents,
-      ...markdownImageComponents,
-      ...props.components,
-      ...selectedAppComponents,
-      ...scrollportComponents,
-    }),
-    [props.components, selectedAppComponents]
-  )
-  // Streamdown's outer memo ignores rehype/component changes. Remount only
-  // when this security gate flips so stale scoped output cannot cross it.
-  const pipelineKey = grokScope ? "grok-session-images" : "default-markdown"
-  const baseRemarkPlugins = grokScope
-    ? autolinkLocalPaths
-      ? remarkPluginsForGrokSessionImagesWithLocalPaths
-      : remarkPluginsForGrokSessionImages
-    : autolinkLocalPaths
-      ? remarkPluginsWithLocalPaths
-      : remarkPlugins
   const combinedRemarkPlugins = useMemo(
-    () => [
-      ...baseRemarkPlugins,
-      ...(additionalRemarkPlugins ?? []),
-      ...(callerRemarkPlugins ?? []),
-    ],
-    [additionalRemarkPlugins, baseRemarkPlugins, callerRemarkPlugins]
-  )
-  const combinedRehypePlugins = useMemo(
-    () => [...selectedRehypePlugins, ...(callerRehypePlugins ?? [])],
-    [callerRehypePlugins, selectedRehypePlugins]
+    () =>
+      additionalRemarkPlugins?.length
+        ? [...remarkPlugins, ...additionalRemarkPlugins]
+        : remarkPlugins,
+    [additionalRemarkPlugins]
   )
 
   return (
-    <div ref={ref}>
-      <Streamdown
-        key={pipelineKey}
-        className={cn(
-          // `chat-markdown`: while it streams, its blocks keep the spacing they
-          // settle with (globals.css).
-          "chat-markdown size-full [&>*:first-child]:mt-0 [&>*:last-child]:mb-0 [&_ul]:list-disc [&_ol]:list-decimal [&_ul]:ps-2 [&_ol]:ps-2",
-          // Each block takes the direction of its own text (`dir="auto"`
-          // below), so indents and rules go on the logical start side. An item
-          // re-states `text-align: start`: the UA gives <li>
-          // `-webkit-match-parent`, which would align an English item in an
-          // Arabic list (or the reverse) by the list's side, not its own.
-          "[&_li]:text-start",
-          // Streamdown gives `blockquote` its own `border-l-4
-          // border-muted-foreground/30 … italic`, but those class names live in
-          // node_modules, which Tailwind v4 does not scan — so the two border
-          // utilities generate no CSS and a quote renders as bare indented text
-          // with no rule (the `pl-4`/`my-4`/`text-muted-foreground` on the same
-          // element only survive because they happen to be used elsewhere in src).
-          // Re-declare the rule here, where it IS scanned; the descendant selector
-          // also outranks Streamdown's plain utility class. Rule and indent sit
-          // on the quote's start side, which follows its text: in a left-to-right
-          // quote `ps-4` is Streamdown's own `pl-4`; in a right-to-left one `pe-0`
-          // drops that left padding.
-          // Upright, not italic: CJK has no true italic, so a browser fakes it by
-          // skewing, which looks broken.
-          "[&_blockquote]:border-s-2 [&_blockquote]:border-border [&_blockquote]:ps-4 [&_blockquote]:pe-0 [&_blockquote]:not-italic",
-          className
-        )}
-        plugins={plugins}
-        remarkPlugins={combinedRemarkPlugins}
-        rehypePlugins={combinedRehypePlugins}
-        mode={mode}
-        parseIncompleteMarkdown={parseIncompleteMarkdown}
-        remend={remend ? { ...remend, ...LIVE_REMEND } : LIVE_REMEND}
-        // Every paragraph, heading, list item, quote and cell takes the
-        // direction of its own text (code stays left-to-right): an English reply
-        // in the Arabic interface reads left-to-right with its full stop at the
-        // end, and an Arabic one in an English interface the other way.
-        dir="auto"
-        {...props}
-        // Merge after spreading props so a caller can still override other
-        // elements, but the link icon + safety routing on `a`, the diagram and
-        // json-render blocks on `pre` and the table's scrollbars always win.
-        components={components}
-      >
-        {normalized}
-      </Streamdown>
-    </div>
+    <Streamdown
+      className={cn(
+        // `chat-markdown`: while it streams, its blocks keep the spacing they
+        // settle with (globals.css).
+        "chat-markdown size-full [&>*:first-child]:mt-0 [&>*:last-child]:mb-0 [&_ul]:list-disc [&_ol]:list-decimal [&_ul]:ps-2 [&_ol]:ps-2",
+        // Each block takes the direction of its own text (`dir="auto"`
+        // below), so indents and rules go on the logical start side. An item
+        // re-states `text-align: start`: the UA gives <li>
+        // `-webkit-match-parent`, which would align an English item in an
+        // Arabic list (or the reverse) by the list's side, not its own.
+        "[&_li]:text-start",
+        // Streamdown gives `blockquote` its own `border-s-4
+        // border-muted-foreground/30 ps-4 … italic`, but those class names live
+        // in node_modules, which Tailwind v4 does not scan — so a utility of
+        // theirs only has CSS when src happens to use it too, and the border
+        // ones do not: a quote would render as bare indented text with no rule.
+        // Re-declare the rule and the indent here, where they ARE scanned; the
+        // descendant selector also outranks Streamdown's plain utility classes.
+        // Both sit on the quote's start side, which follows its text.
+        // Upright, not italic: CJK has no true italic, so a browser fakes it by
+        // skewing, which looks broken.
+        "[&_blockquote]:border-s-2 [&_blockquote]:border-border [&_blockquote]:ps-4 [&_blockquote]:not-italic",
+        className
+      )}
+      plugins={plugins}
+      remarkPlugins={combinedRemarkPlugins}
+      rehypePlugins={rehypePlugins}
+      mode={mode}
+      parseIncompleteMarkdown={parseIncompleteMarkdown}
+      remend={remend ? { ...remend, ...LIVE_REMEND } : LIVE_REMEND}
+      // Every paragraph, heading, list item, quote and cell takes the
+      // direction of its own text (code stays left-to-right): an English reply
+      // in the Arabic interface reads left-to-right with its full stop at the
+      // end, and an Arabic one in an English interface the other way.
+      dir="auto"
+      // Tables grow to their full height: no inner vertical scroll.
+      tableMaxHeight={0}
+      {...props}
+      // Merge after spreading props so a caller can still override other
+      // elements, but the link icon + safety routing on `a`, the diagram and
+      // json-render blocks on `pre` and the table's scrollbars always win.
+      components={{
+        ...markdownLocalImageComponents,
+        // A remote image opens at full size when clicked, as a local one does.
+        ...markdownImageComponents,
+        ...props.components,
+        ...markdownLinkComponents,
+        ...messageBlockComponents,
+        ...scrollportComponents,
+      }}
+    >
+      {normalized}
+    </Streamdown>
   )
 }
 
@@ -783,8 +649,6 @@ export const MessageResponse = memo(
   MessageResponseImpl,
   (prevProps, nextProps) =>
     prevProps.children === nextProps.children &&
-    prevProps.richContentState === nextProps.richContentState &&
-    prevProps.autolinkLocalPaths === nextProps.autolinkLocalPaths &&
     (prevProps.mode ?? FINISHED_MODE) === (nextProps.mode ?? FINISHED_MODE) &&
     (prevProps.parseIncompleteMarkdown ??
       FINISHED_PARSE_INCOMPLETE_MARKDOWN) ===

@@ -48,6 +48,25 @@
 <tr>
 <td width="50%" valign="middle">
 
+### Personal Assistants
+
+Assistants with their own persona and memory. Chat with them or `@` them anywhere; they hand out work and follow it to the PR.
+
+[Docs →](https://docs.codeg.app/guide/assistants) · [Preferences →](https://docs.codeg.app/guide/assistant-preferences)
+
+</td>
+<td width="50%" valign="middle">
+
+- **Hands out work** and checks the results
+- **Watches pull requests** and passes on review feedback
+- **Answers agents' questions** for you
+- **Keeps you posted** with a morning brief
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="middle">
+
 ### One Interface for Every Agent
 
 Twenty agents come built in, and any other ACP agent can join from the public registry or its distribution JSON. Codeg speaks the Agent Client Protocol to every one of them, so they all get the same rich conversation — tool cards, live diffs, plans, and permission prompts — instead of a terminal to squint at.
@@ -203,6 +222,28 @@ git diff | codeg-cli -a codex \
 
 </td>
 </tr>
+<tr>
+<td width="50%" valign="middle">
+
+### Extensions
+
+Add panels, commands, themes, and hooks to Codeg, or give agents new tools. Install from the extension center, npm, or GitHub.
+
+[Docs →](https://docs.codeg.app/guide/extensions) · [Write one →](https://docs.codeg.app/reference/extensions/) · [Let an agent write it →](https://docs.codeg.app/reference/extensions/#let-an-agent-write-it)
+
+</td>
+<td width="50%" valign="middle">
+
+```bash
+codeg-cli extension init my-board \
+  --template panel --id acme.my-board
+cd my-board
+npm install && npm run build
+codeg-cli extension dev dist
+```
+
+</td>
+</tr>
 </table>
 
 **Also in the box:**
@@ -269,7 +310,7 @@ Drag a tab from one group into another and its session keeps streaming through t
 # or:
 irm https://raw.githubusercontent.com/icannotwait/MyCodeBuddy/main/uninstall-server.ps1 | iex
 
-.\install.ps1 -Version v0.51.1-mycodebuddy.1
+.\install.ps1 -Version v0.55.0-mycodebuddy.1
 # or:
 irm https://raw.githubusercontent.com/icannotwait/MyCodeBuddy/main/install.ps1 | iex
 $env:CODEG_STATIC_DIR="$env:LOCALAPPDATA\codeg-server\web"; codeg-server

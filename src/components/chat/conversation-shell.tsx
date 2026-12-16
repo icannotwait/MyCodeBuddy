@@ -3,18 +3,16 @@ import type { ReactNode } from "react"
 import type {
   AgentType,
   ConnectionStatus,
-  ContinuationWaitingProjection,
   PendingPlanApprovalState,
   PendingQuestionState,
   PlanApprovalAnswer,
   PromptCapabilitiesInfo,
   PromptDraft,
+  PromptHandle,
   PromptInputBlock,
   QuestionAnswer,
   SessionConfigOptionInfo,
-  AsyncTaskRecord,
   SessionFailureRecord,
-  SnapshotTruncation,
   SessionModeInfo,
   AvailableCommandInfo,
   RemoteControlInfo,
@@ -27,16 +25,11 @@ import type {
   ClaudeApiRetryState,
 } from "@/contexts/acp-connections-context"
 import type { QueuedMessage } from "@/hooks/use-message-queue"
-import type { SharedQueuedPrompt } from "@/lib/snapshot-denormalize"
-import { useTranslations } from "next-intl"
 import { ChatInput } from "@/components/chat/chat-input"
 import { ChatWidthHandles } from "@/components/chat/chat-width-handles"
 import { chatGutterStyle } from "@/lib/chat-content-width"
 import { cn } from "@/lib/utils"
-import type {
-  ComposerInjectContent,
-  PromptDraftRestore,
-} from "@/components/chat/message-input"
+import type { ComposerInjectContent } from "@/components/chat/message-input"
 import { PermissionDialog } from "@/components/chat/permission-dialog"
 import { QuestionDialog } from "@/components/chat/question-dialog"
 import { AskQuestionCard } from "@/components/chat/ask-question-card"
@@ -47,8 +40,6 @@ interface ConversationShellProps {
   status: ConnectionStatus | null
   promptCapabilities: PromptCapabilitiesInfo
   defaultPath?: string
-  /** Authoritative folder scope for mention search (`ownFolderId`, not `0`). */
-  folderId?: number | null
   agentName?: string
   /** The in-flight retry line under the composer (see
    *  `ComposerStatusStrips`). The session's errors are notifications, raised by
@@ -58,15 +49,6 @@ interface ConversationShellProps {
    *  dock draws only the in-flight retry incidents. Omit/empty renders
    *  nothing. */
   sessionFailures?: SessionFailureRecord[]
-  /** Background tasks and the owner stop handler. The running row is
-   *  MessageListView's live activity; the session and canvas surfaces also
-   *  pass these into the shell. */
-  asyncTasks?: AsyncTaskRecord[]
-  onStopAsyncTask?: (taskId: string) => Promise<boolean>
-  /** Bounded-snapshot omission counts. Persistent status copy above the
-   *  transcript — not a toast and not a refetch. `null` when the snapshot
-   *  reported no omission. */
-  snapshotTruncation?: SnapshotTruncation | null
   /** Closes an incident strip, taking every record it stands for. Passed for
    *  every surface with a live store — dismissing is client-local, so viewers
    *  get it too. */
@@ -84,12 +66,10 @@ interface ConversationShellProps {
   /** Awaiting-decision Grok `exit_plan_mode` approval. */
   pendingPlanApproval: PendingPlanApprovalState | null
   onFocus: () => void
-  onSend: (
-    draft: PromptDraft,
-    modeId?: string | null
-  ) => void | Promise<unknown>
-  sendClearMode?: "immediate" | "after-admission"
+  onSend: (draft: PromptDraft, modeId?: string | null) => void
   onCancel: () => void
+  /** Pass-through: see `MessageInput.isAdmitting`. */
+  admitting?: boolean
   onRespondPermission: (requestId: string, optionId: string) => void
   onAnswerQuestion: (answer: string) => void
   onAnswerAskQuestion: (
@@ -140,10 +120,13 @@ interface ConversationShellProps {
    *  active tab only). Threaded straight through to the composer. */
   showActiveFlow?: boolean
   queue?: QueuedMessage[]
-  sharedQueue?: SharedQueuedPrompt[]
-  onSharedQueueCancel?: (queueItemId: string) => Promise<void>
-  onSharedQueueFailedDismiss?: (queueItemId: string) => void
-  onEnqueue?: (draft: PromptDraft, modeId: string | null) => void
+  /** Pass-through: see `MessageInput.onEnqueue` (the third argument carries
+   *  the handle of a prompt the backend holds). */
+  onEnqueue?: (
+    draft: PromptDraft,
+    modeId: string | null,
+    opts?: { promptHandle?: PromptHandle | null }
+  ) => void
   onQueueReorder?: (items: QueuedMessage[]) => void
   onQueueEdit?: (id: string) => void
   onQueueDelete?: (id: string) => void
@@ -157,11 +140,6 @@ interface ConversationShellProps {
   isEditingQueueItem?: boolean
   onSaveQueueEdit?: (draft: PromptDraft) => void
   onCancelQueueEdit?: () => void
-  onForkSend?: (draft: PromptDraft, modeId?: string | null) => void
-  /** Durable continuation waiting projection for this conversation. */
-  waitingForSubagents?: ContinuationWaitingProjection | null
-  /** Restore a rejected direct-send draft into the composer. */
-  draftRestore?: PromptDraftRestore | null
   /** Send the draft into the RUNNING turn over the session's live-feedback
    *  channel. Present only for sessions with a working delivery channel;
    *  threaded straight through to the composer. `blocks` carries the full
@@ -178,47 +156,28 @@ interface ConversationShellProps {
    *  (e.g. the "restart to apply" config-stale banner). Renders nothing when
    *  omitted. */
   topBanner?: ReactNode
-  /** Optional secondary notice under the top banner (e.g. route degraded). */
-  routeNotice?: ReactNode
-  /** Terminal-disconnect reconnect affordance (Task 5 wires the latch). */
-  showReconnect?: boolean
-  onReconnect?: () => void
-  /** Queue paused by terminal disconnect — threaded to the queue display. */
-  queuePaused?: boolean
-  onResumeQueue?: () => void
-  /**
-   * Independent access capability lock for delegated children in viewer-only
-   * mode. Propagated to composer + question answers; deliberately NOT to
-   * PermissionDialog (approve/reject stay enabled).
-   */
-  interactionLocked?: boolean
   /** Content pushed into the docked composer from outside it — currently a
    *  quoted transcript selection. Cleared by the host via `onInjectConsumed`
    *  once the composer has taken it. */
   injectContent?: ComposerInjectContent | null
   onInjectConsumed?: () => void
+  /** Pass-through: see `MessageInput.conversationId`. */
+  conversationId?: number | null
   /** Give the chat column drag handles on its edges (`ChatWidthHandles`) and
    *  the window-edge gutter they need. Only for the conversation tab: a canvas
    *  card renders this shell inside the board's zoom transform, where the
    *  handles' layout maths would be off by the zoom factor, and a card has no
    *  window edge to keep clear. */
   resizableWidth?: boolean
-  /**
-   * Shared sessions have no local queue. Enter while the turn is prompting
-   * still calls `onSend` so the server can queue the follow-up.
-   */
-  deliverWhilePrompting?: boolean
 }
 
 export function ConversationShell({
   status,
   promptCapabilities,
   defaultPath,
-  folderId = null,
   agentName,
   claudeApiRetry,
   sessionFailures,
-  snapshotTruncation = null,
   onSessionFailureDismiss,
   remoteControl,
   onRemoteControlOff,
@@ -228,8 +187,8 @@ export function ConversationShell({
   pendingPlanApproval,
   onFocus,
   onSend,
-  sendClearMode = "immediate",
   onCancel,
+  admitting = false,
   onRespondPermission,
   onAnswerQuestion,
   onAnswerAskQuestion,
@@ -258,9 +217,6 @@ export function ConversationShell({
   isActive,
   showActiveFlow,
   queue,
-  sharedQueue,
-  onSharedQueueCancel,
-  onSharedQueueFailedDismiss,
   onEnqueue,
   onQueueReorder,
   onQueueEdit,
@@ -272,22 +228,13 @@ export function ConversationShell({
   isEditingQueueItem,
   onSaveQueueEdit,
   onCancelQueueEdit,
-  onForkSend,
-  waitingForSubagents = null,
-  draftRestore = null,
   onSteer,
   steerChannel,
   topBanner,
-  routeNotice,
-  showReconnect = false,
-  onReconnect,
-  queuePaused = false,
-  onResumeQueue,
-  interactionLocked = false,
   injectContent,
   onInjectConsumed,
+  conversationId,
   resizableWidth = false,
-  deliverWhilePrompting = false,
 }: ConversationShellProps) {
   return (
     // The gutter keeps the chat column (transcript and composer alike) off
@@ -297,7 +244,6 @@ export function ConversationShell({
       style={resizableWidth ? chatGutterStyle : undefined}
     >
       {topBanner}
-      {routeNotice}
 
       {/* Above the transcript, not down in the composer dock: Remote Control
           is the session's standing state, and pinning it here keeps it still
@@ -313,9 +259,7 @@ export function ConversationShell({
           canTurnOff={status === "connected"}
         />
       )}
-      {snapshotTruncation ? (
-        <SnapshotLimitedNotice truncation={snapshotTruncation} />
-      ) : null}
+
       <div className={cn("flex-1 min-h-0", resizableWidth && "relative")}>
         {children}
         {resizableWidth && <ChatWidthHandles />}
@@ -332,11 +276,7 @@ export function ConversationShell({
         />
       </MarkdownImageProvider>
 
-      <QuestionDialog
-        question={pendingQuestion}
-        onAnswer={onAnswerQuestion}
-        interactionLocked={interactionLocked}
-      />
+      <QuestionDialog question={pendingQuestion} onAnswer={onAnswerQuestion} />
 
       {/* Composer dock. The ask-question card sits in normal flow just above the
           feedback list and input — like the permission/question dialogs — so it
@@ -348,7 +288,6 @@ export function ConversationShell({
             <AskQuestionCard
               question={pendingAskQuestion}
               onAnswer={onAnswerAskQuestion}
-              interactionLocked={interactionLocked}
             />
           </div>
         )}
@@ -384,15 +323,11 @@ export function ConversationShell({
               status={status}
               promptCapabilities={promptCapabilities}
               defaultPath={defaultPath}
-              folderId={folderId}
               agentName={agentName}
               onFocus={onFocus}
               onSend={onSend}
-              sendClearMode={sendClearMode}
               onCancel={onCancel}
-              waitingForSubagents={waitingForSubagents}
-              draftRestore={draftRestore}
-              interactionLocked={interactionLocked}
+              admitting={admitting}
               modes={modes}
               configOptions={configOptions}
               modeLoading={modeLoading}
@@ -411,9 +346,6 @@ export function ConversationShell({
               isActive={isActive}
               showActiveFlow={showActiveFlow}
               queue={queue}
-              sharedQueue={sharedQueue}
-              onSharedQueueCancel={onSharedQueueCancel}
-              onSharedQueueFailedDismiss={onSharedQueueFailedDismiss}
               onEnqueue={onEnqueue}
               onQueueReorder={onQueueReorder}
               onQueueEdit={onQueueEdit}
@@ -425,18 +357,13 @@ export function ConversationShell({
               isEditingQueueItem={isEditingQueueItem}
               onSaveQueueEdit={onSaveQueueEdit}
               onCancelQueueEdit={onCancelQueueEdit}
-              onForkSend={onForkSend}
               onSteer={onSteer}
               steerChannel={steerChannel}
               onAddFeedback={onAddFeedback}
               feedbackAddDisabled={feedbackAddDisabled}
-              showReconnect={showReconnect}
-              onReconnect={onReconnect}
-              queuePaused={queuePaused}
-              onResumeQueue={onResumeQueue}
               injectContent={injectContent}
               onInjectConsumed={onInjectConsumed}
-              deliverWhilePrompting={deliverWhilePrompting}
+              conversationId={conversationId}
             />
           </div>
         )}
@@ -449,27 +376,5 @@ export function ConversationShell({
         onSessionFailureDismiss={onSessionFailureDismiss}
       />
     </div>
-  )
-}
-
-/** Persistent omission copy. Mounted only when a snapshot carried truncation,
- *  so shells rendered without next-intl never call `useTranslations`. */
-function SnapshotLimitedNotice({
-  truncation,
-}: {
-  truncation: SnapshotTruncation
-}) {
-  const t = useTranslations("Folder.chat")
-  const tools = truncation.omitted_tool_calls
-  const images = truncation.omitted_images
-  return (
-    <p
-      className="mx-auto w-full max-w-3xl shrink-0 px-4 py-1.5 text-center text-xs text-muted-foreground"
-      role="status"
-    >
-      {tools === 0 && images === 0
-        ? t("snapshotDetailsLimited")
-        : t("snapshotLimited", { tools, images })}
-    </p>
   )
 }

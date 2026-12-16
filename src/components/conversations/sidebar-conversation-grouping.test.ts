@@ -19,13 +19,11 @@ import {
   reuseSet,
   selectChatConversationsWithReuse,
   selectPinnedWithReuse,
-  sidebarRowKey,
   classifyRecentConversation,
   selectRecentConversationsWithReuse,
   worktreeChildrenByParent,
   worktreeHeaderAlias,
   type ConversationRow,
-  type SidebarBucketKey,
   type SidebarRow,
 } from "./sidebar-conversation-grouping"
 
@@ -42,10 +40,8 @@ function conv(
     folder_id: folderId,
     title: `conv-${id}`,
     title_locked: false,
-    auto_title_finalized: false,
     agent_type: "claude_code",
     status: "pending",
-    awaiting_reply_token: null,
     kind: "regular",
     model: null,
     git_branch: null,
@@ -59,15 +55,6 @@ function conv(
   }
 }
 
-function conversationRow(
-  conversation: DbConversationSummary,
-  depth: number,
-  rootId: number,
-  bucketKey: SidebarBucketKey
-): SidebarRow {
-  return { kind: "conversation", conversation, depth, rootId, bucketKey }
-}
-
 describe("formatRelative", () => {
   const now = 1_700_000_000_000
 
@@ -76,23 +63,19 @@ describe("formatRelative", () => {
     expect(formatRelative("not-a-date", now)).toBe("")
   })
 
-  it.each([
-    [30_000, "now"],
-    [5 * MINUTE, "5m"],
-    [59 * MINUTE, "59m"],
-    [60 * MINUTE, "1h"],
-    [61 * MINUTE, "1h1m"],
-    [(3 * 60 + 5) * MINUTE, "3h5m"],
-    [(3 * 60 + 25) * MINUTE, "3h25m"],
-    [(9 * 60 + 59) * MINUTE, "9h59m"],
-    [10 * 60 * MINUTE, "10h"],
-    [(23 * 60 + 59) * MINUTE, "23h"],
-    [24 * 60 * MINUTE, "1d"],
-    [2 * 24 * 60 * MINUTE, "2d"],
-  ])("formats %i milliseconds as %s", (elapsed, label) => {
-    expect(formatRelative(new Date(now - elapsed).toISOString(), now)).toBe(
-      label
+  it("buckets the elapsed time into compact units", () => {
+    expect(formatRelative(new Date(now - 30_000).toISOString(), now)).toBe(
+      "now"
     )
+    expect(formatRelative(new Date(now - 5 * MINUTE).toISOString(), now)).toBe(
+      "5m"
+    )
+    expect(
+      formatRelative(new Date(now - 3 * 60 * MINUTE).toISOString(), now)
+    ).toBe("3h")
+    expect(
+      formatRelative(new Date(now - 2 * 24 * 60 * MINUTE).toISOString(), now)
+    ).toBe("2d")
   })
 
   it("is deterministic for a given `now` regardless of the wall clock", () => {
@@ -160,8 +143,10 @@ describe("conversationRowTimestamp", () => {
     // Creation-ordered under every parent and in either sort mode, so neither
     // the activity stamp a Recent parent reads nor an activity sort moves
     // their label off it, and the Recent copy matches its twin.
+    // Under the folder the parent is one level in (depth 1), so its kid is at
+    // depth 2; Recent lists the parent at depth 0, its kid at depth 1.
     expect(kids.map((r) => [r.depth, r.recent ?? false])).toEqual([
-      [1, false],
+      [2, false],
       [1, true],
     ])
     expect(kids.map((r) => conversationRowTimestamp(r, "created"))).toEqual([
@@ -176,7 +161,8 @@ describe("conversationRowTimestamp", () => {
 
   it("tells a sub-session apart by its parent, not by its indent", () => {
     // Under Show worktrees a repo's own rows and its worktree's rows both sit
-    // at depth 1, yet they are top-level conversations sorted by `sortMode`.
+    // at depth 2 (one under their depth-1 sub-group header), yet they are
+    // top-level conversations sorted by `sortMode`.
     const rootConv = conv(5, 10, { created_at: created, updated_at: updated })
     const wtConv = conv(6, 11, { created_at: created, updated_at: updated })
     const nested = buildRows({
@@ -198,8 +184,8 @@ describe("conversationRowTimestamp", () => {
       containerChildren: new Map([[10, [11]]]),
     }).filter((r): r is ConversationRow => r.kind === "conversation")
     expect(nested.map((r) => [r.conversation.id, r.depth])).toEqual([
-      [5, 1],
-      [6, 1],
+      [5, 2],
+      [6, 2],
     ])
     expect(nested.map((r) => conversationRowTimestamp(r, "updated"))).toEqual([
       updated,
@@ -243,92 +229,32 @@ describe("conversationRowTimestamp", () => {
 })
 
 describe("groupByFolderWithReuse", () => {
-  it("sorts every folder bucket by effective updated time", () => {
-    // created_at order is opposite of updated_at so a created-first
-    // regression cannot accidentally pass the non-optimistic assertion.
-    const createdNewer = conv(2, 10, {
-      created_at: "2026-07-18T03:00:00.000Z",
-      updated_at: "2026-07-18T01:00:00.000Z",
-    })
-    const activeNewer = conv(1, 10, {
-      created_at: "2026-07-18T01:00:00.000Z",
-      updated_at: "2026-07-18T02:00:00.000Z",
-    })
+  it("groups by folder and sorts each bucket by created-at descending", () => {
+    const list = [conv(1, 10), conv(3, 10), conv(2, 20), conv(4, 10)]
+    const grouped = groupByFolderWithReuse(list, "created", new Map())
 
-    // Non-optimistic: updated_at wins → activeNewer first (created order
-    // would put createdNewer first).
-    expect(
-      groupByFolderWithReuse([createdNewer, activeNewer], new Map())
-        .get(10)!
-        .map((row) => row.id)
-    ).toEqual([1, 2])
-
-    // Optimistic overlay then reverses the pair.
-    const optimistic = new Map([
-      [
-        2,
-        {
-          token: "t2",
-          baselineUpdatedAt: createdNewer.updated_at,
-          effectiveAt: "2026-07-18T04:00:00.000Z",
-        },
-      ],
-    ])
-    expect(
-      groupByFolderWithReuse(
-        [createdNewer, activeNewer],
-        new Map(),
-        undefined,
-        optimistic
-      )
-        .get(10)!
-        .map((row) => row.id)
-    ).toEqual([2, 1])
+    expect([...grouped.keys()].sort()).toEqual([10, 20])
+    expect(grouped.get(10)!.map((c) => c.id)).toEqual([4, 3, 1])
+    expect(grouped.get(20)!.map((c) => c.id)).toEqual([2])
   })
 
-  it("tie-breaks equal effective updated time by created_at then id", () => {
-    const sameUpdated = "2026-07-18T05:00:00.000Z"
-    // Higher created_at wins when updated_at ties.
-    const olderCreated = conv(1, 10, {
-      created_at: "2026-07-18T01:00:00.000Z",
-      updated_at: sameUpdated,
-    })
-    const newerCreated = conv(2, 10, {
-      created_at: "2026-07-18T02:00:00.000Z",
-      updated_at: sameUpdated,
-    })
-    expect(
-      groupByFolderWithReuse([olderCreated, newerCreated], new Map())
-        .get(10)!
-        .map((c) => c.id)
-    ).toEqual([2, 1])
-
-    // Same created_at + updated_at → higher id wins.
-    const lowId = conv(10, 20, {
-      created_at: "2026-07-18T01:00:00.000Z",
-      updated_at: sameUpdated,
-    })
-    const highId = conv(20, 20, {
-      created_at: "2026-07-18T01:00:00.000Z",
-      updated_at: sameUpdated,
-    })
-    expect(
-      groupByFolderWithReuse([lowId, highId], new Map())
-        .get(20)!
-        .map((c) => c.id)
-    ).toEqual([20, 10])
+  it("sorts by updated-at descending in updated mode", () => {
+    const a = conv(1, 10, { updated_at: new Date(1000).toISOString() })
+    const b = conv(2, 10, { updated_at: new Date(5000).toISOString() })
+    const grouped = groupByFolderWithReuse([a, b], "updated", new Map())
+    expect(grouped.get(10)!.map((c) => c.id)).toEqual([2, 1])
   })
 
   it("reuses the prior bucket array for folders whose membership is unchanged", () => {
     const a1 = conv(1, 10)
     const a2 = conv(2, 10)
     const b1 = conv(3, 20)
-    const first = groupByFolderWithReuse([a1, a2, b1], new Map())
+    const first = groupByFolderWithReuse([a1, a2, b1], "created", new Map())
 
     // Simulate a status event on folder 10: one summary is replaced by a new
     // object (slice + spread), every other summary keeps its identity.
-    const a2Patched = { ...a2, status: "completed" as const }
-    const second = groupByFolderWithReuse([a1, a2Patched, b1], first)
+    const a2Patched = { ...a2, status: "completed" }
+    const second = groupByFolderWithReuse([a1, a2Patched, b1], "created", first)
 
     // Folder 20 is untouched → same array reference (memo can bail out).
     expect(second.get(20)).toBe(first.get(20))
@@ -343,8 +269,8 @@ describe("groupByFolderWithReuse", () => {
 
   it("reuses every bucket when nothing changed at all", () => {
     const list = [conv(1, 10), conv(2, 20)]
-    const first = groupByFolderWithReuse(list, new Map())
-    const second = groupByFolderWithReuse(list, first)
+    const first = groupByFolderWithReuse(list, "created", new Map())
+    const second = groupByFolderWithReuse(list, "created", first)
     expect(second.get(10)).toBe(first.get(10))
     expect(second.get(20)).toBe(first.get(20))
   })
@@ -356,7 +282,12 @@ describe("groupByFolderWithReuse", () => {
       [12, 10],
     ])
     const list = [conv(1, 10), conv(2, 11), conv(3, 12), conv(4, 20)]
-    const grouped = groupByFolderWithReuse(list, new Map(), childToParent)
+    const grouped = groupByFolderWithReuse(
+      list,
+      "created",
+      new Map(),
+      childToParent
+    )
 
     // No child folder gets its own bucket; everything lands under the root (10).
     expect([...grouped.keys()].sort((a, b) => a - b)).toEqual([10, 20])
@@ -372,37 +303,27 @@ describe("groupByFolderWithReuse", () => {
     expect(merged.find((c) => c.id === 3)!.folder_id).toBe(12)
   })
 
-  it("sorts the merged parent+worktree bucket by effective updated time", () => {
+  it("sorts the merged parent+worktree bucket as one list", () => {
     const childToParent = new Map<number, number>([[11, 10]])
-    // Effective timestamps interleaved across root folder and worktree.
-    // created_at is deliberately the reverse of updated_at so a created-first
-    // comparator cannot pass: created order would be [1,2,3,4]; updated is
-    // [4,3,2,1] (id 4 worktree newest-updated, then 3 root, 2 worktree, 1 root).
-    const list = [
-      conv(1, 10, {
-        created_at: "2026-07-18T04:00:00.000Z",
-        updated_at: "2026-07-18T01:00:00.000Z",
-      }),
-      conv(4, 11, {
-        created_at: "2026-07-18T01:00:00.000Z",
-        updated_at: "2026-07-18T04:00:00.000Z",
-      }),
-      conv(2, 11, {
-        created_at: "2026-07-18T03:00:00.000Z",
-        updated_at: "2026-07-18T02:00:00.000Z",
-      }),
-      conv(3, 10, {
-        created_at: "2026-07-18T02:00:00.000Z",
-        updated_at: "2026-07-18T03:00:00.000Z",
-      }),
-    ]
-    const grouped = groupByFolderWithReuse(list, new Map(), childToParent)
+    // ids encode created-at order (higher id = newer), interleaved across folders.
+    const list = [conv(1, 10), conv(4, 11), conv(2, 11), conv(3, 10)]
+    const grouped = groupByFolderWithReuse(
+      list,
+      "created",
+      new Map(),
+      childToParent
+    )
     expect(grouped.get(10)!.map((c) => c.id)).toEqual([4, 3, 2, 1])
   })
 
   it("leaves grouping unchanged when childToParent is empty/omitted", () => {
     const list = [conv(1, 10), conv(2, 11)]
-    const withEmpty = groupByFolderWithReuse(list, new Map(), new Map())
+    const withEmpty = groupByFolderWithReuse(
+      list,
+      "created",
+      new Map(),
+      new Map()
+    )
     expect([...withEmpty.keys()].sort((a, b) => a - b)).toEqual([10, 11])
   })
 })
@@ -640,7 +561,8 @@ describe("buildRows", () => {
       foldersHeader(2),
       { kind: "folder", folderId: 20 },
       { kind: "folder", folderId: 10 },
-      conversationRow(byFolder.get(10)![0], 0, 1, "folder:10"),
+      // One level under the folder header, like a delegation child.
+      { kind: "conversation", conversation: byFolder.get(10)![0], depth: 1 },
     ])
   })
 
@@ -688,7 +610,11 @@ describe("buildRows", () => {
       expanded: true,
       count: 1,
     })
-    expect(rows[1]).toEqual(conversationRow(p1, 0, 1, "pinned"))
+    expect(rows[1]).toEqual({
+      kind: "conversation",
+      conversation: p1,
+      depth: 0,
+    })
     expect(rows[2]).toEqual({
       kind: "section",
       section: "folders",
@@ -757,8 +683,16 @@ describe("buildRows", () => {
       expanded: true,
       count: 2,
     })
-    expect(rows[chatsIdx + 1]).toEqual(conversationRow(c1, 0, 1, "chat"))
-    expect(rows[chatsIdx + 2]).toEqual(conversationRow(c2, 0, 2, "chat"))
+    expect(rows[chatsIdx + 1]).toEqual({
+      kind: "conversation",
+      conversation: c1,
+      depth: 0,
+    })
+    expect(rows[chatsIdx + 2]).toEqual({
+      kind: "conversation",
+      conversation: c2,
+      depth: 0,
+    })
     // Flat — no folder headers inside the chat section.
     expect(rows.slice(chatsIdx + 1).some((r) => r.kind === "folder")).toBe(
       false
@@ -944,9 +878,9 @@ describe("buildRows", () => {
       childrenByParent: new Map([[1, [childA, childB]]]),
     })
     expect(rows.filter((r) => r.kind === "conversation")).toEqual([
-      conversationRow(parent, 0, 1, "folder:10"),
-      conversationRow(childA, 1, 1, "folder:10"),
-      conversationRow(childB, 1, 1, "folder:10"),
+      { kind: "conversation", conversation: parent, depth: 1 },
+      { kind: "conversation", conversation: childA, depth: 2 },
+      { kind: "conversation", conversation: childB, depth: 2 },
     ])
   })
 
@@ -967,7 +901,7 @@ describe("buildRows", () => {
       childrenByParent: new Map([[1, [childA]]]),
     })
     expect(rows.filter((r) => r.kind === "conversation")).toEqual([
-      conversationRow(parent, 0, 1, "folder:10"),
+      { kind: "conversation", conversation: parent, depth: 1 },
     ])
   })
 
@@ -989,9 +923,7 @@ describe("buildRows", () => {
     expect(rows).toContainEqual({
       kind: "subsession-loading",
       parentId: 1,
-      depth: 1,
-      rootId: 1,
-      bucketKey: "folder:10",
+      depth: 2,
     })
   })
 
@@ -1012,7 +944,7 @@ describe("buildRows", () => {
     })
     expect(rows.some((r) => r.kind === "subsession-loading")).toBe(false)
     expect(rows.filter((r) => r.kind === "conversation")).toEqual([
-      conversationRow(parent, 0, 1, "folder:10"),
+      { kind: "conversation", conversation: parent, depth: 1 },
     ])
   })
 
@@ -1037,9 +969,9 @@ describe("buildRows", () => {
       ]),
     })
     expect(rows.filter((r) => r.kind === "conversation")).toEqual([
-      conversationRow(parent, 0, 1, "folder:10"),
-      conversationRow(child, 1, 1, "folder:10"),
-      conversationRow(grandchild, 2, 1, "folder:10"),
+      { kind: "conversation", conversation: parent, depth: 1 },
+      { kind: "conversation", conversation: child, depth: 2 },
+      { kind: "conversation", conversation: grandchild, depth: 3 },
     ])
   })
 
@@ -1084,256 +1016,8 @@ describe("buildRows", () => {
     expect(rows).toContainEqual({
       kind: "subsession-loading",
       parentId: 1,
-      depth: 1,
-      rootId: 1,
-      bucketKey: "folder:10",
+      depth: 2,
     })
-  })
-
-  it("propagates rootId and bucketKey through folder root blocks", () => {
-    const parent = conv(1, 10, { child_count: 1 })
-    const child = conv(100, 10, {
-      kind: "delegate",
-      parent_id: 1,
-      child_count: 1,
-    })
-    const grandchild = conv(101, 10, { kind: "delegate", parent_id: 100 })
-    const rows = buildRows({
-      pinned: [],
-      pinnedExpanded: true,
-      orderedFolderIds: [10],
-      byFolder: new Map([[10, [parent]]]),
-      folderExpanded: { 10: true },
-      folderTotalCounts: new Map([[10, 1]]),
-      foldersExpanded: true,
-      chatConversations: [],
-      chatsExpanded: true,
-      conversationExpanded: new Set([1, 100]),
-      childrenByParent: new Map([
-        [1, [child]],
-        [100, [grandchild]],
-      ]),
-    })
-    expect(
-      rows
-        .filter((row) => row.kind === "conversation")
-        .map((row) => ({
-          id: row.conversation.id,
-          rootId: row.rootId,
-          bucketKey: row.bucketKey,
-          key: sidebarRowKey(row),
-        }))
-    ).toEqual([
-      { id: 1, rootId: 1, bucketKey: "folder:10", key: "conv-claude_code-1" },
-      {
-        id: 100,
-        rootId: 1,
-        bucketKey: "folder:10",
-        key: "conv-claude_code-100",
-      },
-      {
-        id: 101,
-        rootId: 1,
-        bucketKey: "folder:10",
-        key: "conv-claude_code-101",
-      },
-    ])
-  })
-
-  it("propagates rootId and bucketKey for pinned root blocks", () => {
-    const parent = conv(1, 10, {
-      child_count: 1,
-      pinned_at: "2026-07-18T01:00:00.000Z",
-    })
-    const child = conv(100, 10, { kind: "delegate", parent_id: 1 })
-    const rows = buildRows({
-      pinned: [parent],
-      pinnedExpanded: true,
-      orderedFolderIds: [],
-      byFolder: new Map(),
-      folderExpanded: {},
-      folderTotalCounts: new Map(),
-      foldersExpanded: true,
-      chatConversations: [],
-      chatsExpanded: true,
-      conversationExpanded: new Set([1]),
-      childrenByParent: new Map([[1, [child]]]),
-    })
-    expect(
-      rows
-        .filter((row) => row.kind === "conversation")
-        .map((row) => ({
-          id: row.conversation.id,
-          rootId: row.rootId,
-          bucketKey: row.bucketKey,
-          key: sidebarRowKey(row),
-        }))
-    ).toEqual([
-      { id: 1, rootId: 1, bucketKey: "pinned", key: "conv-claude_code-1" },
-      { id: 100, rootId: 1, bucketKey: "pinned", key: "conv-claude_code-100" },
-    ])
-  })
-
-  it("propagates rootId and bucketKey for chat root blocks", () => {
-    const parent = conv(1, 99, { kind: "chat", child_count: 1 })
-    const child = conv(100, 99, { kind: "delegate", parent_id: 1 })
-    const rows = buildRows({
-      pinned: [],
-      pinnedExpanded: true,
-      orderedFolderIds: [],
-      byFolder: new Map(),
-      folderExpanded: {},
-      folderTotalCounts: new Map(),
-      foldersExpanded: true,
-      chatConversations: [parent],
-      chatsExpanded: true,
-      conversationExpanded: new Set([1]),
-      childrenByParent: new Map([[1, [child]]]),
-    })
-    expect(
-      rows
-        .filter((row) => row.kind === "conversation")
-        .map((row) => ({
-          id: row.conversation.id,
-          rootId: row.rootId,
-          bucketKey: row.bucketKey,
-          key: sidebarRowKey(row),
-        }))
-    ).toEqual([
-      { id: 1, rootId: 1, bucketKey: "chat", key: "conv-claude_code-1" },
-      { id: 100, rootId: 1, bucketKey: "chat", key: "conv-claude_code-100" },
-    ])
-  })
-
-  it("marks loading placeholders with the owning root's rootId and bucketKey", () => {
-    const parent = conv(1, 10, { child_count: 2 })
-    const rows = buildRows({
-      pinned: [],
-      pinnedExpanded: true,
-      orderedFolderIds: [10],
-      byFolder: new Map([[10, [parent]]]),
-      folderExpanded: { 10: true },
-      folderTotalCounts: new Map([[10, 1]]),
-      foldersExpanded: true,
-      chatConversations: [],
-      chatsExpanded: true,
-      conversationExpanded: new Set([1]),
-      childrenByParent: new Map(),
-    })
-    const loading = rows.find((r) => r.kind === "subsession-loading")
-    expect(loading).toEqual({
-      kind: "subsession-loading",
-      parentId: 1,
-      depth: 1,
-      rootId: 1,
-      bucketKey: "folder:10",
-    })
-    expect(sidebarRowKey(loading!)).toBe("subloading-1")
-  })
-
-  it("assigns the parent display bucketKey to conversations from a raw worktree folder", () => {
-    // Worktree folder 11 merges into parent display bucket 10; the summary
-    // keeps folder_id=11 but the flattened row's bucketKey must be folder:10.
-    const rootConv = conv(1, 10, {
-      created_at: "2026-07-18T02:00:00.000Z",
-      updated_at: "2026-07-18T01:00:00.000Z",
-    })
-    const worktreeConv = conv(2, 11, {
-      created_at: "2026-07-18T01:00:00.000Z",
-      updated_at: "2026-07-18T02:00:00.000Z",
-    })
-    const childToParent = new Map<number, number>([[11, 10]])
-    const byFolder = groupByFolderWithReuse(
-      [rootConv, worktreeConv],
-      new Map(),
-      childToParent
-    )
-    expect(byFolder.get(10)!.map((c) => c.id)).toEqual([2, 1])
-    expect(worktreeConv.folder_id).toBe(11)
-
-    const rows = buildRows({
-      pinned: [],
-      pinnedExpanded: true,
-      orderedFolderIds: [10],
-      byFolder,
-      folderExpanded: { 10: true },
-      folderTotalCounts: new Map([[10, 2]]),
-      foldersExpanded: true,
-      chatConversations: [],
-      chatsExpanded: true,
-    })
-    expect(
-      rows
-        .filter((row) => row.kind === "conversation")
-        .map((row) => ({
-          id: row.conversation.id,
-          folder_id: row.conversation.folder_id,
-          rootId: row.rootId,
-          bucketKey: row.bucketKey,
-          key: sidebarRowKey(row),
-        }))
-    ).toEqual([
-      {
-        id: 2,
-        folder_id: 11,
-        rootId: 2,
-        bucketKey: "folder:10",
-        key: "conv-claude_code-2",
-      },
-      {
-        id: 1,
-        folder_id: 10,
-        rootId: 1,
-        bucketKey: "folder:10",
-        key: "conv-claude_code-1",
-      },
-    ])
-  })
-})
-
-describe("sidebarRowKey", () => {
-  it("preserves every existing key string form", () => {
-    const c = conv(1, 10)
-    expect(
-      sidebarRowKey({
-        kind: "section",
-        section: "pinned",
-        expanded: true,
-        count: 1,
-      })
-    ).toBe("section-pinned")
-    expect(
-      sidebarRowKey({ kind: "folder-group", groupId: 7, expanded: true })
-    ).toBe("foldergroup-7")
-    expect(sidebarRowKey({ kind: "group-empty", groupId: 7 })).toBe(
-      "groupempty-7"
-    )
-    expect(sidebarRowKey({ kind: "folder", folderId: 10 })).toBe("folder-10")
-    expect(
-      sidebarRowKey({
-        kind: "empty",
-        folderId: 10,
-        totalConversationCount: 0,
-      })
-    ).toBe("empty-10")
-    expect(sidebarRowKey({ kind: "chats-empty" })).toBe("chats-empty")
-    expect(
-      sidebarRowKey({
-        kind: "subsession-loading",
-        parentId: 1,
-        depth: 1,
-        rootId: 1,
-        bucketKey: "folder:10",
-      })
-    ).toBe("subloading-1")
-    expect(
-      sidebarRowKey(
-        conversationRow(c, 0, 1, "folder:10") as Extract<
-          SidebarRow,
-          { kind: "conversation" }
-        >
-      )
-    ).toBe("conv-claude_code-1")
   })
 })
 
@@ -1426,8 +1110,8 @@ describe("buildRows — Recent section", () => {
     // The same conversation appears twice: once under its folder (untagged),
     // once in Recent (tagged).
     expect(matches).toEqual([
-      conversationRow(c1, 0, 1, "folder:10"),
-      { ...conversationRow(c1, 0, 1, "folder:10"), recent: true },
+      { kind: "conversation", conversation: c1, depth: 1 },
+      { kind: "conversation", conversation: c1, depth: 0, recent: true },
     ])
   })
 
@@ -1447,8 +1131,8 @@ describe("buildRows — Recent section", () => {
     expect(
       rows.filter((r) => r.kind === "conversation" && r.conversation.id === 2)
     ).toEqual([
-      conversationRow(kid, 1, 1, "folder:10"),
-      { ...conversationRow(kid, 1, 1, "folder:10"), recent: true },
+      { kind: "conversation", conversation: kid, depth: 2 },
+      { kind: "conversation", conversation: kid, depth: 1, recent: true },
     ])
 
     const loadingRows = buildRows({
@@ -1461,21 +1145,8 @@ describe("buildRows — Recent section", () => {
       childrenLoading: new Set([1]),
     }).filter((r) => r.kind === "subsession-loading")
     expect(loadingRows).toEqual([
-      {
-        kind: "subsession-loading",
-        parentId: 1,
-        depth: 1,
-        rootId: 1,
-        bucketKey: "folder:10",
-      },
-      {
-        kind: "subsession-loading",
-        parentId: 1,
-        depth: 1,
-        rootId: 1,
-        bucketKey: "folder:10",
-        recent: true,
-      },
+      { kind: "subsession-loading", parentId: 1, depth: 2 },
+      { kind: "subsession-loading", parentId: 1, depth: 1, recent: true },
     ])
   })
 
@@ -1644,7 +1315,7 @@ describe("buildRows — Show worktrees container tree", () => {
     return i === -1 ? rows : rows.slice(0, i)
   }
 
-  it("nests a container repo's root sub-group + worktrees, both at depth 1", () => {
+  it("nests a container repo's root sub-group + worktrees, sub-groups at depth 1, sessions at 2", () => {
     const rootConv = conv(1, 10)
     const wtConv = conv(2, 11)
     const rows = buildRows({
@@ -1669,21 +1340,9 @@ describe("buildRows — Show worktrees container tree", () => {
       { kind: "section", section: "folders", expanded: true, count: 1 },
       { kind: "folder", folderId: 10 }, // container
       { kind: "root-group", folderId: 10 }, // repo's own sessions
-      {
-        kind: "conversation",
-        conversation: rootConv,
-        depth: 1,
-        rootId: rootConv.id,
-        bucketKey: "folder:10",
-      },
+      { kind: "conversation", conversation: rootConv, depth: 2 },
       { kind: "folder", folderId: 11 }, // worktree
-      {
-        kind: "conversation",
-        conversation: wtConv,
-        depth: 1,
-        rootId: wtConv.id,
-        bucketKey: "folder:11",
-      },
+      { kind: "conversation", conversation: wtConv, depth: 2 },
     ])
   })
 
@@ -1733,13 +1392,7 @@ describe("buildRows — Show worktrees container tree", () => {
       { kind: "folder", folderId: 10 },
       { kind: "root-group", folderId: 10 }, // header shown, sessions hidden
       { kind: "folder", folderId: 11 },
-      {
-        kind: "conversation",
-        conversation: wtConv,
-        depth: 1,
-        rootId: wtConv.id,
-        bucketKey: "folder:11",
-      },
+      { kind: "conversation", conversation: wtConv, depth: 2 },
     ])
   })
 
@@ -1769,7 +1422,7 @@ describe("buildRows — Show worktrees container tree", () => {
     ])
   })
 
-  it("renders a repo with no worktree children flat at depth 0 (no root-group)", () => {
+  it("renders a repo with no worktree children flat (no root-group), sessions at depth 1", () => {
     const c = conv(1, 20)
     const rows = buildRows({
       pinned: [],
@@ -1788,14 +1441,12 @@ describe("buildRows — Show worktrees container tree", () => {
       containerChildren: new Map([[10, [11]]]),
     })
     const trimmed = trimChats(rows)
-    // Repo 20 (plain): header + its own session at depth 0 — no root-group.
+    // Repo 20 (plain): header + its own session one level in (depth 1) — no root-group.
     expect(trimmed).toContainEqual({ kind: "folder", folderId: 20 })
     expect(trimmed).toContainEqual({
       kind: "conversation",
       conversation: c,
-      depth: 0,
-      rootId: c.id,
-      bucketKey: "folder:20",
+      depth: 1,
     })
     expect(
       trimmed.some((r) => r.kind === "root-group" && r.folderId === 20)
@@ -1810,25 +1461,11 @@ describe("mergeChildrenById", () => {
     const eventA = conv(100, 1, { status: "completed" }) // newer status, same id
     const eventC = conv(101, 1) // new child absent from the snapshot
     const merged = mergeChildrenById([snapA, snapB], [eventA, eventC])
-    // Activity (updated_at) descending / newest-first (the factory derives
-    // updated_at from id, so higher id == more recent activity)
+    // created_at descending / newest-first (the factory derives created_at from
+    // id, so higher id == newer)
     expect(merged.map((c) => c.id)).toEqual([102, 101, 100])
     // the live event wins over the snapshot for the shared id
     expect(merged.find((c) => c.id === 100)!.status).toBe("completed")
-  })
-
-  it("sorts children by updated_at activity, not created_at", () => {
-    const createdNewer = conv(100, 1, {
-      created_at: "2026-07-18T04:00:00.000Z",
-      updated_at: "2026-07-18T01:00:00.000Z",
-    })
-    const activeNewer = conv(101, 1, {
-      created_at: "2026-07-18T01:00:00.000Z",
-      updated_at: "2026-07-18T03:00:00.000Z",
-    })
-    expect(
-      mergeChildrenById([createdNewer, activeNewer], []).map((c) => c.id)
-    ).toEqual([101, 100])
   })
 
   it("sorts the snapshot newest-first when nothing is buffered", () => {
@@ -1852,49 +1489,6 @@ describe("selectChatConversationsWithReuse", () => {
       []
     )
     expect(out.map((c) => c.id)).toEqual([2, 1])
-  })
-
-  it("orders chat roots by effective updated time", () => {
-    // created_at opposite of updated_at so a created-first regression fails.
-    const createdNewer = conv(2, 99, {
-      kind: "chat",
-      created_at: "2026-07-18T03:00:00.000Z",
-      updated_at: "2026-07-18T01:00:00.000Z",
-    })
-    const activeNewer = conv(1, 99, {
-      kind: "chat",
-      created_at: "2026-07-18T01:00:00.000Z",
-      updated_at: "2026-07-18T02:00:00.000Z",
-    })
-
-    // Non-optimistic: updated_at wins → activeNewer first.
-    expect(
-      selectChatConversationsWithReuse(
-        [createdNewer, activeNewer],
-        true,
-        []
-      ).map((c) => c.id)
-    ).toEqual([1, 2])
-
-    // Optimistic overlay then reverses the pair.
-    const optimistic = new Map([
-      [
-        2,
-        {
-          token: "t2",
-          baselineUpdatedAt: createdNewer.updated_at,
-          effectiveAt: "2026-07-18T03:00:00.000Z",
-        },
-      ],
-    ])
-    expect(
-      selectChatConversationsWithReuse(
-        [createdNewer, activeNewer],
-        true,
-        [],
-        optimistic
-      ).map((c) => c.id)
-    ).toEqual([2, 1])
   })
 
   it("excludes completed conversations unless showCompleted", () => {
@@ -2041,72 +1635,12 @@ describe("selectRecentConversationsWithReuse", () => {
 })
 
 describe("selectPinnedWithReuse", () => {
-  it("omits unpinned conversations from pinned membership", () => {
-    const pinnedOnly = conv(1, 10, {
-      pinned_at: "2026-07-18T01:00:00.000Z",
-      updated_at: "2026-07-18T01:00:00.000Z",
-    })
-    const unpinned = conv(2, 10, {
-      updated_at: "2026-07-18T05:00:00.000Z",
-    })
-    const pinnedChat = conv(3, 99, {
-      kind: "chat",
-      pinned_at: "2026-07-18T02:00:00.000Z",
-      updated_at: "2026-07-18T02:00:00.000Z",
-    })
-    expect(
-      selectPinnedWithReuse([unpinned, pinnedOnly, pinnedChat], []).map(
-        (row) => row.id
-      )
-    ).toEqual([3, 1])
-    expect(
-      selectPinnedWithReuse([unpinned, pinnedOnly, pinnedChat], []).every(
-        (row) => row.pinned_at != null
-      )
-    ).toBe(true)
-  })
-
-  it("sorts pinned roots by activity before pinned_at", () => {
-    const olderPinButActive = conv(1, 10, {
-      pinned_at: "2026-07-18T01:00:00.000Z",
-      updated_at: "2026-07-18T04:00:00.000Z",
-    })
-    const newerPin = conv(2, 10, {
-      pinned_at: "2026-07-18T03:00:00.000Z",
-      updated_at: "2026-07-18T02:00:00.000Z",
-    })
-    expect(
-      selectPinnedWithReuse([newerPin, olderPinButActive], [], new Map()).map(
-        (row) => row.id
-      )
-    ).toEqual([1, 2])
-  })
-
-  it("tie-breaks equal effective updated time by pinned_at then id", () => {
-    const sameUpdated = "2026-07-18T05:00:00.000Z"
-    const olderPin = conv(1, 10, {
-      pinned_at: "2026-07-18T01:00:00.000Z",
-      updated_at: sameUpdated,
-    })
-    const newerPin = conv(2, 10, {
-      pinned_at: "2026-07-18T03:00:00.000Z",
-      updated_at: sameUpdated,
-    })
-    expect(
-      selectPinnedWithReuse([olderPin, newerPin], []).map((p) => p.id)
-    ).toEqual([2, 1])
-
-    const lowId = conv(10, 10, {
-      pinned_at: "2026-07-18T01:00:00.000Z",
-      updated_at: sameUpdated,
-    })
-    const highId = conv(20, 10, {
-      pinned_at: "2026-07-18T01:00:00.000Z",
-      updated_at: sameUpdated,
-    })
-    expect(selectPinnedWithReuse([lowId, highId], []).map((p) => p.id)).toEqual(
-      [20, 10]
-    )
+  it("selects only pinned conversations, most-recently-pinned first", () => {
+    const a = conv(1, 10, { pinned_at: new Date(1000).toISOString() })
+    const b = conv(2, 10, { pinned_at: new Date(3000).toISOString() })
+    const c = conv(3, 20) // not pinned
+    const pinned = selectPinnedWithReuse([a, b, c], [])
+    expect(pinned.map((p) => p.id)).toEqual([2, 1])
   })
 
   it("reuses the previous array when pinned membership is unchanged", () => {
@@ -2117,20 +1651,13 @@ describe("selectPinnedWithReuse", () => {
   })
 
   it("returns a fresh array when a conversation is pinned or unpinned", () => {
-    const a = conv(1, 10, {
-      pinned_at: "2026-07-18T01:00:00.000Z",
-      updated_at: "2026-07-18T01:00:00.000Z",
-    })
+    const a = conv(1, 10, { pinned_at: new Date(1000).toISOString() })
     const b = conv(2, 10) // unpinned
     const first = selectPinnedWithReuse([a, b], [])
-    const bPinned = {
-      ...b,
-      pinned_at: "2026-07-18T02:00:00.000Z",
-      updated_at: "2026-07-18T03:00:00.000Z",
-    }
+    const bPinned = { ...b, pinned_at: new Date(2000).toISOString() }
     const second = selectPinnedWithReuse([a, bPinned], first)
     expect(second).not.toBe(first)
-    // b more recently active → first, then a
+    // newest pin (b @ 2000) first, then a (@ 1000)
     expect(second.map((p) => p.id)).toEqual([2, 1])
   })
 })
@@ -2138,8 +1665,12 @@ describe("selectPinnedWithReuse", () => {
 describe("flatIndexOfConversation", () => {
   const rows: SidebarRow[] = [
     { kind: "folder", folderId: 10 },
-    conversationRow(conv(1, 10), 0, 1, "folder:10"),
-    conversationRow(conv(2, 10, { agent_type: "codex" }), 0, 2, "folder:10"),
+    { kind: "conversation", conversation: conv(1, 10), depth: 0 },
+    {
+      kind: "conversation",
+      conversation: conv(2, 10, { agent_type: "codex" }),
+      depth: 0,
+    },
     { kind: "folder", folderId: 20 },
     { kind: "empty", folderId: 20, totalConversationCount: 0 },
   ]
@@ -2163,19 +1694,11 @@ describe("flatIndexOfConversation", () => {
         kind: "conversation",
         conversation: conv(1, 10),
         depth: 0,
-        rootId: 1,
-        bucketKey: "folder:10",
         recent: true,
       },
       { kind: "section", section: "folders", expanded: true, count: 1 },
       { kind: "folder", folderId: 10 },
-      {
-        kind: "conversation",
-        conversation: conv(1, 10),
-        depth: 0,
-        rootId: 1,
-        bucketKey: "folder:10",
-      },
+      { kind: "conversation", conversation: conv(1, 10), depth: 0 },
     ]
     expect(flatIndexOfConversation(withRecentFirst, 1, "claude_code")).toBe(4)
   })
@@ -2190,8 +1713,6 @@ describe("flatIndexOfConversation", () => {
         kind: "conversation",
         conversation: conv(1, 10),
         depth: 0,
-        rootId: 1,
-        bucketKey: "folder:10",
         recent: true,
       },
     ]
@@ -2226,8 +1747,8 @@ describe("sticky overlay helpers", () => {
   // F10 expanded (2 convs), F20 collapsed, F30 expanded (empty hint).
   const rows: SidebarRow[] = [
     { kind: "folder", folderId: 10 }, // 0
-    conversationRow(conv(1, 10), 0, 1, "folder:10"), // 1
-    conversationRow(conv(2, 10), 0, 2, "folder:10"), // 2
+    { kind: "conversation", conversation: conv(1, 10), depth: 0 }, // 1
+    { kind: "conversation", conversation: conv(2, 10), depth: 0 }, // 2
     { kind: "folder", folderId: 20 }, // 3
     { kind: "folder", folderId: 30 }, // 4
     { kind: "empty", folderId: 30, totalConversationCount: 0 }, // 5
@@ -2249,10 +1770,10 @@ describe("sticky overlay helpers", () => {
       // must never resolve a folder sticky overlay.
       const withSections: SidebarRow[] = [
         { kind: "section", section: "pinned", expanded: true, count: 1 }, // 0
-        conversationRow(conv(5, 10), 0, 5, "pinned"), // 1 (pinned)
+        { kind: "conversation", conversation: conv(5, 10), depth: 0 }, // 1 (pinned)
         { kind: "section", section: "folders", expanded: true, count: 1 }, // 2
         { kind: "folder", folderId: 10 }, // 3
-        conversationRow(conv(1, 10), 0, 1, "folder:10"), // 4
+        { kind: "conversation", conversation: conv(1, 10), depth: 0 }, // 4
       ]
       expect(Array.from(buildOwnerHeaderIndex(withSections))).toEqual([
         -1, -1, -1, 3, 3,
@@ -2266,14 +1787,12 @@ describe("sticky overlay helpers", () => {
       const acrossSections: SidebarRow[] = [
         { kind: "section", section: "folders", expanded: true, count: 1 }, // 0
         { kind: "folder", folderId: 10 }, // 1
-        conversationRow(conv(1, 10), 0, 1, "folder:10"), // 2
+        { kind: "conversation", conversation: conv(1, 10), depth: 0 }, // 2
         { kind: "section", section: "recent", expanded: true, count: 1 }, // 3
         {
           kind: "conversation",
           conversation: conv(1, 10),
           depth: 0,
-          rootId: 1,
-          bucketKey: "folder:10",
           recent: true,
         }, // 4
       ]
@@ -2291,7 +1810,7 @@ describe("sticky overlay helpers", () => {
     it("ignores section headers, listing only folder header indices", () => {
       const withSections: SidebarRow[] = [
         { kind: "section", section: "pinned", expanded: true, count: 1 },
-        conversationRow(conv(5, 10), 0, 5, "pinned"),
+        { kind: "conversation", conversation: conv(5, 10), depth: 0 },
         { kind: "section", section: "folders", expanded: true, count: 2 },
         { kind: "folder", folderId: 10 },
         { kind: "folder", folderId: 20 },
