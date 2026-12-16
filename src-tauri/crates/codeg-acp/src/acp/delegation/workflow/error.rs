@@ -43,6 +43,12 @@ impl CompletionProtocolConfigurationRemoved {
     }
 }
 
+impl From<CompletionProtocolConfigurationRemoved> for crate::acp::error::AcpError {
+    fn from(_error: CompletionProtocolConfigurationRemoved) -> Self {
+        Self::CompletionProtocolConfigurationRemoved
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum CompletionRecoveryFenceError {
     #[error("completion outcome requires a direct decision before recovery")]
@@ -249,6 +255,21 @@ pub enum WorkflowStoreError {
 
     #[error("persistence failure: {0}")]
     Persistence(String),
+}
+
+impl From<WorkflowStoreError> for crate::acp::error::AcpError {
+    fn from(error: WorkflowStoreError) -> Self {
+        match &error {
+            WorkflowStoreError::LegacyCompletionProtocolReadOnly => {
+                Self::LegacyCompletionProtocolReadOnly
+            }
+            WorkflowStoreError::UnsupportedCompletionProtocol { .. }
+            | WorkflowStoreError::UnsupportedCompletionProtocolHeader(_) => {
+                Self::UnsupportedCompletionProtocol
+            }
+            _ => Self::Protocol(error.to_string()),
+        }
+    }
 }
 
 impl WorkflowStoreError {

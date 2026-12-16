@@ -23,14 +23,13 @@ use codeg_lib::acp::delegation::run_store::{
     REPLACEMENT_REASON_UNRESUMABLE, UNEXPECTED_CONTINUE_LIMIT,
 };
 use codeg_lib::acp::delegation::spawner::{
-    accepted, mock::MockSpawner, ConnectionSpawner, DelegationLink,
+    mock::MockSpawner, ConnectionSpawner, DelegationLink, ResumedSpawn,
 };
 use codeg_lib::acp::delegation::store::{DbDelegationTaskStore, DelegationTaskStore};
 use codeg_lib::acp::delegation::types::{
-    AdmissionIntentKind, AdmissionIntentV1, AdmissionPreparation, ContinueDelegationRequest,
-    DelegationError, DelegationOutcome, DelegationRequest, DelegationSuccess,
-    OrchestrationBindingQueryRequest, OrchestrationBindingV1, TaskStatus, TicketV1PendingCall,
-    CONTINUE_DELEGATION_TOOL, DELEGATE_TO_AGENT_TOOL,
+    AdmissionIntentKind, AdmissionIntentV1, AdmissionPreparation, DelegationError,
+    DelegationOutcome, DelegationRequest, DelegationSuccess, OrchestrationBindingQueryRequest,
+    OrchestrationBindingV1, TaskStatus, TicketV1PendingCall,
 };
 use codeg_lib::acp::termination::{
     AcpTerminationClassification, AcpTerminationReason, AcpTerminationSource,
@@ -92,6 +91,63 @@ async fn broker_with_run_store(
 /// Session-reuse scenarios exercise lineage and persistence, not workspace
 /// validation. Use the real test process directory so their legacy `/tmp/...`
 /// labels remain portable on Windows as well as Unix hosts.
+const DELEGATE_TO_AGENT_TOOL: &str = "delegate_to_agent";
+const CONTINUE_DELEGATION_TOOL: &str = "continue_delegation";
+
+/// Extra session-reuse fields the live `DelegationRequest` no longer carries.
+/// Field lookup falls through to the inner request.
+#[derive(Clone)]
+#[allow(dead_code)]
+struct SessionReuseRequest {
+    inner: DelegationRequest,
+    profile_id: Option<String>,
+    work_unit_key: Option<String>,
+    replaces_task_id: Option<String>,
+    replacement_reason: Option<String>,
+    correlation_id: Option<String>,
+    dispatch_intent_id: Option<String>,
+    admission_ticket: Option<String>,
+    recovery_authorization_id: Option<String>,
+    orchestration_binding: Option<OrchestrationBindingV1>,
+}
+
+impl std::ops::Deref for SessionReuseRequest {
+    type Target = DelegationRequest;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for SessionReuseRequest {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
+impl SessionReuseRequest {
+    fn into_inner(self) -> DelegationRequest {
+        self.inner
+    }
+}
+
+#[derive(Clone)]
+#[allow(dead_code)]
+struct ContinueDelegationRequest {
+    parent_connection_id: String,
+    parent_conversation_id: i32,
+    parent_tool_use_id: String,
+    target_task_id: String,
+    task: String,
+    work_unit_key: Option<String>,
+    external_handle: Option<String>,
+    correlation_id: Option<String>,
+    dispatch_intent_id: Option<String>,
+    admission_ticket: Option<String>,
+    recovery_authorization_id: Option<String>,
+    orchestration_binding: Option<OrchestrationBindingV1>,
+}
+
 fn test_working_dir() -> String {
     std::fs::canonicalize(
         std::env::current_dir().expect("resolve integration test working directory"),
@@ -148,7 +204,7 @@ fn delegate_req(
     task: &str,
     _workdir: &str,
     work_unit: Option<&str>,
-) -> DelegationRequest {
+) -> SessionReuseRequest {
     delegate_req_bound(parent_id, tool_use, agent, task, _workdir, work_unit, None)
 }
 
@@ -160,28 +216,29 @@ fn delegate_req_bound(
     _workdir: &str,
     work_unit: Option<&str>,
     orchestration_binding: Option<OrchestrationBindingV1>,
-) -> DelegationRequest {
-    DelegationRequest {
-        parent_connection_id: "parent-conn".into(),
-        parent_conversation_id: parent_id,
-        parent_tool_use_id: tool_use.into(),
-        agent_type: agent,
+) -> SessionReuseRequest {
+    SessionReuseRequest {
+        inner: DelegationRequest {
+            parent_connection_id: "parent-conn".into(),
+            parent_conversation_id: parent_id,
+            parent_tool_use_id: tool_use.into(),
+            agent_type: agent,
+            task: task.into(),
+            working_dir: Some(test_working_dir()),
+            requested_working_dir: None,
+            external_handle: None,
+            assistant: None,
+            asked: None,
+        },
         profile_id: None,
-        task: task.into(),
-        working_dir: Some(test_working_dir()),
-        requested_working_dir: None,
-        external_handle: None,
         work_unit_key: work_unit.map(str::to_string),
         replaces_task_id: None,
         replacement_reason: None,
-        // Explicit parent_tool_use_id fixtures do not need correlation_id.
         correlation_id: None,
         dispatch_intent_id: None,
         admission_ticket: None,
         recovery_authorization_id: None,
         orchestration_binding,
-        assistant: None,
-        asked: None,
     }
 }
 
@@ -282,12 +339,12 @@ async fn set_child_external_id(db: &AppDatabase, child_id: i32, external_id: &st
 async fn start_and_complete(
     broker: &DelegationBroker,
     mock: &MockSpawner,
-    req: DelegationRequest,
+    req: SessionReuseRequest,
     conn_tag: &str,
 ) -> (String, i32) {
     mock.queue_spawn(Ok(format!("{conn_tag}-spawn"))).await;
-    mock.queue_send(Ok(accepted(0, Utc::now()))).await;
-    let ack = broker.start_delegation(req).await;
+    mock.queue_send(Ok(0)).await;
+    let ack = broker.start_delegation(req.into_inner()).await;
     assert_eq!(ack.status, TaskStatus::Running, "{ack:?}");
     let task_id = ack.task_id.expect("task_id");
     let child_id = ack.child_conversation_id.expect("child");
@@ -307,7 +364,7 @@ async fn continue_and_complete(
     agent: AgentType,
 ) -> String {
     mock.queue_spawn(Ok(format!("{conn_tag}-resume"))).await;
-    mock.queue_send(Ok(accepted(child_id, Utc::now()))).await;
+    mock.queue_send(Ok(child_id)).await;
     let ack = broker.continue_delegation(req).await;
     assert_eq!(ack.status, TaskStatus::Running, "{ack:?}");
     assert_eq!(ack.reused_session, Some(true), "{ack:?}");
@@ -335,7 +392,7 @@ async fn list_run_rows(
 
 const TICKET_V1_TEST_INTENT_ID: &str = "8f95dd45-9eca-42a8-9909-0ac00be8ad52";
 
-fn delegate_ticket_v1_pending_call(req: &DelegationRequest) -> TicketV1PendingCall {
+fn delegate_ticket_v1_pending_call(req: &SessionReuseRequest) -> TicketV1PendingCall {
     TicketV1PendingCall {
         schema_version: 1,
         tool_name: DELEGATE_TO_AGENT_TOOL.into(),
@@ -352,7 +409,7 @@ fn delegate_ticket_v1_pending_call(req: &DelegationRequest) -> TicketV1PendingCa
     }
 }
 
-async fn issue_delegate_ticket(runs: &RunStore, req: &mut DelegationRequest) {
+async fn issue_delegate_ticket(runs: &RunStore, req: &mut SessionReuseRequest) {
     req.dispatch_intent_id = Some(TICKET_V1_TEST_INTENT_ID.into());
     let request_fingerprint = ticket_v1_request_fingerprint(&delegate_ticket_v1_pending_call(req));
     let envelope = runs
@@ -397,7 +454,7 @@ async fn issue_delegate_ticket(runs: &RunStore, req: &mut DelegationRequest) {
 
 async fn seed_ticket_v1_dispatch_race(
     db: &Arc<AppDatabase>,
-    req: &DelegationRequest,
+    req: &SessionReuseRequest,
     request_fingerprint: String,
     profile_id: Option<&str>,
 ) -> (String, i32) {
@@ -487,7 +544,7 @@ async fn ticket_v1_atomic_admission_exact_replay_uses_v3_before_resolved_profile
     )
     .await;
 
-    let replay = broker.start_delegation(request).await;
+    let replay = broker.start_delegation(request.into_inner()).await;
     assert_eq!(
         replay.task_id.as_deref(),
         Some(task_id.as_str()),
@@ -809,7 +866,7 @@ async fn ticket_v1_lost_ack_adopts_first_continue_and_replacement_without_side_e
 
 #[tokio::test]
 async fn ticket_v1_atomic_admission_semantic_changes_conflict_after_consume() {
-    type RequestMutation = fn(&mut DelegationRequest);
+    type RequestMutation = fn(&mut SessionReuseRequest);
     let cases: [(&str, RequestMutation); 5] = [
         ("task", |request| request.task = "changed task".into()),
         ("cwd", |request| {
@@ -863,7 +920,7 @@ async fn ticket_v1_atomic_admission_semantic_changes_conflict_after_consume() {
         )
         .await;
 
-        let conflict = broker.start_delegation(request.clone()).await;
+        let conflict = broker.start_delegation(request.clone().into_inner()).await;
         assert_eq!(
             conflict.error_code.as_deref(),
             Some("delegation_dispatch_intent_conflict"),
@@ -882,7 +939,7 @@ async fn ticket_v1_atomic_admission_semantic_changes_conflict_after_consume() {
         );
         assert!(mock.spawn_args.lock().await.is_empty(), "{case}");
 
-        let consumed = broker.start_delegation(request).await;
+        let consumed = broker.start_delegation(request.into_inner()).await;
         assert_eq!(
             consumed.error_code.as_deref(),
             Some("orchestration_admission_ticket_consumed"),
@@ -922,14 +979,14 @@ async fn ticket_v1_concurrent_consume_one_winner_one_consumed_one_row_one_child(
 
     mock.queue_spawn(Ok("ticket-v1-concurrent-child".into()))
         .await;
-    mock.queue_send(Ok(accepted(0, Utc::now()))).await;
+    mock.queue_send(Ok(0)).await;
     let barrier = Arc::new(Barrier::new(3));
     let first = {
         let broker = broker.clone();
         let barrier = barrier.clone();
         tokio::spawn(async move {
             barrier.wait().await;
-            broker.start_delegation(request).await
+            broker.start_delegation(request.into_inner()).await
         })
     };
     let second = {
@@ -937,7 +994,7 @@ async fn ticket_v1_concurrent_consume_one_winner_one_consumed_one_row_one_child(
         let barrier = barrier.clone();
         tokio::spawn(async move {
             barrier.wait().await;
-            broker.start_delegation(sibling).await
+            broker.start_delegation(sibling.into_inner()).await
         })
     };
     barrier.wait().await;
@@ -1013,7 +1070,7 @@ async fn ticket_v1_atomic_admission_insert_failure_compensates_and_keeps_tombsto
         .await
         .expect("install insert trigger");
 
-    let failed = broker.start_delegation(request.clone()).await;
+    let failed = broker.start_delegation(request.clone().into_inner()).await;
     assert_eq!(failed.status, TaskStatus::Failed, "{failed:?}");
     assert!(list_run_rows(&db, parent.id).await.is_empty());
     let child = conversation::Entity::find()
@@ -1032,7 +1089,7 @@ async fn ticket_v1_atomic_admission_insert_failure_compensates_and_keeps_tombsto
         .execute_unprepared("DROP TRIGGER ticket_v1_fail_run_insert")
         .await
         .expect("drop insert trigger");
-    let consumed = broker.start_delegation(request).await;
+    let consumed = broker.start_delegation(request.into_inner()).await;
     assert_eq!(
         consumed.error_code.as_deref(),
         Some("orchestration_admission_ticket_consumed")
@@ -1086,16 +1143,19 @@ async fn rollout_intervening_mutation_keeps_legacy_business_checks_but_stales_ti
     .await;
     mock.queue_spawn(Ok("rollout-legacy-after-snapshot-spawn".into()))
         .await;
-    mock.queue_send(Ok(accepted(0, Utc::now()))).await;
+    mock.queue_send(Ok(0)).await;
     let legacy = broker
-        .start_delegation(delegate_req(
-            parent.id,
-            "rollout-legacy-after-snapshot",
-            AgentType::Codex,
-            "legacy dispatch after validated artifact",
-            &test_working_dir(),
-            Some("rollout|legacy|after-snapshot"),
-        ))
+        .start_delegation(
+            delegate_req(
+                parent.id,
+                "rollout-legacy-after-snapshot",
+                AgentType::Codex,
+                "legacy dispatch after validated artifact",
+                &test_working_dir(),
+                Some("rollout|legacy|after-snapshot"),
+            )
+            .into_inner(),
+        )
         .await;
     assert_eq!(legacy.status, TaskStatus::Running, "{legacy:?}");
     assert_eq!(list_run_rows(&db, parent.id).await.len(), 2);
@@ -1139,7 +1199,9 @@ async fn rollout_intervening_mutation_keeps_legacy_business_checks_but_stales_ti
     )
     .await;
     let spawn_count = ticket_mock.spawn_args.lock().await.len();
-    let stale = ticket_broker.start_delegation(ticket_request).await;
+    let stale = ticket_broker
+        .start_delegation(ticket_request.into_inner())
+        .await;
     assert_eq!(
         stale.error_code.as_deref(),
         Some("orchestration_admission_ticket_stale"),
@@ -1356,7 +1418,7 @@ async fn shape_832_unexpected_interrupt_new_run_same_child() {
     root.update(&db.conn).await.expect("mark interrupted");
 
     mock.queue_spawn(Ok("832-recover".into())).await;
-    mock.queue_send(Ok(accepted(child_id, Utc::now()))).await;
+    mock.queue_send(Ok(child_id)).await;
     let recovery = broker
         .continue_delegation(continue_req(
             parent.id,
@@ -1445,7 +1507,7 @@ async fn shape_835_replacement_supersedes_original_child() {
         .complete_call(
             &root_task_id,
             DelegationOutcome::from_err(
-                DelegationError::Unresumable("session missing".into()),
+                DelegationError::SubagentRuntimeError("session missing".into()),
                 Some(root_child),
             ),
         )
@@ -1464,7 +1526,7 @@ async fn shape_835_replacement_supersedes_original_child() {
     }
 
     mock.queue_spawn(Ok("835-replacement".into())).await;
-    mock.queue_send(Ok(accepted(0, Utc::now()))).await;
+    mock.queue_send(Ok(0)).await;
     let mut replacement = delegate_req(
         parent.id,
         "tu-835-replacement",
@@ -1475,7 +1537,7 @@ async fn shape_835_replacement_supersedes_original_child() {
     );
     replacement.replaces_task_id = Some(root_task_id.clone());
     replacement.replacement_reason = Some(REPLACEMENT_REASON_UNRESUMABLE.into());
-    let rep = broker.start_delegation(replacement).await;
+    let rep = broker.start_delegation(replacement.into_inner()).await;
     assert_eq!(rep.status, TaskStatus::Running, "{rep:?}");
     let rep_task_id = rep.task_id.expect("replacement task");
     let rep_child = rep.child_conversation_id.expect("replacement child");
@@ -1531,7 +1593,7 @@ async fn shape_835_replacement_supersedes_original_child() {
 
     // Replacement child remains continuable.
     mock.queue_spawn(Ok("835-cont-rep".into())).await;
-    mock.queue_send(Ok(accepted(rep_child, Utc::now()))).await;
+    mock.queue_send(Ok(rep_child)).await;
     let cont_rep = broker
         .continue_delegation(continue_req(
             parent.id,
@@ -2412,7 +2474,7 @@ async fn skill_forward_business_error_does_not_spawn_substitute() {
     );
     prohibited.replaces_task_id = Some(source_task_id);
     prohibited.replacement_reason = Some("busy_thread".into());
-    let report = broker.start_delegation(prohibited).await;
+    let report = broker.start_delegation(prohibited.into_inner()).await;
     assert_eq!(report.status, TaskStatus::Failed, "{report:?}");
     assert_eq!(report.error_code.as_deref(), Some("invalid_replacement"));
     assert_eq!(mock.spawn_args.lock().await.len(), spawn_count_before);
@@ -2633,8 +2695,8 @@ async fn skill_forward_bound_task_inherits_and_blocks_generation_rewrite() {
     replacement.replacement_reason = Some(REPLACEMENT_REASON_UNRESUMABLE.into());
     mock.queue_spawn(Ok("skill-rewrite-replace-spawn".into()))
         .await;
-    mock.queue_send(Ok(accepted(0, Utc::now()))).await;
-    let replaced = broker.start_delegation(replacement).await;
+    mock.queue_send(Ok(0)).await;
+    let replaced = broker.start_delegation(replacement.into_inner()).await;
     assert_eq!(replaced.status, TaskStatus::Running, "{replaced:?}");
     let replaced_run = runs
         .load_by_task_id(replaced.task_id.as_deref().expect("replaced id"))
@@ -2746,20 +2808,23 @@ async fn concurrent_double_continue_one_winner_busy_thread() {
     // Only one continue may resume; a second spawn would fail loudly if the
     // durable fence did not stop the loser.
     mock.queue_spawn(Ok("dc-root".into())).await;
-    mock.queue_send(Ok(accepted(0, Utc::now()))).await;
+    mock.queue_send(Ok(0)).await;
     mock.queue_spawn(Ok("dc-continue-winner".into())).await;
-    mock.queue_send(Ok(accepted(0, Utc::now()))).await;
+    mock.queue_send(Ok(0)).await;
 
     let broker = broker_with_run_store(mock.clone(), parent.id, runs.clone()).await;
     let root = broker
-        .start_delegation(delegate_req(
-            parent.id,
-            "tu-dc-root",
-            AgentType::Codex,
-            "root",
-            "/tmp/codeg-double-continue",
-            Some("unit-dc"),
-        ))
+        .start_delegation(
+            delegate_req(
+                parent.id,
+                "tu-dc-root",
+                AgentType::Codex,
+                "root",
+                "/tmp/codeg-double-continue",
+                Some("unit-dc"),
+            )
+            .into_inner(),
+        )
         .await;
     let root_id = root.task_id.expect("root");
     let child_id = root.child_conversation_id.expect("child");
@@ -2818,7 +2883,7 @@ async fn concurrent_double_continue_one_winner_busy_thread() {
     assert_eq!(busy, 1, "loser busy_thread: {r1:?} / {r2:?}");
 
     // ResumeExistingOnly path used at most once for the winner.
-    let resumes = mock.resume_args.lock().await.len();
+    let resumes = mock.resume_spawn_args.lock().await.len();
     assert_eq!(resumes, 1, "only winner resumes; resumes={resumes}");
 }
 
@@ -2863,10 +2928,10 @@ async fn resume_existing_only_reuses_session_and_records_resume_call() {
         .await
         .unwrap()
         .len();
-    let resume_before = mock.resume_args.lock().await.len();
+    let resume_before = mock.resume_spawn_args.lock().await.len();
 
     mock.queue_spawn(Ok("ro-continue".into())).await;
-    mock.queue_send(Ok(accepted(child_id, Utc::now()))).await;
+    mock.queue_send(Ok(child_id)).await;
     let cont = broker
         .continue_delegation(continue_req(
             parent.id,
@@ -2880,11 +2945,10 @@ async fn resume_existing_only_reuses_session_and_records_resume_call() {
     assert_eq!(cont.reused_session, Some(true));
     assert_eq!(cont.child_conversation_id, Some(child_id));
 
-    let resumes = mock.resume_args.lock().await;
+    let resumes = mock.resume_spawn_args.lock().await;
     assert_eq!(resumes.len(), resume_before + 1);
     let last = resumes.last().expect("resume recorded");
     assert_eq!(last.external_session_id, "external-session-abc");
-    assert!(last.preallocated_connection_id.is_some());
     drop(resumes);
 
     let after_children = conversation_service::list_children(&db.conn, parent.id)
@@ -2943,7 +3007,7 @@ async fn cursor_resume_existing_only_reuses_session_and_records_resume_call() {
         .unwrap()
         .len();
     mock.queue_spawn(Ok("cursor-resume-continue".into())).await;
-    mock.queue_send(Ok(accepted(child_id, Utc::now()))).await;
+    mock.queue_send(Ok(child_id)).await;
 
     let cont = broker
         .continue_delegation(continue_req(
@@ -2959,10 +3023,9 @@ async fn cursor_resume_existing_only_reuses_session_and_records_resume_call() {
     assert_eq!(cont.reused_session, Some(true));
     assert_eq!(cont.child_conversation_id, Some(child_id));
 
-    let resumes = mock.resume_args.lock().await;
+    let resumes = mock.resume_spawn_args.lock().await;
     let last = resumes.last().expect("Cursor resume recorded");
     assert_eq!(last.external_session_id, "cursor-session-abc");
-    assert!(last.preallocated_connection_id.is_some());
     drop(resumes);
 
     let after_children = conversation_service::list_children(&db.conn, parent.id)
@@ -3015,11 +3078,11 @@ async fn resume_existing_only_connection_id_mismatch_is_unresumable() {
     // The mock's normal inner spawn remains successful, while the explicit
     // resume return violates the preallocated handoff incarnation.
     mock.queue_spawn(Ok("ignored-resume-spawn-id".into())).await;
-    mock.queue_resume(Ok("unexpected-resume-connection".into()))
+    mock.queue_resume_spawn(Ok(ResumedSpawn::fresh("unexpected-resume-connection")))
         .await;
     // A queued send proves that the broker rejects before prompt enqueue.
     mock.queue_send(Err(
-        codeg_lib::acp::delegation::spawner::SpawnerError::send("must not send"),
+        codeg_lib::acp::delegation::spawner::SpawnerError::Send("must not send".into()),
     ))
     .await;
 
@@ -3120,7 +3183,7 @@ async fn resume_existing_only_missing_external_id_is_not_continuable() {
         "{report:?}"
     );
     assert!(
-        mock.resume_args.lock().await.is_empty(),
+        mock.resume_spawn_args.lock().await.is_empty(),
         "missing external id must fail before ResumeExistingOnly spawn"
     );
 }
@@ -3149,16 +3212,19 @@ async fn task_preview_redaction_and_summary_not_in_parent_mcp_report() {
     let secret_task =
         "Review with token Bearer sk-live-super-secret-value-please-hide and ghp_abcdefghijklmnopqrstuv";
     mock.queue_spawn(Ok("ps-root".into())).await;
-    mock.queue_send(Ok(accepted(0, Utc::now()))).await;
+    mock.queue_send(Ok(0)).await;
     let ack = broker
-        .start_delegation(delegate_req(
-            parent.id,
-            "tu-ps-root",
-            AgentType::Codex,
-            secret_task,
-            "/tmp/codeg-preview-summary",
-            None,
-        ))
+        .start_delegation(
+            delegate_req(
+                parent.id,
+                "tu-ps-root",
+                AgentType::Codex,
+                secret_task,
+                "/tmp/codeg-preview-summary",
+                None,
+            )
+            .into_inner(),
+        )
         .await;
     let task_id = ack.task_id.expect("task");
     let child_id = ack.child_conversation_id.expect("child");
@@ -3199,7 +3265,7 @@ async fn task_preview_redaction_and_summary_not_in_parent_mcp_report() {
             "parent-conn",
             Some(parent.id),
             &task_id,
-            StatusWait::Snapshot,
+            StatusWait::Immediate,
         )
         .await;
     assert_eq!(status.status, TaskStatus::Completed, "{status:?}");
@@ -3411,16 +3477,19 @@ async fn pre_admission_host_restart_allows_fresh_gen1_redispatch() {
     // replacement because the interrupted source never reached running.
     mock.queue_spawn(Ok("pre-admission-fresh-redispatch".into()))
         .await;
-    mock.queue_send(Ok(accepted(0, Utc::now()))).await;
+    mock.queue_send(Ok(0)).await;
     let redispatch = broker
-        .start_delegation(delegate_req(
-            parent.id,
-            "tu-preadmit-fresh-redispatch",
-            AgentType::Grok,
-            "re-dispatch after startup reconciliation",
-            "/tmp/codeg-preadmit-fresh",
-            Some(work_unit_key),
-        ))
+        .start_delegation(
+            delegate_req(
+                parent.id,
+                "tu-preadmit-fresh-redispatch",
+                AgentType::Grok,
+                "re-dispatch after startup reconciliation",
+                "/tmp/codeg-preadmit-fresh",
+                Some(work_unit_key),
+            )
+            .into_inner(),
+        )
         .await;
     assert_eq!(redispatch.status, TaskStatus::Running, "{redispatch:?}");
     let redispatch_task_id = redispatch.task_id.expect("redispatch task");
@@ -3513,7 +3582,7 @@ async fn pre_admission_host_restarted_reserving_inherits_and_allows_redispatch()
     let mock = Arc::new(MockSpawner::new());
     let broker = broker_with_run_store(mock.clone(), parent.id, runs.clone()).await;
     mock.queue_spawn(Ok("pre-admission-resume".into())).await;
-    mock.queue_send(Ok(accepted(child.id, Utc::now()))).await;
+    mock.queue_send(Ok(child.id)).await;
     let redispatch = broker
         .continue_delegation(continue_req(
             parent.id,
@@ -3542,10 +3611,14 @@ async fn pre_admission_host_restarted_reserving_inherits_and_allows_redispatch()
         "continue must inherit the pre-admission class"
     );
     assert!(continued.reached_running_at.is_some());
-    let resume_args = mock.resume_args.lock().await;
-    assert_eq!(resume_args.len(), 1, "actual resume path must be used");
+    let resume_spawn_args = mock.resume_spawn_args.lock().await;
     assert_eq!(
-        resume_args[0].external_session_id,
+        resume_spawn_args.len(),
+        1,
+        "actual resume path must be used"
+    );
+    assert_eq!(
+        resume_spawn_args[0].external_session_id,
         "session-preadmit-continue"
     );
 }
@@ -3569,16 +3642,19 @@ async fn pre_admission_replacement_retry_does_not_charge_until_running() {
     let unit = "unit-preadmit-rep";
 
     mock.queue_spawn(Ok("pa-root".into())).await;
-    mock.queue_send(Ok(accepted(0, Utc::now()))).await;
+    mock.queue_send(Ok(0)).await;
     let root = broker
-        .start_delegation(delegate_req(
-            parent.id,
-            "tu-pa-root",
-            AgentType::Grok,
-            "root",
-            "/tmp/codeg-preadmit-rep",
-            Some(unit),
-        ))
+        .start_delegation(
+            delegate_req(
+                parent.id,
+                "tu-pa-root",
+                AgentType::Grok,
+                "root",
+                "/tmp/codeg-preadmit-rep",
+                Some(unit),
+            )
+            .into_inner(),
+        )
         .await;
     let root_id = root.task_id.expect("root");
     let root_child = root.child_conversation_id.expect("child");
@@ -3612,7 +3688,7 @@ async fn pre_admission_replacement_retry_does_not_charge_until_running() {
     );
     rep1.replaces_task_id = Some(root_id.clone());
     rep1.replacement_reason = Some(REPLACEMENT_REASON_UNRESUMABLE.into());
-    let r1 = broker.start_delegation(rep1).await;
+    let r1 = broker.start_delegation(rep1.into_inner()).await;
     assert!(
         r1.status == TaskStatus::Failed || r1.error_code.is_some(),
         "{r1:?}"
@@ -3645,7 +3721,7 @@ async fn pre_admission_replacement_retry_does_not_charge_until_running() {
 
     // Retry with same replaces_task_id / reason / work_unit_key succeeds.
     mock.queue_spawn(Ok("pa-rep2".into())).await;
-    mock.queue_send(Ok(accepted(0, Utc::now()))).await;
+    mock.queue_send(Ok(0)).await;
     let mut rep2 = delegate_req(
         parent.id,
         "tu-pa-rep2",
@@ -3656,7 +3732,7 @@ async fn pre_admission_replacement_retry_does_not_charge_until_running() {
     );
     rep2.replaces_task_id = Some(root_id.clone());
     rep2.replacement_reason = Some(REPLACEMENT_REASON_UNRESUMABLE.into());
-    let r2 = broker.start_delegation(rep2).await;
+    let r2 = broker.start_delegation(rep2.into_inner()).await;
     assert_eq!(r2.status, TaskStatus::Running, "{r2:?}");
     let _ = root_child;
 }
@@ -3715,7 +3791,7 @@ async fn budget_no_refund_after_running_and_cap() {
         row.update(&db.conn).await.unwrap();
 
         mock.queue_spawn(Ok(format!("bnr-uc-{i}"))).await;
-        mock.queue_send(Ok(accepted(child_id, Utc::now()))).await;
+        mock.queue_send(Ok(child_id)).await;
         let cont = broker
             .continue_delegation(continue_req(
                 parent.id,

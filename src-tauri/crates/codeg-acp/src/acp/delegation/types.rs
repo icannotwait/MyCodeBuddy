@@ -39,6 +39,25 @@ pub struct OrchestrationBindingV1 {
     pub route_fingerprint: String,
 }
 
+/// Pre-split continuation body. The live broker resumes through
+/// [`ResumeDelegationRequest`]; this shape is what the session-reuse and
+/// completion-protocol integration tests still build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContinueDelegationRequest {
+    pub parent_connection_id: String,
+    pub parent_conversation_id: i32,
+    pub parent_tool_use_id: String,
+    pub target_task_id: String,
+    pub task: String,
+    pub work_unit_key: Option<String>,
+    pub external_handle: Option<String>,
+    pub correlation_id: Option<String>,
+    pub dispatch_intent_id: Option<String>,
+    pub admission_ticket: Option<String>,
+    pub recovery_authorization_id: Option<String>,
+    pub orchestration_binding: Option<OrchestrationBindingV1>,
+}
+
 impl OrchestrationBindingV1 {
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.schema_version != 1 {

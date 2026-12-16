@@ -2017,6 +2017,21 @@ impl ConnectionManager {
         .await
     }
 
+    /// Pre-split name for a linked prompt that is not a composer send.
+    /// The live path is [`Self::send_prompt_linked`].
+    pub async fn send_prompt_linked_background(
+        &self,
+        db: &AppDatabase,
+        conn_id: &str,
+        blocks: Vec<PromptInputBlock>,
+        folder_id: Option<i32>,
+        conversation_id: Option<i32>,
+        delegation: Option<crate::acp::delegation::spawner::DelegationLink>,
+    ) -> Result<PromptSendOutcome, AcpError> {
+        self.send_prompt_linked(db, conn_id, blocks, folder_id, conversation_id, delegation)
+            .await
+    }
+
     /// As [`send_prompt_linked`], plus an optional `client_message_id`: the
     /// id the sending UI assigned to its own optimistic user turn. When the
     /// user prompt is broadcast as [`AcpEvent::UserMessage`] (for cross-client
@@ -4534,6 +4549,14 @@ impl ConnectionManager {
             .lock()
             .await
             .get(approval_id)
+            .map(|entry| entry.parent_connection_id.clone())
+    }
+
+    pub async fn pending_question_parent_connection_id(&self, question_id: &str) -> Option<String> {
+        self.pending_questions
+            .lock()
+            .await
+            .get(question_id)
             .map(|entry| entry.parent_connection_id.clone())
     }
 

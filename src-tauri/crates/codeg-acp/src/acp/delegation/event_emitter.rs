@@ -473,6 +473,7 @@ pub mod mock {
         pub agent_type: AgentType,
         pub assistant: Option<AssistantRef>,
         pub result: DelegationResultSummary,
+        pub task_id: String,
     }
 
     #[derive(Debug, Clone)]
@@ -557,6 +558,7 @@ pub mod mock {
                 agent_type,
                 assistant: assistant.cloned(),
                 result,
+                task_id: parent_tool_use_id.to_string(),
             });
         }
 

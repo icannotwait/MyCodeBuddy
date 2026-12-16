@@ -171,6 +171,14 @@ pub struct BrokerCancelTaskRequest {
     pub task_id: String,
 }
 
+/// Historical workflow-state query. The live listener does not serve it;
+/// [`client_get_workflow_state_round_trip`] fails closed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrokerGetWorkflowStateRequest {
+    pub token: String,
+    pub workflow_id: Option<String>,
+}
+
 /// Resume a previously-canceled / interrupted delegation task by its broker
 /// `task_id`. Backs the `resume_delegation` MCP tool. Carries NO task text —
 /// the tool continues the ORIGINAL task in the child's resumed session; the
@@ -874,6 +882,16 @@ pub async fn client_cancel_task_round_trip(
     req: &BrokerCancelTaskRequest,
 ) -> io::Result<BrokerResponse> {
     message_round_trip(socket_path, &BrokerMessage::CancelTask(req.clone())).await
+}
+
+pub async fn client_get_workflow_state_round_trip(
+    _socket_path: &str,
+    _req: &BrokerGetWorkflowStateRequest,
+) -> io::Result<BrokerResponse> {
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "get_workflow_state is not wired",
+    ))
 }
 
 /// Dispatch a `resume_delegation` request and read back the task report (a

@@ -6,19 +6,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum_test::TestServer;
-use chrono::Utc;
 use codeg_lib::acp::delegation::broker::{
     is_completion_format_repair_prompt, pre_read_completion_reports_for_test,
     ConversationDepthLookup, DelegationBroker, DelegationConfig, StatusWait,
-};
-use codeg_lib::acp::delegation::companion::{
-    dispatch_line, CompanionContext, CompanionFeatures, InflightCalls, LineAction,
 };
 use codeg_lib::acp::delegation::event_emitter::mock::MockEventEmitter;
 use codeg_lib::acp::delegation::event_emitter::{
     CompletionOutboxDispatcher, CompletionRootWakeQueue, DelegationEventEmitter,
 };
-use codeg_lib::acp::delegation::lease::CompanionLeaseRegistry;
 use codeg_lib::acp::delegation::listener::{
     DelegationListener, ParentSessionLookup, TokenEntry, TokenRegistry,
 };
@@ -27,16 +22,13 @@ use codeg_lib::acp::delegation::metrics::{
     CompletionContinuationReason, CompletionFinalMetricState, DelegationMetrics,
 };
 use codeg_lib::acp::delegation::run_store::{ReservingRunInsert, RunStore};
-use codeg_lib::acp::delegation::spawner::{
-    accepted, mock::MockSpawner, ConnectionSpawner, SpawnerError,
-};
+use codeg_lib::acp::delegation::spawner::{mock::MockSpawner, ConnectionSpawner, SpawnerError};
 use codeg_lib::acp::delegation::store::{
     DbDelegationTaskStore, DelegationTaskStore, TaskStoreError,
 };
 use codeg_lib::acp::delegation::transport::{
     client_cancel_task_round_trip, client_get_workflow_state_round_trip, client_status_round_trip,
     BrokerCancelTaskRequest, BrokerGetWorkflowStateRequest, BrokerStatusRequest,
-    CancelDelegationReason, CompanionRole,
 };
 use codeg_lib::acp::delegation::types::{
     ContinueDelegationRequest, DelegationError, DelegationOutcome, DelegationRequest,
@@ -87,6 +79,9 @@ use codeg_lib::models::AgentType;
 use codeg_lib::web::event_bridge::EventEmitter;
 use codeg_lib::web::router::build_router;
 use codeg_lib::web::shutdown::ShutdownSignal;
+use codeg_mcp::companion::{
+    dispatch_line, CompanionContext, CompanionFeatures, InflightCalls, LineAction,
+};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, PaginatorTrait,
     QueryFilter, Set, Statement, TransactionTrait,
@@ -2520,13 +2515,9 @@ enum CapabilityCase {
 
 const HISTORICAL_WORKFLOW_ROOT_FEATURES: CompanionFeatures = CompanionFeatures {
     delegation: true,
-    coordination_v1: false,
     feedback: false,
     ask: false,
     sessions: false,
-    compact_catalog: false,
-    workflow_v2: true,
-    completion_v2: false,
     tasks: false,
     result: false,
     automations: false,
@@ -2537,17 +2528,14 @@ const HISTORICAL_WORKFLOW_ROOT_FEATURES: CompanionFeatures = CompanionFeatures {
     computer: false,
     computer_launch: false,
     computer_clipboard: false,
+    extension_tools: false,
 };
 
 const HISTORICAL_COMPLETION_CHILD_FEATURES: CompanionFeatures = CompanionFeatures {
     delegation: false,
-    coordination_v1: false,
     feedback: false,
     ask: false,
     sessions: false,
-    compact_catalog: false,
-    workflow_v2: false,
-    completion_v2: true,
     tasks: false,
     result: false,
     automations: false,
@@ -2558,6 +2546,7 @@ const HISTORICAL_COMPLETION_CHILD_FEATURES: CompanionFeatures = CompanionFeature
     computer: false,
     computer_launch: false,
     computer_clipboard: false,
+    extension_tools: false,
 };
 
 struct CapabilityResult {
@@ -2757,12 +2746,6 @@ async fn run_capability_case(case: CapabilityCase) -> CapabilityResult {
             TokenEntry {
                 parent_connection_id: parent_connection_id.clone(),
                 working_dir: workspace_path.clone(),
-                coordination_v1: false,
-                delegation_continuation_v1: false,
-                role: CompanionRole::Root,
-                workflow_v2: true,
-                completion_v2: false,
-                bound_task_id: None,
                 agent_hosts_tools: false,
             },
         )
@@ -2773,26 +2756,17 @@ async fn run_capability_case(case: CapabilityCase) -> CapabilityResult {
             TokenEntry {
                 parent_connection_id: child_connection_id.clone(),
                 working_dir: workspace_path.clone(),
-                coordination_v1: false,
-                delegation_continuation_v1: false,
-                role: CompanionRole::DelegationChild,
-                workflow_v2: false,
-                completion_v2: true,
-                bound_task_id: Some(task_id.clone()),
                 agent_hosts_tools: false,
             },
         )
         .await;
-    let listener = DelegationListener::new_with_workflow_emitter(
+    let listener = DelegationListener::new(
         Arc::clone(&broker),
         tokens,
-        Arc::new(CompanionLeaseRegistry::default()),
         Arc::new(FixedParent(parent)) as Arc<dyn ParentSessionLookup>,
         Arc::new(NoFeedback),
         Arc::new(NoQuestions),
         Arc::new(NoSessionInfo),
-        codeg_lib::acp::delegation::wait_cancel::WaitCancelRegistry::new_shared(),
-        EventEmitter::Noop,
         Arc::new(NoTaskTools),
         Arc::new(NoAuthoring),
         Arc::new(codeg_lib::acp::browser_tools::NoBrowserTabs),
@@ -2812,9 +2786,6 @@ async fn run_capability_case(case: CapabilityCase) -> CapabilityResult {
         socket_path: socket_path.to_string_lossy().into_owned(),
         token: child_token,
         features: HISTORICAL_COMPLETION_CHILD_FEATURES,
-        role: CompanionRole::DelegationChild,
-        can_spawn_child: true,
-        connection_incarnation_id: format!("incarnation-{task_id}"),
         custom_agents: Vec::new(),
         disabled_agents: Vec::new(),
         assistant_support: Default::default(),
@@ -2825,9 +2796,6 @@ async fn run_capability_case(case: CapabilityCase) -> CapabilityResult {
         socket_path: socket_path.to_string_lossy().into_owned(),
         token: root_token,
         features: HISTORICAL_WORKFLOW_ROOT_FEATURES,
-        role: CompanionRole::Root,
-        can_spawn_child: true,
-        connection_incarnation_id: format!("root-incarnation-{task_id}"),
         custom_agents: Vec::new(),
         disabled_agents: Vec::new(),
         assistant_support: Default::default(),
@@ -3306,11 +3274,15 @@ async fn run_session_2889_fixture() -> Session2889Result {
         .queue_spawn(Ok("session-2889-unexpected-spawn".into()))
         .await;
     spawner
-        .queue_resume(Ok("session-2889-unexpected-resume".into()))
+        .queue_resume_spawn(Ok(
+            codeg_lib::acp::delegation::spawner::ResumedSpawn::fresh(
+                "session-2889-unexpected-resume",
+            ),
+        ))
         .await;
     spawner
-        .queue_send(Err(SpawnerError::send(
-            "session-2889 Card re-emit prompt must not be sent",
+        .queue_send(Err(SpawnerError::Send(
+            "session-2889 Card re-emit prompt must not be sent".into(),
         )))
         .await;
     let broker = DelegationBroker::new(
@@ -3356,7 +3328,7 @@ async fn run_session_2889_fixture() -> Session2889Result {
         .count();
     let format_repair_run_count = after_runs.saturating_sub(before_runs) as usize;
     let card_reemit_prompt_count = 1usize.saturating_sub(spawner.send_results.lock().await.len());
-    let resume_call_count = spawner.resume_args.lock().await.len();
+    let resume_call_count = spawner.resume_spawn_args.lock().await.len();
     let spawn_call_count = spawner.spawn_args.lock().await.len();
     Session2889Result {
         format_repair_run_count,
@@ -3663,26 +3635,17 @@ async fn run_final_delivery_fixture(
             TokenEntry {
                 parent_connection_id: "task-18-final-parent".into(),
                 working_dir: repo.path().to_path_buf(),
-                coordination_v1: false,
-                delegation_continuation_v1: false,
-                role: CompanionRole::Root,
-                workflow_v2: true,
-                completion_v2: false,
-                bound_task_id: None,
                 agent_hosts_tools: false,
             },
         )
         .await;
-    let listener = DelegationListener::new_with_workflow_emitter(
+    let listener = DelegationListener::new(
         broker,
         tokens,
-        Arc::new(CompanionLeaseRegistry::default()),
         Arc::new(FixedParent(parent)) as Arc<dyn ParentSessionLookup>,
         Arc::new(NoFeedback),
         Arc::new(NoQuestions),
         Arc::new(NoSessionInfo),
-        codeg_lib::acp::delegation::wait_cancel::WaitCancelRegistry::new_shared(),
-        EventEmitter::Noop,
         Arc::new(NoTaskTools),
         Arc::new(NoAuthoring),
         Arc::new(codeg_lib::acp::browser_tools::NoBrowserTabs),
@@ -3703,7 +3666,6 @@ async fn run_final_delivery_fixture(
                 &BrokerCancelTaskRequest {
                     token: root_token.into(),
                     task_id: task_id.into(),
-                    reason: CancelDelegationReason::TaskFail,
                 },
             )
             .await
@@ -3717,8 +3679,6 @@ async fn run_final_delivery_fixture(
                     token: root_token.into(),
                     task_ids: vec![task_id.into(), plan_author_task_id.into()],
                     wait_ms: None,
-                    return_when: None,
-                    parent_tool_use_id: "task-18-final-status".into(),
                 },
             )
             .await
@@ -4074,7 +4034,7 @@ async fn root_prompt_protocol_fence() {
                 Some(parent),
                 None,
                 Some(format!("task-4-foreground-{index}")),
-                None,
+                codeg_lib::acp::prompt_admission::PromptSource::user(),
             )
             .await
             .expect_err("linked foreground prompt must fail before admission");
@@ -4290,7 +4250,7 @@ async fn historical_root_resume_is_rejected_before_side_effects() {
             Some(parent),
             None,
             Some("upgrade-resume-turn".into()),
-            None,
+            codeg_lib::acp::prompt_admission::PromptSource::user(),
         )
         .await
         .expect_err("historical root resume must be rejected as read-only");
@@ -4709,25 +4669,16 @@ async fn v2_only_aggregate_acceptance() {
     let (_runs, events, broker, mock) = aggregate_broker(dangling_db.clone()).await;
     mock.queue_spawn(Ok("aggregate-dangling-child".into()))
         .await;
-    mock.queue_send(Ok(accepted(0, Utc::now()))).await;
+    mock.queue_send(Ok(0)).await;
     let dangling_request = DelegationRequest {
         parent_connection_id: "aggregate-parent".into(),
         parent_conversation_id: dangling_parent,
         parent_tool_use_id: "task-10-aggregate-dangling".into(),
         agent_type: AgentType::Codex,
-        profile_id: None,
         task: "dangling terminal aggregate".into(),
         working_dir: Some(dangling_workspace.path().to_string_lossy().into_owned()),
         requested_working_dir: None,
         external_handle: None,
-        work_unit_key: Some(work_unit_key.clone()),
-        replaces_task_id: None,
-        replacement_reason: None,
-        correlation_id: None,
-        dispatch_intent_id: None,
-        admission_ticket: None,
-        recovery_authorization_id: None,
-        orchestration_binding: None,
         assistant: None,
         asked: None,
     };
@@ -4796,7 +4747,7 @@ async fn v2_only_aggregate_acceptance() {
             "aggregate-parent",
             Some(dangling_parent),
             &dangling_task_id,
-            StatusWait::Snapshot,
+            StatusWait::Immediate,
         )
         .await;
     let emit_calls = events.snapshot().await;
@@ -4843,28 +4794,17 @@ async fn v2_only_aggregate_acceptance() {
     standalone_mock
         .queue_spawn(Ok("aggregate-standalone-child".into()))
         .await;
-    standalone_mock
-        .queue_send(Ok(accepted(0, Utc::now())))
-        .await;
+    standalone_mock.queue_send(Ok(0)).await;
     let standalone_report = standalone_broker
         .start_delegation(DelegationRequest {
             parent_connection_id: "aggregate-standalone-parent".into(),
             parent_conversation_id: standalone_parent,
             parent_tool_use_id: "task-10-aggregate-standalone".into(),
             agent_type: AgentType::Codex,
-            profile_id: None,
             task: "standalone card aggregate".into(),
             working_dir: Some(standalone_workspace.path().to_string_lossy().into_owned()),
             requested_working_dir: None,
             external_handle: None,
-            work_unit_key: None,
-            replaces_task_id: None,
-            replacement_reason: None,
-            correlation_id: None,
-            dispatch_intent_id: None,
-            admission_ticket: None,
-            recovery_authorization_id: None,
-            orchestration_binding: None,
             assistant: None,
             asked: None,
         })

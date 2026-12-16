@@ -134,6 +134,14 @@ pub enum AcpError {
     /// keeps the editor open.
     #[error("edited message refused: {0}")]
     RewindRefused(String),
+    #[error("legacy completion protocol is read-only")]
+    LegacyCompletionProtocolReadOnly,
+    #[error("unsupported completion protocol")]
+    UnsupportedCompletionProtocol,
+    #[error("completion instruction binding failed: {0}")]
+    CompletionInstructionBindingFailed(String),
+    #[error("completion protocol configuration was removed")]
+    CompletionProtocolConfigurationRemoved,
 }
 
 impl AcpError {
@@ -194,6 +202,14 @@ impl AcpError {
             Self::CursorWorkspaceTrustRequired { .. } => Some("cursor_workspace_trust_required"),
             Self::ConversationMoved { .. } => Some("conversation_moved"),
             Self::RewindRefused(_) => Some("rewind_refused"),
+            Self::LegacyCompletionProtocolReadOnly => Some("legacy_completion_protocol_read_only"),
+            Self::UnsupportedCompletionProtocol => Some("unsupported_completion_protocol"),
+            Self::CompletionInstructionBindingFailed(_) => {
+                Some("completion_instruction_binding_failed")
+            }
+            Self::CompletionProtocolConfigurationRemoved => {
+                Some("completion_protocol_configuration_removed")
+            }
             Self::Protocol(_) => None,
         }
     }
