@@ -623,7 +623,7 @@ mod tests {
 
     use tokio::sync::Notify;
 
-    use crate::web::event_bridge::emit_with_state;
+    use crate::acp::emit::emit_with_state;
 
     /// Simple async gate for spawn/timeout tests (enter → wait → release).
     #[derive(Default)]
@@ -750,7 +750,7 @@ mod tests {
                     .await
                     .expect("state");
                 let mut s = state.write().await;
-                s.purpose = ConnectionPurpose::InternalTranslate;
+                s.purpose = crate::acp::connection_purpose::ConnectionPurpose::InternalTranslate;
             }
             *self.agent._cmd_rx.lock().unwrap() = Some(rx);
 

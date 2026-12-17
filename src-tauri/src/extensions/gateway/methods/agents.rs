@@ -200,6 +200,7 @@ mod tests {
             model_provider_model: ActiveValue::Set(None),
             created_at: ActiveValue::Set(now),
             updated_at: ActiveValue::Set(now),
+            show_thinking: ActiveValue::Set(false),
         })
         .exec(&conn)
         .await

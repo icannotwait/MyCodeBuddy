@@ -471,7 +471,7 @@ async fn advance_catalog_revision_in_txn(
             .do_nothing()
             .to_owned(),
     )
-    .do_nothing()
+    .try_insert()
     .exec(txn)
     .await
     .map_err(|error| AppCommandError::from(DbError::from(error)))?;
@@ -866,6 +866,7 @@ fn delegation_run_snapshot_from_row(row: delegation_task_run::Model) -> Delegati
 /// Load every immutable run owned by a parent conversation in generation
 /// order. Historical transcript reconstruction uses this one query to bind
 /// each delegation ToolUse to its exact durable round.
+#[allow(dead_code)]
 pub(crate) async fn list_delegation_run_snapshots_core(
     conn: &DatabaseConnection,
     parent_conversation_id: i32,

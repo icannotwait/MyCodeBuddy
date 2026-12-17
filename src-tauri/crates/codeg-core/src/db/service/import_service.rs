@@ -536,6 +536,28 @@ pub async fn sync_imported_sessions(
 /// [`DeletedPolicy`]), and only then refreshed like any other existing row.
 /// `counted_elsewhere` holds the Claude Code sessions other conversations
 /// already count ([`claude_sessions_counted_elsewhere`]).
+/// `true` when a new conversation row was inserted.
+#[cfg(any(test, feature = "test-utils"))]
+pub async fn import_one_accepted_for_test(
+    conn: &DatabaseConnection,
+    folder_id: i32,
+    agent_type: &AgentType,
+    summary: &ConversationSummary,
+) -> Result<bool, DbError> {
+    Ok(matches!(
+        import_one(
+            conn,
+            folder_id,
+            agent_type,
+            summary,
+            DeletedPolicy::Skip,
+            &HashSet::new(),
+        )
+        .await?,
+        ImportOutcome::Imported
+    ))
+}
+
 async fn import_one(
     conn: &DatabaseConnection,
     folder_id: i32,

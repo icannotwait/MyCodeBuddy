@@ -262,7 +262,7 @@ async fn advance_revision_in_txn(
             .do_nothing()
             .to_owned(),
     )
-    .do_nothing()
+    .try_insert()
     .exec(txn)
     .await
     .map_err(|error| AppCommandError::from(DbError::from(error)))?;

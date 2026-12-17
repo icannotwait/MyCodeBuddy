@@ -526,11 +526,6 @@ javascriptcore-rs = { version = "=1.1.2", optional = true }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# XDG notification click → navigate (Linux/BSD). macOS uses mac-notification-sys;
-# Windows has no click callback in notify-rust.
-[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
-notify-rust = "4"
-
 [dev-dependencies]
 # `tests/it/delegation_e2e_uds.rs` drives the companion in-process, and the
 # lib's own tests read its tool schema.

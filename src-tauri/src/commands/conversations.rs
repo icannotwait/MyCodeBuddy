@@ -2187,8 +2187,22 @@ pub async fn update_conversation_status_and_notify(
     status: String,
 ) -> Result<(), AppCommandError> {
     update_conversation_status_core(conn, conversation_id, status).await?;
+    crate::awaiting_reply_badge::schedule_from_emitter(emitter);
     emit_conversation_upsert(emitter, conn, conversation_id).await;
     Ok(())
+}
+
+/// Status transition that also refreshes the awaiting-reply taskbar badge.
+/// The wire payload is the lightweight [`ConversationChange::Status`] event;
+/// callers that already hold the row still broadcast a full upsert separately.
+#[allow(dead_code)]
+pub(crate) fn emit_conversation_state(emitter: &EventEmitter, id: i32, status: String) {
+    emit_event(
+        emitter,
+        CONVERSATION_CHANGED_EVENT,
+        ConversationChange::Status { id, status },
+    );
+    crate::awaiting_reply_badge::schedule_from_emitter(emitter);
 }
 
 pub async fn save_turn_generation_stat_core(
@@ -2256,7 +2270,9 @@ pub async fn update_conversation_title_core(
 ) -> Result<(), AppCommandError> {
     conversation_service::update_title(conn, conversation_id, title)
         .await
-        .map_err(AppCommandError::from)
+        .map_err(AppCommandError::from)?;
+    drop_auto_title_job(conn, conversation_id).await;
+    Ok(())
 }
 
 /// Re-read the persisted conversation title and best-effort sync it to any
@@ -2322,7 +2338,17 @@ pub async fn delete_conversation_core(
 ) -> Result<(), AppCommandError> {
     conversation_service::soft_delete(conn, conversation_id)
         .await
-        .map_err(AppCommandError::from)
+        .map_err(AppCommandError::from)?;
+    drop_auto_title_job(conn, conversation_id).await;
+    Ok(())
+}
+
+/// A manual rename or a soft-delete retires the durable auto-title job and
+/// cancels the in-memory attempt, when a coordinator is running.
+async fn drop_auto_title_job(conn: &sea_orm::DatabaseConnection, conversation_id: i32) {
+    use crate::db::entities::auto_title_job::Entity as AutoTitleJob;
+    let _ = AutoTitleJob::delete_by_id(conversation_id).exec(conn).await;
+    crate::auto_title::cancel_live_conversation(conversation_id).await;
 }
 
 /// Retire a hidden chat folder that no live conversation uses any more: when a
@@ -2378,6 +2404,7 @@ pub async fn delete_conversation_with_cleanup_core(
     let folder_id = pre.as_ref().map(|c| c.folder_id);
     let parent_id = pre.as_ref().and_then(|c| c.parent_id);
     delete_conversation_core(conn, conversation_id).await?;
+    crate::awaiting_reply_badge::schedule_from_emitter(emitter);
     // Deleting is the explicit stop. Closing the conversation's tabs (the
     // cleanups below, and every client's own close) does not stop anything
     // that still has work in flight, so without this a background task or a

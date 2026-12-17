@@ -9,7 +9,7 @@ publish = false
 default = []
 # The desktop runtime's code paths (Tauri commands, the tray, …); the root
 # package's `tauri-runtime` turns this on.
-tauri-runtime = ["dep:keyring", "dep:tauri", "dep:tauri-plugin-notification"]
+tauri-runtime = ["dep:keyring", "dep:tauri", "dep:tauri-plugin-notification", "dep:notify-rust"]
 # Test scaffolding the crates above use in their tests.
 test-utils = ["codeg-base/test-utils", "codeg-protocol/test-utils", "codeg-db-schema/test-utils", "codeg-history/test-utils", "codeg-extension/test-utils"]
 
@@ -65,6 +65,13 @@ windows-sys = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+
+# Linux desktop notifications. The call site is `#[cfg(feature = "tauri-runtime")]`
+# and further gated to non-macOS Unix. Optional so a server build, which never
+# enables `tauri-runtime`, does not carry an unused crate. Windows and macOS
+# desktop builds enable the feature but this target dependency is absent there.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+notify-rust = { version = "4", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros", "rt", "sync", "time"] }

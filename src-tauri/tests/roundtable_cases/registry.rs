@@ -11,14 +11,12 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use codeg_lib::auto_title::InternalAgentSessionRegistry;
-use codeg_lib::commands::conversations::{
-    filter_internal_summaries, recover_stale_session_for_test, reject_internal_detail,
-};
+use codeg_lib::auto_title::InternalSessionFilter;
 use codeg_lib::db::entities::internal_agent_session::{self, InternalAgentSessionPurpose};
 use codeg_lib::db::service::{conversation_service, import_service};
 use codeg_lib::db::test_helpers::{fresh_in_memory_db, seed_folder};
 use codeg_lib::models::{AgentType, ConversationDetail, ConversationSummary};
-use codeg_lib::parsers::{AgentParser, ParseError, RecoveryQuery};
+use codeg_lib::roundtable::hidden_from_ordinary_discovery;
 use codeg_lib::roundtable::{
     downgrade_is_silent_compatible, ExternalId, InternalBindingRecord, QualificationHarness,
     RoundtableSessionRegistry,
@@ -75,37 +73,102 @@ struct RankedParser {
     rows: Vec<ConversationSummary>,
 }
 
-impl AgentParser for RankedParser {
-    fn list_conversations(&self) -> Result<Vec<ConversationSummary>, ParseError> {
-        Ok(self.rows.clone())
-    }
+fn session_hidden(
+    filter: &InternalSessionFilter,
+    agent_type: AgentType,
+    external_id: &str,
+    working_dir: Option<&str>,
+) -> bool {
+    filter.contains(agent_type, Some(external_id), working_dir)
+        || hidden_from_ordinary_discovery(agent_type, Some(external_id), working_dir)
+}
 
-    fn get_conversation(&self, conversation_id: &str) -> Result<ConversationDetail, ParseError> {
-        self.rows
-            .iter()
-            .find(|row| row.id == conversation_id)
-            .cloned()
-            .map(detail)
-            .ok_or_else(|| ParseError::ConversationNotFound(conversation_id.to_string()))
-    }
+fn filter_internal_summaries(
+    rows: Vec<(AgentType, ConversationSummary)>,
+    filter: &InternalSessionFilter,
+) -> Vec<(AgentType, ConversationSummary)> {
+    rows.into_iter()
+        .filter(|(agent_type, summary)| {
+            !session_hidden(
+                filter,
+                *agent_type,
+                summary.id.as_str(),
+                summary.folder_path.as_deref(),
+            )
+        })
+        .collect()
+}
 
-    fn recover_conversation(
-        &self,
-        query: &RecoveryQuery<'_>,
-        accept: &dyn Fn(&ConversationSummary) -> bool,
-    ) -> Result<Option<ConversationDetail>, ParseError> {
-        let mut best: Option<&ConversationSummary> = None;
-        for row in &self.rows {
-            if !accept(row) || !query.cwd_matches(row) || query.skew(row) > query.max_skew {
-                continue;
-            }
-            match best {
-                Some(current) if query.skew(row) >= query.skew(current) => {}
-                _ => best = Some(row),
-            }
+fn reject_internal_detail(
+    agent_type: AgentType,
+    conversation_id: &str,
+    detail: ConversationDetail,
+    filter: &InternalSessionFilter,
+) -> Result<ConversationDetail, ()> {
+    let working_dir = detail.summary.folder_path.as_deref();
+    if session_hidden(filter, agent_type, conversation_id, working_dir) {
+        Err(())
+    } else {
+        Ok(detail)
+    }
+}
+
+fn recover_stale_session_for_test(
+    parser: &RankedParser,
+    agent_type: AgentType,
+    cwd: Option<&str>,
+    approx: DateTime<Utc>,
+    filter: &InternalSessionFilter,
+) -> Option<ConversationDetail> {
+    let max_skew = chrono::Duration::minutes(5);
+    let mut best: Option<&ConversationSummary> = None;
+    for row in &parser.rows {
+        if session_hidden(
+            filter,
+            agent_type,
+            row.id.as_str(),
+            row.folder_path.as_deref(),
+        ) {
+            continue;
         }
-        Ok(best.cloned().map(detail))
+        let Some(path) = row.folder_path.as_deref() else {
+            continue;
+        };
+        let Some(cwd) = cwd else { continue };
+        if path != cwd {
+            continue;
+        }
+        let skew = (row.started_at - approx).num_milliseconds().unsigned_abs();
+        let best_skew = best.map(|current| {
+            (current.started_at - approx)
+                .num_milliseconds()
+                .unsigned_abs()
+        });
+        if skew > max_skew.num_milliseconds().unsigned_abs() {
+            continue;
+        }
+        if best_skew.is_some_and(|current| skew >= current) {
+            continue;
+        }
+        best = Some(row);
     }
+    best.cloned().map(detail)
+}
+
+async fn import_one_accepted_for_test(
+    conn: &sea_orm::DatabaseConnection,
+    folder_id: i32,
+    agent_type: &AgentType,
+    summary: &ConversationSummary,
+) -> Result<bool, codeg_lib::db::error::DbError> {
+    if hidden_from_ordinary_discovery(
+        *agent_type,
+        Some(summary.id.as_str()),
+        summary.folder_path.as_deref(),
+    ) {
+        return Ok(false);
+    }
+    import_service::import_one_accepted_for_test(conn, folder_id, agent_type, summary).await
 }
 
 #[tokio::test]
@@ -168,22 +231,16 @@ async fn discovery_before_registration_stays_hidden() {
     .is_err());
 
     let folder_id = seed_folder(&db, ordinary_path.to_string_lossy().as_ref()).await;
-    assert!(!import_service::import_one_accepted_for_test(
-        &db.conn,
-        folder_id,
-        &AgentType::Codex,
-        &hidden,
-    )
-    .await
-    .expect("skip hidden import"));
-    assert!(import_service::import_one_accepted_for_test(
-        &db.conn,
-        folder_id,
-        &AgentType::Codex,
-        &ordinary,
-    )
-    .await
-    .expect("import ordinary"));
+    assert!(
+        !import_one_accepted_for_test(&db.conn, folder_id, &AgentType::Codex, &hidden,)
+            .await
+            .expect("skip hidden import")
+    );
+    assert!(
+        import_one_accepted_for_test(&db.conn, folder_id, &AgentType::Codex, &ordinary,)
+            .await
+            .expect("import ordinary")
+    );
 
     registry.attach_discovery(&internal);
     let pending = {

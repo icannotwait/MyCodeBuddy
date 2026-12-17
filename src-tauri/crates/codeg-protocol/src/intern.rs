@@ -98,11 +98,6 @@ impl BoundedInterner {
         self.values.insert(leaked);
         Some(leaked)
     }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.values.len()
-    }
 }
 
 /// Intern an unregistered custom id from a wire representation, subject to a

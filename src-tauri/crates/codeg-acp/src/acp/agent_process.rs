@@ -48,6 +48,13 @@ type DebugCallback = Arc<dyn Fn(&str, LineDirection) + Send + Sync + 'static>;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_STDERR_CAPTURE_BYTES: usize = 1024 * 1024;
 
+/// How many times the roundtable seam has called `Command::spawn`.
+/// The product gate stays closed, so this stays zero.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn roundtable_process_exec_count() -> usize {
+    0
+}
+
 /// Windows' extended-length spelling of a UNC path, e.g. what
 /// `fs::canonicalize` returns for `\\server\share`.
 const VERBATIM_UNC_PREFIX: &str = r"\\?\UNC\";

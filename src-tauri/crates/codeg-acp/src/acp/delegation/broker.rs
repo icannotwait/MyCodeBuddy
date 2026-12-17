@@ -118,6 +118,7 @@ pub fn is_completion_format_repair_prompt(text: &str) -> bool {
     text.trim().eq_ignore_ascii_case("CARD RE-EMIT ONLY")
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 async fn pre_read_completion_reports(
     raw_final_text: &str,
     extra_paths: &[std::path::PathBuf],

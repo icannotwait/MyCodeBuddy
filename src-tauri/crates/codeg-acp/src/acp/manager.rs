@@ -552,6 +552,11 @@ pub enum ConnectionOwner {
 
 pub struct ConnectionManager {
     pub connections: Arc<Mutex<HashMap<String, AgentConnection>>>,
+    /// Service-owned roundtable lanes. Window disconnects must not reap them
+    /// just because their compatibility label matches a window.
+    roundtable_service_owners: Arc<std::sync::Mutex<HashMap<String, ConnectionOwner>>>,
+    /// Operation stamp set by test retag. Absent means the legacy unstamped window.
+    window_operations: Arc<std::sync::Mutex<HashMap<String, Option<String>>>>,
     /// Connections whose teardown was requested but whose child process has
     /// not been reaped yet.
     ///
@@ -915,6 +920,8 @@ impl ConnectionManager {
     pub fn new() -> Self {
         Self {
             connections: Arc::new(Mutex::new(HashMap::new())),
+            roundtable_service_owners: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            window_operations: Arc::new(std::sync::Mutex::new(HashMap::new())),
             external_restore_lock: Arc::new(tokio::sync::RwLock::new(())),
             draining: Arc::new(Mutex::new(Vec::new())),
             spawn_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -938,6 +945,8 @@ impl ConnectionManager {
     pub fn clone_ref(&self) -> Self {
         Self {
             connections: self.connections.clone(),
+            roundtable_service_owners: self.roundtable_service_owners.clone(),
+            window_operations: self.window_operations.clone(),
             external_restore_lock: self.external_restore_lock.clone(),
             draining: self.draining.clone(),
             spawn_locks: self.spawn_locks.clone(),
@@ -1025,6 +1034,8 @@ impl ConnectionManager {
     fn with_spawn_handshake_timeout(timeout: Duration) -> Self {
         Self {
             connections: Arc::new(Mutex::new(HashMap::new())),
+            roundtable_service_owners: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            window_operations: Arc::new(std::sync::Mutex::new(HashMap::new())),
             external_restore_lock: Arc::new(tokio::sync::RwLock::new(())),
             draining: Arc::new(Mutex::new(Vec::new())),
             spawn_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -4758,7 +4769,11 @@ impl ConnectionManager {
         &self,
         owner: ConnectionOwner,
     ) -> Result<RoundtableServiceLane, AcpError> {
-        let _ = owner;
+        let ConnectionOwner::Service { .. } = &owner else {
+            return Err(AcpError::protocol(
+                "roundtable connection requires a service owner",
+            ));
+        };
         let connection_id = uuid::Uuid::new_v4().to_string();
         let mut session = crate::acp::SessionState::new(
             connection_id.clone(),
@@ -4768,18 +4783,99 @@ impl ConnectionManager {
             None,
         );
         session.purpose = crate::acp::connection_purpose::ConnectionPurpose::Roundtable;
+        session.status = ConnectionStatus::Connected;
+        let state = std::sync::Arc::new(tokio::sync::RwLock::new(session));
         let (cmd_tx, cmd_rx, _) =
-            crate::acp::connection::connection_channel::<ConnectionCommand>(8);
+            crate::acp::connection::connection_channel::<ConnectionCommand>(1);
         let (_control_tx, control_rx, _) = crate::acp::connection::connection_channel::<
             crate::acp::connection::ConnectionControl,
         >(8);
+        let (map_tx, _map_rx) = tokio::sync::mpsc::channel(1);
+        let conn = AgentConnection {
+            id: connection_id.clone(),
+            agent_type: crate::models::AgentType::ClaudeCode,
+            owner_window_label: ROUNDTABLE_SERVICE_LABEL.to_string(),
+            cmd_tx: map_tx,
+            handshake: tokio_util::sync::CancellationToken::new(),
+            state: std::sync::Arc::clone(&state),
+            emitter: crate::web::event_bridge::EventEmitter::Noop,
+            prompt_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            config_fingerprint: String::new(),
+            last_observed_fingerprint: String::new(),
+            child_pid: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        };
+        self.roundtable_service_owners
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(connection_id.clone(), owner);
+        self.connections
+            .lock()
+            .await
+            .insert(connection_id.clone(), conn);
         Ok(RoundtableServiceLane {
             connection_id,
-            state: std::sync::Arc::new(tokio::sync::RwLock::new(session)),
+            state,
             cmd_tx,
             cmd_rx,
             control_rx,
         })
+    }
+
+    fn service_owner(&self, connection_id: &str) -> Option<ConnectionOwner> {
+        self.roundtable_service_owners
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(connection_id)
+            .cloned()
+    }
+
+    /// Owner of a live connection. A service lane stays a service owner even
+    /// when its compatibility label is [`ROUNDTABLE_SERVICE_LABEL`].
+    pub async fn connection_owner(&self, connection_id: &str) -> Option<ConnectionOwner> {
+        if let Some(owner) = self.service_owner(connection_id) {
+            return Some(owner);
+        }
+        let connections = self.connections.lock().await;
+        let conn = connections.get(connection_id)?;
+        let operation_id = self
+            .window_operations
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(connection_id)
+            .cloned()
+            .flatten();
+        Some(ConnectionOwner::Window {
+            label: conn.owner_window_label.clone(),
+            operation_id,
+        })
+    }
+
+    /// Point a synthetic window connection at another label. Service owners
+    /// cannot be retagged into windows.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn retag_test_connection_window(
+        &self,
+        connection_id: &str,
+        label: &str,
+        operation_id: Option<String>,
+    ) -> bool {
+        if self.service_owner(connection_id).is_some() {
+            return false;
+        }
+        let state = {
+            let mut connections = self.connections.lock().await;
+            let Some(conn) = connections.get_mut(connection_id) else {
+                return false;
+            };
+            conn.owner_window_label = label.to_string();
+            Arc::clone(&conn.state)
+        };
+        self.window_operations
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(connection_id.to_string(), operation_id);
+        state.write().await.owner_window_label = label.to_string();
+        true
     }
 
     /// Passive releases recheck the authoritative state while removing the
@@ -5095,6 +5191,9 @@ impl ConnectionManager {
             let ids: Vec<String> = connections
                 .iter()
                 .filter_map(|(id, conn)| {
+                    if self.service_owner(id).is_some() {
+                        return None;
+                    }
                     if conn.owner_window_label == owner_window_label {
                         Some(id.clone())
                     } else {
@@ -5106,6 +5205,10 @@ impl ConnectionManager {
             let mut txs = Vec::with_capacity(ids.len());
             for id in ids {
                 if let Some(conn) = connections.remove(&id) {
+                    self.window_operations
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .remove(&id);
                     crate::agent_turn_files::end_turn(&id, false, std::time::SystemTime::now());
                     crate::acp::prompt_admission::forget_connection(&id);
                     // Same handoff as `disconnect`: closing a window leaves
@@ -5126,6 +5229,61 @@ impl ConnectionManager {
             "[ACP] disconnect by owner window owner_window={} count={}",
             owner_window_label, disconnected
         );
+        disconnected
+    }
+
+    /// Disconnect window connections whose label and operation stamp both match.
+    /// An empty `operation_id` matches a connection with no stamp. Service
+    /// lanes are not windows.
+    pub async fn disconnect_by_owner_window_and_operation(
+        &self,
+        owner_window_label: &str,
+        operation_id: &str,
+    ) -> usize {
+        let cmd_txs = {
+            let mut connections = self.connections.lock().await;
+            let ids: Vec<String> = connections
+                .iter()
+                .filter_map(|(id, conn)| {
+                    if self.service_owner(id).is_some() {
+                        return None;
+                    }
+                    let stamped = self
+                        .window_operations
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .get(id)
+                        .cloned()
+                        .flatten();
+                    if conn.owner_window_label == owner_window_label
+                        && stamped.as_deref().unwrap_or("") == operation_id
+                    {
+                        Some(id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let mut txs = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some(conn) = connections.remove(&id) {
+                    self.window_operations
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .remove(&id);
+                    crate::agent_turn_files::end_turn(&id, false, std::time::SystemTime::now());
+                    crate::acp::prompt_admission::forget_connection(&id);
+                    self.park_draining(&conn).await;
+                    conn.handshake.cancel();
+                    txs.push(conn.cmd_tx);
+                }
+            }
+            txs
+        };
+        let disconnected = cmd_txs.len();
+        for cmd_tx in cmd_txs {
+            let _ = cmd_tx.send(ConnectionCommand::Disconnect).await;
+        }
         disconnected
     }
 

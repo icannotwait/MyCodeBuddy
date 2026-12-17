@@ -410,9 +410,6 @@ pub fn roundtable_attach_is_room_scoped() -> bool {
 mod tests {
     use super::*;
     use crate::acp::session_state::SessionState;
-    use crate::acp::tool_watchdog::{
-        CancellationScope, ToolCategory, ToolWatchdogPhase, ToolWatchdogProjection,
-    };
     use crate::acp::types::{AcpEvent, ConnectionStatus, SessionFailureRecord, ToolCallImageInfo};
     use crate::models::agent::AgentType;
 
@@ -454,7 +451,6 @@ mod tests {
                 status: "in_progress".into(),
                 content: None,
                 raw_input: (index == 0).then(|| format!(r#"{{"payload":"{}"}}"#, "i".repeat(MIB))),
-                raw_input_is_model_authored: None,
                 raw_output: (index == 0).then(|| "o".repeat(MIB)),
                 locations: None,
                 meta: None,
@@ -477,20 +473,6 @@ mod tests {
                     actions: vec!["retry".into()],
                     resolved: false,
                     echoed_in_reply: false,
-                },
-            });
-            state.apply_event(&AcpEvent::ToolWatchdogChanged {
-                projection: ToolWatchdogProjection {
-                    lease_id: format!("tombstone-{index:04}"),
-                    version: 1,
-                    tool_title: ToolCategory::Terminal,
-                    phase: ToolWatchdogPhase::TimedOut,
-                    last_progress_at: "2026-08-20T00:00:00Z".into(),
-                    transition_at: "2026-08-20T00:01:00Z".into(),
-                    transition_seq: index as u64,
-                    grace_deadline: None,
-                    cancellation_scope: Some(CancellationScope::Terminal),
-                    error_code: Some("tool_stalled_timeout".into()),
                 },
             });
         }
@@ -524,28 +506,5 @@ mod tests {
             serde_json::from_slice(&checked).expect("attach error is JSON");
         assert_eq!(error["type"], "attach_error");
         assert_eq!(error["code"], "snapshot_budget_exceeded");
-
-        let mut watchdog_gate = WatchdogEventGate::new(
-            std::collections::BTreeMap::from([("terminal-lease".into(), 5)]),
-            std::collections::BTreeSet::new(),
-        );
-        let stale = AcpEvent::ToolWatchdogChanged {
-            projection: ToolWatchdogProjection {
-                lease_id: "terminal-lease".into(),
-                version: 5,
-                tool_title: ToolCategory::Terminal,
-                phase: ToolWatchdogPhase::Cancelling,
-                last_progress_at: "2026-08-20T00:00:00Z".into(),
-                transition_at: "2026-08-20T00:01:00Z".into(),
-                transition_seq: 1,
-                grace_deadline: None,
-                cancellation_scope: Some(CancellationScope::Terminal),
-                error_code: None,
-            },
-        };
-        assert!(
-            !watchdog_gate.allows(&stale),
-            "an omitted terminal tombstone must still block its stale producer"
-        );
     }
 }

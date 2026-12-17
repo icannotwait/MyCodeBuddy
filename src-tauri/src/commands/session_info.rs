@@ -452,13 +452,8 @@ mod tests {
             usage: None,
             duration_ms: None,
             model: None,
-            reasoning_effort: None,
             completed_at: None,
             agent_message_id: None,
-            outcome: None,
-            autonomous_origin: None,
-            generation_ms: None,
-            generation_tokens: None,
         }
     }
 

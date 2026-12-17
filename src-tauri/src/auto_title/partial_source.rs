@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
+#[cfg(test)]
 use chrono::{DateTime, Utc};
 
 use crate::acp::manager::ConnectionManager;
@@ -52,6 +53,7 @@ impl PartialAssistantTextSource for ManagerPartialSource {
 }
 
 /// Pure scoring input for multi-connection selection (testable without locks).
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PartialCandidate {
     pub connection_id: String,
@@ -62,6 +64,7 @@ pub(crate) struct PartialCandidate {
 
 /// Whether `challenger` should replace `incumbent` under the multi-match rule:
 /// prefer live, then max `started_at`, then connection id ascending.
+#[cfg(test)]
 pub(crate) fn is_better_partial_candidate(
     challenger: &PartialCandidate,
     incumbent: &PartialCandidate,
@@ -80,6 +83,7 @@ pub(crate) fn is_better_partial_candidate(
 }
 
 /// Pick the winning candidate for one conversation id (pure).
+#[cfg(test)]
 pub(crate) fn select_best_partial_candidate(
     candidates: &[PartialCandidate],
 ) -> Option<&PartialCandidate> {
@@ -95,6 +99,7 @@ pub(crate) fn select_best_partial_candidate(
 }
 
 /// Reduce scored candidates into `conversation_id → raw visible text`.
+#[cfg(test)]
 pub(crate) fn fold_partial_candidates(
     by_conversation: HashMap<i32, Vec<PartialCandidate>>,
 ) -> HashMap<i32, String> {

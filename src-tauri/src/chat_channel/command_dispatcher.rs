@@ -70,6 +70,7 @@ impl CommandConfigCache {
 #[derive(Debug, Clone, Default)]
 pub struct ChatCommandRuntimeContext;
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_command_dispatcher(
     mut command_rx: mpsc::Receiver<IncomingCommand>,
     manager: ChatChannelManager,

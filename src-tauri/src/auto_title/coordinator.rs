@@ -64,6 +64,18 @@ fn register_live_coordinator(this: &Arc<AutoTitleCoordinator>) {
     }
 }
 
+/// Cancel the in-memory attempt for `conversation_id` when a coordinator is running.
+pub async fn cancel_live_conversation(conversation_id: i32) {
+    let Some(coord) = live_slot()
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().and_then(|weak| weak.upgrade()))
+    else {
+        return;
+    };
+    coord.cancel_conversation(conversation_id).await;
+}
+
 /// Wake the process-local title coordinator if one is running.
 pub fn notify_live_coordinator_ready() {
     let Some(coord) = live_slot()
@@ -1456,13 +1468,10 @@ mod tests {
         }
 
         async fn manual_rename(&self, conversation_id: i32, title: &str) {
-            let removed =
-                conversation_service::update_title(&self.db.conn, conversation_id, title.into())
-                    .await
-                    .expect("rename");
-            if removed {
-                self.coordinator.cancel_conversation(conversation_id).await;
-            }
+            conversation_service::update_title(&self.db.conn, conversation_id, title.into())
+                .await
+                .expect("rename");
+            self.coordinator.cancel_conversation(conversation_id).await;
         }
 
         async fn conversation_title(&self, conversation_id: i32) -> Option<String> {
@@ -1774,7 +1783,6 @@ mod tests {
         // Committed rename deletes the job before active registration.
         crate::commands::conversations::update_conversation_title_core(
             &fixture.db.conn,
-            fixture.coordinator.as_ref(),
             cid,
             "Manual".into(),
         )
@@ -1884,7 +1892,6 @@ mod tests {
         fixture.wait_for_runner_calls(1).await;
         crate::commands::conversations::update_conversation_title_core(
             &fixture.db.conn,
-            fixture.coordinator.as_ref(),
             cid,
             "Manual Win".into(),
         )
@@ -2086,13 +2093,9 @@ mod tests {
         seed_job(&fixture.db, cid, AutoTitleJobState::Ready, 0, 0, 1).await;
         fixture.coordinator.notify_ready();
         fixture.wait_for_runner_calls(1).await;
-        crate::commands::conversations::delete_conversation_core(
-            &fixture.db.conn,
-            fixture.coordinator.as_ref(),
-            cid,
-        )
-        .await
-        .expect("soft delete");
+        crate::commands::conversations::delete_conversation_core(&fixture.db.conn, cid)
+            .await
+            .expect("soft delete");
         timeout(TokioDuration::from_secs(2), async {
             loop {
                 if fixture.runner.attempt_was_cancelled(1).await {

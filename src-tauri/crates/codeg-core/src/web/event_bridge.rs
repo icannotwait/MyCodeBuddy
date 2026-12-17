@@ -567,6 +567,13 @@ pub enum WorkTaskChange {
 /// broadcast — clients not showing the dashboard simply ignore it.
 pub const TOKEN_USAGE_SYNC_PROGRESS_EVENT: &str = "token-usage-sync://progress";
 
+/// Roundtable ACP events leave through the private ingress, not this bus.
+/// The emit path returns before `emit_event` when the session purpose is
+/// roundtable, so a room never appears on the global session channel.
+pub fn roundtable_does_not_use_global_session_emit() -> bool {
+    true
+}
+
 /// Unified event emission: serializes the payload exactly once and dispatches
 /// the shared `Arc<Value>` to both the Tauri webview and the web broadcaster.
 pub fn emit_event(emitter: &EventEmitter, event: &str, payload: impl Serialize) {

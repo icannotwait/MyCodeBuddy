@@ -4,14 +4,25 @@
 //! session state and `agent_turn_files`, so it sits with the ACP runtime.
 
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use tokio::sync::RwLock;
 
+use crate::acp::connection_purpose::ConnectionPurpose;
 use crate::acp::{AcpEvent, EventEnvelope, SessionState};
 use crate::web::event_bridge::{
     emit_event, ConversationChange, EventEmitter, ACTIVITY_ASKS_EVENT, CONVERSATION_CHANGED_EVENT,
 };
+
+/// Private-ingress delivery for a roundtable ACP event. The root package
+/// installs this so a roundtable session never reaches the public buses.
+type RoundtableDivert = fn(&str, Option<u64>, AcpEvent);
+
+static ROUNDTABLE_DIVERT: OnceLock<RoundtableDivert> = OnceLock::new();
+
+pub fn install_roundtable_divert(hook: RoundtableDivert) {
+    let _ = ROUNDTABLE_DIVERT.set(hook);
+}
 
 /// 统一 ACP 事件发射入口。
 ///
@@ -87,6 +98,15 @@ where
         let Some(payload) = build(&mut s) else {
             return false;
         };
+        if s.purpose == ConnectionPurpose::Roundtable {
+            let connection_id = s.connection_id.clone();
+            let turn_generation = s.active_turn_generation;
+            drop(s);
+            if let Some(hook) = ROUNDTABLE_DIVERT.get() {
+                hook(&connection_id, turn_generation, payload);
+            }
+            return true;
+        }
         s.apply_event(&payload);
         s.event_seq += 1;
         let envelope = Arc::new(EventEnvelope {

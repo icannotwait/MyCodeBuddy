@@ -106,6 +106,10 @@ pub fn build_router_with_srn(
             "/set_delegation_settings",
             post(handlers::delegation::set_delegation_settings),
         )
+        .merge(roundtable_http_routes(
+            web_auth.clone(),
+            state.web_server_state.completion_authorizations(),
+        ))
         .route(
             "/get_codeg_mcp_service_status",
             post(handlers::mcp_service::get_codeg_mcp_service_status),
@@ -2952,6 +2956,102 @@ async fn health_check() -> impl IntoResponse {
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
     }))
+}
+
+fn roundtable_http_routes(
+    auth: auth::WebAuth,
+    completion_authorizations: Arc<auth::CompletionAuthorizationRegistry>,
+) -> Router {
+    Router::new()
+        .route(
+            "/roundtable_preflight",
+            post(handlers::roundtable::roundtable_preflight),
+        )
+        .route(
+            "/roundtable_create",
+            post(handlers::roundtable::roundtable_create),
+        )
+        .route(
+            "/roundtable_update_draft",
+            post(handlers::roundtable::roundtable_update_draft),
+        )
+        .route(
+            "/roundtable_start",
+            post(handlers::roundtable::roundtable_start),
+        )
+        .route(
+            "/roundtable_get",
+            post(handlers::roundtable::roundtable_get),
+        )
+        .route(
+            "/roundtable_list",
+            post(handlers::roundtable::roundtable_list),
+        )
+        .route(
+            "/roundtable_pause",
+            post(handlers::roundtable::roundtable_pause),
+        )
+        .route(
+            "/roundtable_resume",
+            post(handlers::roundtable::roundtable_resume),
+        )
+        .route(
+            "/roundtable_stop",
+            post(handlers::roundtable::roundtable_stop),
+        )
+        .route(
+            "/roundtable_interject",
+            post(handlers::roundtable::roundtable_interject),
+        )
+        .route(
+            "/roundtable_retry_synthesis",
+            post(handlers::roundtable::roundtable_retry_synthesis),
+        )
+        .route(
+            "/roundtable_events",
+            post(handlers::roundtable::roundtable_events),
+        )
+        .route(
+            "/roundtable_messages",
+            post(handlers::roundtable::roundtable_messages),
+        )
+        .route(
+            "/roundtable_evidence",
+            post(handlers::roundtable::roundtable_evidence),
+        )
+        .route(
+            "/roundtable_operation",
+            post(handlers::roundtable::roundtable_operation),
+        )
+        .route(
+            "/roundtable_clone",
+            post(handlers::roundtable::roundtable_clone),
+        )
+        .route(
+            "/roundtable_attach",
+            post(handlers::roundtable::roundtable_attach),
+        )
+        .route(
+            "/roundtable_detach",
+            post(handlers::roundtable::roundtable_detach),
+        )
+        .route(
+            "/roundtable_conclusion_export",
+            post(handlers::roundtable::roundtable_conclusion_export),
+        )
+        .route(
+            "/roundtable_conclusion_save",
+            post(handlers::roundtable::roundtable_conclusion_save),
+        )
+        .route(
+            "/roundtable_agents",
+            post(handlers::roundtable::roundtable_agents),
+        )
+        .layer(middleware::from_fn(move |req, next| {
+            let auth = auth.clone();
+            let completion_authorizations = Arc::clone(&completion_authorizations);
+            async move { auth::require_web(req, next, auth, completion_authorizations).await }
+        }))
 }
 
 async fn api_not_found(uri: axum::http::Uri) -> impl IntoResponse {

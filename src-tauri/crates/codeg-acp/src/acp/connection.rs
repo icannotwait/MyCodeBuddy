@@ -96,6 +96,19 @@ impl<T> LaneSender<T> {
         self.tx.send(value).await
     }
 
+    pub async fn reserve_owned(
+        &self,
+    ) -> Result<LaneOwnedPermit<T>, tokio::sync::mpsc::error::SendError<()>> {
+        let sender = self.clone();
+        match sender.tx.clone().reserve_owned().await {
+            Ok(permit) => Ok(LaneOwnedPermit { permit, sender }),
+            Err(error) => {
+                drop(sender);
+                Err(error)
+            }
+        }
+    }
+
     pub fn try_reserve_owned(
         &self,
     ) -> Result<
@@ -113,7 +126,7 @@ impl<T> LaneSender<T> {
     }
 }
 
-pub(crate) fn connection_channel<T>(
+pub fn connection_channel<T>(
     capacity: usize,
 ) -> (
     LaneSender<T>,

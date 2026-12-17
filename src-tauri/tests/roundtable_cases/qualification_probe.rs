@@ -1248,7 +1248,7 @@ fn qualification_core_key_set_covers_admission_completion_cleanup_and_privacy() 
         ),
         (
             "acp_connection",
-            include_bytes!("../../src/acp/connection.rs").as_slice(),
+            include_bytes!("../../crates/codeg-acp/src/acp/connection.rs").as_slice(),
         ),
         (
             "internal_sessions",

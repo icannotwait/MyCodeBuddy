@@ -2424,7 +2424,7 @@ mod tauri_app {
                     let cm = app.state::<ConnectionManager>().clone_ref();
                     let emitter = web::event_bridge::EventEmitter::from_app(app.handle());
                     let runtime_ctx =
-                        crate::chat_channel::command_dispatcher::ChatCommandRuntimeContext::default();
+                        crate::chat_channel::command_dispatcher::ChatCommandRuntimeContext;
                     tauri::async_runtime::spawn(async move {
                         ccm_ref
                             .start_background(

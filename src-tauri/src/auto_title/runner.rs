@@ -45,7 +45,7 @@ use crate::acp::terminal_context::{build_acp_launch_inputs, AcpLaunchInputs, Acp
 use crate::acp::types::{AcpEvent, EventEnvelope, PromptInputBlock};
 #[cfg(any(test, feature = "test-utils"))]
 use crate::auto_title::internal_sessions::{InternalAgentSessionRegistry, InternalSessionPurpose};
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 use crate::auto_title::types::ConnectionPurpose;
 #[cfg(any(test, feature = "test-utils"))]
 use crate::commands::acp::acp_get_agent_status_core;
@@ -805,7 +805,7 @@ mod tests {
 
     use tokio::sync::Notify;
 
-    use crate::web::event_bridge::emit_with_state;
+    use crate::acp::emit::emit_with_state;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Scenario {

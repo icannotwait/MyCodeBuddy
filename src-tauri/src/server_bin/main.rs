@@ -769,7 +769,7 @@ async fn async_main(
             state.data_dir.clone(),
             state.connection_manager.clone_ref(),
             state.emitter.clone(),
-            codeg_lib::chat_channel::command_dispatcher::ChatCommandRuntimeContext::default(),
+            codeg_lib::chat_channel::command_dispatcher::ChatCommandRuntimeContext,
         )
         .await;
 

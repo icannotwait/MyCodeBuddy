@@ -525,7 +525,12 @@ pub fn drain_recorded_failures(connection_id: &str) -> Vec<FailureObservation> {
 
 pub fn service_client_capabilities_value() -> Value {
     serde_json::json!({
-        "fs": { "readTextFile": true, "writeTextFile": true },
-        "terminal": true
+        "_meta": {
+            "jetbrains": {
+                "air": {
+                    "capabilities": ["sessionFailure"]
+                }
+            }
+        }
     })
 }

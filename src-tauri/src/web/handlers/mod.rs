@@ -48,6 +48,7 @@ pub mod pr_text;
 pub mod project_boot;
 pub mod question;
 pub mod quick_messages;
+pub mod roundtable;
 pub mod science;
 pub mod session_info;
 pub mod skills;
