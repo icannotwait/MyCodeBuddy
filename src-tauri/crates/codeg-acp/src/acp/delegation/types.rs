@@ -112,11 +112,13 @@ pub struct TicketV1PendingCall {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) struct AdmissionTicketV1Request {
     pub dispatch_intent_id: String,
     pub admission_ticket: String,
 }
 
+#[allow(dead_code)]
 pub(crate) fn parse_admission_ticket_v1_request(
     input: &serde_json::Value,
 ) -> Result<Option<AdmissionTicketV1Request>, &'static str> {
@@ -140,6 +142,7 @@ pub(crate) fn parse_admission_ticket_v1_request(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) struct TicketV1AdmissionCandidate {
     pub dispatch_intent_id: String,
     pub admission_ticket: String,

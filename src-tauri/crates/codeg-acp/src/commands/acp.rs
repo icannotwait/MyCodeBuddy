@@ -13200,7 +13200,9 @@ pub fn fingerprint_config(agent_type: AgentType, runtime_env: &BTreeMap<String, 
     let mut hasher = Sha256::new();
     // BTreeMap iterates in sorted key order → deterministic across calls.
     for (k, v) in runtime_env {
-        if is_volatile_fingerprint_key(k) {
+        if is_volatile_fingerprint_key(k)
+            || crate::acp::terminal_context::is_terminal_declaration_env_key(k)
+        {
             continue;
         }
         hasher.update(k.as_bytes());
@@ -21495,6 +21497,7 @@ wire_api = "chat"
             model_provider_id: provider.map(|(id, _)| id),
             model_provider_protocol: provider.map(|_| "anthropic_messages".to_string()),
             model_provider_model: provider.map(|(_, model)| model.to_string()),
+            show_thinking: false,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         };
@@ -25884,6 +25887,7 @@ model = "gpt"
             model_provider_id: None,
             model_provider_protocol: None,
             model_provider_model: None,
+            show_thinking: false,
             created_at: now,
             updated_at: now,
         };

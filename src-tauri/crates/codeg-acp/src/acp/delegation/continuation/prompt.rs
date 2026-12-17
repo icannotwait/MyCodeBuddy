@@ -93,6 +93,10 @@ pub(crate) fn build_continuation_prompt_text(
     ))
 }
 
+#[allow(
+    dead_code,
+    reason = "history projection filters admitted continuation prompts"
+)]
 pub(crate) async fn filter_internal_continuation_turns(
     store: &dyn ContinuationStore,
     conversation_id: i32,
@@ -168,13 +172,10 @@ mod tests {
             usage: None,
             duration_ms: None,
             model: None,
-            reasoning_effort: None,
             completed_at: None,
             agent_message_id: None,
-            outcome: None,
-            autonomous_origin: None,
-            generation_ms: None,
-            generation_tokens: None,
+            send_id: None,
+            extension_appended: Vec::new(),
         }
     }
 
@@ -187,13 +188,10 @@ mod tests {
             usage: None,
             duration_ms: None,
             model: None,
-            reasoning_effort: None,
             completed_at: None,
             agent_message_id: None,
-            outcome: None,
-            autonomous_origin: None,
-            generation_ms: None,
-            generation_tokens: None,
+            send_id: None,
+            extension_appended: Vec::new(),
         }
     }
 

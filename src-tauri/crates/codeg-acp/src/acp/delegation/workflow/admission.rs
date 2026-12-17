@@ -247,6 +247,7 @@ fn completion_retry_delay(attempt: u8) -> std::time::Duration {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) struct CompleteWorkTestControl {
     snapshot_barrier: Option<std::sync::Arc<tokio::sync::Barrier>>,
     transient_body_failures: std::sync::atomic::AtomicUsize,
@@ -265,6 +266,7 @@ struct CompleteWorkAttemptContext<'a> {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 impl CompleteWorkTestControl {
     pub(crate) fn snapshot_race(parties: usize) -> Self {
         Self {
@@ -414,6 +416,7 @@ pub async fn accept_complete_work_txn(
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) async fn accept_complete_work_txn_with_test_control(
     db: &AppDatabase,
     task_id: &str,

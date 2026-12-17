@@ -4665,13 +4665,10 @@ mod tests {
             usage: None,
             duration_ms: None,
             model: None,
-            reasoning_effort: None,
             completed_at: None,
             agent_message_id: None,
-            outcome: None,
-            autonomous_origin: Some(AutonomousTurnOrigin::BackgroundTask),
-            generation_ms: None,
-            generation_tokens: None,
+            send_id: None,
+            extension_appended: Vec::new(),
         };
         let bounded = cap_normalized_turn_payload(turn).expect("retain a bounded prefix");
         assert!(normalized_turn_payload_len(&bounded) <= EPISODE_PAYLOAD_MAX_BYTES);

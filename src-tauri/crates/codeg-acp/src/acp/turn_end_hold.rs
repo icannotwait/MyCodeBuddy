@@ -684,8 +684,6 @@ mod tests {
                 .collect(),
             settled: vec![],
             watermark: 0,
-            detail_refetch: false,
-            transcript_reset: false,
         }
     }
 

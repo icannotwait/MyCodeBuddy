@@ -940,7 +940,6 @@ mod tests {
                 session_id: "session-1".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "grok".into(),
-
             },
             1,
         )
@@ -1163,7 +1162,6 @@ mod tests {
                         session_id: "s".into(),
                         stop_reason: "end_turn".into(),
                         agent_type: "grok".into(),
-
                     },
                 }),
                 1,
@@ -1221,7 +1219,6 @@ mod tests {
             status: "pending".into(),
             content: None,
             raw_input: None,
-            raw_input_is_model_authored: None,
             raw_output: None,
             locations: None,
             meta: None,
@@ -1233,7 +1230,6 @@ mod tests {
             status: Some("completed".into()),
             content: None,
             raw_input: None,
-            raw_input_is_model_authored: None,
             raw_output: None,
             raw_output_append: None,
             locations: None,

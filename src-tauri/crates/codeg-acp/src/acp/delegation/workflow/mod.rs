@@ -32,8 +32,6 @@ pub use admission::{
     on_terminal_settle_txn, AdmissionDispatchKind, CompleteWorkError, WorkflowAdmitInput,
     WorkflowTxnSideEffect,
 };
-#[cfg(test)]
-pub(crate) use admission::{accept_complete_work_txn_with_test_control, CompleteWorkTestControl};
 pub use artifact_resolver::{
     resolve_document, resolve_final_delivery, resolve_git_head_clean, resolve_producer_completion,
     resolve_reviewer_completion, ArtifactError, ArtifactFailure, ArtifactKind,

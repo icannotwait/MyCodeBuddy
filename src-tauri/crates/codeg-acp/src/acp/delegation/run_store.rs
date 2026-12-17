@@ -1631,7 +1631,7 @@ async fn lock_continue_admission_txn(
     DelegationTaskRun::update_many()
         .col_expr(
             delegation_task_run::Column::UpdatedAt,
-            Expr::col(delegation_task_run::Column::UpdatedAt).into(),
+            Expr::col(delegation_task_run::Column::UpdatedAt),
         )
         .filter(delegation_task_run::Column::TaskId.eq(task_id))
         .exec(txn)
@@ -6500,8 +6500,8 @@ mod tests {
         for error in [
             DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
             DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
-            DbErr::Conn(RuntimeErr::SqlxError(SqlxError::PoolTimedOut)),
-            DbErr::Conn(RuntimeErr::SqlxError(SqlxError::PoolClosed)),
+            DbErr::Conn(RuntimeErr::SqlxError(SqlxError::PoolTimedOut.into())),
+            DbErr::Conn(RuntimeErr::SqlxError(SqlxError::PoolClosed.into())),
             DbErr::Conn(RuntimeErr::Internal("closed connection".into())),
             DbErr::Exec(RuntimeErr::Internal("database is busy".into())),
             DbErr::Exec(RuntimeErr::Internal("database is locked".into())),

@@ -643,7 +643,6 @@ mod tests {
             locations: None,
             meta: None,
             images: None,
-            raw_input_is_model_authored: None,
         }
     }
 
@@ -659,7 +658,6 @@ mod tests {
             locations: None,
             meta: None,
             images: None,
-            raw_input_is_model_authored: None,
         }
     }
 

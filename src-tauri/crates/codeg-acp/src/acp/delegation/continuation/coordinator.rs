@@ -151,6 +151,7 @@ pub(crate) enum PromptAdmissionResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code, reason = "Task 7 activates parent-connection cleanup")]
 pub(crate) enum ParentConnectionExitCause {
     Disconnected {
         termination: AcpTerminationSummaryV1,
@@ -160,6 +161,7 @@ pub(crate) enum ParentConnectionExitCause {
     },
 }
 
+#[allow(dead_code, reason = "Task 7 activates parent-connection cleanup")]
 impl ParentConnectionExitCause {
     pub(crate) fn termination(&self) -> &AcpTerminationSummaryV1 {
         match self {
@@ -289,7 +291,8 @@ impl ParentContinuationPort for ManagerContinuationPort {
             live.waiting_for_subagents = waiting.clone();
             conversation_id
         };
-        let _ = (&state, &emitter, conversation_id, &waiting);
+        let status = state.read().await.status.clone();
+        emit_with_state(&state, &emitter, AcpEvent::StatusChanged { status }).await;
         tracing::debug!(conversation_id, "continuation waiting changed");
         Ok(())
     }
@@ -472,6 +475,7 @@ impl DelegationContinuationCoordinator {
         cancelled
     }
 
+    #[allow(dead_code, reason = "Task 7 activates parent stop cleanup")]
     pub(crate) async fn handle_parent_stop(
         &self,
         parent_connection_id: &str,
@@ -555,6 +559,7 @@ impl DelegationContinuationCoordinator {
         Ok(1)
     }
 
+    #[allow(dead_code, reason = "Task 7 activates parent connection cleanup")]
     pub(crate) async fn handle_parent_connection_exit(
         &self,
         parent_connection_id: &str,

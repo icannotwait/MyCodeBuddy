@@ -1370,7 +1370,6 @@ mod tool_watchdog_attribution_tests {
     async fn tool_watchdog_attribution_child_activity_clears_grace_attach_map() {
         use crate::acp::session_state::SessionState;
         use crate::acp::tool_watchdog::{RegistryAction, ToolWatchdogPhase, ToolWatchdogSettings};
-        use crate::acp::types::AcpEvent;
 
         let attr = attribution();
         // Short thresholds so we can enter Grace without long waits.
@@ -1414,12 +1413,8 @@ mod tool_watchdog_attribution_tests {
             "main".into(),
             None,
         );
-        session.apply_event(&AcpEvent::ToolWatchdogChanged {
-            projection: projection.clone(),
-        });
-        session.apply_event(&AcpEvent::ToolWatchdogChanged {
-            projection: grace.clone(),
-        });
+        session.apply_tool_watchdog(projection.clone());
+        session.apply_tool_watchdog(grace.clone());
         assert_eq!(
             session.to_snapshot().tool_watchdog_projections.len(),
             1,
@@ -1442,9 +1437,7 @@ mod tool_watchdog_attribution_tests {
         assert_eq!(cleared.lease_id, parent.lease_id);
 
         // Host emits ToolWatchdogChanged { Cleared } (event_emitter path).
-        session.apply_event(&AcpEvent::ToolWatchdogChanged {
-            projection: cleared,
-        });
+        session.apply_tool_watchdog(cleared);
         assert!(
             session.to_snapshot().tool_watchdog_projections.is_empty(),
             "child activity clear must drop Grace so attach cannot replay stale Stop/Extend"

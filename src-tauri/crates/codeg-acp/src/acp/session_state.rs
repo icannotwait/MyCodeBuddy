@@ -245,6 +245,15 @@ pub struct PendingUserMessage {
     pub blocks: Vec<crate::acp::types::UserMessageBlock>,
 }
 
+/// Continuation prompt admitted onto this connection. Not part of the snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InternalPromptAdmission {
+    pub continuation_id: String,
+    pub continuation_generation: u64,
+    pub internal_prompt_id: String,
+    pub admitted_turn_generation: u64,
+}
+
 /// 后端权威的会话状态。每个 AgentConnection 持有一个 Arc<RwLock<SessionState>>。
 ///
 /// 字段范围：仅当前 turn 的 in-flight 数据 + 元信息 + 协商出的能力。
@@ -894,6 +903,16 @@ pub struct SessionState {
     /// Projection published while this parent is parked on live children.
     pub waiting_for_subagents:
         Option<crate::acp::delegation::continuation::types::ContinuationWaitingProjection>,
+    /// Turn generation captured when a continuation suspends this parent.
+    /// Backend-internal, like `turn_in_flight`.
+    pub last_suspended_turn_generation: Option<u64>,
+    /// The continuation prompt most recently admitted on this connection.
+    /// Backend-internal, like `turn_in_flight`.
+    pub last_internal_prompt_admission: Option<InternalPromptAdmission>,
+    /// Attach-replayable tool-watchdog projections, keyed by lease id.
+    /// A `Cleared` projection removes the lease.
+    pub tool_watchdog_projections:
+        BTreeMap<String, crate::acp::tool_watchdog::ToolWatchdogProjection>,
 
     /// Whether the open turn is one the AGENT started on its own (Grok's
     /// follow-up to a background workflow, Codex's `/goal` continuation),
@@ -1184,6 +1203,9 @@ impl SessionState {
             active_provider_turn_id: None,
             active_turn_generation: None,
             waiting_for_subagents: None,
+            last_suspended_turn_generation: None,
+            last_internal_prompt_admission: None,
+            tool_watchdog_projections: BTreeMap::new(),
             agent_initiated_turn: false,
             turns_completed: 0,
             cancel_applied_for_turn: None,
@@ -3046,6 +3068,34 @@ impl SessionState {
             async_tasks: self.async_tasks.values().cloned().collect(),
             goal_actions: self.goal_actions.clone(),
             event_seq: self.event_seq,
+            waiting_for_subagents: self.waiting_for_subagents.clone(),
+            tool_watchdog_projections: self.tool_watchdog_projections.clone(),
+        }
+    }
+
+    /// Publish or clear the continuation-waiting projection when the event
+    /// names this session's conversation. Other conversations are ignored.
+    pub fn set_continuation_waiting(
+        &mut self,
+        conversation_id: i32,
+        waiting: Option<crate::acp::delegation::continuation::types::ContinuationWaitingProjection>,
+    ) {
+        if self.conversation_id == Some(conversation_id) {
+            self.waiting_for_subagents = waiting;
+        }
+    }
+
+    /// Fold one watchdog projection into the attach map. `Cleared` drops the
+    /// lease so a later attach cannot replay a stale Stop/Extend card.
+    pub fn apply_tool_watchdog(
+        &mut self,
+        projection: crate::acp::tool_watchdog::ToolWatchdogProjection,
+    ) {
+        if projection.phase == crate::acp::tool_watchdog::ToolWatchdogPhase::Cleared {
+            self.tool_watchdog_projections.remove(&projection.lease_id);
+        } else {
+            self.tool_watchdog_projections
+                .insert(projection.lease_id.clone(), projection);
         }
     }
 }
@@ -3221,6 +3271,15 @@ pub struct LiveSessionSnapshot {
     /// keeps the wire shape byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_user_message: Option<PendingUserMessage>,
+    /// See `SessionState.waiting_for_subagents`. Off the wire when the parent
+    /// is not parked on children.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_for_subagents:
+        Option<crate::acp::delegation::continuation::types::ContinuationWaitingProjection>,
+    /// See `SessionState.tool_watchdog_projections`. Off the wire when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_watchdog_projections:
+        BTreeMap<String, crate::acp::tool_watchdog::ToolWatchdogProjection>,
     /// Running sub-agent delegations recoverable from the snapshot (see
     /// `SessionState.active_delegations`). `#[serde(default)]` so older server
     /// payloads without this field still deserialize; `skip_serializing_if` so

@@ -2166,15 +2166,17 @@ mod tests {
             1,
             "unproven terminal must remain visible: {after:?}"
         );
-        assert_eq!(
-            after[0].delegation_error_code.as_deref(),
-            Some("host_restarted")
-        );
+        let row = conversation::Entity::find_by_id(after[0].id)
+            .one(&db.conn)
+            .await
+            .expect("query")
+            .expect("row");
+        assert_eq!(row.delegation_error_code.as_deref(), Some("host_restarted"));
         assert_ne!(
-            after[0].delegation_task_status,
+            row.delegation_task_status,
             Some(DelegationTaskStatus::Running),
             "must not remain hidden-running; status={:?}",
-            after[0].delegation_task_status
+            row.delegation_task_status
         );
     }
 
@@ -2201,10 +2203,12 @@ mod tests {
             .await
             .expect("list");
         assert_eq!(after.len(), 1, "message_count>0 must not soft-delete");
-        assert_eq!(
-            after[0].delegation_error_code.as_deref(),
-            Some("host_restarted")
-        );
+        let row = conversation::Entity::find_by_id(after[0].id)
+            .one(&db.conn)
+            .await
+            .expect("query")
+            .expect("row");
+        assert_eq!(row.delegation_error_code.as_deref(), Some("host_restarted"));
     }
 
     #[tokio::test]
@@ -2232,10 +2236,12 @@ mod tests {
             1,
             "non-null run_generation must not soft-delete"
         );
-        assert_eq!(
-            after[0].delegation_error_code.as_deref(),
-            Some("host_restarted")
-        );
+        let row = conversation::Entity::find_by_id(after[0].id)
+            .one(&db.conn)
+            .await
+            .expect("query")
+            .expect("row");
+        assert_eq!(row.delegation_error_code.as_deref(), Some("host_restarted"));
     }
 
     #[tokio::test]
@@ -2263,10 +2269,12 @@ mod tests {
             1,
             "nonzero tool_call_count must not soft-delete"
         );
-        assert_eq!(
-            after[0].delegation_error_code.as_deref(),
-            Some("host_restarted")
-        );
+        let row = conversation::Entity::find_by_id(after[0].id)
+            .one(&db.conn)
+            .await
+            .expect("query")
+            .expect("row");
+        assert_eq!(row.delegation_error_code.as_deref(), Some("host_restarted"));
     }
 
     #[tokio::test]
@@ -2295,10 +2303,12 @@ mod tests {
             1,
             "blank call_id must not soft-delete as provisional"
         );
-        assert_eq!(
-            after[0].delegation_error_code.as_deref(),
-            Some("host_restarted")
-        );
+        let row = conversation::Entity::find_by_id(after[0].id)
+            .one(&db.conn)
+            .await
+            .expect("query")
+            .expect("row");
+        assert_eq!(row.delegation_error_code.as_deref(), Some("host_restarted"));
     }
 
     /// Soft-deleted historical running orphans must not be rewritten to

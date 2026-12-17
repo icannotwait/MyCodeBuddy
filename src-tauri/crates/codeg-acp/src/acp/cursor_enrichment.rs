@@ -62,7 +62,6 @@ mod tests {
                 status: "pending".into(),
                 content: None,
                 raw_input: raw_input.map(|s| s.to_string()),
-                raw_input_is_model_authored: None,
                 raw_output: None,
                 locations: None,
                 meta: None,
@@ -151,7 +150,6 @@ mod tests {
                 status: "pending".into(),
                 content: None,
                 raw_input: Some("{}".into()),
-                raw_input_is_model_authored: None,
                 raw_output: None,
                 locations: None,
                 meta: None,
@@ -172,15 +170,7 @@ mod tests {
         assert_eq!(metrics.snapshot().cursor_enrichment_resolved, 1);
         assert_eq!(
             broker
-                .take_matching_tool_call(
-                    "cursor-conn",
-                    &DelegationMatchKey::Delegate {
-                        correlation_id: "corr-1".into(),
-                        agent_type: AgentType::Codex,
-                        task: "build it".into(),
-                        working_dir: None,
-                    }
-                )
+                .take_matching_tool_call("cursor-conn", &codex_match_key("build it"))
                 .await
                 .as_deref(),
             Some("tc-1")
@@ -270,6 +260,7 @@ mod tests {
                 Ok(CursorStoredToolCall {
                     tool_name: "continue_delegation".into(),
                     args: serde_json::json!({
+                        "agent_type": "codex",
                         "task_id": "run-42",
                         "task": "review",
                         "correlation_id": "cont-1"
@@ -289,14 +280,7 @@ mod tests {
         tokio::time::sleep(CURSOR_STORE_RETRY_INITIAL * 4).await;
         assert_eq!(
             broker
-                .take_matching_tool_call(
-                    "cursor-conn",
-                    &DelegationMatchKey::Continue {
-                        correlation_id: "cont-1".into(),
-                        target_task_id: "run-42".into(),
-                        task: "review".into(),
-                    }
-                )
+                .take_matching_tool_call("cursor-conn", &codex_match_key("review"))
                 .await
                 .as_deref(),
             Some("tc-1")
@@ -343,15 +327,7 @@ mod tests {
             Some(1)
         );
         assert!(broker
-            .take_matching_tool_call(
-                "cursor-conn",
-                &DelegationMatchKey::Delegate {
-                    correlation_id: "x".into(),
-                    agent_type: AgentType::Codex,
-                    task: "x".into(),
-                    working_dir: None,
-                }
-            )
+            .take_matching_tool_call("cursor-conn", &codex_match_key("x"))
             .await
             .is_none());
     }
@@ -395,14 +371,7 @@ mod tests {
             Some(1)
         );
         assert!(broker
-            .take_matching_tool_call(
-                "cursor-conn",
-                &DelegationMatchKey::Continue {
-                    correlation_id: "cont-1".into(),
-                    target_task_id: "run-42".into(),
-                    task: "review".into(),
-                }
-            )
+            .take_matching_tool_call("cursor-conn", &codex_match_key("review"))
             .await
             .is_none());
     }
@@ -464,15 +433,7 @@ mod tests {
         assert_eq!(metrics.snapshot().cursor_enrichment_resolved, 0);
         assert!(metrics.snapshot().cursor_enrichment_backfill.is_empty());
         assert!(broker
-            .take_matching_tool_call(
-                "cursor-conn",
-                &DelegationMatchKey::Delegate {
-                    correlation_id: "corr-late".into(),
-                    agent_type: AgentType::Codex,
-                    task: "late".into(),
-                    working_dir: None,
-                }
-            )
+            .take_matching_tool_call("cursor-conn", &codex_match_key("late"))
             .await
             .is_none());
     }
@@ -761,13 +722,16 @@ mod tests {
         .unwrap();
     }
 
-    fn real_delegate_key() -> DelegationMatchKey {
-        DelegationMatchKey::Delegate {
-            correlation_id: "real-store-corr".into(),
-            agent_type: AgentType::Codex,
-            task: "build it".into(),
+    fn codex_match_key(task: &str) -> DelegationMatchKey {
+        DelegationMatchKey {
+            target: crate::acp::delegation::types::DelegationTarget::Agent(AgentType::Codex),
+            task: task.into(),
             working_dir: None,
         }
+    }
+
+    fn real_delegate_key() -> DelegationMatchKey {
+        codex_match_key("build it")
     }
 
     /// The first real lookup reports `StoreNotFound`. Publish the closed
@@ -1020,6 +984,7 @@ pub(crate) mod test_support {
 
     /// A `CursorStoreLookup` that always succeeds with the same record —
     /// for tests that only care about the happy path resolving quickly.
+    #[allow(dead_code)]
     pub(crate) struct FixedStore(pub CursorStoredToolCall);
 
     impl CursorStoreLookup for FixedStore {
@@ -1036,6 +1001,7 @@ pub(crate) mod test_support {
     /// for `delay` before returning `result` — for tests exercising races
     /// between the lookup finishing and something else happening mid-flight
     /// (e.g. a terminal tool-call event tombstoning the pending entry).
+    #[allow(dead_code)]
     pub(crate) struct SleepThenStore {
         pub delay: Duration,
         pub result: Result<CursorStoredToolCall, CursorStoreError>,

@@ -318,6 +318,10 @@ pub fn is_valid_custom_agent_id(id: &str) -> bool {
         // A leading dot would produce a hidden directory (and `.`/`..` would
         // escape one); reject the whole class rather than special-case it.
         && !id.starts_with('.')
+        // Public-catalog aliases (`kimi`, `qoder`) are reserved even when the
+        // wire name is different (`kimi_code`). Without this, the picker can
+        // add a second agent beside the built-in.
+        && !BUILTIN_AGENT_REGISTRY_ALIASES.contains(&id)
         // Must not collide with a built-in wire name, or `from_wire` would be
         // ambiguous and the custom agent could shadow a real one.
         && !matches!(
@@ -691,6 +695,7 @@ mod tests {
             "qoder",
             "antigravity",
             "kiro",
+            "kimi",
         ] {
             assert!(
                 !is_valid_custom_agent_id(bad),

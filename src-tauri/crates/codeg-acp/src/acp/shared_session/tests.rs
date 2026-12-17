@@ -4565,17 +4565,20 @@ mod tests {
                         ContinuationState, ContinuationWaitingProjection,
                     };
                     let now = chrono::Utc::now();
-                    self.apply_event(crate::acp::types::AcpEvent::ContinuationWaitingChanged {
-                        conversation_id: self.conversation_id,
-                        waiting: Some(ContinuationWaitingProjection {
-                            conversation_id: self.conversation_id,
-                            state: ContinuationState::Waiting,
-                            generation: 1,
-                            armed_at: now,
-                            wake_at: now + chrono::Duration::minutes(10),
-                        }),
-                    })
-                    .await;
+                    {
+                        let mut state = self.state.write().await;
+                        state.conversation_id = Some(self.conversation_id);
+                        state.set_continuation_waiting(
+                            self.conversation_id,
+                            Some(ContinuationWaitingProjection {
+                                conversation_id: self.conversation_id,
+                                state: ContinuationState::Waiting,
+                                generation: 1,
+                                armed_at: now,
+                                wake_at: now + chrono::Duration::minutes(10),
+                            }),
+                        );
+                    }
                 }
                 IdleBlockerCase::ActiveDelegation => {
                     let now = chrono::Utc::now();
@@ -4606,8 +4609,6 @@ mod tests {
                         outstanding: 1,
                         settled: Vec::new(),
                         watermark: 0,
-                        detail_refetch: false,
-                        transcript_reset: false,
                         outstanding_tasks: Vec::new(),
                     })
                     .await;
@@ -4675,11 +4676,9 @@ mod tests {
                     self.broker.release_lease(&guard).await.unwrap();
                 }
                 IdleBlockerCase::ContinuationWait => {
-                    self.apply_event(crate::acp::types::AcpEvent::ContinuationWaitingChanged {
-                        conversation_id: self.conversation_id,
-                        waiting: None,
-                    })
-                    .await;
+                    let mut state = self.state.write().await;
+                    state.conversation_id = Some(self.conversation_id);
+                    state.set_continuation_waiting(self.conversation_id, None);
                 }
                 IdleBlockerCase::ActiveDelegation => {
                     let now = chrono::Utc::now();
@@ -4712,8 +4711,6 @@ mod tests {
                         outstanding: 0,
                         settled: Vec::new(),
                         watermark: 1,
-                        detail_refetch: false,
-                        transcript_reset: false,
                         outstanding_tasks: Vec::new(),
                     })
                     .await;

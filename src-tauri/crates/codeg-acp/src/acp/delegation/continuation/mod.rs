@@ -4,6 +4,7 @@ mod release_fence;
 pub mod store;
 pub mod types;
 
+#[allow(unused_imports)]
 pub(crate) use release_fence::{
     foreground_mcp_release_fence, ForegroundMcpReleaseOwner, ForegroundMcpReleaseWaiter,
 };

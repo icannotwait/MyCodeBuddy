@@ -2914,11 +2914,9 @@ async fn continuation_coordinator_manager_ack_loss_marker_is_crash_safe() {
         crate::acp::connection::ConnectionCommand::Prompt {
             blocks,
             user_message,
-            mark_awaiting_reply,
             ..
         } => {
             assert!(user_message.is_none());
-            assert!(mark_awaiting_reply);
             match blocks.into_iter().next().unwrap() {
                 crate::acp::types::PromptInputBlock::Text { text } => text,
                 _ => panic!("continuation prompt must be text"),
@@ -2945,13 +2943,10 @@ async fn continuation_coordinator_manager_ack_loss_marker_is_crash_safe() {
         usage: None,
         duration_ms: None,
         model: None,
-        reasoning_effort: None,
         completed_at: None,
         agent_message_id: None,
-        outcome: None,
-        autonomous_origin: None,
-        generation_ms: None,
-        generation_tokens: None,
+        send_id: None,
+        extension_appended: Vec::new(),
     }];
     filter_internal_continuation_turns(store.as_ref(), 7, &mut turns)
         .await
@@ -3463,13 +3458,7 @@ async fn continuation_waiting_manager_port_updates_matching_session_and_rejects_
         .await
         .unwrap();
     let published = events.recv().await.unwrap();
-    assert!(matches!(
-        &published.payload,
-        AcpEvent::ContinuationWaitingChanged {
-            conversation_id: 7,
-            waiting: Some(value),
-        } if value == &waiting
-    ));
+    assert!(matches!(published.payload, AcpEvent::StatusChanged { .. }));
     assert_eq!(
         state.read().await.waiting_for_subagents,
         Some(waiting.clone()),
@@ -3521,13 +3510,7 @@ async fn continuation_waiting_manager_port_updates_matching_session_and_rejects_
     drop(state_write);
     clear.await.unwrap();
     let cleared = events.recv().await.unwrap();
-    assert!(matches!(
-        cleared.payload,
-        AcpEvent::ContinuationWaitingChanged {
-            conversation_id: 7,
-            waiting: None,
-        }
-    ));
+    assert!(matches!(cleared.payload, AcpEvent::StatusChanged { .. }));
     assert_eq!(state.read().await.waiting_for_subagents, None);
 
     state.write().await.conversation_id = Some(8);
@@ -3721,10 +3704,7 @@ fn continuation_waiting_event_round_trips_snapshot() {
     let mut state = session_for_conversation(7);
     let waiting = waiting_projection(7);
 
-    state.apply_event(&AcpEvent::ContinuationWaitingChanged {
-        conversation_id: 7,
-        waiting: Some(waiting.clone()),
-    });
+    state.set_continuation_waiting(7, Some(waiting.clone()));
 
     assert_eq!(state.to_snapshot().waiting_for_subagents, Some(waiting));
 }
@@ -3733,10 +3713,7 @@ fn continuation_waiting_event_round_trips_snapshot() {
 fn continuation_waiting_event_ignores_other_conversation() {
     let mut state = session_for_conversation(7);
 
-    state.apply_event(&AcpEvent::ContinuationWaitingChanged {
-        conversation_id: 8,
-        waiting: Some(waiting_projection(8)),
-    });
+    state.set_continuation_waiting(8, Some(waiting_projection(8)));
 
     assert_eq!(state.to_snapshot().waiting_for_subagents, None);
 }
@@ -3744,15 +3721,9 @@ fn continuation_waiting_event_ignores_other_conversation() {
 #[test]
 fn continuation_waiting_terminal_event_clears_snapshot() {
     let mut state = session_for_conversation(7);
-    state.apply_event(&AcpEvent::ContinuationWaitingChanged {
-        conversation_id: 7,
-        waiting: Some(waiting_projection(7)),
-    });
+    state.set_continuation_waiting(7, Some(waiting_projection(7)));
 
-    state.apply_event(&AcpEvent::ContinuationWaitingChanged {
-        conversation_id: 7,
-        waiting: None,
-    });
+    state.set_continuation_waiting(7, None);
 
     assert_eq!(state.to_snapshot().waiting_for_subagents, None);
 }
@@ -4479,7 +4450,6 @@ async fn delegation_continuation_e2e_prompt_snapshot_marker_and_hidden_from_publ
     let crate::acp::connection::ConnectionCommand::Prompt {
         blocks,
         user_message,
-        mark_awaiting_reply,
         ..
     } = command
     else {
@@ -4489,7 +4459,6 @@ async fn delegation_continuation_e2e_prompt_snapshot_marker_and_hidden_from_publ
         user_message.is_none(),
         "hidden prompt must not carry a public user_message"
     );
-    assert!(mark_awaiting_reply);
     let prompt_text = match blocks.into_iter().next().unwrap() {
         crate::acp::types::PromptInputBlock::Text { text } => text,
         _ => panic!("continuation prompt must be text"),
@@ -4544,13 +4513,10 @@ async fn delegation_continuation_e2e_prompt_snapshot_marker_and_hidden_from_publ
         usage: None,
         duration_ms: None,
         model: None,
-        reasoning_effort: None,
         completed_at: None,
         agent_message_id: None,
-        outcome: None,
-        autonomous_origin: None,
-        generation_ms: None,
-        generation_tokens: None,
+        send_id: None,
+        extension_appended: Vec::new(),
     }];
     filter_internal_continuation_turns(store.as_ref(), 7, &mut turns)
         .await

@@ -656,6 +656,18 @@ pub struct ConnectionManager {
     /// Per-conversation selection persistence: the serialized persister and
     /// the one-writer-per-row authority map (see `acp::selection`).
     pub selection: Arc<crate::acp::selection::SelectionPersister>,
+    /// Continuation store installed by the coordinator before it admits a
+    /// hidden continuation prompt. Shared across `clone_ref`.
+    continuation_store: Arc<
+        std::sync::OnceLock<
+            Arc<dyn crate::acp::delegation::continuation::store::ContinuationStore>,
+        >,
+    >,
+    /// Recovery cards abandon through this service. Shared across `clone_ref`
+    /// so a request task and the manager that installed it see the same store.
+    recovery_authorization_service: Arc<
+        std::sync::OnceLock<Arc<crate::acp::recovery_authorization::RecoveryAuthorizationService>>,
+    >,
 }
 
 /// How many settled questions and plan approvals the manager remembers.
@@ -731,9 +743,23 @@ struct PendingQuestionEntry {
     parent_connection_id: String,
     questions: Vec<QuestionSpec>,
     sender: tokio::sync::oneshot::Sender<QuestionOutcome>,
+    /// Set when this card is a recovery authorization. Settlement persists
+    /// that row before the card is taken down.
+    recovery_authorization_id: Option<String>,
+    /// A resolve or abandon is already in progress. Teardown waits for it.
+    settling: bool,
     /// Withdrawn when the connection asks another question (see
     /// `SessionQuestionAccess::register_yielding_question`).
     yields_to_newer: bool,
+}
+
+enum QuestionSettlementClaim {
+    Missing,
+    InFlight,
+    Claimed {
+        questions: Vec<QuestionSpec>,
+        recovery_authorization_id: Option<String>,
+    },
 }
 
 /// A parked Grok `exit_plan_mode` approval awaiting the user's decision. The
@@ -903,6 +929,8 @@ impl ConnectionManager {
             answers: Arc::new(std::sync::Mutex::new(AnswerLog::default())),
             relocated: Arc::new(std::sync::Mutex::new(Default::default())),
             selection: Arc::new(crate::acp::selection::SelectionPersister::default()),
+            continuation_store: Arc::new(std::sync::OnceLock::new()),
+            recovery_authorization_service: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -924,6 +952,8 @@ impl ConnectionManager {
             answers: self.answers.clone(),
             relocated: self.relocated.clone(),
             selection: self.selection.clone(),
+            continuation_store: self.continuation_store.clone(),
+            recovery_authorization_service: self.recovery_authorization_service.clone(),
         }
     }
 
@@ -1009,6 +1039,8 @@ impl ConnectionManager {
             answers: Arc::new(std::sync::Mutex::new(AnswerLog::default())),
             relocated: Arc::new(std::sync::Mutex::new(Default::default())),
             selection: Arc::new(crate::acp::selection::SelectionPersister::default()),
+            continuation_store: Arc::new(std::sync::OnceLock::new()),
+            recovery_authorization_service: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -5638,7 +5670,7 @@ impl ConnectionManager {
         Some(agent_type)
     }
 
-    pub async fn suspend_for_delegation(
+    pub(crate) async fn suspend_for_delegation(
         &self,
         _connection_id: &str,
         continuation_id: String,
@@ -5653,37 +5685,224 @@ impl ConnectionManager {
         })
     }
 
-    pub async fn admit_delegation_continuation(
+    /// Install the continuation store the admission path reads. A second call
+    /// is a no-op so tests and bootstrap can race the install.
+    pub fn install_continuation_store(
         &self,
-        _request: crate::acp::delegation::continuation::coordinator::ContinuationPromptRequest,
+        store: Arc<dyn crate::acp::delegation::continuation::store::ContinuationStore>,
+    ) {
+        let _ = self.continuation_store.set(store);
+    }
+
+    /// Install the recovery service card abandonment writes through. A second
+    /// call is a no-op so bootstrap and tests can race the install.
+    pub fn install_recovery_authorization_service(
+        &self,
+        service: Arc<crate::acp::recovery_authorization::RecoveryAuthorizationService>,
+    ) {
+        let _ = self.recovery_authorization_service.set(service);
+    }
+
+    /// How many questions are parked on `conn_id`.
+    pub async fn pending_question_count_for_parent(&self, conn_id: &str) -> usize {
+        self.pending_questions
+            .lock()
+            .await
+            .values()
+            .filter(|entry| entry.parent_connection_id == conn_id)
+            .count()
+    }
+
+    pub(crate) async fn admit_delegation_continuation(
+        &self,
+        request: crate::acp::delegation::continuation::coordinator::ContinuationPromptRequest,
     ) -> Result<
         crate::acp::delegation::continuation::coordinator::PromptAdmissionResult,
         crate::acp::delegation::continuation::coordinator::ContinuationError,
     > {
-        Ok(crate::acp::delegation::continuation::coordinator::PromptAdmissionResult::Admitted)
+        use crate::acp::connection::ConnectionCommand;
+        use crate::acp::delegation::continuation::build_continuation_prompt_text;
+        use crate::acp::delegation::continuation::coordinator::{
+            ContinuationError, PromptAdmissionResult,
+        };
+        use crate::acp::delegation::continuation::store::{ContinuationPatch, FieldPatch};
+        use crate::acp::delegation::continuation::types::ContinuationState;
+        use crate::acp::session_state::InternalPromptAdmission;
+        use crate::acp::types::PromptInputBlock;
+
+        let (prompt_lock, cmd_tx, state_arc) = {
+            let connections = self.connections.lock().await;
+            let connection = connections
+                .get(&request.parent_connection_id)
+                .ok_or(ContinuationError::ParentUnavailable)?;
+            (
+                connection.prompt_lock.clone(),
+                connection.cmd_tx.clone(),
+                connection.state.clone(),
+            )
+        };
+        let _prompt_guard = prompt_lock.lock().await;
+        let store = self
+            .continuation_store
+            .get()
+            .cloned()
+            .ok_or(ContinuationError::StateConflict)?;
+        let row = store
+            .load(request.origin.continuation_id())
+            .await?
+            .ok_or(ContinuationError::StateConflict)?;
+        if row.generation != request.continuation_generation
+            || row.state != ContinuationState::Resuming
+            || row.parent_connection_id.as_deref() != Some(request.parent_connection_id.as_str())
+            || row.parent_conversation_id != request.parent_conversation_id
+            || row.parent_session_id != request.parent_session_id
+            || row.parent_turn_generation != request.suspended_turn_generation
+            || request.origin.generation() != request.continuation_generation
+            || row.internal_prompt_id != request.origin.internal_prompt_id()
+            || row.internal_prompt_marker != request.origin.internal_prompt_marker()
+            || row.wake_reason != Some(request.origin.wake_reason())
+        {
+            return Err(ContinuationError::StateConflict);
+        }
+
+        {
+            let state = state_arc.read().await;
+            let identity_matches = state.connection_id == request.parent_connection_id
+                && state.conversation_id == Some(request.parent_conversation_id)
+                && state.external_id.as_deref() == Some(request.parent_session_id.as_str())
+                && state.last_suspended_turn_generation == Some(request.suspended_turn_generation);
+            if !identity_matches {
+                return Err(ContinuationError::ParentIdentityChanged);
+            }
+            if row.prompt_admitted_at.is_some() {
+                let same_admission =
+                    state
+                        .last_internal_prompt_admission
+                        .as_ref()
+                        .is_some_and(|admission| {
+                            admission.continuation_id == request.origin.continuation_id()
+                                && admission.continuation_generation
+                                    == request.continuation_generation
+                                && admission.internal_prompt_id
+                                    == request.origin.internal_prompt_id()
+                        });
+                return if same_admission {
+                    Ok(PromptAdmissionResult::AlreadyAdmitted)
+                } else {
+                    Err(ContinuationError::StateConflict)
+                };
+            }
+            if state.parent_turn_generation != request.suspended_turn_generation {
+                return Err(ContinuationError::StateConflict);
+            }
+            if state.turn_in_flight {
+                return Err(ContinuationError::PromptBusy);
+            }
+        }
+
+        let prompt_text = build_continuation_prompt_text(&request.origin, &request.snapshot)
+            .map_err(|_| {
+                ContinuationError::PromptDelivery(AcpError::protocol(
+                    "continuation prompt serialization failed",
+                ))
+            })?;
+        let permit = cmd_tx
+            .reserve()
+            .await
+            .map_err(|_| ContinuationError::PromptDelivery(AcpError::ProcessExited))?;
+
+        let mut state = state_arc.write().await;
+        if state.connection_id != request.parent_connection_id
+            || state.conversation_id != Some(request.parent_conversation_id)
+            || state.external_id.as_deref() != Some(request.parent_session_id.as_str())
+            || state.last_suspended_turn_generation != Some(request.suspended_turn_generation)
+            || state.parent_turn_generation != request.suspended_turn_generation
+        {
+            return Err(ContinuationError::StateConflict);
+        }
+        if state.turn_in_flight {
+            return Err(ContinuationError::PromptBusy);
+        }
+        let turn_generation = state
+            .parent_turn_generation
+            .checked_add(1)
+            .ok_or(ContinuationError::StateConflict)?;
+        let admitted = store
+            .cas_transition(
+                request.origin.continuation_id(),
+                request.continuation_generation,
+                request.expected_version,
+                ContinuationState::Resuming,
+                ContinuationPatch {
+                    state: ContinuationState::Resuming,
+                    wake_reason: FieldPatch::Keep,
+                    suspend_requested_at: FieldPatch::Keep,
+                    suspended_at: FieldPatch::Keep,
+                    wake_claimed_at: FieldPatch::Keep,
+                    prompt_admitted_at: FieldPatch::Set(request.admitted_at),
+                    finished_at: FieldPatch::Keep,
+                    failure_code: FieldPatch::Keep,
+                },
+            )
+            .await?
+            .ok_or(ContinuationError::StateConflict)?;
+        state.last_internal_prompt_admission = Some(InternalPromptAdmission {
+            continuation_id: admitted.continuation_id,
+            continuation_generation: admitted.generation,
+            internal_prompt_id: request.origin.internal_prompt_id().to_string(),
+            admitted_turn_generation: turn_generation,
+        });
+        state.parent_turn_generation = turn_generation;
+        state.active_turn_generation = Some(turn_generation);
+        state.turn_in_flight = true;
+        state.active_provider_turn_id = None;
+        permit.send(ConnectionCommand::Prompt {
+            blocks: vec![PromptInputBlock::Text { text: prompt_text }],
+            user_message: None,
+            internal_suffix: Vec::new(),
+            reply_token: None,
+            receipt: None,
+            extension_frames: Vec::new(),
+            origin: None,
+        });
+        Ok(PromptAdmissionResult::Admitted)
     }
 
     pub async fn register_recovery_question(
         &self,
-        _parent_conversation_id: i32,
-        _authorization_id: String,
+        parent_conversation_id: i32,
+        authorization_id: String,
         questions: Vec<crate::acp::question::QuestionSpec>,
     ) -> Result<crate::acp::question::RegisteredQuestion, AcpError> {
-        let (_tx, answer_rx) = tokio::sync::oneshot::channel();
-        Ok(crate::acp::question::RegisteredQuestion {
-            question_id: questions
-                .first()
-                .map(|question| question.id.clone())
-                .unwrap_or_default(),
-            answer_rx,
-        })
+        let Some(conn_id) = self
+            .find_connection_by_conversation_id(parent_conversation_id)
+            .await
+        else {
+            return Err(AcpError::protocol(
+                "recovery parent connection is unavailable",
+            ));
+        };
+        self.register_question_with(&conn_id, questions, Some(authorization_id), false)
+            .await
+            .ok_or_else(|| AcpError::protocol("recovery question channel is occupied"))
     }
 
     pub async fn abandon_recovery_question_until_terminal(
         &self,
-        _authorization_id: &str,
-        _question_id: &str,
+        authorization_id: &str,
+        question_id: &str,
     ) -> Result<(), crate::acp::recovery_authorization::RecoveryAuthorizationError> {
+        let Some(service) = self.recovery_authorization_service.get().cloned() else {
+            return Err(
+                crate::acp::recovery_authorization::RecoveryAuthorizationError::ChallengeConflict,
+            );
+        };
+        // The card stays up while abandonment is retrying. Clear it only after
+        // the row is terminal so a dropped request cannot hide a pending grant.
+        service
+            .abandon_until_terminal(authorization_id, Some(question_id))
+            .await?;
+        self.cancel_question("", question_id).await;
         Ok(())
     }
 
@@ -6456,7 +6675,8 @@ impl ConnectionManager {
         conn_id: &str,
         questions: Vec<QuestionSpec>,
     ) -> Option<RegisteredQuestion> {
-        self.register_question_with(conn_id, questions, false).await
+        self.register_question_with(conn_id, questions, None, false)
+            .await
     }
 
     /// [`Self::register_question`] for a question that gives way to the next
@@ -6467,13 +6687,15 @@ impl ConnectionManager {
         conn_id: &str,
         questions: Vec<QuestionSpec>,
     ) -> Option<RegisteredQuestion> {
-        self.register_question_with(conn_id, questions, true).await
+        self.register_question_with(conn_id, questions, None, true)
+            .await
     }
 
     async fn register_question_with(
         &self,
         conn_id: &str,
         questions: Vec<QuestionSpec>,
+        recovery_authorization_id: Option<String>,
         yields_to_newer: bool,
     ) -> Option<RegisteredQuestion> {
         // Defense-in-depth: the companion validates, but the broker socket is
@@ -6510,6 +6732,8 @@ impl ConnectionManager {
                     parent_connection_id: conn_id.to_string(),
                     questions: questions.clone(),
                     sender: tx,
+                    recovery_authorization_id,
+                    settling: false,
                     yields_to_newer,
                 },
             );
@@ -6674,6 +6898,16 @@ impl ConnectionManager {
         question_id: &str,
         answer: QuestionAnswer,
     ) -> Result<(), AcpError> {
+        let recovery = {
+            let reg = self.pending_questions.lock().await;
+            reg.get(question_id)
+                .and_then(|entry| entry.recovery_authorization_id.clone())
+        };
+        if recovery.is_some() {
+            // The grant is durable before the card comes down. A failed write
+            // leaves the question parked so the same answer can be retried.
+            return self.answer_recovery_question(question_id, answer).await;
+        }
         // Already answered / canceled / gone elsewhere — idempotent success.
         self.answer_question_from(
             conn_id,
@@ -6683,6 +6917,109 @@ impl ConnectionManager {
         )
         .await;
         Ok(())
+    }
+
+    async fn answer_recovery_question(
+        &self,
+        question_id: &str,
+        answer: QuestionAnswer,
+    ) -> Result<(), AcpError> {
+        let (questions, authorization_id) = match self.claim_question_settlement(question_id).await
+        {
+            QuestionSettlementClaim::Missing => return Ok(()),
+            QuestionSettlementClaim::InFlight => {
+                return Err(AcpError::protocol(
+                    "question settlement is already in progress",
+                ));
+            }
+            QuestionSettlementClaim::Claimed {
+                questions,
+                recovery_authorization_id,
+            } => (questions, recovery_authorization_id),
+        };
+        let outcome = build_outcome(&questions, &answer);
+        let Some(authorization_id) = authorization_id else {
+            self.finish_question_settlement(question_id, Some(outcome))
+                .await;
+            return Ok(());
+        };
+        let Some(service) = self.recovery_authorization_service.get().cloned() else {
+            self.release_question_settlement(question_id).await;
+            return Err(AcpError::protocol(
+                "recovery authorization service is unavailable",
+            ));
+        };
+        let manager = self.clone_ref();
+        let question_id = question_id.to_string();
+        // Detached from the caller: aborting the HTTP answer must not roll
+        // back a resolve that already started.
+        let admission = tokio::spawn(async move {
+            if let Err(error) = service
+                .resolve_question(&authorization_id, outcome.clone())
+                .await
+            {
+                manager.release_question_settlement(&question_id).await;
+                return Err(AcpError::protocol(error.to_string()));
+            }
+            manager
+                .finish_question_settlement(&question_id, Some(outcome))
+                .await;
+            Ok(())
+        })
+        .await;
+        match admission {
+            Ok(result) => result,
+            Err(error) => Err(AcpError::protocol(error.to_string())),
+        }
+    }
+
+    async fn claim_question_settlement(&self, question_id: &str) -> QuestionSettlementClaim {
+        let mut pending = self.pending_questions.lock().await;
+        let Some(entry) = pending.get_mut(question_id) else {
+            return QuestionSettlementClaim::Missing;
+        };
+        if entry.settling {
+            return QuestionSettlementClaim::InFlight;
+        }
+        entry.settling = true;
+        QuestionSettlementClaim::Claimed {
+            questions: entry.questions.clone(),
+            recovery_authorization_id: entry.recovery_authorization_id.clone(),
+        }
+    }
+
+    async fn release_question_settlement(&self, question_id: &str) {
+        if let Some(entry) = self.pending_questions.lock().await.get_mut(question_id) {
+            entry.settling = false;
+        }
+    }
+
+    async fn finish_question_settlement(
+        &self,
+        question_id: &str,
+        outcome: Option<QuestionOutcome>,
+    ) {
+        let entry = self.pending_questions.lock().await.remove(question_id);
+        let Some(entry) = entry else {
+            return;
+        };
+        if let Some(outcome) = outcome {
+            let _ = entry.sender.send(outcome);
+        }
+        if let Some((state, emitter)) = self
+            .get_state_and_emitter(&entry.parent_connection_id)
+            .await
+        {
+            emit_with_state(
+                &state,
+                &emitter,
+                AcpEvent::QuestionResolved {
+                    question_id: question_id.to_string(),
+                    resolution: None,
+                },
+            )
+            .await;
+        }
     }
 
     /// Answer a pending question as `origin` — the one point every answer

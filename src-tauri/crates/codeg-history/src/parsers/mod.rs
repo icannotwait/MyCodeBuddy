@@ -107,7 +107,7 @@ impl ExternalSource {
 /// environment (honoring `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, etc.). Sources
 /// whose root does not exist are still listed; callers skip missing roots.
 pub fn external_transcript_sources() -> Vec<ExternalSource> {
-    let mut sources = vec![
+    let sources = vec![
         ExternalSource {
             agent: "claude",
             root: claude::resolve_claude_config_dir().join("projects"),

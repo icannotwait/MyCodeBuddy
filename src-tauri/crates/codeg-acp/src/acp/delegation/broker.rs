@@ -1054,6 +1054,7 @@ fn continue_store_error(
 ///
 /// Returns the source lineage root when the request is a valid replacement.
 /// A non-replacement request returns `Ok(None)` and does not touch the store.
+#[allow(clippy::result_large_err)]
 async fn replacement_lineage_or_reject(
     runs: &crate::acp::delegation::run_store::RunStore,
     req: &DelegationRequest,
@@ -1646,6 +1647,7 @@ struct ClaimedBlocks {
 /// AFTER the lock is released, so a status query never nests the pending lock
 /// inside another await. This is the same lock-ordering the single-task path
 /// has always used; batching just captures it per id.
+#[derive(Clone)]
 enum StatusClass {
     /// Terminal/owned-cached, or a cross-parent `unknown` — the report is final.
     Settled(DelegationTaskReport),
@@ -2006,6 +2008,9 @@ pub struct DelegationBroker {
     /// Durable task rows used by startup reconciliation. Absent until a caller
     /// layers one on with [`Self::with_task_store`].
     task_store: Option<Arc<dyn crate::acp::delegation::store::DelegationTaskStore>>,
+    /// Open child questions Join treats as immediately ready. Defaults to a
+    /// no-op store; continuation tests install [`Self::with_attention_store`].
+    attention_store: Arc<dyn crate::acp::delegation::attention::DelegationAttentionStore>,
 }
 
 /// Session-reuse fields that ride along with a [`DelegationRequest`].
@@ -2099,6 +2104,9 @@ impl DelegationBroker {
             block_resurface: BLOCK_RESURFACE_INTERVAL,
             run_store: None,
             task_store: None,
+            attention_store: Arc::new(
+                crate::acp::delegation::attention::NoopDelegationAttentionStore,
+            ),
         }
     }
 
@@ -2150,6 +2158,15 @@ impl DelegationBroker {
 
     pub fn run_store(&self) -> Option<&Arc<crate::acp::delegation::run_store::RunStore>> {
         self.run_store.as_ref()
+    }
+
+    /// Open-attention source for [`Self::evaluate_join_snapshot`].
+    pub fn with_attention_store(
+        mut self,
+        store: Arc<dyn crate::acp::delegation::attention::DelegationAttentionStore>,
+    ) -> Self {
+        self.attention_store = store;
+        self
     }
 
     /// Continuation entry used by session reuse and the completion protocol.
@@ -3439,11 +3456,8 @@ impl DelegationBroker {
                     &intent,
                 )
                 .await;
-            match consumed {
-                Err(error) => {
-                    return Some(ticket_consume_report(dispatch.inner.agent_type, error));
-                }
-                Ok(_) => {}
+            if let Err(error) = consumed {
+                return Some(ticket_consume_report(dispatch.inner.agent_type, error));
             }
             let projection = crate::acp::delegation::run_store::DispatchIntentReplayProjection {
                 request_fingerprint: request_fingerprint.clone(),
@@ -4825,9 +4839,16 @@ impl DelegationBroker {
     pub async fn cancel_by_parent_turn(
         &self,
         parent_connection_id: &str,
-        _reason: crate::acp::delegation::types::ParentTurnEndReason,
+        reason: crate::acp::delegation::types::ParentTurnEndReason,
     ) {
-        self.detach_parent_turn(parent_connection_id).await;
+        let drained = self
+            .drain_for_parent_cancel(parent_connection_id, true)
+            .await;
+        let broker = self.clone();
+        tokio::spawn(async move {
+            broker.settle_drained_tasks(&drained, reason, None).await;
+            broker.finalize_parent_cancel(drained).await;
+        });
     }
 
     pub async fn cancel_by_parent_turn_inline(
@@ -4835,8 +4856,11 @@ impl DelegationBroker {
         parent_connection_id: &str,
         reason: crate::acp::delegation::types::ParentTurnEndReason,
     ) {
-        self.cancel_by_parent_turn(parent_connection_id, reason)
+        let drained = self
+            .drain_for_parent_cancel(parent_connection_id, true)
             .await;
+        self.settle_drained_tasks(&drained, reason, None).await;
+        self.finalize_parent_cancel(drained).await;
     }
 
     pub async fn cancel_by_parent_with_context(
@@ -4844,32 +4868,132 @@ impl DelegationBroker {
         parent_connection_id: &str,
         context: crate::acp::termination::ParentEndContext,
     ) {
-        self.cancel_by_parent_turn(parent_connection_id, context.reason)
+        let drained = self
+            .drain_for_parent_cancel(parent_connection_id, false)
             .await;
+        self.settle_drained_tasks(&drained, context.reason, Some(context.termination))
+            .await;
+        self.finalize_parent_cancel(drained).await;
     }
 
     pub fn join_notifier(&self) -> std::sync::Arc<tokio::sync::Notify> {
         self.result_notify.clone()
     }
 
-    pub async fn evaluate_join_snapshot(
+    pub(crate) async fn evaluate_join_snapshot(
         &self,
-        _parent_connection_id: &str,
-        _parent_conversation_id: i32,
-        _task_ids: &[String],
+        parent_connection_id: &str,
+        parent_conversation_id: i32,
+        task_ids: &[String],
     ) -> JoinEvaluation {
-        JoinEvaluation::Waiting(
-            crate::acp::delegation::types::DelegationStatusBatch::legacy(Vec::new()),
-        )
+        let classes: Vec<StatusClass> = {
+            let inner = self.pending.inner.lock().await;
+            task_ids
+                .iter()
+                .map(|id| classify_locked(&inner, parent_connection_id, id))
+                .collect()
+        };
+        let class_views = classes.clone();
+        let tasks = self
+            .assemble_reports(
+                Some(parent_conversation_id),
+                task_ids,
+                classes,
+                std::iter::repeat_with(|| None)
+                    .take(task_ids.len())
+                    .collect(),
+            )
+            .await;
+        let mut attention_requests = match self
+            .attention_store
+            .list_open_for_tasks(parent_conversation_id, task_ids)
+            .await
+        {
+            Ok(requests) => requests,
+            Err(_) => {
+                tracing::error!(target: "codeg_lib::acp::delegation::broker", "[delegation] Join attention snapshot failed");
+                return JoinEvaluation::Ready(
+                    crate::acp::delegation::types::DelegationStatusBatch::joined(
+                        tasks,
+                        crate::acp::delegation::types::DelegationWakeReason::Unavailable,
+                        Vec::new(),
+                    ),
+                );
+            }
+        };
+        attention_requests.retain(|request| {
+            tasks.iter().any(|task| {
+                task.task_id.as_deref() == Some(request.task_id.as_str())
+                    && task.status == TaskStatus::Running
+            })
+        });
+        let unavailable = tasks.iter().any(|task| task.status == TaskStatus::Unknown)
+            || class_views.iter().zip(&tasks).any(|(class, task)| {
+                matches!(class, StatusClass::NotInMemory) && task.status == TaskStatus::Running
+            });
+        if !attention_requests.is_empty() {
+            return JoinEvaluation::Ready(
+                crate::acp::delegation::types::DelegationStatusBatch::joined(
+                    tasks,
+                    crate::acp::delegation::types::DelegationWakeReason::AttentionRequired,
+                    attention_requests,
+                ),
+            );
+        }
+        if tasks.iter().all(|task| {
+            matches!(
+                task.status,
+                TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Canceled
+            )
+        }) {
+            return JoinEvaluation::Ready(
+                crate::acp::delegation::types::DelegationStatusBatch::joined(
+                    tasks,
+                    crate::acp::delegation::types::DelegationWakeReason::AllTerminal,
+                    Vec::new(),
+                ),
+            );
+        }
+        if unavailable {
+            return JoinEvaluation::Ready(
+                crate::acp::delegation::types::DelegationStatusBatch::joined(
+                    tasks,
+                    crate::acp::delegation::types::DelegationWakeReason::Unavailable,
+                    Vec::new(),
+                ),
+            );
+        }
+        JoinEvaluation::Waiting(crate::acp::delegation::types::DelegationStatusBatch::legacy(tasks))
     }
 
     pub async fn backfill_identityless_match_key(
         &self,
-        _parent_connection_id: &str,
-        _tool_call_id: &str,
-        _match_key: DelegationMatchKey,
+        parent_connection_id: &str,
+        tool_call_id: &str,
+        recovered_key: DelegationMatchKey,
     ) -> IdentitylessBackfillResult {
-        IdentitylessBackfillResult::Stale
+        let mut map = self.tool_calls.inner.lock().await;
+        let Some(bucket) = map.get_mut(parent_connection_id) else {
+            return IdentitylessBackfillResult::Stale;
+        };
+        let Some(existing) = bucket
+            .pending
+            .iter_mut()
+            .find(|pending| pending.tool_call_id == tool_call_id)
+        else {
+            return IdentitylessBackfillResult::Stale;
+        };
+        if !existing.identityless {
+            return IdentitylessBackfillResult::Stale;
+        }
+        match &existing.match_key {
+            None => {
+                existing.match_key = Some(recovered_key);
+                IdentitylessBackfillResult::Applied
+            }
+            Some(current) if current == &recovered_key => IdentitylessBackfillResult::Same,
+            Some(_) => IdentitylessBackfillResult::Conflict,
+        }
     }
 
     /// Turn-scoped **detach** for a parent turn that just ended without
@@ -5014,6 +5138,54 @@ impl DelegationBroker {
         for (task, duration_ms) in drained {
             // A turn was in flight → cancel + disconnect.
             self.teardown_canceled_child(&task, duration_ms, true).await;
+        }
+    }
+
+    /// Persist a canceled terminal row for each drained child before the
+    /// continuation coordinator writes its own terminal CAS.
+    async fn settle_drained_tasks(
+        &self,
+        drained: &[(RunningTask, u64)],
+        reason: crate::acp::delegation::types::ParentTurnEndReason,
+        termination: Option<crate::acp::termination::AcpTerminationSummaryV1>,
+    ) {
+        let Some(store) = self.task_store.clone() else {
+            return;
+        };
+        let finished_at = chrono::Utc::now();
+        let prompt_may_have_executed = matches!(
+            reason,
+            crate::acp::delegation::types::ParentTurnEndReason::ParentCanceled
+                | crate::acp::delegation::types::ParentTurnEndReason::JoinAbandoned
+        );
+        let termination = termination.unwrap_or_else(|| {
+            crate::acp::termination::ParentEndContext::legacy(
+                reason,
+                finished_at,
+                prompt_may_have_executed,
+            )
+            .termination
+        });
+        for (task, _) in drained {
+            let evidence = crate::acp::termination::DelegationTerminationAuditV1::new(
+                termination.clone(),
+                crate::db::entities::delegation_task_run::DelegationRunStatus::Running,
+                crate::db::entities::delegation_task_run::AdmissionClass::NormalRevision,
+                Some(task.parent_tool_use_id.clone()),
+                Some(task.child_connection_id.clone()),
+            );
+            let write = crate::acp::delegation::store::TerminalTaskWrite::canceled(
+                reason.error_code(),
+                finished_at,
+                evidence,
+            );
+            if let Err(error) = store.settle(&task.task_id, write).await {
+                tracing::warn!(
+                    task_id = %task.task_id,
+                    error = %error,
+                    "[delegation] parent-end durable settle failed"
+                );
+            }
         }
     }
 
@@ -6414,6 +6586,58 @@ impl DelegationBroker {
             .keys()
             .next()
             .cloned()
+    }
+
+    /// Insert a live running task without spawning. Continuation tests complete
+    /// or join this row; the child id matches `complete_call`'s conversation 99.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn seed_live_task_for_test(
+        &self,
+        parent_connection_id: &str,
+        task_id: &str,
+    ) -> String {
+        let mut inner = self.pending.inner.lock().await;
+        let child_connection_id = format!("child-of-{task_id}");
+        inner.running.insert(
+            task_id.to_string(),
+            RunningTask {
+                child_connection_id,
+                child_conversation_id: 99,
+                parent_connection_id: parent_connection_id.to_string(),
+                parent_tool_use_id: format!("pt-{task_id}"),
+                agent_type: AgentType::ClaudeCode,
+                assistant: None,
+                task_preview: "test task".into(),
+                task_id: task_id.to_string(),
+                external_handle: None,
+                started_at: Instant::now(),
+                last_surfaced_block: None,
+            },
+        );
+        task_id.to_string()
+    }
+
+    /// Drop a seeded live task without durable settlement.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn forget_live_task_for_test(&self, task_id: &str) -> bool {
+        let removed = self
+            .pending
+            .inner
+            .lock()
+            .await
+            .running
+            .remove(task_id)
+            .is_some();
+        if removed {
+            self.result_notify.notify_waiters();
+        }
+        removed
+    }
+
+    /// Wake Join waiters as if an attention transition fired.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn notify_attention_changed_for_test(&self) {
+        self.result_notify.notify_waiters();
     }
 }
 

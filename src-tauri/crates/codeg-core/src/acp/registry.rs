@@ -824,10 +824,14 @@ pub fn get_agent_meta(agent_type: AgentType) -> AcpAgentMeta {
             .or_else(|| extension_agent_meta(id))
             .unwrap_or_else(|| crate::acp::custom_registry::unregistered_meta(id));
     }
-    debug_assert_eq!(
-        from_registry_id(registry_id_for(agent_type)),
-        Some(agent_type)
-    );
+    // OpenClaw stays as a match arm so existing matches compile, but its
+    // registry id does not round-trip: the fork does not register it.
+    if !matches!(agent_type, AgentType::OpenClaw) {
+        debug_assert_eq!(
+            from_registry_id(registry_id_for(agent_type)),
+            Some(agent_type)
+        );
+    }
     match agent_type {
         AgentType::ClaudeCode => AcpAgentMeta {
             agent_type,

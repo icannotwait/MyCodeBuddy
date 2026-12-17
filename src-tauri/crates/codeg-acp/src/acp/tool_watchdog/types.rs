@@ -756,13 +756,8 @@ mod tests {
             cancellation_scope: Some(CancellationScope::Delegation),
             error_code: Some("timed_out".into()),
         };
-        let event = crate::acp::types::AcpEvent::ToolWatchdogChanged {
-            projection: proj.clone(),
-        };
-
         let payloads = [
             serde_json::to_value(&proj).expect("proj"),
-            serde_json::to_value(&event).expect("event"),
             serde_json::to_value(ToolWatchdogSettings::default()).expect("settings"),
         ];
 
@@ -798,11 +793,10 @@ mod tests {
         }
 
         // Scope is a coarse enum name only — never a resource id.
-        let event_v = serde_json::to_value(&event).expect("event value");
-        assert_eq!(event_v["type"], "tool_watchdog_changed");
-        assert_eq!(event_v["projection"]["cancellation_scope"], "delegation");
-        assert_eq!(event_v["projection"]["tool_title"], "delegation");
-        assert!(event_v.get("tool_call_id").is_none());
+        let proj_v = serde_json::to_value(&proj).expect("proj value");
+        assert_eq!(proj_v["cancellation_scope"], "delegation");
+        assert_eq!(proj_v["tool_title"], "delegation");
+        assert!(proj_v.get("tool_call_id").is_none());
     }
 
     fn assert_no_forbidden_keys(value: &Value, forbidden: &[&str]) {

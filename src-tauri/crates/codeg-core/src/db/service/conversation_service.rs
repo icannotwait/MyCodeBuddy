@@ -316,6 +316,7 @@ async fn create_inner(
         .and_then(|v| v.as_str().map(String::from))
         .unwrap_or_default();
     let now = Utc::now();
+    let has_delegation = delegation.is_some();
     let (parent_id, parent_tool_use_id, delegation_call_id, assistant) = match delegation {
         Some(link) => (
             Some(link.parent_conversation_id),
@@ -352,9 +353,13 @@ async fn create_inner(
         parent_tool_use_id: Set(parent_tool_use_id),
         delegation_call_id: Set(delegation_call_id),
         delegation_route_override: Set(None),
-        delegation_task_status: Set(None),
+        // An accepted child is running from the insert. `started_at` equals
+        // `created_at`, which reconciliation treats as a synthetic start.
+        delegation_task_status: Set(
+            has_delegation.then_some(conversation::DelegationTaskStatus::Running)
+        ),
         delegation_error_code: Set(None),
-        delegation_started_at: Set(None),
+        delegation_started_at: Set(has_delegation.then_some(now)),
         delegation_finished_at: Set(None),
         delegation_tool_call_count: Set(None),
         delegation_edit_tool_call_count: Set(None),
@@ -2380,7 +2385,9 @@ pub async fn terminalize_provisional_child(
     };
     let mut active: conversation::ActiveModel = row.into();
     active.delegation_task_status = Set(Some(conversation::DelegationTaskStatus::Failed));
+    active.delegation_error_code = Set(Some(PROVISIONAL_ADMISSION_REJECTED.to_string()));
     active.delegation_finished_at = Set(Some(Utc::now()));
+    active.status = Set(conversation::ConversationStatus::Cancelled);
     active.update(conn).await?;
     Ok(())
 }

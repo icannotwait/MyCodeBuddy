@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use tokio::sync::oneshot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

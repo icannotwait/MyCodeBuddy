@@ -471,13 +471,10 @@ mod tests {
             usage: None,
             duration_ms: None,
             model: None,
-            reasoning_effort: None,
             completed_at: None,
             agent_message_id: None,
-            outcome: None,
-            autonomous_origin: None,
-            generation_ms: None,
-            generation_tokens: None,
+            send_id: None,
+            extension_appended: Vec::new(),
         };
 
         let capped = cap_normalized_turn_payload(turn).expect("retain a bounded prefix");

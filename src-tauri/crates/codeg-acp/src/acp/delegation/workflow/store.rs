@@ -8841,7 +8841,7 @@ mod tests {
             sea_orm::DbErr::TryIntoErr {
                 from: "String",
                 into: "CompletionProtocolMode",
-                source: Box::new(std::io::Error::new(
+                source: std::sync::Arc::new(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "unknown enum value",
                 )),
