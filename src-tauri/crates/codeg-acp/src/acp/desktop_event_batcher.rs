@@ -164,7 +164,6 @@ impl OutstandingEnvelopes {
 /// enter the stream. Grace extensions may batch with content (not listed).
 /// Tool calls and tool updates are intentionally excluded.
 pub(crate) fn is_flush_sensitive(event: &AcpEvent) -> bool {
-    use crate::acp::tool_watchdog::ToolWatchdogPhase;
     match event {
         AcpEvent::PermissionRequest { .. }
         | AcpEvent::PermissionQueueDepth { .. }
@@ -172,13 +171,6 @@ pub(crate) fn is_flush_sensitive(event: &AcpEvent) -> bool {
         | AcpEvent::TurnComplete { .. }
         | AcpEvent::Error { .. }
         | AcpEvent::SessionLoadFailed { .. } => true,
-        AcpEvent::ToolWatchdogChanged { projection } => matches!(
-            projection.phase,
-            ToolWatchdogPhase::Warning
-                | ToolWatchdogPhase::Cancelling
-                | ToolWatchdogPhase::TimedOut
-                | ToolWatchdogPhase::Cleared
-        ),
         _ => false,
     }
 }
@@ -1247,91 +1239,11 @@ mod tests {
         }));
     }
 
-    fn watchdog_projection(
-        phase: crate::acp::tool_watchdog::ToolWatchdogPhase,
-    ) -> crate::acp::tool_watchdog::ToolWatchdogProjection {
-        use crate::acp::tool_watchdog::{CancellationScope, ToolCategory, ToolWatchdogProjection};
-        ToolWatchdogProjection {
-            lease_id: "lease-1".into(),
-            version: 3,
-            tool_title: ToolCategory::Terminal,
-            phase,
-            last_progress_at: "2026-07-22T12:00:00Z".into(),
-            transition_at: "2026-07-22T12:10:00Z".into(),
-            transition_seq: 0,
-            grace_deadline: Some("2026-07-22T12:20:00Z".into()),
-            cancellation_scope: Some(CancellationScope::Terminal),
-            error_code: None,
-        }
-    }
-
-    fn watchdog_changed(
-        seq: u64,
-        phase: crate::acp::tool_watchdog::ToolWatchdogPhase,
-    ) -> TestEnvelope {
-        test_envelope(
-            "c1",
-            seq,
-            AcpEvent::ToolWatchdogChanged {
-                projection: watchdog_projection(phase),
-            },
-            1,
-        )
-    }
-
     #[test]
     fn permission_queue_depth_is_flush_sensitive() {
         assert!(is_flush_sensitive(&AcpEvent::PermissionQueueDepth {
             depth: 2,
         }));
-    }
-
-    #[test]
-    fn tool_watchdog_warning_cancelling_timed_out_cleared_are_flush_sensitive() {
-        use crate::acp::tool_watchdog::ToolWatchdogPhase;
-
-        assert!(is_flush_sensitive(&AcpEvent::ToolWatchdogChanged {
-            projection: watchdog_projection(ToolWatchdogPhase::Warning),
-        }));
-        assert!(is_flush_sensitive(&AcpEvent::ToolWatchdogChanged {
-            projection: watchdog_projection(ToolWatchdogPhase::Cancelling),
-        }));
-        assert!(is_flush_sensitive(&AcpEvent::ToolWatchdogChanged {
-            projection: watchdog_projection(ToolWatchdogPhase::TimedOut),
-        }));
-        assert!(is_flush_sensitive(&AcpEvent::ToolWatchdogChanged {
-            projection: watchdog_projection(ToolWatchdogPhase::Cleared),
-        }));
-        // Grace may batch with content; countdown is client-side only.
-        assert!(!is_flush_sensitive(&AcpEvent::ToolWatchdogChanged {
-            projection: watchdog_projection(ToolWatchdogPhase::Grace),
-        }));
-    }
-
-    #[tokio::test]
-    async fn tool_watchdog_cleared_flushes_with_preceding_events() {
-        use crate::acp::tool_watchdog::ToolWatchdogPhase;
-
-        assert_control_flushes_with_preceding_events(watchdog_changed(
-            3,
-            ToolWatchdogPhase::Cleared,
-        ))
-        .await;
-        assert_control_flushes_with_preceding_events(watchdog_changed(
-            3,
-            ToolWatchdogPhase::Warning,
-        ))
-        .await;
-        assert_control_flushes_with_preceding_events(watchdog_changed(
-            3,
-            ToolWatchdogPhase::Cancelling,
-        ))
-        .await;
-        assert_control_flushes_with_preceding_events(watchdog_changed(
-            3,
-            ToolWatchdogPhase::TimedOut,
-        ))
-        .await;
     }
 
     #[test]

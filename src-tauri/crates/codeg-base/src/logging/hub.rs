@@ -145,7 +145,7 @@ pub fn log_hub() -> Option<&'static Arc<LogHub>> {
 impl LogHub {
     /// Build and install the global hub. Idempotent: a second call is ignored,
     /// so a stray re-init can't swap the live instance.
-    pub(crate) fn install(reload: ReloadHandle) {
+    pub fn install(reload: ReloadHandle) {
         let hub = Arc::new(Self {
             seq: AtomicU64::new(0),
             buffer: Mutex::new(RingBuffer::new()),

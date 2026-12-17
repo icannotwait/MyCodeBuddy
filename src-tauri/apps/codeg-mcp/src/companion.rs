@@ -5227,12 +5227,12 @@ mod tests {
             codeg_protocol::models::agent::BUILTIN_AGENT_TYPES.len()
         );
         assert_eq!(agents[0], "claude_code");
-        assert_eq!(agents[14], "antigravity");
-        assert_eq!(agents[15], "kiro");
-        assert_eq!(agents[16], "zcode");
-        assert_eq!(agents[17], "trae");
-        assert_eq!(agents[18], "command_code");
-        assert_eq!(agents[19], "minimax_code");
+        assert_eq!(agents[13], "antigravity");
+        assert_eq!(agents[14], "kiro");
+        assert_eq!(agents[15], "zcode");
+        assert_eq!(agents[16], "trae");
+        assert_eq!(agents[17], "command_code");
+        assert_eq!(agents[18], "minimax_code");
     }
 
     #[tokio::test]
@@ -9156,7 +9156,7 @@ mod tests {
         assert_eq!(delegate, embedded_delegate_schema());
         assert_eq!(
             delegate["inputSchema"]["required"],
-            json!(["agent_type", "task"])
+            json!(["agent_type", "task", "correlation_id"])
         );
         assert_eq!(
             *seen.lock().await,

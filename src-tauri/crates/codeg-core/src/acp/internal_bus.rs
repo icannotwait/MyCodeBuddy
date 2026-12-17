@@ -118,6 +118,24 @@ pub struct EventBusMetrics {
     /// stall their worker (typically a SQLite contention pattern). Distinct
     /// from `lagged_count` (bus-level event loss).
     pub worker_queue_full_count: AtomicU64,
+    /// Desktop batcher: `try_send` found the queue full.
+    pub desktop_queue_full_count: AtomicU64,
+    /// Desktop batcher: a batch or legacy emit was attempted.
+    pub desktop_emit_attempt_count: AtomicU64,
+    /// Desktop batcher: a batch or legacy emit returned an error.
+    pub desktop_emit_failure_count: AtomicU64,
+    /// Desktop batcher: the worker stopped or a flush failed closed.
+    pub desktop_runtime_failure_count: AtomicU64,
+    /// Desktop batcher: startup fell back to legacy single-event delivery.
+    pub desktop_startup_fallback_count: AtomicU64,
+    /// Desktop batcher: a legacy single-event emit succeeded.
+    pub desktop_legacy_emit_count: AtomicU64,
+    /// Desktop batcher: events accepted into a successful batch.
+    pub desktop_batch_event_total: AtomicU64,
+    /// Desktop batcher: payload bytes accepted into a successful batch.
+    pub desktop_batch_bytes_total: AtomicU64,
+    /// Desktop batcher: summed queue latency of successful batches, microseconds.
+    pub desktop_batch_latency_us_total: AtomicU64,
 }
 
 impl EventBusMetrics {
@@ -132,7 +150,38 @@ impl EventBusMetrics {
             snapshot_cold_count: self.snapshot_cold_count.load(Ordering::Relaxed),
             forwarder_lagged_count: self.forwarder_lagged_count.load(Ordering::Relaxed),
             worker_queue_full_count: self.worker_queue_full_count.load(Ordering::Relaxed),
+            desktop_queue_full_count: self.desktop_queue_full_count.load(Ordering::Relaxed),
+            desktop_emit_attempt_count: self.desktop_emit_attempt_count.load(Ordering::Relaxed),
+            desktop_emit_failure_count: self.desktop_emit_failure_count.load(Ordering::Relaxed),
+            desktop_runtime_failure_count: self
+                .desktop_runtime_failure_count
+                .load(Ordering::Relaxed),
+            desktop_startup_fallback_count: self
+                .desktop_startup_fallback_count
+                .load(Ordering::Relaxed),
+            desktop_legacy_emit_count: self.desktop_legacy_emit_count.load(Ordering::Relaxed),
+            desktop_batch_event_total: self.desktop_batch_event_total.load(Ordering::Relaxed),
+            desktop_batch_bytes_total: self.desktop_batch_bytes_total.load(Ordering::Relaxed),
+            desktop_batch_latency_us_total: self
+                .desktop_batch_latency_us_total
+                .load(Ordering::Relaxed),
         }
+    }
+
+    /// Record one successful desktop batch. `latency` is how long the first
+    /// event in the batch waited on the queue.
+    pub fn record_desktop_batch(
+        &self,
+        event_count: usize,
+        bytes: usize,
+        latency: std::time::Duration,
+    ) {
+        self.desktop_batch_event_total
+            .fetch_add(event_count as u64, Ordering::Relaxed);
+        self.desktop_batch_bytes_total
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+        self.desktop_batch_latency_us_total
+            .fetch_add(latency.as_micros() as u64, Ordering::Relaxed);
     }
 }
 
@@ -150,6 +199,15 @@ pub struct EventBusMetricsSnapshot {
     pub snapshot_cold_count: u64,
     pub forwarder_lagged_count: u64,
     pub worker_queue_full_count: u64,
+    pub desktop_queue_full_count: u64,
+    pub desktop_emit_attempt_count: u64,
+    pub desktop_emit_failure_count: u64,
+    pub desktop_runtime_failure_count: u64,
+    pub desktop_startup_fallback_count: u64,
+    pub desktop_legacy_emit_count: u64,
+    pub desktop_batch_event_total: u64,
+    pub desktop_batch_bytes_total: u64,
+    pub desktop_batch_latency_us_total: u64,
 }
 
 #[cfg(test)]

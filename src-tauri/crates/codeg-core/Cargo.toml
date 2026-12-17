@@ -75,6 +75,7 @@ notify-rust = { version = "4", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros", "rt", "sync", "time"] }
+tracing-subscriber = { workspace = true }
 codeg-mcp = { workspace = true }
 tempfile = { workspace = true }
 temp-env = { workspace = true }

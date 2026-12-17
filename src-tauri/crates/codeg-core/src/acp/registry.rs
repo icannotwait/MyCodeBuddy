@@ -12798,14 +12798,17 @@ mod tests {
             .into_iter()
             .map(registry_id_for)
             .collect();
-        assert_eq!(actual.len(), BUILTIN_AGENT_REGISTRY_IDS.len());
+        assert_eq!(
+            actual.len(),
+            crate::models::agent::BUILTIN_AGENT_REGISTRY_IDS.len()
+        );
         for id in actual {
             assert!(
-                BUILTIN_AGENT_REGISTRY_IDS.contains(&id),
+                crate::models::agent::BUILTIN_AGENT_REGISTRY_IDS.contains(&id),
                 "registry id {id} must be reserved from custom agents"
             );
         }
-        for alias in BUILTIN_AGENT_REGISTRY_ALIASES {
+        for alias in crate::models::agent::BUILTIN_AGENT_REGISTRY_ALIASES {
             assert!(is_reserved_builtin_id(alias));
         }
         for wire in crate::models::agent::BUILTIN_AGENT_WIRE_NAMES {
