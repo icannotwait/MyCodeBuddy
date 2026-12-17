@@ -139,6 +139,34 @@ async fn install_later_conversation_columns(
         ],
     ))
     .await?;
+    // Current conversation inserts also write columns that arrived with later
+    // migrations. Add only the columns. Recording the personal-agent migration
+    // would skip the tables that migration creates.
+    if !manager.has_column("conversation", "bot_uid").await? {
+        conn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "ALTER TABLE conversation ADD COLUMN bot_uid text NULL",
+            vec![],
+        ))
+        .await?;
+    }
+    if !manager.has_column("conversation", "selector_state").await? {
+        conn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "ALTER TABLE conversation ADD COLUMN selector_state text NULL",
+            vec![],
+        ))
+        .await?;
+    }
+    conn.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "INSERT OR IGNORE INTO seaql_migrations (version, applied_at) VALUES (?, ?)",
+        vec![
+            "m20261123_000001_conversation_selector_state".into(),
+            applied_at.into(),
+        ],
+    ))
+    .await?;
     Ok(())
 }
 

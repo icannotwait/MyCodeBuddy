@@ -1275,7 +1275,7 @@ mod recovery_authorization {
     #[tokio::test]
     async fn concurrent_consumers_have_exactly_one_winner_and_rollback_restores_approved() {
         let temp = tempfile::tempdir().unwrap();
-        let db = crate::db::init_database(temp.path(), "recovery-consume-race")
+        let db = crate::db::init_database_with(temp.path(), "recovery-consume-race", |_| Ok(()))
             .await
             .unwrap();
         let folder = seed_folder(&db, "/tmp/recovery-consume").await;

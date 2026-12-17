@@ -49,6 +49,7 @@ pub mod create_directory;
 pub mod custom_agents;
 pub use codeg_harness::commands::custom_skills;
 pub mod deepseek_settings;
+pub mod delegate_access;
 pub mod delegation;
 /// The settings page's "Experimental" group, "Experimental: Extensions"
 /// among it (both runtimes).
@@ -131,6 +132,7 @@ pub mod version_control;
 #[cfg(feature = "tauri-runtime")]
 pub mod windows;
 pub use codeg_work::commands::work_task;
+pub mod workflow_graph;
 pub mod workspace_file_search;
 pub mod workspace_state;
 #[cfg(feature = "tauri-runtime")]

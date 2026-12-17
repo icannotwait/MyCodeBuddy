@@ -68,6 +68,8 @@ pub struct WebServerState {
     /// specific bind makes the other interfaces' IPs unreachable.
     host: Mutex<String>,
     running: std::sync::atomic::AtomicBool,
+    /// Opaque capabilities issued with workflow graph snapshots.
+    completion_authorizations: Arc<auth::CompletionAuthorizationRegistry>,
 }
 
 impl Default for WebServerState {
@@ -86,7 +88,12 @@ impl WebServerState {
             token: Mutex::new(String::new()),
             host: Mutex::new("0.0.0.0".to_string()),
             running: std::sync::atomic::AtomicBool::new(false),
+            completion_authorizations: Arc::new(auth::CompletionAuthorizationRegistry::default()),
         }
+    }
+
+    pub fn completion_authorizations(&self) -> Arc<auth::CompletionAuthorizationRegistry> {
+        Arc::clone(&self.completion_authorizations)
     }
 
     /// Handle to the shutdown coordinator. Exposed so binaries / external

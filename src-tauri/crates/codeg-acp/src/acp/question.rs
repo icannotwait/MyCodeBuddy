@@ -41,6 +41,28 @@ use tokio::sync::{oneshot, RwLock};
 
 pub use codeg_protocol::acp::question::*;
 
+#[cfg(test)]
+pub(crate) fn generic_test_question() -> QuestionSpec {
+    QuestionSpec {
+        id: "generic-test".into(),
+        question: "Which approach?".into(),
+        header: "Approach".into(),
+        multi_select: false,
+        options: vec![
+            QuestionOption {
+                label: "A".into(),
+                description: String::new(),
+            },
+            QuestionOption {
+                label: "B".into(),
+                description: String::new(),
+            },
+        ],
+        is_secret: false,
+        allow_other: true,
+    }
+}
+
 /// The pending (awaiting-answer) question set stored on
 /// `SessionState.pending_question` and carried on `to_snapshot()` so a client
 /// attaching mid-turn (cold attach, reconnect, another window) re-renders the

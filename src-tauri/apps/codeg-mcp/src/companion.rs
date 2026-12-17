@@ -225,6 +225,8 @@ pub struct CompanionFeatures {
     /// parent bound some to this launch's token. Their names and schemas are
     /// asked of the parent at `tools/list` time (`crate::ext_tools`).
     pub extension_tools: bool,
+    /// `complete_work` on a workflow child. Root companions do not carry it.
+    pub completion_v2: bool,
 }
 
 impl CompanionFeatures {
@@ -252,6 +254,7 @@ impl CompanionFeatures {
                 computer_launch: false,
                 computer_clipboard: false,
                 extension_tools: false,
+                completion_v2: false,
             };
         };
         let mut f = Self {
@@ -270,6 +273,7 @@ impl CompanionFeatures {
             computer_launch: false,
             computer_clipboard: false,
             extension_tools: false,
+            completion_v2: false,
         };
         for tok in s.split(',').map(str::trim).filter(|t| !t.is_empty()) {
             match tok {
@@ -290,6 +294,7 @@ impl CompanionFeatures {
                 codeg_protocol::acp::delegation::transport::EXTENSION_TOOLS_FEATURE => {
                     f.extension_tools = true
                 }
+                "completion_v2" => f.completion_v2 = true,
                 _ => {}
             }
         }
@@ -381,6 +386,7 @@ impl CompanionFeatures {
             | "get_delegation_status"
             | "cancel_delegation"
             | "resume_delegation" => self.delegation,
+            "complete_work" => self.completion_v2,
             // A message into a running child travels its live-feedback
             // channel, so it follows that switch as well as delegation's.
             "steer_delegation" => self.delegation && self.feedback,
@@ -5002,6 +5008,7 @@ mod tests {
             computer_launch: false,
             computer_clipboard: false,
             extension_tools: false,
+            completion_v2: false,
         })
     }
 
@@ -5635,6 +5642,7 @@ mod tests {
         computer_launch: false,
         computer_clipboard: false,
         extension_tools: false,
+        completion_v2: false,
     };
     const BOTH: CompanionFeatures = CompanionFeatures {
         delegation: true,
@@ -5652,6 +5660,7 @@ mod tests {
         computer_launch: false,
         computer_clipboard: false,
         extension_tools: false,
+        completion_v2: false,
     };
     const ASK_ONLY: CompanionFeatures = CompanionFeatures {
         delegation: false,
@@ -5669,6 +5678,7 @@ mod tests {
         computer_launch: false,
         computer_clipboard: false,
         extension_tools: false,
+        completion_v2: false,
     };
     const SESSIONS_ONLY: CompanionFeatures = CompanionFeatures {
         delegation: false,
@@ -5686,6 +5696,7 @@ mod tests {
         computer_launch: false,
         computer_clipboard: false,
         extension_tools: false,
+        completion_v2: false,
     };
 
     fn list_tool_names(action: LineAction) -> Vec<String> {
@@ -6277,6 +6288,7 @@ mod tests {
         computer_launch: false,
         computer_clipboard: false,
         extension_tools: false,
+        completion_v2: false,
     };
     const TASKBOARD_ONLY: CompanionFeatures = CompanionFeatures {
         delegation: false,
@@ -6294,6 +6306,7 @@ mod tests {
         computer_launch: false,
         computer_clipboard: false,
         extension_tools: false,
+        completion_v2: false,
     };
 
     /// The two authoring groups gate independently: enabling one must not
@@ -6331,6 +6344,7 @@ mod tests {
         computer_launch: false,
         computer_clipboard: false,
         extension_tools: false,
+        completion_v2: false,
     };
 
     const PERSONAL_AGENT_TOOLS: [&str; 35] = [
@@ -7330,6 +7344,7 @@ mod tests {
         computer_launch: false,
         computer_clipboard: false,
         extension_tools: false,
+        completion_v2: false,
     };
 
     /// The browser group with `browser_eval` on top, which is the only way

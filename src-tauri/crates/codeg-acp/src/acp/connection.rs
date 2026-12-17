@@ -37584,7 +37584,7 @@ mod tests {
             .is_none());
         }
         // Every name is one codeg-mcp serves: a misspelt one would never match.
-        let schema = crate::acp::delegation::companion::TOOL_SCHEMA_JSON;
+        let schema = codeg_mcp::companion::TOOL_SCHEMA_JSON;
         let served: Vec<String> = serde_json::from_str::<Vec<serde_json::Value>>(schema)
             .unwrap()
             .iter()

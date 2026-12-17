@@ -1,6 +1,8 @@
 //! Brainstorm-to-delivery workflow graph: keys, validation, store, gates, projection.
 
 pub mod admission;
+#[cfg(test)]
+mod archived_fixture;
 pub mod artifact_resolver;
 pub mod completion_evidence;
 pub mod completion_intent;

@@ -19,6 +19,17 @@ use crate::commands::custom_agents as custom_agent_commands;
 use crate::commands::deepseek_settings as deepseek_settings_commands;
 use crate::models::agent::AgentType;
 
+pub(crate) fn delegate_access_error(error: AcpError) -> AppCommandError {
+    match error {
+        AcpError::DelegateViewerOnly { reason } => AppCommandError::new(
+            AppErrorCode::DelegateViewerOnly,
+            "Delegated conversation is read-only",
+        )
+        .with_detail(reason.as_str()),
+        other => AppCommandError::task_execution_failed(other.to_string()),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentTypeParams {
@@ -216,6 +227,14 @@ pub async fn acp_prompt(
     Json(params): Json<AcpPromptParams>,
 ) -> Result<Json<crate::acp::types::PromptSendOutcome>, AppCommandError> {
     let manager = &state.connection_manager;
+    crate::commands::delegate_access::ensure_web_shared_or_delegate_interactive(
+        &state.db,
+        manager,
+        &params.connection_id,
+        params.conversation_id,
+    )
+    .await
+    .map_err(delegate_access_error)?;
     let sent = match (params.rewind, params.prompt_handle) {
         (Some(_), Some(_)) => Err(AcpError::protocol(
             "a prompt handle cannot carry an edited message's rewind".to_string(),
@@ -509,6 +528,13 @@ pub async fn acp_set_mode(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpSetModeParams>,
 ) -> Result<Json<()>, AppCommandError> {
+    crate::commands::delegate_access::ensure_connection_delegate_interactive(
+        &state.db,
+        &state.connection_manager,
+        &params.connection_id,
+    )
+    .await
+    .map_err(delegate_access_error)?;
     let manager = &state.connection_manager;
     manager
         .set_mode(&params.connection_id, params.mode_id)
@@ -529,6 +555,13 @@ pub async fn acp_set_config_option(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpSetConfigOptionParams>,
 ) -> Result<Json<()>, AppCommandError> {
+    crate::commands::delegate_access::ensure_connection_delegate_interactive(
+        &state.db,
+        &state.connection_manager,
+        &params.connection_id,
+    )
+    .await
+    .map_err(delegate_access_error)?;
     let manager = &state.connection_manager;
     manager
         .set_config_option(&params.connection_id, params.config_id, params.value_id)
@@ -589,6 +622,14 @@ pub async fn acp_cancel(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpConnectionIdParams>,
 ) -> Result<Json<()>, AppCommandError> {
+    crate::commands::delegate_access::ensure_web_shared_or_delegate_interactive(
+        &state.db,
+        &state.connection_manager,
+        &params.connection_id,
+        None,
+    )
+    .await
+    .map_err(delegate_access_error)?;
     // A personal agent's handed-out work: the owner stopping it (D2),
     // through to its end even if this request is dropped.
     let conn = params.connection_id.clone();
@@ -614,6 +655,14 @@ pub async fn acp_fork(
     Json(params): Json<AcpForkParams>,
 ) -> Result<Json<ForkResultInfo>, AppCommandError> {
     let manager = &state.connection_manager;
+    crate::commands::delegate_access::ensure_effective_delegate_interactive(
+        &state.db,
+        manager,
+        &params.connection_id,
+        params.conversation_id,
+    )
+    .await
+    .map_err(delegate_access_error)?;
     let result = manager
         .fork_session(
             &state.db,
@@ -691,6 +740,13 @@ pub async fn acp_answer_question(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpAnswerQuestionParams>,
 ) -> Result<Json<()>, AppCommandError> {
+    crate::commands::delegate_access::ensure_pending_question_delegate_interactive(
+        &state.db,
+        &state.connection_manager,
+        &params.question_id,
+    )
+    .await
+    .map_err(delegate_access_error)?;
     let manager = &state.connection_manager;
     manager
         .answer_question(&params.connection_id, &params.question_id, params.answer)
@@ -717,6 +773,56 @@ pub async fn acp_answer_plan_approval(
         .await
         .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
     Ok(Json(()))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetDelegateAccessParams {
+    pub conversation_id: i32,
+}
+
+pub async fn get_delegate_access(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<GetDelegateAccessParams>,
+) -> Result<Json<crate::models::DelegateAccessState>, AppCommandError> {
+    Ok(Json(
+        crate::commands::delegate_access::get_delegate_access_core(
+            &state.db,
+            &state.connection_manager,
+            params.conversation_id,
+        )
+        .await,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpConnectOrAttachParams {
+    pub agent_type: AgentType,
+    #[serde(default)]
+    pub external_session_id: Option<String>,
+    #[serde(default)]
+    pub conversation_id: Option<i32>,
+}
+
+/// Admission for a shared attach. A locked delegate is refused before any
+/// process is spawned. A passing admission is not a live attach in this build.
+pub async fn acp_connect_or_attach(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AcpConnectOrAttachParams>,
+) -> Result<Json<serde_json::Value>, AppCommandError> {
+    crate::commands::delegate_access::ensure_connect_delegate_interactive(
+        &state.db,
+        &state.connection_manager,
+        params.agent_type,
+        params.external_session_id.as_deref(),
+        params.conversation_id,
+    )
+    .await
+    .map_err(delegate_access_error)?;
+    Err(AppCommandError::task_execution_failed(
+        "connect_or_attach is not wired".to_string(),
+    ))
 }
 
 pub async fn acp_list_connections(

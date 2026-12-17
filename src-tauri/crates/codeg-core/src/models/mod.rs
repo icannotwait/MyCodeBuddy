@@ -5,6 +5,7 @@ pub mod background;
 pub mod canvas;
 pub mod chat_channel;
 pub mod conversation;
+pub mod delegate_access;
 pub mod folder;
 pub use codeg_history::models::message;
 pub mod model_provider;
@@ -39,6 +40,7 @@ pub use conversation::{
     ImportFolderOutcome, ImportResult, ImportSelectedResult, ScanFolder, ScanResult, ScanSession,
     ScanSessionStatus, SelectedSessionKey, SessionStats, SidebarData,
 };
+pub use delegate_access::{DelegateAccessMode, DelegateAccessReason, DelegateAccessState};
 pub use folder::{
     FolderCommandInfo, FolderDetail, FolderGroupDetail, FolderHistoryEntry, OpenedTab,
     OpenedTabsSnapshot, SaveTabsOutcome, SidebarEntryKind, SidebarLayoutEntry,

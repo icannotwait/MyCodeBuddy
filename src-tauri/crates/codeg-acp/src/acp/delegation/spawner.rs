@@ -134,6 +134,42 @@ pub trait ConnectionSpawner: Send + Sync {
         preferred_config_values: BTreeMap<String, String>,
     ) -> Result<ResumedSpawn, SpawnerError>;
 
+    /// Resume the child's existing external session for `continue_delegation`.
+    ///
+    /// `preallocated_connection_id` is the handoff incarnation. A successful
+    /// resume returns that id. A queued resume override (tests) or a manager
+    /// that minted a different id is a mismatch: the caller disconnects it
+    /// and settles the reserved run `unresumable`.
+    #[allow(clippy::too_many_arguments)]
+    async fn spawn_resume_existing(
+        &self,
+        parent_connection_id: &str,
+        agent_type: AgentType,
+        working_dir: Option<String>,
+        external_session_id: &str,
+        preferred_mode_id: Option<String>,
+        preferred_config_values: BTreeMap<String, String>,
+        preallocated_connection_id: &str,
+    ) -> Result<String, SpawnerError> {
+        let resumed = self
+            .spawn_for_resume(
+                parent_connection_id,
+                agent_type,
+                working_dir,
+                external_session_id,
+                preferred_mode_id,
+                preferred_config_values,
+            )
+            .await?;
+        if resumed.connection_id != preallocated_connection_id {
+            let _ = self.disconnect(&resumed.connection_id).await;
+            return Err(SpawnerError::Spawn(
+                "resume connection id did not match the handoff incarnation".into(),
+            ));
+        }
+        Ok(resumed.connection_id)
+    }
+
     /// Send the resume continuation prompt into the child's EXISTING
     /// conversation row (`child_conversation_id`, in `folder_id`). Unlike
     /// [`Self::send_prompt_linked_for_delegation`] this adopts the row instead
@@ -355,6 +391,46 @@ pub mod mock {
                 .await
                 .pop_front()
                 .unwrap_or_else(|| Err(SpawnerError::Send("no queued send result".into())))
+        }
+
+        async fn spawn_resume_existing(
+            &self,
+            parent_connection_id: &str,
+            agent_type: AgentType,
+            working_dir: Option<String>,
+            external_session_id: &str,
+            preferred_mode_id: Option<String>,
+            preferred_config_values: BTreeMap<String, String>,
+            preallocated_connection_id: &str,
+        ) -> Result<String, SpawnerError> {
+            self.resume_spawn_args
+                .lock()
+                .await
+                .push(ResumeSpawnCallArgs {
+                    parent_connection_id: parent_connection_id.to_string(),
+                    agent_type,
+                    working_dir: working_dir.clone(),
+                    external_session_id: external_session_id.to_string(),
+                    preferred_mode_id: preferred_mode_id.clone(),
+                    preferred_config_values: preferred_config_values.clone(),
+                });
+            // The fresh-spawn queue and gate are the continuation transport.
+            // A queued resume result overrides the returned incarnation so a
+            // test can prove a mismatched handoff is rejected.
+            let inner = self
+                .spawn(
+                    parent_connection_id,
+                    agent_type,
+                    working_dir,
+                    preferred_mode_id,
+                    preferred_config_values,
+                )
+                .await?;
+            let _ = inner;
+            if let Some(queued) = self.resume_spawn_results.lock().await.pop_front() {
+                return queued.map(|spawn| spawn.connection_id);
+            }
+            Ok(preallocated_connection_id.to_string())
         }
 
         async fn spawn_for_resume(

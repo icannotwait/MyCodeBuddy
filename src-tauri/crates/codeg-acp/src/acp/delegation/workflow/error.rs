@@ -779,7 +779,7 @@ mod tests {
     async fn workflow_v2_retired_advertises_successor_only_for_readable_bounded_utf8_plan() {
         use sea_orm::{EntityTrait, PaginatorTrait};
 
-        use crate::commands::simple_workflow::test_support::seed_archived_workflow;
+        use super::super::archived_fixture::seed_archived_workflow;
         use crate::db::entities::{conversation, simple_workflow};
         use crate::db::test_helpers::{fresh_in_memory_db, seed_conversation, seed_folder};
         use crate::models::AgentType;

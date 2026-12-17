@@ -1487,6 +1487,18 @@ pub fn build_router_with_srn(
             post(handlers::acp::acp_env_diagnostics),
         )
         .route("/acp_connect", post(handlers::acp::acp_connect))
+        .route(
+            "/acp_connect_or_attach",
+            post(handlers::acp::acp_connect_or_attach),
+        )
+        .route(
+            "/get_delegate_access",
+            post(handlers::acp::get_delegate_access),
+        )
+        .route(
+            "/get_workflow_graph_snapshot",
+            post(handlers::workflow_graph::get_workflow_graph_snapshot),
+        )
         .route("/acp_disconnect", post(handlers::acp::acp_disconnect))
         .route(
             "/acp_touch_connection",

@@ -171,8 +171,7 @@ pub struct BrokerCancelTaskRequest {
     pub task_id: String,
 }
 
-/// Historical workflow-state query. The live listener does not serve it;
-/// [`client_get_workflow_state_round_trip`] fails closed.
+/// Load durable workflow recovery state. Backs `get_workflow_state`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrokerGetWorkflowStateRequest {
     pub token: String,
@@ -562,6 +561,7 @@ pub enum BrokerMessage {
     /// empty list when the lookup fails, so a companion never mistakes a
     /// refusal for an old listener (see `Ping`).
     ListAssistants(BrokerListAssistantsRequest),
+    GetWorkflowState(BrokerGetWorkflowStateRequest),
     /// Liveness and capability probe, carrying no `token`: the answer reveals
     /// nothing beyond "the socket is being served" and what this listener
     /// understands. Sent by codeg's own service-status check
@@ -885,13 +885,10 @@ pub async fn client_cancel_task_round_trip(
 }
 
 pub async fn client_get_workflow_state_round_trip(
-    _socket_path: &str,
-    _req: &BrokerGetWorkflowStateRequest,
+    socket_path: &str,
+    req: &BrokerGetWorkflowStateRequest,
 ) -> io::Result<BrokerResponse> {
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "get_workflow_state is not wired",
-    ))
+    message_round_trip(socket_path, &BrokerMessage::GetWorkflowState(req.clone())).await
 }
 
 /// Dispatch a `resume_delegation` request and read back the task report (a

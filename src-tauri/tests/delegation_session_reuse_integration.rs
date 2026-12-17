@@ -14,7 +14,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::Utc;
 use codeg_lib::acp::delegation::broker::{
-    ConversationDepthLookup, DelegationBroker, DelegationConfig, StatusWait,
+    ConversationDepthLookup, DelegationBroker, DelegationConfig, DelegationDispatch, StatusWait,
 };
 use codeg_lib::acp::delegation::card_summary::{extract_card_summary, CARD_SUMMARY_MARKER};
 use codeg_lib::acp::delegation::run_store::{
@@ -27,9 +27,9 @@ use codeg_lib::acp::delegation::spawner::{
 };
 use codeg_lib::acp::delegation::store::{DbDelegationTaskStore, DelegationTaskStore};
 use codeg_lib::acp::delegation::types::{
-    AdmissionIntentKind, AdmissionIntentV1, AdmissionPreparation, DelegationError,
-    DelegationOutcome, DelegationRequest, DelegationSuccess, OrchestrationBindingQueryRequest,
-    OrchestrationBindingV1, TaskStatus, TicketV1PendingCall,
+    AdmissionIntentKind, AdmissionIntentV1, AdmissionPreparation, ContinueDelegationRequest,
+    DelegationError, DelegationOutcome, DelegationRequest, DelegationSuccess,
+    OrchestrationBindingQueryRequest, OrchestrationBindingV1, TaskStatus, TicketV1PendingCall,
 };
 use codeg_lib::acp::termination::{
     AcpTerminationClassification, AcpTerminationReason, AcpTerminationSource,
@@ -126,26 +126,23 @@ impl std::ops::DerefMut for SessionReuseRequest {
 }
 
 impl SessionReuseRequest {
-    fn into_inner(self) -> DelegationRequest {
-        self.inner
+    fn into_inner(self) -> DelegationDispatch {
+        let mut inner = self.inner;
+        if inner.work_unit_key.is_none() {
+            inner.work_unit_key = self.work_unit_key.clone();
+        }
+        DelegationDispatch {
+            inner,
+            profile_id: self.profile_id,
+            replaces_task_id: self.replaces_task_id,
+            replacement_reason: self.replacement_reason,
+            correlation_id: self.correlation_id,
+            dispatch_intent_id: self.dispatch_intent_id,
+            admission_ticket: self.admission_ticket,
+            recovery_authorization_id: self.recovery_authorization_id,
+            orchestration_binding: self.orchestration_binding,
+        }
     }
-}
-
-#[derive(Clone)]
-#[allow(dead_code)]
-struct ContinueDelegationRequest {
-    parent_connection_id: String,
-    parent_conversation_id: i32,
-    parent_tool_use_id: String,
-    target_task_id: String,
-    task: String,
-    work_unit_key: Option<String>,
-    external_handle: Option<String>,
-    correlation_id: Option<String>,
-    dispatch_intent_id: Option<String>,
-    admission_ticket: Option<String>,
-    recovery_authorization_id: Option<String>,
-    orchestration_binding: Option<OrchestrationBindingV1>,
 }
 
 fn test_working_dir() -> String {
@@ -228,6 +225,7 @@ fn delegate_req_bound(
             requested_working_dir: None,
             external_handle: None,
             assistant: None,
+            work_unit_key: None,
             asked: None,
         },
         profile_id: None,

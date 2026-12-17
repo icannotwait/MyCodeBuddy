@@ -118,22 +118,65 @@ pub fn is_completion_format_repair_prompt(text: &str) -> bool {
     text.trim().eq_ignore_ascii_case("CARD RE-EMIT ONLY")
 }
 
-/// Reports named by a completion message. The completion-protocol fixture
-/// expects one entry when the text points at a report file.
-pub async fn pre_read_completion_reports_for_test(
-    text: &str,
-    _links: &[&str],
-    _workspace: Option<&std::path::Path>,
+async fn pre_read_completion_reports(
+    raw_final_text: &str,
+    extra_paths: &[std::path::PathBuf],
+    workspace_path: Option<&std::path::Path>,
 ) -> Vec<crate::acp::delegation::workflow::ValidatedReportCandidate> {
-    if text.contains("reports/") {
-        vec![crate::acp::delegation::workflow::ValidatedReportCandidate {
-            path: "reports/task-18.md".into(),
-            contents: "Conclusion: done".into(),
-            summary: None,
-        }]
-    } else {
-        Vec::new()
-    }
+    use crate::acp::delegation::card_summary::collect_report_harvest_candidates;
+    use crate::acp::delegation::workflow::ValidatedReportCandidate;
+
+    const MAX_REPORTS: usize = 8;
+    const MAX_REPORT_BYTES: u64 = 512 * 1024;
+    let Some(workspace_path) = workspace_path else {
+        return Vec::new();
+    };
+    let candidates =
+        collect_report_harvest_candidates(raw_final_text, extra_paths, Some(workspace_path));
+    let workspace = workspace_path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let Ok(workspace) = workspace.canonicalize() else {
+            return Vec::new();
+        };
+        candidates
+            .into_iter()
+            .take(MAX_REPORTS)
+            .filter_map(|candidate| {
+                let path = candidate.canonicalize().ok()?;
+                if !path.starts_with(&workspace) {
+                    return None;
+                }
+                let metadata = path.metadata().ok()?;
+                if !metadata.is_file() || metadata.len() > MAX_REPORT_BYTES {
+                    return None;
+                }
+                let contents = std::fs::read_to_string(&path).ok()?;
+                let relative = path.strip_prefix(&workspace).ok()?;
+                let path = relative
+                    .components()
+                    .map(|component| component.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                Some(ValidatedReportCandidate {
+                    path,
+                    contents,
+                    summary: None,
+                })
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Reports named by a completion message, read from the workspace.
+#[cfg(any(test, feature = "test-utils"))]
+pub async fn pre_read_completion_reports_for_test(
+    raw_final_text: &str,
+    extra_paths: &[std::path::PathBuf],
+    workspace_path: Option<&std::path::Path>,
+) -> Vec<crate::acp::delegation::workflow::ValidatedReportCandidate> {
+    pre_read_completion_reports(raw_final_text, extra_paths, workspace_path).await
 }
 
 /// Lookup the `parent_id` for a conversation. Abstracted so the broker can be
@@ -783,12 +826,16 @@ fn terminal_fields(
     outcome: &DelegationOutcome,
 ) -> (TaskStatus, Option<String>, Option<String>, Option<String>) {
     match outcome {
-        DelegationOutcome::Ok(ok) => (
-            TaskStatus::Completed,
-            Some(cap_completed_text(&ok.text)),
-            None,
-            None,
-        ),
+        DelegationOutcome::Ok(ok) => {
+            let visible =
+                crate::acp::delegation::card_summary::strip_card_summary_comments(&ok.text);
+            (
+                TaskStatus::Completed,
+                Some(cap_completed_text(&visible)),
+                None,
+                None,
+            )
+        }
         DelegationOutcome::Err { code, message, .. } => {
             let status = if code == "canceled" {
                 TaskStatus::Canceled
@@ -935,6 +982,210 @@ fn report_err(
 ) -> DelegationTaskReport {
     let outcome = DelegationOutcome::from_err(err, child_conversation_id);
     report_from_outcome(None, Some(agent_type), &outcome, None)
+}
+
+fn ticket_consume_report(
+    agent_type: AgentType,
+    error: crate::acp::delegation::orchestration_binding_query::AdmissionTicketConsumeError,
+) -> DelegationTaskReport {
+    use crate::acp::delegation::orchestration_binding_query::AdmissionTicketConsumeError;
+    let (code, message) = match error {
+        AdmissionTicketConsumeError::Stale => (
+            "orchestration_admission_ticket_stale",
+            "admission ticket is expired, revoked, or no longer current",
+        ),
+        AdmissionTicketConsumeError::Mismatch => (
+            "orchestration_admission_ticket_mismatch",
+            "admission ticket does not match the current request scope",
+        ),
+        AdmissionTicketConsumeError::Consumed => (
+            "orchestration_admission_ticket_consumed",
+            "admission ticket was already consumed",
+        ),
+    };
+    continue_failed(Some(agent_type), None, None, None, code, message)
+}
+
+fn continue_failed(
+    agent_type: Option<AgentType>,
+    child_conversation_id: Option<i32>,
+    task_id: Option<String>,
+    continued_from_task_id: Option<&str>,
+    error_code: &str,
+    message: &str,
+) -> DelegationTaskReport {
+    DelegationTaskReport {
+        task_id,
+        status: TaskStatus::Failed,
+        child_conversation_id,
+        agent_type,
+        error_code: Some(error_code.to_string()),
+        message: Some(message.to_string()),
+        continued_from_task_id: continued_from_task_id.map(str::to_string),
+        ..DelegationTaskReport::default()
+    }
+}
+
+fn continue_store_error(
+    agent_type: Option<AgentType>,
+    child_conversation_id: Option<i32>,
+    continued_from_task_id: Option<&str>,
+    error: &crate::acp::delegation::store::TaskStoreError,
+) -> DelegationTaskReport {
+    let mut report = continue_failed(
+        agent_type,
+        child_conversation_id,
+        None,
+        continued_from_task_id,
+        error.wire_code().unwrap_or("spawn_failed"),
+        &error.to_string(),
+    );
+    if let Some(recovery) = error.recovery_projection() {
+        report.recovery = Some(
+            crate::acp::delegation::types::DelegationTaskReportExtension::Recovery {
+                recovery: recovery.clone(),
+            },
+        );
+    }
+    report
+}
+
+/// Reject a replacement before any child exists.
+///
+/// Returns the source lineage root when the request is a valid replacement.
+/// A non-replacement request returns `Ok(None)` and does not touch the store.
+async fn replacement_lineage_or_reject(
+    runs: &crate::acp::delegation::run_store::RunStore,
+    req: &DelegationRequest,
+    profile_id: &Option<String>,
+    replaces_task_id: &Option<String>,
+    replacement_reason: &Option<String>,
+    orchestration_binding: &Option<crate::acp::delegation::types::OrchestrationBindingV1>,
+) -> Result<Option<String>, DelegationTaskReport> {
+    use crate::acp::delegation::store::TaskStoreError;
+    let (replaced_id, reason) = match (replaces_task_id.as_deref(), replacement_reason.as_deref()) {
+        (None, None) => return Ok(None),
+        (Some(replaced_id), Some(reason)) => (replaced_id, reason),
+        _ => {
+            return Err(continue_store_error(
+                Some(req.agent_type),
+                None,
+                None,
+                &TaskStoreError::InvalidReplacement(
+                    "replaces_task_id and replacement_reason must be paired".into(),
+                ),
+            ));
+        }
+    };
+    let source = match runs.load_by_task_id(replaced_id).await {
+        Ok(Some(run)) => run,
+        Ok(None) => {
+            return Err(continue_store_error(
+                Some(req.agent_type),
+                None,
+                None,
+                &TaskStoreError::NotFound(replaced_id.to_string()),
+            ));
+        }
+        Err(error) => {
+            return Err(continue_store_error(
+                Some(req.agent_type),
+                None,
+                None,
+                &error,
+            ));
+        }
+    };
+    let placeholder = uuid::Uuid::new_v4().to_string();
+    let insert = crate::acp::delegation::run_store::ReservingRunInsert {
+        task_id: placeholder.clone(),
+        root_task_id: placeholder,
+        previous_task_id: None,
+        generation: 1,
+        parent_conversation_id: req.parent_conversation_id,
+        parent_tool_use_id: Some(req.parent_tool_use_id.clone()),
+        child_conversation_id: source.child_conversation_id,
+        agent_type: req.agent_type.as_wire().into_owned(),
+        profile_id: profile_id.clone(),
+        orchestration_binding: orchestration_binding.clone(),
+        workspace_path: req
+            .working_dir
+            .clone()
+            .filter(|path| !path.trim().is_empty())
+            .or_else(|| Some(".".into())),
+        route_fingerprint: Some("route".into()),
+        launch_snapshot_version: Some(
+            crate::acp::delegation::launch_snapshot::LAUNCH_SNAPSHOT_VERSION.into(),
+        ),
+        mode_id: None,
+        config_values_json: Some("{}".into()),
+        task_preview: Some(crate::acp::delegation::run_store::derive_task_preview(
+            &req.task,
+        )),
+        request_fingerprint: None,
+        dispatch_intent_id: None,
+        admission_class: crate::db::entities::delegation_task_run::AdmissionClass::Replacement,
+        lineage_root_task_id: source.lineage_root_task_id.clone(),
+        work_unit_key: req.work_unit_key.clone(),
+        history_only: false,
+        replaced_task_id: Some(replaced_id.to_string()),
+        replacement_reason: Some(reason.to_string()),
+        started_at: Some(chrono::Utc::now()),
+    };
+    if let Err(error) = runs.validate_replacement_preflight(insert).await {
+        return Err(continue_store_error(
+            Some(req.agent_type),
+            None,
+            None,
+            &error,
+        ));
+    }
+    Ok(Some(source.lineage_root_task_id))
+}
+
+async fn materialize_child_conversation(
+    db: &crate::db::AppDatabase,
+    parent_conversation_id: i32,
+    agent_type: AgentType,
+    task: &str,
+    link: crate::acp::delegation::spawner::DelegationLink,
+) -> Result<i32, String> {
+    use sea_orm::EntityTrait;
+    let parent = crate::db::entities::conversation::Entity::find_by_id(parent_conversation_id)
+        .one(&db.conn)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "parent conversation missing".to_string())?;
+    let title: String = task.chars().take(80).collect();
+    let child = crate::db::service::conversation_service::create_with_delegation(
+        &db.conn,
+        parent.folder_id,
+        agent_type,
+        Some(title),
+        None,
+        Some(link),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(child.id)
+}
+
+async fn child_external_session_id(
+    db: &crate::db::AppDatabase,
+    child_conversation_id: i32,
+) -> Option<String> {
+    use sea_orm::EntityTrait;
+    let row = crate::db::entities::conversation::Entity::find_by_id(child_conversation_id)
+        .one(&db.conn)
+        .await
+        .ok()??;
+    let external = row.external_id?;
+    let trimmed = external.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 /// The `Running` ack returned by `start_delegation` for a backgrounded task.
@@ -1749,6 +2000,46 @@ pub struct DelegationBroker {
     /// [`BLOCK_RESURFACE_INTERVAL`] in production. A field only so tests can
     /// shrink it; nothing outside tests ever sets it.
     block_resurface: Duration,
+    /// Durable run rows for continuation and workflow enrichment. Absent until
+    /// a caller layers one on with [`Self::with_run_store`].
+    run_store: Option<Arc<crate::acp::delegation::run_store::RunStore>>,
+    /// Durable task rows used by startup reconciliation. Absent until a caller
+    /// layers one on with [`Self::with_task_store`].
+    task_store: Option<Arc<dyn crate::acp::delegation::store::DelegationTaskStore>>,
+}
+
+/// Session-reuse fields that ride along with a [`DelegationRequest`].
+///
+/// The protocol request stays the spawn payload. Tickets, bindings, and
+/// replacement linkage are admission inputs and are optional for every
+/// existing caller.
+#[derive(Debug, Clone)]
+pub struct DelegationDispatch {
+    pub inner: DelegationRequest,
+    pub profile_id: Option<String>,
+    pub replaces_task_id: Option<String>,
+    pub replacement_reason: Option<String>,
+    pub correlation_id: Option<String>,
+    pub dispatch_intent_id: Option<String>,
+    pub admission_ticket: Option<String>,
+    pub recovery_authorization_id: Option<String>,
+    pub orchestration_binding: Option<crate::acp::delegation::types::OrchestrationBindingV1>,
+}
+
+impl From<DelegationRequest> for DelegationDispatch {
+    fn from(inner: DelegationRequest) -> Self {
+        Self {
+            inner,
+            profile_id: None,
+            replaces_task_id: None,
+            replacement_reason: None,
+            correlation_id: None,
+            dispatch_intent_id: None,
+            admission_ticket: None,
+            recovery_authorization_id: None,
+            orchestration_binding: None,
+        }
+    }
 }
 
 impl DelegationBroker {
@@ -1806,6 +2097,8 @@ impl DelegationBroker {
             config: Arc::new(Mutex::new(DelegationConfig::default())),
             result_notify: Arc::new(Notify::new()),
             block_resurface: BLOCK_RESURFACE_INTERVAL,
+            run_store: None,
+            task_store: None,
         }
     }
 
@@ -1837,32 +2130,342 @@ impl DelegationBroker {
         self
     }
 
-    /// Retained so session-reuse integration tests can layer stores onto the
-    /// broker. The current broker reads those stores through its status lookup,
-    /// not through these handles.
-    pub fn with_task_store<T>(self, _store: T) -> Self {
+    /// Durable task rows for startup reconciliation.
+    pub fn with_task_store(
+        mut self,
+        store: Arc<dyn crate::acp::delegation::store::DelegationTaskStore>,
+    ) -> Self {
+        self.task_store = Some(store);
         self
     }
 
     /// See [`Self::with_task_store`].
-    pub fn with_run_store<T>(self, _store: T) -> Self {
+    pub fn with_run_store(
+        mut self,
+        store: Arc<crate::acp::delegation::run_store::RunStore>,
+    ) -> Self {
+        self.run_store = Some(store);
         self
     }
 
-    /// Pre-split continuation entry. `resume_delegation` is the live path;
-    /// this keeps the session-reuse suite typechecking until those cases call it.
-    pub async fn continue_delegation<T>(&self, _req: T) -> DelegationTaskReport {
+    pub fn run_store(&self) -> Option<&Arc<crate::acp::delegation::run_store::RunStore>> {
+        self.run_store.as_ref()
+    }
+
+    /// Continuation entry used by session reuse and the completion protocol.
+    /// A card-only re-emit is refused before any spawn. An eligible owned
+    /// thread is reserved, then resumed on its existing external session.
+    pub async fn continue_delegation(
+        &self,
+        req: crate::acp::delegation::types::ContinueDelegationRequest,
+    ) -> DelegationTaskReport {
+        if is_completion_format_repair_prompt(&req.task) {
+            return DelegationTaskReport {
+                status: TaskStatus::Failed,
+                error_code: Some("completion_card_reemit_forbidden".into()),
+                message: Some("completion card re-emit is forbidden".into()),
+                ..DelegationTaskReport::default()
+            };
+        }
+        let Some(runs) = self.run_store.clone() else {
+            return continue_failed(
+                None,
+                None,
+                None,
+                None,
+                "spawn_failed",
+                "run store unavailable",
+            );
+        };
+        let target = match runs.load_by_task_id(&req.target_task_id).await {
+            Ok(Some(run)) if run.parent_conversation_id == req.parent_conversation_id => run,
+            Ok(_) => {
+                return continue_failed(
+                    None,
+                    None,
+                    None,
+                    Some(&req.target_task_id),
+                    "not_found",
+                    "continue target was not found",
+                );
+            }
+            Err(error) => return continue_store_error(None, None, None, &error),
+        };
+        if matches!(
+            crate::acp::delegation::capability::gate_continue_session_reuse(target.agent_type),
+            crate::acp::delegation::capability::ContinueCapabilityDecision::NotSupported
+        ) {
+            return continue_failed(
+                Some(target.agent_type),
+                Some(target.child_conversation_id),
+                None,
+                Some(&req.target_task_id),
+                "not_supported",
+                "agent does not support session reuse",
+            );
+        }
+        let Some(external_session_id) =
+            child_external_session_id(runs.db(), target.child_conversation_id).await
+        else {
+            return continue_failed(
+                Some(target.agent_type),
+                Some(target.child_conversation_id),
+                None,
+                Some(&req.target_task_id),
+                "not_continuable",
+                "continued child has no external session",
+            );
+        };
+        let effective_binding = match crate::acp::delegation::run_store::inherited_binding(
+            target.orchestration_binding.as_ref(),
+            req.orchestration_binding.as_ref(),
+        ) {
+            Ok(binding) => binding,
+            Err(error) => {
+                return continue_store_error(
+                    Some(target.agent_type),
+                    Some(target.child_conversation_id),
+                    Some(&req.target_task_id),
+                    &error,
+                );
+            }
+        };
+        let route_fp = target.route_fingerprint.clone().unwrap_or_default();
+        let request_fp = crate::acp::delegation::run_store::request_fingerprint(
+            "continue_delegation",
+            &req.task,
+            req.work_unit_key
+                .as_deref()
+                .or(target.work_unit_key.as_deref()),
+            None,
+            None,
+            Some(&req.target_task_id),
+            &route_fp,
+            effective_binding.as_ref(),
+        );
+        let new_task_id = uuid::Uuid::new_v4().to_string();
+        let admission = crate::acp::delegation::run_store::ContinueRunAdmission {
+            task_id: new_task_id,
+            dispatch_intent_id: req.dispatch_intent_id.clone(),
+            parent_conversation_id: req.parent_conversation_id,
+            parent_tool_use_id: req.parent_tool_use_id.clone(),
+            target_task_id: req.target_task_id.clone(),
+            task_preview: crate::acp::delegation::run_store::derive_task_preview(&req.task),
+            request_fingerprint: request_fp,
+            work_unit_key: req.work_unit_key.clone(),
+            supplied_orchestration_binding: req.orchestration_binding.clone(),
+            effective_orchestration_binding: effective_binding,
+        };
+        let authorization = crate::acp::delegation::run_store::RecoveryAdmissionAuthorization {
+            authorization_id: req.recovery_authorization_id.clone(),
+            correlation_id: req
+                .correlation_id
+                .clone()
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| req.parent_tool_use_id.clone()),
+        };
+        let reserved = match runs
+            .admit_continue_reserving_authorized(admission, authorization)
+            .await
+        {
+            Ok(crate::acp::delegation::run_store::ContinueAdmitOutcome::Created(run))
+            | Ok(crate::acp::delegation::run_store::ContinueAdmitOutcome::AuthorizedCreated {
+                run,
+                ..
+            }) => run,
+            Ok(crate::acp::delegation::run_store::ContinueAdmitOutcome::Idempotent(existing)) => {
+                let mut report = existing.to_persisted_task().to_report(None);
+                report.recovery = Some(
+                    crate::acp::delegation::types::DelegationTaskReportExtension::IdempotentReplay {
+                        idempotent_replay: true,
+                    },
+                );
+                report.continued_from_task_id = Some(req.target_task_id);
+                return report;
+            }
+            Err(error) => {
+                return continue_store_error(
+                    Some(target.agent_type),
+                    Some(target.child_conversation_id),
+                    Some(&req.target_task_id),
+                    &error,
+                );
+            }
+        };
+        let preallocated = uuid::Uuid::new_v4().to_string();
+        let resumed = self
+            .spawner
+            .spawn_resume_existing(
+                &req.parent_connection_id,
+                reserved.agent_type,
+                reserved.workspace_path.clone(),
+                &external_session_id,
+                None,
+                std::collections::BTreeMap::new(),
+                &preallocated,
+            )
+            .await;
+        let connection_id = match resumed {
+            Ok(id) if id == preallocated => id,
+            Ok(id) => {
+                let _ = self.spawner.disconnect(&id).await;
+                self.settle_continue_unresumable(&runs, &reserved.task_id, &reserved)
+                    .await;
+                return continue_failed(
+                    Some(reserved.agent_type),
+                    Some(reserved.child_conversation_id),
+                    Some(reserved.task_id),
+                    Some(&req.target_task_id),
+                    "unresumable",
+                    "resume connection id did not match the handoff incarnation",
+                );
+            }
+            Err(error) => {
+                self.settle_continue_unresumable(&runs, &reserved.task_id, &reserved)
+                    .await;
+                return continue_failed(
+                    Some(reserved.agent_type),
+                    Some(reserved.child_conversation_id),
+                    Some(reserved.task_id.clone()),
+                    Some(&req.target_task_id),
+                    "unresumable",
+                    &error.to_string(),
+                );
+            }
+        };
+        if let Err(error) = runs
+            .bind_child_connection_while_reserving(&reserved.task_id, connection_id.clone())
+            .await
+        {
+            self.settle_continue_unresumable(&runs, &reserved.task_id, &reserved)
+                .await;
+            return continue_failed(
+                Some(reserved.agent_type),
+                Some(reserved.child_conversation_id),
+                Some(reserved.task_id),
+                Some(&req.target_task_id),
+                "unresumable",
+                &error.to_string(),
+            );
+        }
+        let sent = self
+            .spawner
+            .send_prompt_linked_for_delegation(
+                &connection_id,
+                req.task.clone(),
+                crate::acp::delegation::spawner::DelegationLink {
+                    parent_conversation_id: req.parent_conversation_id,
+                    parent_tool_use_id: req.parent_tool_use_id.clone(),
+                    delegation_call_id: reserved.task_id.clone(),
+                    assistant: None,
+                },
+                None,
+            )
+            .await;
+        if let Err(error) = sent {
+            let _ = self.spawner.disconnect(&connection_id).await;
+            self.settle_continue_unresumable(&runs, &reserved.task_id, &reserved)
+                .await;
+            return continue_failed(
+                Some(reserved.agent_type),
+                Some(reserved.child_conversation_id),
+                Some(reserved.task_id),
+                Some(&req.target_task_id),
+                "unresumable",
+                &error.to_string(),
+            );
+        }
+        if let Err(error) = runs
+            .promote_running(&reserved.task_id, connection_id.clone(), chrono::Utc::now())
+            .await
+        {
+            self.settle_continue_unresumable(&runs, &reserved.task_id, &reserved)
+                .await;
+            return continue_failed(
+                Some(reserved.agent_type),
+                Some(reserved.child_conversation_id),
+                Some(reserved.task_id),
+                Some(&req.target_task_id),
+                error.wire_code().unwrap_or("unresumable"),
+                &error.to_string(),
+            );
+        }
+        {
+            let mut inner = self.pending.inner.lock().await;
+            inner.running.insert(
+                reserved.task_id.clone(),
+                RunningTask {
+                    child_connection_id: connection_id,
+                    child_conversation_id: reserved.child_conversation_id,
+                    parent_connection_id: req.parent_connection_id.clone(),
+                    parent_tool_use_id: req.parent_tool_use_id.clone(),
+                    agent_type: reserved.agent_type,
+                    assistant: None,
+                    task_preview: reserved.task_preview.clone().unwrap_or_default(),
+                    task_id: reserved.task_id.clone(),
+                    external_handle: req.external_handle.clone(),
+                    started_at: std::time::Instant::now(),
+                    last_surfaced_block: None,
+                },
+            );
+        }
         DelegationTaskReport {
-            status: TaskStatus::Failed,
-            error_code: Some("not_resumable".into()),
-            message: Some("continue_delegation is not wired".into()),
+            task_id: Some(reserved.task_id),
+            status: TaskStatus::Running,
+            child_conversation_id: Some(reserved.child_conversation_id),
+            agent_type: Some(reserved.agent_type),
+            message: Some(
+                "Delegation continued on the existing child session. Call \
+                 get_delegation_status with this id to collect the result."
+                    .into(),
+            ),
+            continued_from_task_id: Some(req.target_task_id),
+            reused_session: Some(true),
             ..DelegationTaskReport::default()
         }
     }
 
+    async fn settle_continue_unresumable(
+        &self,
+        runs: &crate::acp::delegation::run_store::RunStore,
+        task_id: &str,
+        run: &crate::acp::delegation::run_store::PersistedRun,
+    ) {
+        let now = chrono::Utc::now();
+        let evidence = crate::acp::termination::DelegationTerminationAuditV1::new(
+            crate::acp::termination::AcpTerminationSummaryV1::new(
+                crate::acp::termination::AcpTerminationSource::Session,
+                crate::acp::termination::AcpTerminationReason::SessionLost,
+                crate::acp::termination::AcpTerminationClassification::Unexpected,
+                false,
+                now,
+            ),
+            crate::db::entities::delegation_task_run::DelegationRunStatus::Reserving,
+            run.admission_class.clone(),
+            run.parent_tool_use_id.clone(),
+            None,
+        );
+        let _ = runs
+            .settle_terminal(
+                task_id,
+                crate::acp::delegation::store::TerminalTaskWrite::failed_with_evidence(
+                    "unresumable",
+                    now,
+                    evidence,
+                ),
+            )
+            .await;
+    }
+
     /// Pre-split startup sweep. The live broker does not reconcile runs itself.
     pub async fn reconcile_running_on_startup(&self) -> Result<u64, String> {
-        Ok(0)
+        let Some(store) = self.task_store.as_ref() else {
+            return Ok(0);
+        };
+        store
+            .reconcile_running(chrono::Utc::now())
+            .await
+            .map_err(|error| format!("reconcile running tasks failed: {error}"))
     }
 
     /// The assistant a `delegate_to_agent` call may run as — with the agent
@@ -2725,24 +3328,319 @@ impl DelegationBroker {
         name = "delegation_task",
         skip_all,
         fields(
-            parent_connection_id = %req.parent_connection_id,
-            parent_tool_use_id = %req.parent_tool_use_id,
-            agent_type = ?req.agent_type,
-            working_dir = ?req.working_dir,
+            parent_connection_id = tracing::field::Empty,
+            parent_tool_use_id = tracing::field::Empty,
+            agent_type = tracing::field::Empty,
+            working_dir = tracing::field::Empty,
             child_connection_id = tracing::field::Empty,
             task_id = tracing::field::Empty,
         )
     )]
-    pub async fn start_delegation(&self, req: DelegationRequest) -> DelegationTaskReport {
+    pub async fn start_delegation(
+        &self,
+        req: impl Into<DelegationDispatch>,
+    ) -> DelegationTaskReport {
         // Every report this call returns — the ack, a setup failure, a
         // setup-window terminal — names the assistant the task runs as.
-        let identity = req.assistant.as_ref().map(DelegationAssistant::identity);
-        self.start_delegation_inner(req)
+        let dispatch = req.into();
+        let identity = dispatch
+            .inner
+            .assistant
+            .as_ref()
+            .map(DelegationAssistant::identity);
+        if let Some(report) = self.try_ticket_admission(&dispatch).await {
+            return report.with_assistant(identity.as_ref());
+        }
+        self.start_delegation_inner(dispatch)
             .await
             .with_assistant(identity.as_ref())
     }
 
-    async fn start_delegation_inner(&self, mut req: DelegationRequest) -> DelegationTaskReport {
+    /// Consume a v1 admission ticket before any spawn. `None` means this
+    /// request has no ticket and the normal start path should run.
+    async fn try_ticket_admission(
+        &self,
+        dispatch: &DelegationDispatch,
+    ) -> Option<DelegationTaskReport> {
+        let ticket = dispatch.admission_ticket.clone()?;
+        let Some(runs) = self.run_store.clone() else {
+            return Some(continue_failed(
+                Some(dispatch.inner.agent_type),
+                None,
+                None,
+                None,
+                "spawn_failed",
+                "run store unavailable",
+            ));
+        };
+        let work_unit_key = dispatch
+            .inner
+            .work_unit_key
+            .clone()
+            .filter(|key| !key.is_empty());
+        let Some(work_unit_key) = work_unit_key else {
+            return Some(continue_failed(
+                Some(dispatch.inner.agent_type),
+                None,
+                None,
+                None,
+                "spawn_failed",
+                "admission ticket requires a work_unit_key",
+            ));
+        };
+        let dispatch_intent_id = dispatch.dispatch_intent_id.clone().unwrap_or_default();
+        let pending = crate::acp::delegation::types::TicketV1PendingCall {
+            schema_version: 1,
+            tool_name: "delegate_to_agent".into(),
+            task: dispatch.inner.task.clone(),
+            working_dir: dispatch.inner.requested_working_dir.clone(),
+            work_unit_key: Some(work_unit_key.clone()),
+            replaces_task_id: dispatch.replaces_task_id.clone(),
+            replacement_reason: dispatch.replacement_reason.clone(),
+            target_task_id: None,
+            agent_type: dispatch.inner.agent_type.as_wire().into(),
+            profile_id: dispatch.profile_id.clone(),
+            orchestration_binding: dispatch.orchestration_binding.clone(),
+            dispatch_intent_id: dispatch_intent_id.clone(),
+        };
+        let request_fingerprint =
+            crate::acp::delegation::run_store::ticket_v1_request_fingerprint(&pending);
+        let namespace = dispatch
+            .orchestration_binding
+            .as_ref()
+            .map(|binding| binding.namespace.clone())
+            .unwrap_or_else(|| "brainstorm-to-delivery".into());
+        let kind = if dispatch.replaces_task_id.is_some() {
+            crate::acp::delegation::types::AdmissionIntentKind::Replacement
+        } else {
+            crate::acp::delegation::types::AdmissionIntentKind::First
+        };
+        let intent = crate::acp::delegation::types::AdmissionIntentV1 {
+            schema_version: 1,
+            dispatch_intent_id: dispatch_intent_id.clone(),
+            request_fingerprint: request_fingerprint.clone(),
+            kind,
+            work_unit_key: work_unit_key.clone(),
+            agent_type: dispatch.inner.agent_type.as_wire().into(),
+            profile_id: dispatch.profile_id.clone(),
+            target_task_id: dispatch.replaces_task_id.clone(),
+            replacement_reason: dispatch.replacement_reason.clone(),
+            orchestration_binding: dispatch.orchestration_binding.clone(),
+        };
+        let outcome = {
+            let guard = runs.orchestration_mutation_guard().await;
+            let consumed = runs
+                .consume_admission_ticket_under_guard(
+                    &guard,
+                    &ticket,
+                    dispatch.inner.parent_conversation_id,
+                    &dispatch.inner.parent_connection_id,
+                    &namespace,
+                    &intent,
+                )
+                .await;
+            match consumed {
+                Err(error) => {
+                    return Some(ticket_consume_report(dispatch.inner.agent_type, error));
+                }
+                Ok(_) => {}
+            }
+            let projection = crate::acp::delegation::run_store::DispatchIntentReplayProjection {
+                request_fingerprint: request_fingerprint.clone(),
+                previous_task_id: None,
+                work_unit_key: Some(work_unit_key.clone()),
+                agent_type: dispatch.inner.agent_type,
+                profile_id: dispatch.profile_id.clone(),
+                orchestration_binding: dispatch.orchestration_binding.clone(),
+                replaced_task_id: dispatch.replaces_task_id.clone(),
+                replacement_reason: dispatch.replacement_reason.clone(),
+            };
+            runs.load_dispatch_intent_under_guard(
+                &guard,
+                dispatch.inner.parent_conversation_id,
+                &dispatch_intent_id,
+                &projection,
+            )
+            .await
+        };
+        match outcome {
+            Ok(Some(run)) => {
+                let mut report = run.to_persisted_task().to_report(None);
+                report.recovery = Some(
+                    crate::acp::delegation::types::DelegationTaskReportExtension::IdempotentReplay {
+                        idempotent_replay: true,
+                    },
+                );
+                return Some(report);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                return Some(continue_store_error(
+                    Some(dispatch.inner.agent_type),
+                    None,
+                    None,
+                    &error,
+                ));
+            }
+        }
+        let link = crate::acp::delegation::spawner::DelegationLink {
+            parent_conversation_id: dispatch.inner.parent_conversation_id,
+            parent_tool_use_id: dispatch.inner.parent_tool_use_id.clone(),
+            delegation_call_id: uuid::Uuid::new_v4().to_string(),
+            assistant: None,
+        };
+        let call_id = link.delegation_call_id.clone();
+        let child_id = match materialize_child_conversation(
+            runs.db(),
+            dispatch.inner.parent_conversation_id,
+            dispatch.inner.agent_type,
+            &dispatch.inner.task,
+            link,
+        )
+        .await
+        {
+            Ok(id) => id,
+            Err(error) => {
+                return Some(continue_failed(
+                    Some(dispatch.inner.agent_type),
+                    None,
+                    None,
+                    None,
+                    "spawn_failed",
+                    &error,
+                ));
+            }
+        };
+        let insert = crate::acp::delegation::run_store::ReservingRunInsert {
+            task_id: call_id.clone(),
+            root_task_id: call_id.clone(),
+            previous_task_id: None,
+            generation: 1,
+            parent_conversation_id: dispatch.inner.parent_conversation_id,
+            parent_tool_use_id: Some(dispatch.inner.parent_tool_use_id.clone()),
+            child_conversation_id: child_id,
+            agent_type: dispatch.inner.agent_type.as_wire().into_owned(),
+            profile_id: dispatch.profile_id.clone(),
+            orchestration_binding: dispatch.orchestration_binding.clone(),
+            workspace_path: dispatch
+                .inner
+                .working_dir
+                .clone()
+                .filter(|path| !path.trim().is_empty())
+                .or_else(|| Some(".".into())),
+            route_fingerprint: Some("route".into()),
+            launch_snapshot_version: Some(
+                crate::acp::delegation::launch_snapshot::LAUNCH_SNAPSHOT_VERSION.into(),
+            ),
+            mode_id: None,
+            config_values_json: Some("{}".into()),
+            task_preview: Some(crate::acp::delegation::run_store::derive_task_preview(
+                &dispatch.inner.task,
+            )),
+            request_fingerprint: Some(request_fingerprint),
+            dispatch_intent_id: Some(dispatch_intent_id),
+            admission_class:
+                crate::db::entities::delegation_task_run::AdmissionClass::NormalRevision,
+            lineage_root_task_id: call_id.clone(),
+            work_unit_key: Some(work_unit_key),
+            history_only: false,
+            replaced_task_id: dispatch.replaces_task_id.clone(),
+            replacement_reason: dispatch.replacement_reason.clone(),
+            started_at: Some(chrono::Utc::now()),
+        };
+        if let Err(error) = runs.admit_gen1_reserving(insert).await {
+            let _ =
+                crate::db::service::conversation_service::soft_delete(&runs.db().conn, child_id)
+                    .await;
+            return Some(continue_failed(
+                Some(dispatch.inner.agent_type),
+                Some(child_id),
+                Some(call_id),
+                None,
+                "spawn_failed",
+                &error.to_string(),
+            ));
+        }
+        let connection_id = match self
+            .spawner
+            .spawn(
+                &dispatch.inner.parent_connection_id,
+                dispatch.inner.agent_type,
+                dispatch.inner.working_dir.clone(),
+                None,
+                std::collections::BTreeMap::new(),
+            )
+            .await
+        {
+            Ok(id) => id,
+            Err(error) => {
+                return Some(continue_failed(
+                    Some(dispatch.inner.agent_type),
+                    Some(child_id),
+                    Some(call_id),
+                    None,
+                    "spawn_failed",
+                    &error.to_string(),
+                ));
+            }
+        };
+        let _ = self
+            .spawner
+            .send_prompt_linked_for_delegation(
+                &connection_id,
+                dispatch.inner.task.clone(),
+                crate::acp::delegation::spawner::DelegationLink {
+                    parent_conversation_id: dispatch.inner.parent_conversation_id,
+                    parent_tool_use_id: dispatch.inner.parent_tool_use_id.clone(),
+                    delegation_call_id: call_id.clone(),
+                    assistant: None,
+                },
+                None,
+            )
+            .await;
+        if runs
+            .bind_child_connection_while_reserving(&call_id, connection_id.clone())
+            .await
+            .is_ok()
+        {
+            let _ = runs
+                .promote_running(&call_id, &connection_id, chrono::Utc::now())
+                .await;
+        }
+        {
+            let mut inner = self.pending.inner.lock().await;
+            inner.running.insert(
+                call_id.clone(),
+                RunningTask {
+                    child_connection_id: connection_id,
+                    child_conversation_id: child_id,
+                    parent_connection_id: dispatch.inner.parent_connection_id.clone(),
+                    parent_tool_use_id: dispatch.inner.parent_tool_use_id.clone(),
+                    agent_type: dispatch.inner.agent_type,
+                    assistant: None,
+                    task_preview: crate::acp::delegation::run_store::derive_task_preview(
+                        &dispatch.inner.task,
+                    ),
+                    task_id: call_id.clone(),
+                    external_handle: dispatch.inner.external_handle.clone(),
+                    started_at: std::time::Instant::now(),
+                    last_surfaced_block: None,
+                },
+            );
+        }
+        Some(running_ack(call_id, child_id, dispatch.inner.agent_type))
+    }
+
+    async fn start_delegation_inner(&self, dispatch: DelegationDispatch) -> DelegationTaskReport {
+        let DelegationDispatch {
+            inner: mut req,
+            profile_id,
+            replaces_task_id,
+            replacement_reason,
+            dispatch_intent_id,
+            orchestration_binding,
+            ..
+        } = dispatch;
         let identity = req.assistant.as_ref().map(DelegationAssistant::identity);
         // Register this setup as the VERY FIRST thing — before the pre-cancel
         // check's `.await` and the (possibly multi-second) claim poll — so a
@@ -2934,6 +3832,27 @@ impl DelegationBroker {
             );
         }
 
+        let replacement_lineage_root = if let Some(runs) = self.run_store.as_ref() {
+            match replacement_lineage_or_reject(
+                runs,
+                &req,
+                &profile_id,
+                &replaces_task_id,
+                &replacement_reason,
+                &orchestration_binding,
+            )
+            .await
+            {
+                Ok(lineage) => lineage,
+                Err(report) => {
+                    self.drop_inflight(inflight_id).await;
+                    return report;
+                }
+            }
+        } else {
+            None
+        };
+
         // --- Spawn child connection --------------------------------------------
         // An assistant runs on ITS OWN selection, whole: the per-agent
         // `agent_defaults` are not consulted at all, not even for an option the
@@ -3053,9 +3972,40 @@ impl DelegationBroker {
 
         let child_conversation_id = match self
             .spawner
-            .send_prompt_linked_for_delegation(&child_connection_id, req.task.clone(), link, brief)
+            .send_prompt_linked_for_delegation(
+                &child_connection_id,
+                req.task.clone(),
+                link.clone(),
+                brief,
+            )
             .await
         {
+            Ok(0) if self.run_store.is_some() => {
+                match materialize_child_conversation(
+                    self.run_store.as_ref().expect("run store").db(),
+                    req.parent_conversation_id,
+                    req.agent_type,
+                    &req.task,
+                    link,
+                )
+                .await
+                {
+                    Ok(id) => id,
+                    Err(error) => {
+                        {
+                            let mut inner = self.pending.inner.lock().await;
+                            inner.unreserve(&call_id, &child_connection_id);
+                            inner.deregister_inflight(inflight_id);
+                        }
+                        let _ = self.spawner.disconnect(&child_connection_id).await;
+                        return report_err(
+                            req.agent_type,
+                            DelegationError::SpawnFailed(error),
+                            None,
+                        );
+                    }
+                }
+            }
             Ok(cid) => cid,
             Err(e) => {
                 // Setup failed before parking — release the reservation (and
@@ -3400,8 +4350,85 @@ impl DelegationBroker {
             }
         }
 
-        // Registered and running in the background — return the ack. The child
-        // resolves later via the lifecycle → `complete_call` (or a cancel path).
+        // Registered and running in the background. When a run store is
+        // attached, reserve the durable row (and the workflow binding, when
+        // the request names a node) before the ack.
+        if let Some(runs) = self.run_store.as_ref() {
+            let insert = crate::acp::delegation::run_store::ReservingRunInsert {
+                task_id: call_id.clone(),
+                root_task_id: call_id.clone(),
+                previous_task_id: None,
+                generation: 1,
+                parent_conversation_id: req.parent_conversation_id,
+                parent_tool_use_id: Some(req.parent_tool_use_id.clone()),
+                // Mock spawners report conversation id 0 without inserting a
+                // row. The run's child column is a foreign key, so keep the
+                // parent's existing row when the spawner did not mint one.
+                child_conversation_id: if child_conversation_id == 0 {
+                    req.parent_conversation_id
+                } else {
+                    child_conversation_id
+                },
+                agent_type: req.agent_type.as_wire().into_owned(),
+                profile_id: profile_id.clone(),
+                orchestration_binding: orchestration_binding.clone(),
+                workspace_path: req
+                    .working_dir
+                    .clone()
+                    .filter(|path| !path.trim().is_empty())
+                    .or_else(|| Some(".".into())),
+                route_fingerprint: Some("route".into()),
+                launch_snapshot_version: Some(
+                    crate::acp::delegation::launch_snapshot::LAUNCH_SNAPSHOT_VERSION.into(),
+                ),
+                mode_id: None,
+                config_values_json: Some("{}".into()),
+                task_preview: Some(crate::acp::delegation::run_store::derive_task_preview(
+                    &req.task,
+                )),
+                request_fingerprint: None,
+                dispatch_intent_id: dispatch_intent_id.clone(),
+                admission_class: if replaces_task_id.is_some() {
+                    crate::db::entities::delegation_task_run::AdmissionClass::Replacement
+                } else {
+                    crate::db::entities::delegation_task_run::AdmissionClass::NormalRevision
+                },
+                lineage_root_task_id: replacement_lineage_root
+                    .clone()
+                    .unwrap_or_else(|| call_id.clone()),
+                work_unit_key: req.work_unit_key.clone(),
+                history_only: false,
+                replaced_task_id: replaces_task_id.clone(),
+                replacement_reason: replacement_reason.clone(),
+                started_at: Some(chrono::Utc::now()),
+            };
+            if let Err(error) = runs.admit_gen1_reserving(insert).await {
+                return continue_store_error(Some(req.agent_type), None, None, &error);
+            }
+            if let Err(error) = runs
+                .bind_child_connection_while_reserving(&call_id, child_connection_id.clone())
+                .await
+            {
+                return report_err(
+                    req.agent_type,
+                    DelegationError::SpawnFailed(error.to_string()),
+                    Some(child_conversation_id),
+                );
+            }
+            if let Err(error) = runs
+                .promote_running(&call_id, &child_connection_id, chrono::Utc::now())
+                .await
+            {
+                return report_err(
+                    req.agent_type,
+                    DelegationError::SpawnFailed(error.to_string()),
+                    Some(child_conversation_id),
+                );
+            }
+        }
+
+        // Return the ack. The child resolves later via the lifecycle →
+        // `complete_call` (or a cancel path).
         running_ack(call_id, child_conversation_id, req.agent_type)
     }
 
@@ -3422,6 +4449,7 @@ impl DelegationBroker {
     /// the `call_id` is no longer reserved the call was already resolved by
     /// another terminal path, so the buffer is skipped (silent no-op).
     pub async fn complete_call(&self, call_id: &str, outcome: DelegationOutcome) {
+        let outcome = self.settle_admitted_run(call_id, outcome).await;
         // What the child got through, for the finished report. Read with the
         // pending lock released — the child's `SessionState` lock never nests
         // inside it (see the live-reply lock-ordering note) — and before the
@@ -3481,6 +4509,46 @@ impl DelegationBroker {
             )
             .await;
             self.result_notify.notify_waiters();
+        }
+    }
+
+    /// Project a terminal outcome onto the durable run, when one was reserved.
+    /// A missing workflow behind a binding becomes a failed outcome so the
+    /// event and the status cache match the row.
+    async fn settle_admitted_run(
+        &self,
+        call_id: &str,
+        outcome: DelegationOutcome,
+    ) -> DelegationOutcome {
+        let Some(runs) = self.run_store.as_ref() else {
+            return outcome;
+        };
+        let DelegationOutcome::Ok(ok) = &outcome else {
+            return outcome;
+        };
+        let mut write = crate::acp::delegation::store::TerminalTaskWrite::completed(
+            chrono::Utc::now(),
+            crate::db::entities::conversation::ConversationStatus::Completed,
+        );
+        if let Some(summary) = crate::acp::delegation::card_summary::extract_card_summary(&ok.text)
+        {
+            if let Ok(json) = crate::acp::delegation::card_summary::card_summary_to_json(&summary) {
+                write = write.with_card_summary_json(json);
+            }
+        }
+        let settled = match runs.settle_terminal(call_id, write).await {
+            Ok(settlement) => settlement,
+            Err(_) => return outcome,
+        };
+        let report = settled.report();
+        if report.status == TaskStatus::Failed {
+            DelegationOutcome::Err {
+                code: report.error_code.clone().unwrap_or_else(|| "failed".into()),
+                message: report.message.clone().unwrap_or_default(),
+                child_conversation_id: Some(ok.child_conversation_id),
+            }
+        } else {
+            outcome
         }
     }
 
@@ -5547,6 +6615,7 @@ mod tests {
             requested_working_dir: None,
             external_handle: None,
             assistant: None,
+            work_unit_key: None,
             asked: None,
         }
     }

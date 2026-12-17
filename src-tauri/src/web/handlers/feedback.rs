@@ -63,6 +63,13 @@ pub async fn submit_session_feedback(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<SubmitSessionFeedbackParams>,
 ) -> Result<Json<FeedbackSubmitOutcome>, AppCommandError> {
+    crate::commands::delegate_access::ensure_connection_delegate_interactive(
+        &state.db,
+        &state.connection_manager,
+        &params.connection_id,
+    )
+    .await
+    .map_err(super::acp::delegate_access_error)?;
     // The gate (per-connection feedback-tool availability + turn-in-flight) lives
     // in `submit_feedback`; recoverable rejections map to 4xx below. A note that
     // found no turn comes back `rerouted` (the frontend falls back to an

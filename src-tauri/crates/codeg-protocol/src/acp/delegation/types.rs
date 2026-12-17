@@ -230,6 +230,10 @@ pub struct DelegationRequest {
     pub requested_working_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_handle: Option<String>,
+    /// Workflow node this dispatch is admitted against. Absent for a session
+    /// that is not part of a published workflow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_unit_key: Option<String>,
     /// Set when the call named an assistant (`bot`, or an old link's
     /// `assistant_id`). `agent_type` is then the agent the ASSISTANT's work
     /// runs on — the caller's own `agent_type` argument is ignored — and the

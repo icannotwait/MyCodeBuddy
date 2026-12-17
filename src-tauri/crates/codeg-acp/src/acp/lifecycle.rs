@@ -4642,6 +4642,7 @@ mod tests {
             requested_working_dir: None,
             external_handle: None,
             assistant: None,
+            work_unit_key: None,
             asked: None,
         }
     }

@@ -14,6 +14,10 @@ use sha2::{Digest, Sha256};
 
 use crate::models::AgentType;
 
+/// MCP tool name for a fresh delegation. Fingerprints and companion schemas
+/// share this literal.
+pub const DELEGATE_TO_AGENT_TOOL: &str = "delegate_to_agent";
+
 use crate::acp::delegation::attention::AttentionResolutionCode;
 use crate::acp::delegation::recovery_policy::{
     RecoveryDecision, RecoveryDisposition, ReplacementReason,

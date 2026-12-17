@@ -1502,6 +1502,7 @@ dependencies = [
  "toml 0.8.2",
  "toml_edit 0.19.15",
  "tracing",
+ "tracing-subscriber",
  "unicode-normalization",
  "url",
  "urlencoding",

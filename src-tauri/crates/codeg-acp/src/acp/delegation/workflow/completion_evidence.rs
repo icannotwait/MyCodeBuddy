@@ -5219,18 +5219,22 @@ mod tests {
 
     #[tokio::test]
     async fn typed_completion_attention_root_deletion_path_closes_as_workflow_deleted() {
+        use crate::db::entities::conversation;
+        use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+
         let fixture = TerminalFixture::new(IntentFixture::Missing, true).await;
         let original = fixture.materialize().await.attention.unwrap();
-        let coordinator =
-            crate::auto_title::AutoTitleCoordinator::new_inert_for_test(fixture.db.conn.clone());
-
-        crate::commands::conversations::delete_conversation_core(
-            &fixture.db.conn,
-            coordinator.as_ref(),
-            fixture.parent_conversation_id,
-        )
-        .await
-        .unwrap();
+        let parent = conversation::Entity::find_by_id(fixture.parent_conversation_id)
+            .one(&fixture.db.conn)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut deleted: conversation::ActiveModel = parent.into();
+        deleted.deleted_at = Set(Some(Utc::now()));
+        deleted.update(&fixture.db.conn).await.unwrap();
+        reconcile_completion_attentions_txn(&fixture.db)
+            .await
+            .unwrap();
 
         let row = delegation_attention_request::Entity::find_by_id(original.attention_id)
             .one(&fixture.db.conn)

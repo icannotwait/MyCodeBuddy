@@ -564,6 +564,35 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
+    async fn create_routed_conversation(
+        conn: &sea_orm::DatabaseConnection,
+        folder_id: i32,
+        agent_type: crate::models::AgentType,
+        route: Option<crate::acp::delegation::route::DelegationRoutePolicy>,
+    ) -> i32 {
+        use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+        let id = crate::commands::conversation_ops::create_conversation_core(
+            conn, folder_id, agent_type, None,
+        )
+        .await
+        .unwrap();
+        if let Some(policy) = route {
+            let wire = match policy {
+                crate::acp::delegation::route::DelegationRoutePolicy::Codeg => "codeg",
+                crate::acp::delegation::route::DelegationRoutePolicy::Native => "native",
+            };
+            let row = crate::db::entities::conversation::Entity::find_by_id(id)
+                .one(conn)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut active: crate::db::entities::conversation::ActiveModel = row.into();
+            active.delegation_route_override = Set(Some(wire.to_string()));
+            active.update(conn).await.unwrap();
+        }
+        id
+    }
+
     #[test]
     fn prompt_context_is_versioned_and_derived_from_snapshot() {
         let context = render_terminal_prompt_context(&test_pwsh_spec());
@@ -891,15 +920,13 @@ earlier terminal context records.\n\
 
         let db = test_helpers::fresh_in_memory_db().await;
         let folder_id = seed_folder(&db, "/tmp/route-resolve").await;
-        let conversation_id = crate::commands::conversations::create_conversation_core(
+        let conversation_id = create_routed_conversation(
             &db.conn,
             folder_id,
             AgentType::Codex,
-            None,
             Some(DelegationRoutePolicy::Native),
         )
-        .await
-        .unwrap();
+        .await;
         let runtime = DelegationRuntimeSnapshot {
             enabled: true,
             route_policy: DelegationRoutePolicy::Codeg,
@@ -936,15 +963,8 @@ earlier terminal context records.\n\
 
         let db = test_helpers::fresh_in_memory_db().await;
         let folder_id = test_helpers::seed_folder(&db, "/tmp/route-mismatch").await;
-        let conversation_id = crate::commands::conversations::create_conversation_core(
-            &db.conn,
-            folder_id,
-            AgentType::Codex,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let conversation_id =
+            create_routed_conversation(&db.conn, folder_id, AgentType::Codex, None).await;
         let runtime = DelegationRuntimeSnapshot {
             enabled: true,
             route_policy: DelegationRoutePolicy::Codeg,
@@ -1029,15 +1049,13 @@ earlier terminal context records.\n\
 
         let db = test_helpers::fresh_in_memory_db().await;
         let folder_id = test_helpers::seed_folder(&db, "/tmp/launch-cap").await;
-        let conversation_id = crate::commands::conversations::create_conversation_core(
+        let conversation_id = create_routed_conversation(
             &db.conn,
             folder_id,
             AgentType::Codex,
-            None,
             Some(DelegationRoutePolicy::Native),
         )
-        .await
-        .unwrap();
+        .await;
 
         // Ensure agent setting row exists, then inject custom CODEX_PATH.
         agent_setting_service::ensure_defaults(

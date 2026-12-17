@@ -76,6 +76,60 @@ const CONFIRM_GONE_POLL: Duration = Duration::from_millis(50);
 /// exited but that nobody has reaped yet never zeroes its cell.
 const SIGKILL_SETTLE: Duration = Duration::from_millis(200);
 
+#[cfg(test)]
+pub(crate) async fn dispatch_suspension_control(
+    tx: crate::acp::connection::LaneSender<crate::acp::connection::ConnectionControl>,
+    continuation_id: &str,
+    parent_turn_generation: u64,
+) -> Result<
+    crate::acp::connection::SuspensionAck,
+    crate::acp::delegation::continuation::coordinator::ContinuationError,
+> {
+    use crate::acp::connection::ConnectionControl;
+    use crate::acp::delegation::continuation::coordinator::ContinuationError;
+    use crate::acp::error::AcpError;
+
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    if tx
+        .send(ConnectionControl::SuspendForDelegation {
+            continuation_id: continuation_id.to_string(),
+            parent_turn_generation,
+            reply: reply_tx,
+        })
+        .await
+        .is_err()
+    {
+        return Err(ContinuationError::SuspendDispatch(AcpError::ProcessExited));
+    }
+    match reply_rx.await {
+        Ok(Ok(ack)) => Ok(ack),
+        Ok(Err(error)) => Err(map_suspension_reply_error(error)),
+        Err(_) => Err(ContinuationError::ParentConnectionLost),
+    }
+}
+
+#[cfg(test)]
+fn map_suspension_reply_error(
+    error: crate::acp::error::AcpError,
+) -> crate::acp::delegation::continuation::coordinator::ContinuationError {
+    use crate::acp::delegation::continuation::coordinator::ContinuationError;
+    use crate::acp::error::AcpError;
+    let raw = match &error {
+        AcpError::Protocol(raw) => raw.as_str(),
+        _ => return ContinuationError::ParentConnectionLost,
+    };
+    match raw {
+        "suspend_no_active_turn"
+        | "suspend_turn_generation_mismatch"
+        | "suspend_already_pending"
+        | "suspend_session_fence_mismatch"
+        | "suspend_turn_ended_before_cancel" => ContinuationError::SuspendRejected(raw.to_string()),
+        "suspend_drain_timeout" => ContinuationError::SuspendDrainTimeout,
+        "suspend_cancelled_by_user" => ContinuationError::ParentStopRequested,
+        _ => ContinuationError::ParentConnectionLost,
+    }
+}
+
 /// Why [`ConnectionManager::send_prompt_gated`] did not queue a prompt.
 #[derive(Debug)]
 enum SendGateError {
@@ -2333,6 +2387,19 @@ impl ConnectionManager {
             return Err(AcpError::protocol(
                 "delegation link is incompatible with caller-supplied conversation_id".to_string(),
             ));
+        }
+        // Historical completion protocols refuse a new root prompt before any
+        // conversation row, admission, or process send.
+        let bound_conversation_id = match self.get_state(conn_id).await {
+            Some(state) => state.read().await.conversation_id,
+            None => None,
+        };
+        if let Some(fenced_id) = conversation_id.or(bound_conversation_id) {
+            crate::acp::delegation::workflow::require_writable_conversation_workflow(
+                &db.conn, fenced_id,
+            )
+            .await
+            .map_err(AcpError::from)?;
         }
 
         // Extensions' `prompt.before` (plan §7.3): before the prompt lock and
@@ -7211,6 +7278,38 @@ impl ConnectionManager {
     pub async fn find_connection_by_conversation_id(&self, conversation_id: i32) -> Option<String> {
         self.find_connection_by_conversation_id_in(conversation_id, None)
             .await
+    }
+
+    /// Every connection that could be this conversation: a row bound by
+    /// `conversation_id`, or an unbound session whose `external_id` and agent
+    /// match. Terminal statuses stay in the list; the caller decides whether
+    /// a torn-down parent still counts as live.
+    pub async fn find_all_connections_for_conversation_identity(
+        &self,
+        conversation_id: i32,
+        external_id: Option<&str>,
+        agent_type: AgentType,
+    ) -> Vec<String> {
+        let connections = self.connections.lock().await;
+        let mut matches = Vec::new();
+        for (id, conn) in connections.iter() {
+            let state = conn.state.read().await;
+            let by_conversation = state.conversation_id == Some(conversation_id);
+            let by_external = state.conversation_id.is_none()
+                && external_id.is_some()
+                && state.external_id.as_deref() == external_id
+                && state.agent_type == agent_type;
+            if by_conversation || by_external {
+                matches.push(id.clone());
+            }
+        }
+        matches
+    }
+
+    /// Shared-session ownership. The broker is a fail-closed stub and does not
+    /// track leases, so no live connection is broker-managed.
+    pub async fn is_broker_managed_connection(&self, _connection_id: &str) -> bool {
+        false
     }
 
     /// The in-flight user prompt for `conversation_id` and the instant its turn

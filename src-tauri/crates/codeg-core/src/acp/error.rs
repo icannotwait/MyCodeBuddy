@@ -134,6 +134,12 @@ pub enum AcpError {
     /// keeps the editor open.
     #[error("edited message refused: {0}")]
     RewindRefused(String),
+    /// A user-entry mutation targeted a delegated child that is currently
+    /// viewer-only (task running, parent turn active, or fail-closed unknown).
+    #[error("delegated conversation is viewer-only: {reason:?}")]
+    DelegateViewerOnly {
+        reason: crate::models::DelegateAccessReason,
+    },
     #[error("legacy completion protocol is read-only")]
     LegacyCompletionProtocolReadOnly,
     #[error("unsupported completion protocol")]
@@ -202,6 +208,7 @@ impl AcpError {
             Self::CursorWorkspaceTrustRequired { .. } => Some("cursor_workspace_trust_required"),
             Self::ConversationMoved { .. } => Some("conversation_moved"),
             Self::RewindRefused(_) => Some("rewind_refused"),
+            Self::DelegateViewerOnly { .. } => Some("delegate_viewer_only"),
             Self::LegacyCompletionProtocolReadOnly => Some("legacy_completion_protocol_read_only"),
             Self::UnsupportedCompletionProtocol => Some("unsupported_completion_protocol"),
             Self::CompletionInstructionBindingFailed(_) => {

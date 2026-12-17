@@ -109,9 +109,13 @@ pub async fn get_delegate_access_core(
     manager: &ConnectionManager,
     conversation_id: i32,
 ) -> DelegateAccessState {
-    let child = match conversation_service::get_by_id(&db.conn, conversation_id).await {
-        Ok(child) => child,
-        Err(_) => return unknown(None),
+    let child = match conversation::Entity::find_by_id(conversation_id)
+        .filter(conversation::Column::DeletedAt.is_null())
+        .one(&db.conn)
+        .await
+    {
+        Ok(Some(child)) => child,
+        _ => return unknown(None),
     };
     if child.kind != ConversationKind::Delegate {
         return DelegateAccessState::interactive(None);
@@ -632,7 +636,7 @@ mod tests {
         set_child_task(&db, child_id, Some(DelegationTaskStatus::Completed)).await;
         set_parent_status(&db, parent_id, ConversationStatus::Completed).await;
         // create() leaves external_id None — seed it explicitly.
-        conversation_service::update_external_id(&db.conn, parent_id, "parent-session".into())
+        conversation_service::bind_external_id(&db.conn, parent_id, "parent-session", &[])
             .await
             .unwrap();
         let parent = conversation_service::get_by_id(&db.conn, parent_id)
@@ -838,7 +842,7 @@ mod tests {
     #[tokio::test]
     async fn connect_guard_rejects_session_id_of_locked_child_without_conversation_id() {
         let (db, manager, _parent_id, child_id) = fixture().await;
-        conversation_service::update_external_id(&db.conn, child_id, "locked-session".into())
+        conversation_service::bind_external_id(&db.conn, child_id, "locked-session", &[])
             .await
             .unwrap();
         assert!(matches!(
@@ -859,7 +863,7 @@ mod tests {
     #[tokio::test]
     async fn connect_guard_rejects_mismatched_conversation_and_session_identity() {
         let (db, manager, _parent_id, child_id) = fixture().await;
-        conversation_service::update_external_id(&db.conn, child_id, "child-session".into())
+        conversation_service::bind_external_id(&db.conn, child_id, "child-session", &[])
             .await
             .unwrap();
         let folder = seed_folder(&db, "/tmp/delegate-access-connect-mismatch").await;
@@ -884,7 +888,7 @@ mod tests {
     #[tokio::test]
     async fn effective_guard_cross_checks_external_derived_id() {
         let (db, manager, _parent_id, child_id) = fixture().await;
-        conversation_service::update_external_id(&db.conn, child_id, "ext-child".into())
+        conversation_service::bind_external_id(&db.conn, child_id, "ext-child", &[])
             .await
             .unwrap();
         let folder = seed_folder(&db, "/tmp/delegate-access-ext-xcheck").await;
@@ -960,7 +964,6 @@ mod tests {
                         },
                     ],
                     is_secret: false,
-                    recovery: None,
                     allow_other: true,
                 }],
             )

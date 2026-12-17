@@ -2948,6 +2948,20 @@ impl RunStore {
         }
     }
 
+    /// Run replacement checks without inserting a row.
+    ///
+    /// Callers use this to reject an ineligible replacement before a child
+    /// process is spawned. The transaction is rolled back.
+    pub async fn validate_replacement_preflight(
+        &self,
+        mut insert: ReservingRunInsert,
+    ) -> Result<(), TaskStoreError> {
+        let txn = self.db.conn.begin().await.map_err(map_db_err)?;
+        validate_replacement_insert_txn(&txn, &mut insert).await?;
+        txn.rollback().await.map_err(map_db_err)?;
+        Ok(())
+    }
+
     /// Gen-1 durable reserve with parent-tool fingerprint idempotency.
     ///
     /// Precedence (design): matching `request_fingerprint` → idempotent return
@@ -6409,7 +6423,7 @@ mod tests {
     fn fingerprint_fixture() -> FingerprintFixture {
         serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/delegation_request_fingerprints.json"
+            "/../../tests/fixtures/delegation_request_fingerprints.json"
         )))
         .expect("valid delegation request fingerprint fixture")
     }
@@ -15916,7 +15930,7 @@ mod termination_audit {
             base_replacement_insert, ensure_bound, lineage_counts, new_replacement_child,
             sample_insert, seed_parent_child,
         };
-        use crate::acp::delegation::spawner::{accepted, mock::MockSpawner, ConnectionSpawner};
+        use crate::acp::delegation::spawner::{mock::MockSpawner, ConnectionSpawner};
         use crate::acp::delegation::store::{DbDelegationTaskStore, DelegationTaskStore};
         use crate::acp::delegation::types::{
             ContinueDelegationRequest, DelegationRecoveryProjection, TaskStatus,
@@ -16139,7 +16153,7 @@ mod termination_audit {
         async fn wait_for_resume_call(spawner: &MockSpawner) {
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 loop {
-                    if !spawner.resume_args.lock().await.is_empty() {
+                    if !spawner.resume_spawn_args.lock().await.is_empty() {
                         break;
                     }
                     tokio::task::yield_now().await;
@@ -16277,7 +16291,7 @@ mod termination_audit {
             );
             assert_eq!(lineage_counts(&db, &source_task_id).await, (0, 0));
             assert_budget_rows_absent(&db, &source_task_id, parent_id, "unit-required").await;
-            assert!(spawner.resume_args.lock().await.is_empty());
+            assert!(spawner.resume_spawn_args.lock().await.is_empty());
             assert!(spawner.spawn_args.lock().await.is_empty());
             assert!(spawner.cancels.lock().await.is_empty());
             assert!(spawner.disconnects.lock().await.is_empty());
@@ -16300,7 +16314,7 @@ mod termination_audit {
             .await;
             let spawner = Arc::new(MockSpawner::new());
             spawner.queue_spawn(Ok("resume-transport".into())).await;
-            spawner.queue_send(Ok(accepted(child_id, Utc::now()))).await;
+            spawner.queue_send(Ok(child_id)).await;
             let release = spawner.install_spawn_gate().await;
             let broker = broker_for_recovery(db.clone(), runs.clone(), spawner.clone()).await;
             let driver = {
@@ -16354,7 +16368,7 @@ mod termination_audit {
                 receipt.consumer_correlation_id.as_deref(),
                 Some("recovery-correlation-approved")
             );
-            let resume_args = spawner.resume_args.lock().await;
+            let resume_args = spawner.resume_spawn_args.lock().await;
             assert_eq!(resume_args.len(), 1);
             assert_eq!(
                 resume_args[0].external_session_id, "external-session-approved",
@@ -16566,7 +16580,7 @@ mod termination_audit {
                     "busy must not expire or consume receipt"
                 );
                 assert_eq!(receipt.status, RecoveryAuthorizationStatus::Approved);
-                assert!(spawner.resume_args.lock().await.is_empty());
+                assert!(spawner.resume_spawn_args.lock().await.is_empty());
                 assert!(spawner.spawn_args.lock().await.is_empty());
                 assert!(spawner.cancels.lock().await.is_empty());
                 assert!(spawner.disconnects.lock().await.is_empty());

@@ -218,7 +218,11 @@ fn stable_protocol_error_codes() {
     ];
     for (error, expected) in acp_errors {
         assert_eq!(error.code(), Some(expected));
-        assert_eq!(serde_json::to_value(error).unwrap()["code"], expected);
+        // AcpError serializes as its Display string, not a `{ code }` object.
+        assert_eq!(
+            serde_json::to_value(&error).unwrap(),
+            serde_json::Value::String(error.to_string())
+        );
     }
 }
 
@@ -2529,9 +2533,11 @@ const HISTORICAL_WORKFLOW_ROOT_FEATURES: CompanionFeatures = CompanionFeatures {
     computer_launch: false,
     computer_clipboard: false,
     extension_tools: false,
+    completion_v2: false,
 };
 
 const HISTORICAL_COMPLETION_CHILD_FEATURES: CompanionFeatures = CompanionFeatures {
+    completion_v2: true,
     delegation: false,
     feedback: false,
     ask: false,
@@ -4680,6 +4686,7 @@ async fn v2_only_aggregate_acceptance() {
         requested_working_dir: None,
         external_handle: None,
         assistant: None,
+        work_unit_key: Some(work_unit_key.clone()),
         asked: None,
     };
     let dangling_report =
@@ -4753,7 +4760,7 @@ async fn v2_only_aggregate_acceptance() {
     let emit_calls = events.snapshot().await;
     let completed = emit_calls
         .iter()
-        .find(|call| call.task_id == dangling_task_id)
+        .find(|call| call.parent_tool_use_id == "task-10-aggregate-dangling")
         .expect("dangling terminal event");
     let event_code = match &completed.result {
         DelegationResultSummary::Err { error_code, .. } => error_code.clone(),
@@ -4806,6 +4813,7 @@ async fn v2_only_aggregate_acceptance() {
             requested_working_dir: None,
             external_handle: None,
             assistant: None,
+            work_unit_key: None,
             asked: None,
         })
         .await;

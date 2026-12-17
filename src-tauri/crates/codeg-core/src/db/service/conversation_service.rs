@@ -14,6 +14,9 @@ use crate::models::{
     AgentType, AssistantRunSnapshot, ConversationSelection, DbConversationSummary,
 };
 
+/// Cold-path reconcile code for a delegate row that never reached a durable run.
+pub const PROVISIONAL_ADMISSION_REJECTED: &str = "provisional_admission_rejected";
+
 #[codeg_macros::boxed_async]
 pub async fn create(
     conn: &DatabaseConnection,
@@ -900,6 +903,23 @@ pub async fn update_pin(
 /// `update_external_id`: `SessionStarted` writes are not serialized against
 /// deletes (deleting only soft-marks the row; the agent stays connected and
 /// bound), so a late event must not half-resurrect an invisible row.
+/// Write `external_id` on one conversation. Tests and resume setup use this
+/// plain assignment; session adoption goes through [`bind_external_id`].
+pub async fn update_external_id(
+    conn: &DatabaseConnection,
+    conversation_id: i32,
+    external_id: String,
+) -> Result<(), DbError> {
+    let row = conversation::Entity::find_by_id(conversation_id)
+        .one(conn)
+        .await?
+        .ok_or_else(|| DbError::Migration(format!("conversation {conversation_id} not found")))?;
+    let mut active: conversation::ActiveModel = row.into();
+    active.external_id = Set(Some(external_id));
+    active.update(conn).await?;
+    Ok(())
+}
+
 #[codeg_macros::boxed_async]
 pub async fn bind_external_id(
     conn: &DatabaseConnection,

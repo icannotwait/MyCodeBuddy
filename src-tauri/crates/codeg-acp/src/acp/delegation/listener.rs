@@ -37,10 +37,10 @@ use crate::acp::delegation::transport::{
     BrokerComputerActRequest, BrokerComputerAppsRequest, BrokerComputerCaptureRequest,
     BrokerComputerLaunchRequest, BrokerComputerSnapshotRequest, BrokerComputerVerifyRequest,
     BrokerComputerWindowsRequest, BrokerCreateAutomationRequest, BrokerCreateWorkTaskRequest,
-    BrokerFeedbackRequest, BrokerListAssistantsRequest, BrokerMessage, BrokerRequest,
-    BrokerResponse, BrokerResultSchemaRequest, BrokerResumeTaskRequest, BrokerSessionRequest,
-    BrokerStatusRequest, BrokerSteerTaskRequest, BrokerSubmitResultRequest,
-    BrokerTaskCompleteRequest, BrokerTaskProgressRequest,
+    BrokerFeedbackRequest, BrokerGetWorkflowStateRequest, BrokerListAssistantsRequest,
+    BrokerMessage, BrokerRequest, BrokerResponse, BrokerResultSchemaRequest,
+    BrokerResumeTaskRequest, BrokerSessionRequest, BrokerStatusRequest, BrokerSteerTaskRequest,
+    BrokerSubmitResultRequest, BrokerTaskCompleteRequest, BrokerTaskProgressRequest,
 };
 use crate::acp::delegation::types::{
     delegation_target_from_args, DelegationRequest, DelegationTarget, DelegationTargetError,
@@ -398,10 +398,23 @@ impl DelegationListener {
             match listener.accept().await {
                 Ok((mut conn, _)) => {
                     let me = Arc::clone(&self);
+                    #[cfg(any(test, feature = "test-utils"))]
+                    let fixture = crate::acp::delegation::workflow::historical_workflow_fixture_mutations_enabled();
+                    #[cfg(not(any(test, feature = "test-utils")))]
+                    let fixture = false;
                     tokio::spawn(async move {
-                        if let Err(e) = me.serve_one(&mut conn).await {
-                            tracing::error!(target: "codeg_lib::acp::delegation::listener", "[delegation] connection failed: {e}");
+                        let serve = async move {
+                            if let Err(e) = me.serve_one(&mut conn).await {
+                                tracing::error!(target: "codeg_lib::acp::delegation::listener", "[delegation] connection failed: {e}");
+                            }
+                        };
+                        #[cfg(any(test, feature = "test-utils"))]
+                        if fixture {
+                            crate::acp::delegation::workflow::with_historical_workflow_fixture_mutations(serve).await;
+                            return;
                         }
+                        let _ = fixture;
+                        serve.await;
                     });
                 }
                 Err(e) => {
@@ -440,11 +453,28 @@ impl DelegationListener {
             // opens during this turn finds a server instance to connect to.
             server = ServerOptions::new().create(&path_str)?;
             let me = Arc::clone(&self);
+            #[cfg(any(test, feature = "test-utils"))]
+            let fixture =
+                crate::acp::delegation::workflow::historical_workflow_fixture_mutations_enabled();
+            #[cfg(not(any(test, feature = "test-utils")))]
+            let fixture = false;
             tokio::spawn(async move {
-                let mut conn = connected;
-                if let Err(e) = me.serve_one(&mut conn).await {
-                    tracing::error!(target: "codeg_lib::acp::delegation::listener", "[delegation] connection failed: {e}");
+                let serve = async move {
+                    let mut conn = connected;
+                    if let Err(e) = me.serve_one(&mut conn).await {
+                        tracing::error!(target: "codeg_lib::acp::delegation::listener", "[delegation] connection failed: {e}");
+                    }
+                };
+                #[cfg(any(test, feature = "test-utils"))]
+                if fixture {
+                    crate::acp::delegation::workflow::with_historical_workflow_fixture_mutations(
+                        serve,
+                    )
+                    .await;
+                    return;
                 }
+                let _ = fixture;
+                serve.await;
             });
         }
     }
@@ -469,6 +499,9 @@ impl DelegationListener {
             BrokerMessage::ListAssistants(req) => BrokerResponse {
                 outcome: self.process_list_assistants(req).await,
             },
+            BrokerMessage::GetWorkflowState(req) => BrokerResponse {
+                outcome: self.process_get_workflow_state(req).await,
+            },
             BrokerMessage::Call(req) => report_response(self.process(req).await)?,
             BrokerMessage::Status(req) => {
                 // A status long-poll — especially `wait_ms = 0` (block until
@@ -488,9 +521,30 @@ impl DelegationListener {
                     reports = &mut status_fut => reports,
                     _ = conn.read(&mut probe) => return Ok(()),
                 };
-                reports_response(reports)?
+                let task_ids: Vec<_> = reports
+                    .iter()
+                    .map(|report| report.task_id.clone())
+                    .collect();
+                let mut response = reports_response(reports)?;
+                if let Some(tasks) = response
+                    .outcome
+                    .get_mut("tasks")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    for (task, task_id) in tasks.iter_mut().zip(task_ids.iter()) {
+                        self.enrich_completion(task, task_id.as_deref()).await;
+                    }
+                }
+                response
             }
-            BrokerMessage::CancelTask(req) => report_response(self.process_cancel_task(req).await)?,
+            BrokerMessage::CancelTask(req) => {
+                let report = self.process_cancel_task(req).await;
+                let task_id = report.task_id.clone();
+                let mut response = report_response(report)?;
+                self.enrich_completion(&mut response.outcome, task_id.as_deref())
+                    .await;
+                response
+            }
             BrokerMessage::ResumeTask(req) => report_response(self.process_resume_task(req).await)?,
             BrokerMessage::SteerTask(req) => report_response(self.process_steer_task(req).await)?,
             BrokerMessage::Feedback(req) => {
@@ -911,6 +965,153 @@ impl DelegationListener {
                 &req.task_id,
             )
             .await
+    }
+
+    async fn process_get_workflow_state(&self, req: BrokerGetWorkflowStateRequest) -> Value {
+        use crate::acp::delegation::workflow::store::{
+            get_workflow_state_core, guard_current_final_delivery_core, FinalDeliveryGuardResult,
+        };
+        use crate::acp::delegation::workflow::{require_v2_mutation, WorkflowStoreError};
+        use crate::web::event_bridge::EventEmitter;
+
+        let Some(entry) = self.tokens.lookup(&req.token).await else {
+            return serde_json::json!({
+                "error": { "code": "invalid_token", "message": "invalid token" }
+            });
+        };
+        let Some(parent_conversation_id) = self
+            .parent_lookup
+            .current_conversation_id(&entry.parent_connection_id)
+            .await
+        else {
+            return serde_json::json!({
+                "error": {
+                    "code": "no_active_conversation",
+                    "message": "parent has no active conversation",
+                }
+            });
+        };
+        let Some(runs) = self.broker.run_store() else {
+            return serde_json::json!({
+                "error": { "code": "store_unavailable", "message": "run store unavailable" }
+            });
+        };
+        let state = match get_workflow_state_core(
+            runs.db(),
+            parent_conversation_id,
+            req.workflow_id.as_deref(),
+        )
+        .await
+        {
+            Ok(state) => state,
+            Err(error) => return workflow_store_error_value(error),
+        };
+        match require_v2_mutation(
+            state.completion_protocol.version,
+            &state.completion_protocol.mode,
+        ) {
+            Ok(()) => {}
+            Err(
+                WorkflowStoreError::LegacyCompletionProtocolReadOnly
+                | WorkflowStoreError::WorkflowV2Retired { .. },
+            ) => {
+                return serde_json::to_value(state).unwrap_or_else(|error| {
+                    serde_json::json!({
+                        "error": {
+                            "code": "internal",
+                            "message": format!("serialize historical workflow state: {error}"),
+                        }
+                    })
+                });
+            }
+            Err(error) => return workflow_store_error_value(error),
+        }
+        match guard_current_final_delivery_core(
+            runs.db(),
+            &EventEmitter::Noop,
+            parent_conversation_id,
+            req.workflow_id.as_deref(),
+        )
+        .await
+        {
+            Ok(Some(FinalDeliveryGuardResult::Ready(_))) | Ok(None) => {}
+            Ok(Some(FinalDeliveryGuardResult::Rejected(diagnostic)))
+            | Ok(Some(FinalDeliveryGuardResult::Reopened { diagnostic, .. })) => {
+                return serde_json::json!({
+                    "error": {
+                        "code": diagnostic.code(),
+                        "message": diagnostic.to_string(),
+                    }
+                });
+            }
+            Err(error) => return workflow_store_error_value(error),
+        }
+        match get_workflow_state_core(
+            runs.db(),
+            parent_conversation_id,
+            req.workflow_id.as_deref(),
+        )
+        .await
+        {
+            Ok(state) => serde_json::to_value(state).unwrap_or_else(|error| {
+                serde_json::json!({
+                    "error": {
+                        "code": "internal",
+                        "message": format!("serialize workflow state: {error}"),
+                    }
+                })
+            }),
+            Err(error) => workflow_store_error_value(error),
+        }
+    }
+
+    async fn enrich_completion(&self, value: &mut Value, task_id: Option<&str>) {
+        use crate::acp::delegation::workflow::store::{
+            guard_task_final_delivery_core, FinalDeliveryGuardResult,
+        };
+        use crate::web::event_bridge::EventEmitter;
+
+        let (Some(task_id), Some(runs)) = (task_id, self.broker.run_store()) else {
+            return;
+        };
+        let final_guard =
+            guard_task_final_delivery_core(runs.db(), &EventEmitter::Noop, task_id).await;
+        match final_guard {
+            Ok(Some(FinalDeliveryGuardResult::Reopened { diagnostic, .. }))
+            | Ok(Some(FinalDeliveryGuardResult::Rejected(diagnostic))) => {
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("status".into(), Value::String("failed".into()));
+                    object.insert("error_code".into(), Value::String(diagnostic.code().into()));
+                    object.insert("message".into(), Value::String(diagnostic.to_string()));
+                    object.remove("text");
+                    object.remove("completion");
+                }
+                return;
+            }
+            Ok(Some(FinalDeliveryGuardResult::Ready(_))) | Ok(None) | Err(_) => {}
+        }
+        match crate::acp::delegation::workflow::load_completion_projection(&runs.db().conn, task_id)
+            .await
+        {
+            Ok(Some(completion)) => {
+                if let Some(object) = value.as_object_mut() {
+                    object.insert(
+                        "completion".into(),
+                        serde_json::to_value(completion).expect("completion projection serializes"),
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("status".into(), Value::String("failed".into()));
+                    object.insert("error_code".into(), Value::String(error.code().to_string()));
+                    object.insert("message".into(), Value::String(error.to_string()));
+                    object.remove("text");
+                    object.remove("completion");
+                }
+            }
+        }
     }
 
     /// Validate the token, resolve the caller's parent, and resume the task.
@@ -1584,6 +1785,7 @@ impl DelegationListener {
             requested_working_dir,
             external_handle: req.external_handle,
             assistant,
+            work_unit_key: None,
             asked: Some(asked),
         };
         self.broker.start_delegation(delegation_req).await
@@ -1882,6 +2084,40 @@ fn report_failed(error_code: &str, message: &str) -> DelegationTaskReport {
         stalled_since: None,
         recovery: None,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn workflow_store_error_code_for_test(
+    error: crate::acp::delegation::workflow::WorkflowStoreError,
+) -> &'static str {
+    use crate::acp::delegation::workflow::plan_review::PlanReviewError;
+    use crate::acp::delegation::workflow::types::WorkflowError;
+    use crate::acp::delegation::workflow::WorkflowStoreError;
+    match &error {
+        WorkflowStoreError::PlanReview(PlanReviewError::RequiredReviewerSetMismatch { .. }) => {
+            "reviewer_set_mismatch"
+        }
+        WorkflowStoreError::Validation(WorkflowError::RiskAssessmentInvalid(_)) => {
+            "risk_assessment_invalid"
+        }
+        WorkflowStoreError::Validation(WorkflowError::TaskRouteMismatch(_)) => {
+            "task_route_mismatch"
+        }
+        WorkflowStoreError::GateNotReady(_) => "gate_not_ready",
+        WorkflowStoreError::CohortFrozen { .. } => "cohort_frozen",
+        other => other.code(),
+    }
+}
+
+fn workflow_store_error_value(
+    error: crate::acp::delegation::workflow::WorkflowStoreError,
+) -> Value {
+    serde_json::json!({
+        "error": {
+            "code": error.code(),
+            "message": error.to_string(),
+        }
+    })
 }
 
 /// An `Unknown` report — used when a status/cancel request fails the token
@@ -2722,6 +2958,7 @@ mod tests {
                 requested_working_dir: None,
                 external_handle: None,
                 assistant: None,
+                work_unit_key: None,
                 asked: None,
             })
             .await;
@@ -2878,6 +3115,7 @@ mod tests {
                         requested_working_dir: None,
                         external_handle: None,
                         assistant: None,
+                        work_unit_key: None,
                         asked: None,
                     })
                     .await
@@ -2983,6 +3221,7 @@ mod tests {
                 requested_working_dir: None,
                 external_handle: None,
                 assistant: None,
+                work_unit_key: None,
                 asked: None,
             })
             .await;
@@ -3038,6 +3277,7 @@ mod tests {
                 requested_working_dir: None,
                 external_handle: None,
                 assistant: None,
+                work_unit_key: None,
                 asked: None,
             })
             .await;
@@ -3205,6 +3445,7 @@ mod tests {
                     requested_working_dir: None,
                     external_handle: Some("h-1".into()),
                     assistant: None,
+                    work_unit_key: None,
                     asked: None,
                 };
                 broker.handle_request(req).await

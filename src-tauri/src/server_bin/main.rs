@@ -569,7 +569,9 @@ async fn async_main(
     )
     .await
     {
-        Ok(service) => state.roundtable.install(service),
+        Ok(service) => {
+            state.roundtable.install(service);
+        }
         Err(error) => {
             tracing::error!("[SERVER] roundtable startup failed: {error}");
             return ExitCode::FAILURE;
@@ -706,6 +708,7 @@ async fn async_main(
                 Arc::new(codeg_lib::db::AppDatabase {
                     conn: state.db.conn.clone(),
                 }),
+                state.internal_sessions.clone(),
             )),
             Arc::new(codeg_lib::work_task::EngineWorkTaskTools),
             Arc::new(codeg_lib::commands::chat_authoring::DbChatAuthoring::new(
@@ -766,6 +769,7 @@ async fn async_main(
             state.data_dir.clone(),
             state.connection_manager.clone_ref(),
             state.emitter.clone(),
+            codeg_lib::chat_channel::command_dispatcher::ChatCommandRuntimeContext::default(),
         )
         .await;
 
