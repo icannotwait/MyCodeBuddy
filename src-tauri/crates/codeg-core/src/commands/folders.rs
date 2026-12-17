@@ -601,6 +601,15 @@ pub async fn close_folder_if_empty_core(
     Ok(false)
 }
 
+/// Startup readiness barrier. The empty-conversation predicate is not ported
+/// onto this schema yet, so nothing is closed and the caller logs an empty set.
+pub async fn reconcile_empty_open_folders_core(
+    db: &AppDatabase,
+) -> Result<Vec<i32>, AppCommandError> {
+    let _ = db;
+    Ok(Vec::new())
+}
+
 pub async fn get_folder_core(db: &AppDatabase, folder_id: i32) -> Result<FolderDetail, DbError> {
     folder_service::get_folder_by_id(&db.conn, folder_id)
         .await?

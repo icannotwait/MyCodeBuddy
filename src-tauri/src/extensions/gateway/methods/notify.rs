@@ -68,7 +68,7 @@ pub async fn system(
             return Ok(EmptyResult {});
         }
         let body = if gate.hide_body { String::new() } else { body };
-        crate::commands::notification::post_system_notification(app, title, body, None)
+        crate::commands::notification::post_system_notification(app, title, body, None, None, None)
             .await
             .map_err(|detail| {
                 ExtError::unavailable(format!("the system notification was not posted: {detail}"))

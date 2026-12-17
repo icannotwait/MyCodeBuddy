@@ -70,6 +70,8 @@ pub mod pet_state_mapper;
 pub mod pets;
 #[cfg(feature = "tauri-runtime")]
 pub mod preferences;
+#[cfg(feature = "tauri-runtime")]
+pub(crate) mod window_diagnostics;
 pub use codeg_base::process;
 pub use codeg_core::process_tree;
 pub mod reference_search;
@@ -1059,11 +1061,7 @@ mod tauri_app {
         if let Some(cm) = app.try_state::<ConnectionManager>() {
             // Disconnect first so terminal ACP events enter the desktop
             // queue before we drain the batcher.
-            tauri::async_runtime::block_on(
-                cm.disconnect_all(
-                    crate::acp::termination::AcpDisconnectOrigin::ApplicationShutdown,
-                ),
-            );
+            tauri::async_runtime::block_on(cm.disconnect_all());
         }
         if let Some(slot) = app.try_state::<std::sync::Arc<crate::roundtable::RoundtableSlot>>() {
             if let Some(service) = slot.current() {
@@ -1684,7 +1682,6 @@ mod tauri_app {
             .manage(windows::CommitWindowState::new())
             .manage(windows::MergeWindowState::new())
             .manage(windows::AuxWindowState::new())
-            .manage(conversation_popout::ConversationPopoutState::new())
             .manage(workspace_windows::WorkspaceWindowSession::new())
             .manage(web::WebServerState::new())
             // Remote-workspace IPC proxy. Routes HTTP / WS for windows
@@ -2232,9 +2229,14 @@ mod tauri_app {
                         .await;
                         crate::commands::generative_ui::install_generative_ui_skill(&db_for_init)
                             .await;
-                        crate::acp::delegation::broker::DelegationBroker::require_reconcile_ok(
-                            broker_for_init.reconcile_running_on_startup().await,
-                        )?;
+                        broker_for_init
+                            .reconcile_running_on_startup()
+                            .await
+                            .map_err(|error| {
+                                format!(
+                                    "delegation startup blocked: reconcile_running failed: {error}"
+                                )
+                            })?;
                         let reconciled = coordinator_for_init.reconcile_on_startup().await.map_err(
                             |error| {
                                 format!(
@@ -2590,12 +2592,14 @@ mod tauri_app {
                 // 15-minute default via `CODEG_ACP_IDLE_TIMEOUT_SECS`. Zero
                 // disables Ready/legacy idle reclaim while lease and failed-
                 // record maintenance continue.
-                let cm = app.state::<ConnectionManager>().clone_ref();
-                tauri::async_runtime::spawn(crate::acp::idle_sweep_task(
-                    cm,
-                    crate::acp::idle_timeout_from_env(),
-                    std::time::Duration::from_secs(crate::acp::SWEEP_INTERVAL_SECS),
-                ));
+                if let Some(idle_timeout) = crate::acp::idle_timeout_from_env() {
+                    let cm = app.state::<ConnectionManager>().clone_ref();
+                    tauri::async_runtime::spawn(crate::acp::idle_sweep_task(
+                        cm,
+                        idle_timeout,
+                        std::time::Duration::from_secs(crate::acp::SWEEP_INTERVAL_SECS),
+                    ));
+                }
 
                 // Office watch preview servers: reap dead children + ref0
                 // stragglers (live previews are never swept). Override via
@@ -2620,9 +2624,6 @@ mod tauri_app {
                         .inner()
                         .clone(),
                     effective_data_dir.clone(),
-                    app.state::<crate::commands::delegation::DelegationRuntimeSettings>()
-                        .inner()
-                        .clone(),
                 ) {
                     tauri::async_runtime::spawn(crate::automation::run_automation_engine(engine));
                 }
@@ -2636,7 +2637,6 @@ mod tauri_app {
                     app.state::<std::sync::Arc<crate::acp::InternalEventBus>>()
                         .inner()
                         .clone(),
-                    internal_sessions.clone(),
                     effective_data_dir.clone(),
                 ) {
                     tauri::async_runtime::spawn(crate::work_task::run_task_engine(engine));

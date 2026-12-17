@@ -33,6 +33,8 @@ pub mod cursor_store_proto;
 pub mod cursor_workspace_trust;
 pub use codeg_core::acp::custom_registry;
 pub mod delegation;
+#[cfg(feature = "tauri-runtime")]
+pub mod desktop_event_batcher;
 pub use codeg_core::acp::delegation_shape;
 pub mod emit;
 pub use codeg_core::acp::error;
@@ -92,6 +94,7 @@ pub mod session_state;
 pub mod session_title;
 pub mod shared_session;
 pub mod stderr_tail;
+pub mod streaming_performance;
 pub mod terminal_adapter;
 pub mod terminal_assoc;
 pub mod terminal_context;
@@ -105,10 +108,13 @@ pub mod work_task_tools;
 pub mod zcode;
 pub mod zcode_turn;
 
+#[cfg(feature = "tauri-runtime")]
+pub use desktop_event_batcher::DesktopAcpDelivery;
 pub use idle_sweep::{idle_sweep_task, idle_timeout_from_env, SWEEP_INTERVAL_SECS};
 pub use internal_bus::{EventBusMetrics, EventBusMetricsSnapshot, InternalEventBus};
 pub use lifecycle::lifecycle_subscriber_task;
 pub use session_state::{LiveSessionSnapshot, SessionState};
+pub use streaming_performance::StreamingPerformanceFlags;
 // Re-export the inner types of LiveSessionSnapshot for downstream consumers; not all are
 // directly named in Rust today (they ride along through the snapshot struct), so silence
 // dead-import warnings rather than dropping them.
