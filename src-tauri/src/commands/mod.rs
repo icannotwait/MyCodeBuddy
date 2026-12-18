@@ -124,6 +124,7 @@ pub use codeg_core::commands::system_settings_store;
 /// The board-task Tauri commands that take root-package state (desktop).
 #[cfg(feature = "tauri-runtime")]
 pub mod task_board_commands;
+pub mod tool_watchdog;
 pub use codeg_acp::commands::terminal;
 pub use codeg_core::commands::token_usage;
 pub mod turn_window;

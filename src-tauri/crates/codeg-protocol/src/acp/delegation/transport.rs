@@ -178,6 +178,32 @@ pub struct BrokerGetWorkflowStateRequest {
     pub workflow_id: Option<String>,
 }
 
+fn double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::deserialize(deserializer).map(Some)
+}
+
+/// `register_simple_workflow` arguments.
+///
+/// `design_rel_path` keeps omission apart from JSON null: missing means leave
+/// the current Design binding, `null` clears it, and a string replaces it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrokerRegisterSimpleWorkflowRequest {
+    pub token: String,
+    pub plan_rel_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_rel_path: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "double_option"
+    )]
+    pub design_rel_path: Option<Option<String>>,
+}
+
 /// Resume a previously-canceled / interrupted delegation task by its broker
 /// `task_id`. Backs the `resume_delegation` MCP tool. Carries NO task text —
 /// the tool continues the ORIGINAL task in the child's resumed session; the

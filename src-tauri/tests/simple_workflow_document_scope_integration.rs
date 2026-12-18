@@ -672,7 +672,7 @@ fn design_binding_wire_distinguishes_omission_null_and_path() {
         .is_err()
     );
     let schema: serde_json::Value =
-        serde_json::from_str(include_str!("../src/acp/delegation/tool_schema.json")).unwrap();
+        serde_json::from_str(include_str!("../apps/codeg-mcp/src/tool_schema.json")).unwrap();
     let registration = schema
         .as_array()
         .unwrap()

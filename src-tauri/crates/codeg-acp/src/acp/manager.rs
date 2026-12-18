@@ -673,6 +673,12 @@ pub struct ConnectionManager {
     recovery_authorization_service: Arc<
         std::sync::OnceLock<Arc<crate::acp::recovery_authorization::RecoveryAuthorizationService>>,
     >,
+    /// Live tool-execution leases. Shared across `clone_ref` so settings
+    /// saves and the watchdog commands see one registry.
+    tool_lease_registry: Arc<crate::acp::tool_watchdog::ToolExecutionLeaseRegistry>,
+    tool_watchdog_metrics: Arc<crate::acp::tool_watchdog::ToolWatchdogMetrics>,
+    /// Serializes persist-then-apply of watchdog settings.
+    tool_watchdog_settings_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// How many settled questions and plan approvals the manager remembers.
@@ -938,6 +944,15 @@ impl ConnectionManager {
             selection: Arc::new(crate::acp::selection::SelectionPersister::default()),
             continuation_store: Arc::new(std::sync::OnceLock::new()),
             recovery_authorization_service: Arc::new(std::sync::OnceLock::new()),
+            tool_lease_registry: Arc::new(
+                crate::acp::tool_watchdog::ToolExecutionLeaseRegistry::new(
+                    crate::acp::tool_watchdog::ToolWatchdogSettings::default(),
+                ),
+            ),
+            tool_watchdog_metrics: Arc::new(
+                crate::acp::tool_watchdog::ToolWatchdogMetrics::default(),
+            ),
+            tool_watchdog_settings_gate: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -963,7 +978,80 @@ impl ConnectionManager {
             selection: self.selection.clone(),
             continuation_store: self.continuation_store.clone(),
             recovery_authorization_service: self.recovery_authorization_service.clone(),
+            tool_lease_registry: self.tool_lease_registry.clone(),
+            tool_watchdog_metrics: self.tool_watchdog_metrics.clone(),
+            tool_watchdog_settings_gate: self.tool_watchdog_settings_gate.clone(),
         }
+    }
+
+    pub fn tool_lease_registry(&self) -> &crate::acp::tool_watchdog::ToolExecutionLeaseRegistry {
+        &self.tool_lease_registry
+    }
+
+    pub fn tool_watchdog_metrics(&self) -> &crate::acp::tool_watchdog::ToolWatchdogMetrics {
+        &self.tool_watchdog_metrics
+    }
+
+    pub fn tool_watchdog_settings_gate(&self) -> &tokio::sync::Mutex<()> {
+        &self.tool_watchdog_settings_gate
+    }
+
+    pub async fn emit_tool_watchdog_clears(
+        &self,
+        _cleared: Vec<crate::acp::tool_watchdog::ToolWatchdogProjection>,
+    ) {
+    }
+
+    pub fn wake_tool_watchdog(&self) {}
+
+    pub async fn tool_watchdog_extend(
+        &self,
+        lease_id: &str,
+        version: u64,
+    ) -> Result<
+        crate::acp::tool_watchdog::ToolWatchdogProjection,
+        crate::acp::tool_watchdog::StaleLease,
+    > {
+        let projection = self
+            .tool_lease_registry
+            .extend(
+                lease_id,
+                version,
+                crate::acp::tool_watchdog::WatchdogInstant::now(),
+            )
+            .await?;
+        self.tool_watchdog_metrics.record_extension(
+            crate::acp::tool_watchdog::WatchdogMetricLabel::new(
+                None,
+                crate::acp::tool_watchdog::ToolCategory::Other,
+            ),
+        );
+        Ok(projection)
+    }
+
+    pub async fn tool_watchdog_user_cancel(
+        &self,
+        lease_id: &str,
+        version: u64,
+    ) -> Result<
+        crate::acp::tool_watchdog::ToolWatchdogProjection,
+        crate::acp::tool_watchdog::StaleLease,
+    > {
+        let (_claim, projection) = self
+            .tool_lease_registry
+            .claim_cancel(
+                lease_id,
+                version,
+                crate::acp::tool_watchdog::CancelCause::UserStop,
+            )
+            .await?;
+        self.tool_watchdog_metrics.record_user_stop(
+            crate::acp::tool_watchdog::WatchdogMetricLabel::new(
+                None,
+                crate::acp::tool_watchdog::ToolCategory::Other,
+            ),
+        );
+        Ok(projection)
     }
 
     /// Set the delegation injection context exactly once during bootstrap.
@@ -1052,6 +1140,15 @@ impl ConnectionManager {
             selection: Arc::new(crate::acp::selection::SelectionPersister::default()),
             continuation_store: Arc::new(std::sync::OnceLock::new()),
             recovery_authorization_service: Arc::new(std::sync::OnceLock::new()),
+            tool_lease_registry: Arc::new(
+                crate::acp::tool_watchdog::ToolExecutionLeaseRegistry::new(
+                    crate::acp::tool_watchdog::ToolWatchdogSettings::default(),
+                ),
+            ),
+            tool_watchdog_metrics: Arc::new(
+                crate::acp::tool_watchdog::ToolWatchdogMetrics::default(),
+            ),
+            tool_watchdog_settings_gate: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -4811,7 +4908,8 @@ impl ConnectionManager {
             }
             let (has_live, started_at, text) = match guard.live_message.as_ref() {
                 Some(message)
-                    if matches!(message.role, crate::models::message::MessageRole::Assistant) => {
+                    if matches!(message.role, crate::models::message::MessageRole::Assistant) =>
+                {
                     let text = message
                         .content
                         .iter()

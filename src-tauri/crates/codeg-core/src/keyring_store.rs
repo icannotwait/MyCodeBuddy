@@ -215,8 +215,20 @@ fn write_tokens_at(
     }
 }
 
+/// One lock for every server-mode read-modify-write of `tokens.json`.
+///
+/// Writers replace the file in place. A claim that reads in the middle of that
+/// replace would see a partial document and treat a healthy title key as
+/// unavailable. The lock makes a read wait until the write has finished.
+#[cfg(not(feature = "tauri-runtime"))]
+fn tokens_io_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
+
 #[cfg(not(feature = "tauri-runtime"))]
 pub fn set_token(account_id: &str, token: &str) -> Result<(), String> {
+    let _guard = tokens_io_lock();
     let mut tokens = read_tokens();
     tokens.insert(token_key(account_id), token.to_string());
     write_tokens(&tokens)
@@ -232,6 +244,7 @@ pub fn get_token(account_id: &str) -> Option<String> {
 
 #[cfg(not(feature = "tauri-runtime"))]
 pub fn get_token_state(account_id: &str) -> CredentialState {
+    let _guard = tokens_io_lock();
     match read_tokens_at_checked(&tokens_file_path()) {
         Ok(tokens) => match tokens.get(&token_key(account_id)).cloned() {
             Some(token) => CredentialState::Present(token),
@@ -244,6 +257,7 @@ pub fn get_token_state(account_id: &str) -> CredentialState {
 
 #[cfg(not(feature = "tauri-runtime"))]
 pub fn delete_token(account_id: &str) -> Result<(), String> {
+    let _guard = tokens_io_lock();
     let mut tokens = read_tokens();
     tokens.remove(&token_key(account_id));
     write_tokens(&tokens)

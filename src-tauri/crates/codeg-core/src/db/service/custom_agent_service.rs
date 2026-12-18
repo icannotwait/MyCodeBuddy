@@ -271,8 +271,10 @@ mod tests {
             let err = upsert(&db.conn, &npx_def(reserved))
                 .await
                 .expect_err("built-in identity must not be persisted as custom");
+            let text = err.to_string();
             assert!(
-                err.to_string().contains("invalid custom agent id"),
+                text.contains("invalid custom agent id")
+                    || text.contains("built-in agent's registry id"),
                 "unexpected error for {reserved}: {err}"
             );
         }

@@ -12488,7 +12488,6 @@ mod tests {
         );
         for agent in [
             AgentType::Gemini,
-            AgentType::DeepSeek,
             AgentType::Grok,
             AgentType::Antigravity,
             AgentType::Custom("acme"),

@@ -1,7 +1,7 @@
 [
   {
     "name": "complete_work",
-    "description": "Record the workflow child's semantic conclusion. This does not terminate the chi.",
+    "description": "Record the workflow child's semantic conclusion.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -34,7 +34,7 @@
   },
   {
     "name": "delegate_to_agent",
-    "description": "Hand a self-contained sub-task to another local agent, run in its own session. A.",
+    "description": "Hand a self-contained sub-task to another local",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -79,7 +79,7 @@
         "profile_label": {},
         "task": {
           "type": "string",
-          "description": "Complete prompt: goal, background, absolute paths, constraints, and what to retu."
+          "description": "Complete prompt: goal, background, absolute path"
         },
         "correlation_id": {},
         "dispatch_intent_id": {
@@ -138,7 +138,7 @@
             "string",
             "null"
           ],
-          "description": "Workspace-relative Design path: string binds/replaces; null clears. Omitted: kee."
+          "description": "Workspace-relative Design path: string binds/rep"
         }
       }
     }
@@ -352,7 +352,7 @@
           "minimum": 0,
           "maximum": 0,
           "type": "integer",
-          "description": "Omit for a snapshot; >0 waits up to that many ms (max 60000); 0 waits until a ta."
+          "description": "Omit for a snapshot; >0 waits up to that many ms"
         },
         "return_when": {
           "type": "string",
@@ -365,7 +365,7 @@
   },
   {
     "name": "cancel_delegation",
-    "description": "Stop a delegated task and its sub-agent. Only when you no longer want the result.",
+    "description": "Stop a delegated task and its sub-agent. Only wh",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -411,7 +411,7 @@
   },
   {
     "name": "steer_delegation",
-    "description": "Send a message into a delegated task that is still running — a correction or new.",
+    "description": "Send a message into a delegated task that is sti",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -431,7 +431,7 @@
   },
   {
     "name": "check_user_feedback",
-    "description": "Read messages sent while you work — by the user, or by the agent that delegated your task — corrections or new requirements you otherwise never see. Instant and non-blocking. Call at checkpoints: before implementing, before a significant decision, after finishing a sub-task. Treat returned messages as high-priority steering. If the result is empty (no feedback), carry on, and do not call again until the next checkpoint.",
+    "description": "Read messages sent while you work — by the user,",
     "inputSchema": {
       "type": "object",
       "properties": {}
@@ -439,7 +439,7 @@
   },
   {
     "name": "ask_user_question",
-    "description": "Ask the user 1-4 multiple-choice questions and block until they answer. Only for a decision that is genuinely theirs and can't be settled from the request, the code or sensible defaults — not for open-ended questions or 'should I proceed?'. The user can always type their own answer, so don't add an 'Other' option; put a recommended option first, labelled ' (Recommended)'. Once answered, act on it: do not call again to confirm you may proceed.",
+    "description": "Ask the user 1-4 multiple-choice questions and b",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -504,7 +504,7 @@
   },
   {
     "name": "get_session_info",
-    "description": "Look up a codeg session the user referenced, e.g. `[Fix auth](codeg://session/21.",
+    "description": "Look up a codeg session the user referenced, e.g",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -513,7 +513,7 @@
       "properties": {
         "session_id": {
           "type": "integer",
-          "description": "The number in `codeg://session/<number>` (codeg's conversation id, not the agent."
+          "description": "The number in `codeg://session/<number>` (codeg'"
         },
         "max_messages": {
           "minimum": 0,
@@ -525,7 +525,7 @@
   },
   {
     "name": "request_parent_decision",
-    "description": "direct parent blocking decision; blocks until reply or closure; not for progress.",
+    "description": "direct parent blocking decision; blocks until re",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -559,7 +559,7 @@
   },
   {
     "name": "request_recovery_authorization",
-    "description": "recovery_confirmation_required;exact rejected call;subject_kind,allowed_action,c.",
+    "description": "recovery_confirmation_required;exact rejected ca",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -720,7 +720,7 @@
         },
         "cron": {
           "type": "string",
-          "description": "5-field cron `min hour day month weekday`, no seconds (e.g. `0 9 * * 1-5`), read."
+          "description": "5-field cron `min hour day month weekday`, no se"
         },
         "timezone": {
           "type": "string",
@@ -2450,7 +2450,7 @@
   },
   {
     "name": "prefs_update",
-    "description": "Change a setting. auto|ask keys: act at once, or the owner confirms first; level.",
+    "description": "Keys: reply_length,cards,when_unsure,chat_changes,confirm_dispatch,followups,messages,loop_rounds,interrupt_retry,retry_rounds,exec_questions,exec_plans,auto_accept,flush,accept_revise,accept_rounds,forge_comment,issue_close,pr_merge,routine_dispatch,plans,tidy,ci_failure,pr_conflict,review_feedback,outsider_comments,ci_rounds,pr_checks_wait_hours,pr_review_wait_days,time_zone,presence,proactive,urgent_via,normal_via,low_via,focus_wait,quiet_hours,quiet_from,quiet_to,quiet_lets,projects,morning,morning_at,level_reminder,level_forwarded,level_approval,level_waiting,level_question,level_confirm,level_stuck,level_done,level_reply,level_exchange,level_changed,level_answered,level_acceptance,level_forge,level_pr_ready,level_pr,level_routine,level_routine_paused,level_used_up,level_proposal,level_proposal_low,level_brief,level_memory,level_plan,level_plan_stuck,rule_failed,rule_failed_hours,rule_review,rule_review_hours,rule_session,rule_session_minutes,rule_pr_review,rule_pr_review_days,rule_uncommitted,rule_uncommitted_hours,rule_idle,rule_idle_days,rule_behind,rule_repeat,rule_repeat_count,rule_suggest,rule_undo,rule_idle_bot,brief,brief_time,brief_at,brief_needs,brief_night,brief_bots,brief_schedule,brief_loose,brief_yesterday,brief_suggestions,wrap,wrap_tonight,keep_awake,menubar,dock_badge,history_sessions,history_tasks,reactions,weekly_review,automation_level,disturb_level",
     "inputSchema": {
       "type": "object",
       "required": [
