@@ -72,7 +72,7 @@ use crate::db::entities::{
 };
 use crate::db::AppDatabase;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompletionMutationResult {
     pub workflow_id: String,
     pub task_id: String,
@@ -83,6 +83,29 @@ pub struct CompletionMutationResult {
     pub graph_revision: u64,
     pub idempotent_replay: bool,
     pub completion: Option<super::completion_projection::CompletionProjectionV2>,
+}
+
+/// Direct decision on a completion-attention card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveCompletionDecisionRequest {
+    pub cas: CompletionAttentionCas,
+    pub outcome: CompletionOutcome,
+}
+
+/// Retry the artifact behind a completion attention.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetryCompletionArtifactRequest {
+    pub cas: CompletionAttentionCas,
+}
+
+/// Direct decision on a design self-review attention.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveDesignSelfReviewRequest {
+    pub cas: CompletionAttentionCas,
+    pub outcome: CompletionOutcome,
 }
 
 const MAX_DOCUMENT_ARTIFACT_BYTES: usize = 2 * 1024 * 1024;

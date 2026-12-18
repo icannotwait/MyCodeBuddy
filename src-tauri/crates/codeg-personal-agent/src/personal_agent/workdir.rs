@@ -49,9 +49,9 @@ pub const SKILL_NAME: &str = "codeg-personal-agent";
 /// The assistant's process skills (7.8): `process-skills/<name>/SKILL.md`,
 /// a folder each, kept in git with the rest of the directory. codeg installs
 /// them into its brain's project skill folder — never the owner's global
-/// one, which every session of theirs would load. Not `skills/`: that is
-/// OpenClaw's project skill folder, which the directory's `.gitignore`
-/// leaves out.
+/// one, which every session of theirs would load. Not a bare `skills/`
+/// directory: that name belonged to a removed agent and is not a folder
+/// this working directory creates.
 pub const SKILLS_DIR: &str = "process-skills";
 /// A skill's own file in its folder.
 pub const SKILL_FILE: &str = "SKILL.md";
@@ -5006,7 +5006,6 @@ mod tests {
             "/.kimi-code/",
             "/.qoder/",
             "/.zcode/",
-            "/skills/",
         ] {
             assert!(ignore.lines().any(|l| l == top), "{top}: {ignore}");
         }

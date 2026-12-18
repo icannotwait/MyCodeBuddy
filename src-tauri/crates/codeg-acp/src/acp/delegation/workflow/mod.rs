@@ -44,9 +44,10 @@ pub use completion_evidence::{
     resolve_deleted_conversation_completion_attentions_txn, resolve_design_self_review_txn,
     resolve_workflow_completion_attentions_txn, retry_completion_artifact_for_user_txn,
     retry_completion_artifact_txn, ArtifactRecoveryPayloadV1, CompletionAttentionCas,
-    CompletionAttentionReconcileReport, CompletionMutationError, CompletionSourceAuditRef,
-    DesignSelfReviewPayloadV1, TerminalCompletionInput, TerminalCompletionResult,
-    ValidatedReportCandidate,
+    CompletionAttentionReconcileReport, CompletionMutationError, CompletionMutationResult,
+    CompletionSourceAuditRef, DesignSelfReviewPayloadV1, ResolveCompletionDecisionRequest,
+    ResolveDesignSelfReviewRequest, RetryCompletionArtifactRequest, TerminalCompletionInput,
+    TerminalCompletionResult, ValidatedReportCandidate,
 };
 pub use completion_intent::{
     build_conclusion_suffix, resolve_completion_intent, CompletionCandidate, CompletionDiagnostic,

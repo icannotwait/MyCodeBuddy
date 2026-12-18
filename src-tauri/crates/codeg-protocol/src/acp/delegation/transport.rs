@@ -204,6 +204,26 @@ pub struct BrokerRegisterSimpleWorkflowRequest {
     pub design_rel_path: Option<Option<String>>,
 }
 
+/// `settle_workflow_gate` arguments. Extra legacy fields are rejected so a
+/// v1 body cannot settle a v2 gate.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BrokerSettleWorkflowRequest {
+    pub token: String,
+    pub workflow_id: String,
+    pub gate_id: String,
+    pub expected_graph_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_review_round: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_gate_cycle: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_authorization_id: Option<String>,
+    pub summary: String,
+}
+
 /// Resume a previously-canceled / interrupted delegation task by its broker
 /// `task_id`. Backs the `resume_delegation` MCP tool. Carries NO task text —
 /// the tool continues the ORIGINAL task in the child's resumed session; the

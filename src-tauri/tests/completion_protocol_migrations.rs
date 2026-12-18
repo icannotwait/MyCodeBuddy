@@ -1644,7 +1644,7 @@ async fn assert_statement_aborts_with(
     expected_marker: &str,
 ) {
     let error = db
-        .execute(statement)
+        .execute_raw(statement)
         .await
         .expect_err("statement unexpectedly succeeded");
     assert!(

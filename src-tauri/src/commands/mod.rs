@@ -133,6 +133,7 @@ pub mod version_control;
 #[cfg(feature = "tauri-runtime")]
 pub mod windows;
 pub use codeg_work::commands::work_task;
+pub mod workflow_completion;
 pub mod workflow_graph;
 pub mod workspace_file_search;
 pub mod workspace_state;

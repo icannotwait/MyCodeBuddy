@@ -60,6 +60,7 @@ pub mod usage_limits;
 pub mod version_control;
 pub mod web_server;
 pub mod work_task;
+pub mod workflow_completion;
 pub mod workflow_graph;
 pub mod workspace_files;
 pub mod workspace_state;

@@ -1039,3 +1039,8 @@ impl CompletionMutationContext {
         self.actor_identity.clone()
     }
 }
+
+pub use super::workflow::{
+    CompletionMutationResult, ResolveCompletionDecisionRequest, ResolveDesignSelfReviewRequest,
+    RetryCompletionArtifactRequest,
+};

@@ -2745,9 +2745,35 @@ pub fn build_router_with_srn(
         .merge(crate::cli_run::http::routes(state.cli_runs.clone()))
         // Catch-all
         .fallback(api_not_found)
-        .layer(middleware::from_fn(move |req, next| {
-            auth::require_auth(req, next, web_auth.clone())
+        .layer(middleware::from_fn({
+            let web_auth = web_auth.clone();
+            move |req, next| auth::require_auth(req, next, web_auth.clone())
         }));
+
+    // Completion mutations read the authenticated root from request
+    // extensions. `require_web` inserts that after the bearer check;
+    // the rest of the API only checks the bearer.
+    let completion_authorizations = state.web_server_state.completion_authorizations();
+    let completion_auth = web_auth;
+    let completion_routes = Router::new()
+        .route(
+            "/resolve_completion_decision",
+            post(handlers::workflow_completion::resolve_completion_decision),
+        )
+        .route(
+            "/retry_completion_artifact",
+            post(handlers::workflow_completion::retry_completion_artifact),
+        )
+        .route(
+            "/resolve_design_self_review",
+            post(handlers::workflow_completion::resolve_design_self_review),
+        )
+        .layer(middleware::from_fn(move |req, next| {
+            let auth = completion_auth.clone();
+            let completion_authorizations = Arc::clone(&completion_authorizations);
+            async move { auth::require_web(req, next, auth, completion_authorizations).await }
+        }));
+    let api = api.merge(completion_routes);
 
     // Public endpoints — no token required.
     // The login page needs to read the user's preferred language before

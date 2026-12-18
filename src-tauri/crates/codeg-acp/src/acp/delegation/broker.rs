@@ -2012,6 +2012,9 @@ pub struct DelegationBroker {
     /// Open child questions Join treats as immediately ready. Defaults to a
     /// no-op store; continuation tests install [`Self::with_attention_store`].
     attention_store: Arc<dyn crate::acp::delegation::attention::DelegationAttentionStore>,
+    /// Durable attention rows for `reply_to_delegation`. Absent until a caller
+    /// layers one on with [`Self::with_attention_db`].
+    attention_db: Option<Arc<crate::db::AppDatabase>>,
 }
 
 /// Session-reuse fields that ride along with a [`DelegationRequest`].
@@ -2108,6 +2111,7 @@ impl DelegationBroker {
             attention_store: Arc::new(
                 crate::acp::delegation::attention::NoopDelegationAttentionStore,
             ),
+            attention_db: None,
         }
     }
 
@@ -2168,6 +2172,92 @@ impl DelegationBroker {
     ) -> Self {
         self.attention_store = store;
         self
+    }
+
+    /// Attach the database `reply_to_delegation` reads attention rows from.
+    pub fn with_attention_db(mut self, db: Arc<crate::db::AppDatabase>) -> Self {
+        self.attention_db = Some(db);
+        self
+    }
+
+    /// Parent reply to an open child question. A completion attention is
+    /// rejected: those cards settle through the completion mutation routes.
+    pub async fn reply_to_delegation(
+        &self,
+        _parent_connection_id: &str,
+        parent_conversation_id: Option<i32>,
+        attention_id: &str,
+        reply: &str,
+    ) -> crate::acp::delegation::types::DelegationReplyResult {
+        use crate::acp::delegation::attention::{AttentionResolveResult, AttentionStoreError};
+        use crate::acp::delegation::types::DelegationReplyResult;
+        use crate::db::entities::delegation_attention_request::{AttentionKind, Column, Entity};
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+        let Some(db) = &self.attention_db else {
+            return DelegationReplyResult::Rejected {
+                code: "attention_missing".into(),
+                message: "attention store is not configured".into(),
+            };
+        };
+        let row = match Entity::find()
+            .filter(Column::RequestId.eq(attention_id))
+            .one(&db.conn)
+            .await
+        {
+            Ok(row) => row,
+            Err(error) => {
+                return DelegationReplyResult::Rejected {
+                    code: "attention_database".into(),
+                    message: error.to_string(),
+                };
+            }
+        };
+        let Some(row) = row else {
+            return DelegationReplyResult::Missing;
+        };
+        if parent_conversation_id.is_some_and(|parent| parent != row.parent_conversation_id) {
+            return DelegationReplyResult::Unauthorized;
+        }
+        if row.kind != AttentionKind::ChildQuestion {
+            return DelegationReplyResult::Rejected {
+                code: "attention_kind_mismatch".into(),
+                message: "this attention does not accept a free-form reply".into(),
+            };
+        }
+        let parent = row.parent_conversation_id;
+        match self
+            .attention_store
+            .reply(parent, attention_id, reply, chrono::Utc::now())
+            .await
+        {
+            Ok(AttentionResolveResult::Resolved(record)) => DelegationReplyResult::Replied {
+                request_id: record.summary.request_id,
+            },
+            Ok(AttentionResolveResult::Idempotent(record)) => DelegationReplyResult::Idempotent {
+                request_id: record.summary.request_id,
+            },
+            Ok(AttentionResolveResult::Conflict(record)) => {
+                DelegationReplyResult::AlreadyResolved {
+                    request_id: record.summary.request_id,
+                    resolution_code: record.resolution_code.unwrap_or(
+                        crate::acp::delegation::attention::AttentionResolutionCode::ParentReply,
+                    ),
+                }
+            }
+            Ok(AttentionResolveResult::Missing) => DelegationReplyResult::Missing,
+            Ok(AttentionResolveResult::Unauthorized) => DelegationReplyResult::Unauthorized,
+            Err(AttentionStoreError::KindMismatch) => DelegationReplyResult::Rejected {
+                code: "attention_kind_mismatch".into(),
+                message: "this attention does not accept a free-form reply".into(),
+            },
+            Err(AttentionStoreError::NotFound) => DelegationReplyResult::Missing,
+            Err(AttentionStoreError::Unauthorized) => DelegationReplyResult::Unauthorized,
+            Err(error) => DelegationReplyResult::Rejected {
+                code: "attention_rejected".into(),
+                message: error.to_string(),
+            },
+        }
     }
 
     /// Continuation entry used by session reuse and the completion protocol.

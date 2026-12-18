@@ -431,7 +431,7 @@
   },
   {
     "name": "check_user_feedback",
-    "description": "Read messages sent while you work — by the user,",
+    "description": "Read messages sent while you work. If empty (no feedback), do not call again until the next checkpoint.",
     "inputSchema": {
       "type": "object",
       "properties": {}
@@ -439,7 +439,7 @@
   },
   {
     "name": "ask_user_question",
-    "description": "Ask the user 1-4 multiple-choice questions and b",
+    "description": "Ask 1-4 choices and then execute. Do not call again to confirm.",
     "inputSchema": {
       "type": "object",
       "required": [
