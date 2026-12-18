@@ -5181,7 +5181,7 @@ impl DelegationBroker {
                 evidence,
             );
             if let Err(error) = store.settle(&task.task_id, write).await {
-                tracing::warn!(
+                tracing::warn!(target: "codeg_lib::acp::delegation::broker",
                     task_id = %task.task_id,
                     error = %error,
                     "[delegation] parent-end durable settle failed"

@@ -570,7 +570,10 @@ fn assert_command_body_has_no_principal() {
 
 fn assert_quality_holdout() {
     let path = repo_root().join("docs/roundtable/fixtures/quality-holdout.json");
-    let bytes = fs::read(&path).expect("quality holdout fixture");
+    let mut bytes = fs::read(&path).expect("quality holdout fixture");
+    // Windows runners check the fixture out with CRLF. The cited hash is of
+    // the LF bytes stored in git.
+    bytes.retain(|byte| *byte != b'\r');
     let hash = roundtable_protocol::Hash256::sha256(&bytes).to_hex();
     let doc = fs::read_to_string(repo_root().join("docs/roundtable/quality-protocol.md"))
         .expect("quality protocol");

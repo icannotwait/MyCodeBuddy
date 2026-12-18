@@ -5,8 +5,23 @@
 
 pub use codeg_core::db::*;
 
+#[path = "service_facade.rs"]
+pub mod service;
+
 mod bootstrap;
 pub use bootstrap::init_database;
+
+/// Name of the roundtable schema migration. Integration tests pin this string
+/// so a rename cannot land without updating the store-schema contract.
+pub const ROUNDTABLE_MIGRATION_NAME: &str = "m20261003_000001_roundtable";
+
+/// Whether the roundtable migration is in the migrator the app actually runs.
+pub fn roundtable_migration_registered() -> bool {
+    use sea_orm_migration::MigratorTrait;
+    migration::Migrator::migrations()
+        .iter()
+        .any(|migration| migration.name() == ROUNDTABLE_MIGRATION_NAME)
+}
 
 use std::time::Duration;
 

@@ -102,7 +102,7 @@ where
     match parse_bool_env(&raw) {
         Some(value) => *slot = value,
         None => {
-            tracing::warn!("[ACP] invalid value for {name}");
+            tracing::warn!(target: "codeg_lib::acp::streaming_performance", "[ACP] invalid value for {name}");
         }
     }
 }

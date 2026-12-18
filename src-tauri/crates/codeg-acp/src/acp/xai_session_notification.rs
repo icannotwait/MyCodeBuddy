@@ -88,7 +88,7 @@ pub fn map_xai_session_notification(
         return None;
     }
     let Some(update) = notification.params().get("update") else {
-        tracing::warn!("x.ai private notification missing params.update");
+        tracing::warn!(target: "codeg_lib::acp::xai_session_notification", "x.ai private notification missing params.update");
         return None;
     };
     let Some(kind) = update
@@ -96,7 +96,7 @@ pub fn map_xai_session_notification(
         .or_else(|| update.get("session_update"))
         .and_then(|v| v.as_str())
     else {
-        tracing::warn!("x.ai private notification missing sessionUpdate");
+        tracing::warn!(target: "codeg_lib::acp::xai_session_notification", "x.ai private notification missing sessionUpdate");
         return None;
     };
     if !kind.starts_with("auto_compact_") {
@@ -124,7 +124,7 @@ pub fn map_xai_session_notification(
             "Context compaction cancelled.".into(),
         )]),
         other => {
-            tracing::debug!(
+            tracing::debug!(target: "codeg_lib::acp::xai_session_notification",
                 session_update = other,
                 "unhandled x.ai private compact kind"
             );

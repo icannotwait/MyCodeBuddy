@@ -420,7 +420,7 @@ impl RecoveryAuthorizationService {
                 }
                 Ok(_) => {
                     let error = RecoveryAuthorizationError::QuestionBindingConflict;
-                    tracing::error!(
+                    tracing::error!(target: "codeg_lib::acp::recovery_authorization::service",
                         code = error.code(),
                         "[recovery_authorization] abandonment stopped on nonterminal row"
                     );
@@ -433,7 +433,7 @@ impl RecoveryAuthorizationService {
                 Err(error @ RecoveryAuthorizationError::Database(_)) => {
                     let delay = recovery_cleanup_retry_delay(failed_attempts);
                     failed_attempts = failed_attempts.saturating_add(1);
-                    tracing::warn!(
+                    tracing::warn!(target: "codeg_lib::acp::recovery_authorization::service",
                         code = error.code(),
                         retry_delay_ms = delay.as_millis(),
                         "[recovery_authorization] abandonment database retry"
@@ -441,7 +441,7 @@ impl RecoveryAuthorizationService {
                     tokio::time::sleep(delay).await;
                 }
                 Err(error) => {
-                    tracing::error!(
+                    tracing::error!(target: "codeg_lib::acp::recovery_authorization::service",
                         code = error.code(),
                         "[recovery_authorization] abandonment stopped on nontransient error"
                     );
@@ -578,7 +578,7 @@ async fn run_maintenance(service: Weak<RecoveryAuthorizationService>) {
             return;
         };
         if let Err(error) = service.prune_now().await {
-            tracing::warn!(error = %error, "[recovery_authorization] terminal prune failed");
+            tracing::warn!(target: "codeg_lib::acp::recovery_authorization::service", error = %error, "[recovery_authorization] terminal prune failed");
         }
         drop(service);
     }

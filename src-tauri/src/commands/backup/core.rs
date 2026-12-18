@@ -30,20 +30,57 @@ use super::sections::{self, LiveRoots, SectionKind};
 
 /// Locked or plaintext preview of a candidate archive.
 ///
-/// Decrypt-once restore still calls this before a prepared copy exists. A
-/// full manifest walk is not available on this path yet, so an unreadable
-/// archive is reported incompatible instead of being decrypted twice.
+/// An encrypted archive with no passphrase returns a locked preview and does
+/// not decrypt. Anything else is decrypted (when needed) only far enough to
+/// read `manifest.json`, then judged with [`evaluate_compat`].
 pub async fn inspect_backup_core(
     src: &Path,
     passphrase: Option<&str>,
 ) -> Result<super::manifest::BackupPreview, AppCommandError> {
-    let _ = (src, passphrase);
-    Ok(super::manifest::BackupPreview {
-        encrypted: false,
-        needs_passphrase: passphrase.is_none_or(|value| value.is_empty()),
-        manifest: None,
-        compatible: false,
-        reject_reason: Some(BACKUP_I18N_KEY_UNKNOWN_FORMAT.to_string()),
+    use super::manifest::BackupPreview;
+
+    let src_buf = src.to_path_buf();
+    let encrypted = tokio::task::spawn_blocking(move || crypto::is_encrypted(&src_buf))
+        .await
+        .map_err(|error| {
+            AppCommandError::task_execution_failed("Backup inspect task failed")
+                .with_detail(error.to_string())
+        })??;
+    let passphrase = passphrase.filter(|value| !value.is_empty());
+    if encrypted && passphrase.is_none() {
+        return Ok(BackupPreview {
+            encrypted: true,
+            needs_passphrase: true,
+            manifest: None,
+            compatible: false,
+            reject_reason: None,
+        });
+    }
+
+    let manifest = if encrypted {
+        let pass = passphrase.unwrap_or_default().to_string();
+        let src_c = src.to_path_buf();
+        let tmp = tempfile::NamedTempFile::new().map_err(AppCommandError::io)?;
+        let dest = tmp.path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            crypto::decrypt_file(&src_c, &dest, &pass, &CancellationToken::new())
+        })
+        .await
+        .map_err(|error| {
+            AppCommandError::task_execution_failed("Backup inspect task failed")
+                .with_detail(error.to_string())
+        })??;
+        super::archive::read_manifest(tmp.path())?
+    } else {
+        super::archive::read_manifest(src)?
+    };
+    let (compatible, reject_reason) = evaluate_compat(&manifest);
+    Ok(BackupPreview {
+        encrypted,
+        needs_passphrase: false,
+        manifest: Some(manifest),
+        compatible,
+        reject_reason,
     })
 }
 

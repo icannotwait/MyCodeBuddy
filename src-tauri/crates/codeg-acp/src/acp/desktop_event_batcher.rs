@@ -243,7 +243,7 @@ impl DesktopAcpEventBatcher {
                 reason: "batch_task_stopped",
                 affected: sup_outstanding.connection_seq_ranges(),
             };
-            tracing::error!(
+            tracing::error!(target: "codeg_lib::acp::desktop_event_batcher",
                 "[ACP] desktop batch task stopped: reason={} affected_connections={}",
                 failure.reason,
                 failure.affected.len()
@@ -485,7 +485,7 @@ async fn flush(
                 reason: "batch_emit_failed",
                 affected: outstanding.connection_seq_ranges(),
             };
-            tracing::error!(
+            tracing::error!(target: "codeg_lib::acp::desktop_event_batcher",
                 "[ACP] desktop batch emit failed: reason={} generation={} affected_connections={}",
                 failure.reason,
                 failure.generation,
@@ -679,7 +679,7 @@ pub fn emit_legacy(
             }
         }
         Err(error) => {
-            tracing::error!("[ACP] desktop legacy emit failed: {error}");
+            tracing::error!(target: "codeg_lib::acp::desktop_event_batcher", "[ACP] desktop legacy emit failed: {error}");
             if let Some(m) = metrics {
                 m.desktop_emit_failure_count.fetch_add(1, Ordering::Relaxed);
             }

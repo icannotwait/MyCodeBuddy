@@ -189,7 +189,7 @@ pub async fn resolve_connect_route_with_capability(
                     load_persisted_route_override(conn, conversation_id, agent_type).await?;
                 if let Some(payload) = request.draft_override {
                     if Some(payload) != persisted {
-                        tracing::warn!(
+                        tracing::warn!(target: "codeg_lib::acp::terminal_context",
                             conversation_id,
                             ?payload,
                             ?persisted,

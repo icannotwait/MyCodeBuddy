@@ -333,7 +333,24 @@ pub async fn apply_persisted_config(
 ) {
     let settings = load_delegation_settings(conn).await;
     runtime.set(settings.to_runtime_snapshot());
-    let config = settings.into_broker_config();
+    let mut config = settings.into_broker_config();
+    match load_delegation_profiles(conn).await {
+        Ok(document) => {
+            config.profiles = document
+                .profiles
+                .into_iter()
+                .map(|profile| (profile.id.clone(), profile))
+                .collect();
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "codeg_lib::commands::delegation",
+                error = %error,
+                "delegation profile load failed; keeping the live profile map"
+            );
+            config.profiles = broker.config_snapshot().await.profiles;
+        }
+    }
     broker.set_config(config).await;
 }
 

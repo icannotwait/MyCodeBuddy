@@ -172,6 +172,10 @@ tauri-runtime = [
     "codeg-harness/tauri-runtime",
     "codeg-personal-agent/tauri-runtime",
     "dep:tauri",
+    # `tauri::test` is `cfg(any(test, feature = "test"))` on the tauri crate.
+    # Compiling this package's tests does not turn on `cfg(test)` for a
+    # dependency, so the desktop IPC tests need the feature explicitly.
+    "tauri/test",
     "dep:tauri-plugin-opener",
     "dep:tauri-plugin-dialog",
     "dep:fix-path-env",

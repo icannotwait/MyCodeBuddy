@@ -800,7 +800,7 @@ impl DbDelegationTaskStore {
         }) {
             Ok(stats) => stats,
             Err(err) => {
-                tracing::warn!(
+                tracing::warn!(target: "codeg_lib::acp::delegation::store",
                     task_id = %task_id,
                     error = ?err,
                     "[delegation_store] failed to decode runtime_stats"
@@ -1051,7 +1051,7 @@ impl DelegationTaskStore for DbDelegationTaskStore {
                         conversation_service::soft_delete_provisional_child(&self.db().conn, row.id)
                             .await
                     {
-                        tracing::warn!(
+                        tracing::warn!(target: "codeg_lib::acp::delegation::store",
                             child_id = row.id,
                             error = %e,
                             "[delegation] startup guarded soft-delete of provisional child failed; leaving visible terminal"
@@ -1061,7 +1061,7 @@ impl DelegationTaskStore for DbDelegationTaskStore {
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(
+                    tracing::warn!(target: "codeg_lib::acp::delegation::store",
                         child_id = row.id,
                         error = %e,
                         "[delegation] startup provisional terminalize failed"

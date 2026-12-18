@@ -232,9 +232,13 @@ pub fn get_token(account_id: &str) -> Option<String> {
 
 #[cfg(not(feature = "tauri-runtime"))]
 pub fn get_token_state(account_id: &str) -> CredentialState {
-    match read_tokens().get(&token_key(account_id)).cloned() {
-        Some(token) => CredentialState::Present(token),
-        None => CredentialState::Absent,
+    match read_tokens_at_checked(&tokens_file_path()) {
+        Ok(tokens) => match tokens.get(&token_key(account_id)).cloned() {
+            Some(token) => CredentialState::Present(token),
+            None => CredentialState::Absent,
+        },
+        // Corrupt or unreadable tokens.json must not look like "no key".
+        Err(_) => CredentialState::Unavailable,
     }
 }
 

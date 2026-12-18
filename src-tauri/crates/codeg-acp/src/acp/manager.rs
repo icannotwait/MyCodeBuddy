@@ -4722,12 +4722,15 @@ impl ConnectionManager {
         ),
         AcpError,
     > {
-        let external_id = match self.get_state(conn_id).await {
-            Some(state) => state.read().await.external_id.clone(),
-            None => None,
+        let Some(state) = self.get_state(conn_id).await else {
+            return Err(AcpError::ConnectionNotFound(conn_id.to_string()));
         };
-        let (_tx, rx) = tokio::sync::broadcast::channel(1);
-        Ok((external_id, rx))
+        let state = state.read().await;
+        // Subscribe to this connection's stream. A fresh channel closes as
+        // soon as its sender is dropped, which is what title and translate
+        // runners observed as "private stream closed".
+        let rx = state.event_stream().subscribe();
+        Ok((state.external_id.clone(), rx))
     }
 
     pub async fn send_prompt_unlinked_internal(
@@ -4761,8 +4764,85 @@ impl ConnectionManager {
         &self,
         conversation_ids: &[i32],
     ) -> std::collections::HashMap<i32, String> {
-        let _ = conversation_ids;
-        std::collections::HashMap::new()
+        let wanted: std::collections::HashSet<i32> = conversation_ids.iter().copied().collect();
+        if wanted.is_empty() {
+            return std::collections::HashMap::new();
+        }
+        // Copy the state handles, then drop the map lock before any state read.
+        // Holding the map across `state.read()` deadlocks a caller that already
+        // holds a state write lock and then tries to lock the map.
+        let handles: Vec<(
+            String,
+            std::sync::Arc<tokio::sync::RwLock<crate::acp::SessionState>>,
+        )> = {
+            let map = self.connections.lock().await;
+            map.iter()
+                .map(|(id, conn)| (id.clone(), std::sync::Arc::clone(&conn.state)))
+                .collect()
+        };
+
+        struct Candidate {
+            connection_id: String,
+            has_live: bool,
+            started_at: Option<chrono::DateTime<chrono::Utc>>,
+            text: String,
+        }
+        let better = |challenger: &Candidate, incumbent: &Candidate| -> bool {
+            match (challenger.has_live, incumbent.has_live) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => match (challenger.started_at, incumbent.started_at) {
+                    (Some(c), Some(i)) if c != i => c > i,
+                    (Some(_), None) => true,
+                    (None, Some(_)) => false,
+                    _ => challenger.connection_id < incumbent.connection_id,
+                },
+            }
+        };
+
+        let mut best: std::collections::HashMap<i32, Candidate> = std::collections::HashMap::new();
+        for (connection_id, state) in handles {
+            let guard = state.read().await;
+            let Some(conversation_id) = guard.conversation_id else {
+                continue;
+            };
+            if !wanted.contains(&conversation_id) {
+                continue;
+            }
+            let (has_live, started_at, text) = match guard.live_message.as_ref() {
+                Some(message)
+                    if matches!(message.role, crate::models::message::MessageRole::Assistant) => {
+                    let text = message
+                        .content
+                        .iter()
+                        .filter_map(|block| match block {
+                            crate::acp::session_state::LiveContentBlock::Text { text, .. } => {
+                                Some(text.as_str())
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("");
+                    (true, Some(message.started_at), text)
+                }
+                _ => (false, None, String::new()),
+            };
+            let challenger = Candidate {
+                connection_id,
+                has_live,
+                started_at,
+                text,
+            };
+            match best.get(&conversation_id) {
+                Some(incumbent) if !better(&challenger, incumbent) => {}
+                _ => {
+                    best.insert(conversation_id, challenger);
+                }
+            }
+        }
+        best.into_iter()
+            .map(|(id, candidate)| (id, candidate.text))
+            .collect()
     }
 
     pub async fn register_roundtable_service_connection(

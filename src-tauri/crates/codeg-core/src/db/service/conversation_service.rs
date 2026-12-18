@@ -1,4 +1,7 @@
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::OnceLock;
 
 use chrono::Utc;
 use sea_orm::{
@@ -16,6 +19,26 @@ use crate::models::{
 
 /// Cold-path reconcile code for a delegate row that never reached a durable run.
 pub const PROVISIONAL_ADMISSION_REJECTED: &str = "provisional_admission_rejected";
+
+/// Root-crate callback invoked after a conversation row is inserted.
+///
+/// Automatic-title enrollment lives above this crate (it reads the title-key
+/// store). The app installs one hook at startup; library tests that go through
+/// the root `db::service::conversation_service` install it before `create`.
+pub struct ConversationCreatedHook(
+    pub  for<'a> fn(
+        &'a DatabaseConnection,
+        i32,
+        chrono::DateTime<chrono::Utc>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), DbError>> + Send + 'a>>,
+);
+
+static CONVERSATION_CREATED_HOOK: OnceLock<ConversationCreatedHook> = OnceLock::new();
+
+/// Install the post-create hook. A second call is ignored.
+pub fn set_conversation_created_hook(hook: ConversationCreatedHook) -> bool {
+    CONVERSATION_CREATED_HOOK.set(hook).is_ok()
+}
 
 #[codeg_macros::boxed_async]
 pub async fn create(
@@ -383,7 +406,11 @@ async fn create_inner(
         source: Set(None),
         selector_state: Set(None),
     };
-    Ok(model.insert(conn).await?)
+    let model = model.insert(conn).await?;
+    if let Some(hook) = CONVERSATION_CREATED_HOOK.get() {
+        (hook.0)(conn, model.id, now).await?;
+    }
+    Ok(model)
 }
 
 pub async fn update_status(

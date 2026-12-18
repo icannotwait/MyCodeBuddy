@@ -1386,7 +1386,7 @@ fn model_to_persisted_run(row: delegation_task_run::Model) -> Option<PersistedRu
             Some(binding)
         }
         _ => {
-            tracing::warn!(
+            tracing::warn!(target: "codeg_lib::acp::delegation::run_store",
                 task_id = %row.task_id,
                 "[run_store] partial orchestration binding is unreadable"
             );
@@ -1407,7 +1407,7 @@ fn model_to_persisted_run(row: delegation_task_run::Model) -> Option<PersistedRu
     }) {
         Ok(stats) => stats,
         Err(err) => {
-            tracing::warn!(
+            tracing::warn!(target: "codeg_lib::acp::delegation::run_store",
                 task_id = %row.task_id,
                 error = ?err,
                 "[run_store] failed to decode runtime_stats"
@@ -5151,7 +5151,7 @@ impl RunStore {
                                 }
                                 other => return Err(other),
                             };
-                            tracing::warn!(
+                            tracing::warn!(target: "codeg_lib::acp::delegation::run_store", 
                                 task_id = %task_id,
                                 error_code = %code,
                                 error = %message,

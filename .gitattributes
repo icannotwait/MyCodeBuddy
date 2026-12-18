@@ -16,3 +16,8 @@ src-tauri/genui/** text eol=lf
 # a CRLF checkout would push SKILL.md past the experts compaction limit.
 src-tauri/experts/** text eol=lf
 src-tauri/science/** text eol=lf
+
+# The quality-holdout contract hashes these bytes. CRLF checkout would miss
+# the hash cited in the protocol doc.
+docs/roundtable/fixtures/quality-holdout.json text eol=lf
+docs/roundtable/quality-protocol.md text eol=lf

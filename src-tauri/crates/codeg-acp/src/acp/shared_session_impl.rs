@@ -2488,6 +2488,7 @@ impl SharedSessionBroker {
                             let expired = record.prune_expired_leases(now);
                             if !expired.is_empty() {
                                 tracing::info!(
+                                    target: "codeg_lib::acp::shared_session_impl",
                                     "[ACP][lease] expired leases without renew connection={} count={}",
                                     record.connection_id,
                                     expired.len()
@@ -3683,6 +3684,7 @@ impl Drop for SharedHostWorkPermit {
         };
         let Some(index) = self.broker_index.upgrade() else {
             tracing::debug!(
+                target: "codeg_lib::acp::shared_session_impl",
                 "[ACP] shared host-work drop after broker shutdown connection={} generation={}",
                 connection_id,
                 generation
@@ -3717,6 +3719,7 @@ impl Drop for HostWorkShutdownFallback {
     fn drop(&mut self) {
         if !self.completed {
             tracing::debug!(
+                target: "codeg_lib::acp::shared_session_impl",
                 "[ACP] shared host-work release dropped during runtime shutdown connection={} generation={}",
                 self.connection_id,
                 self.generation

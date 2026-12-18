@@ -1290,7 +1290,7 @@ impl GrokAutonomousAdapter {
             .last_visible_user_log
             .is_none_or(|prev| now.duration_since(prev).as_secs() >= 30);
         if should_log {
-            tracing::debug!(
+            tracing::debug!(target: "codeg_lib::acp::grok_autonomous",
                 "[grok-autonomous] ignoring visible idle user_message_chunk (unsupported V1 shape)"
             );
             self.last_visible_user_log = Some(now);

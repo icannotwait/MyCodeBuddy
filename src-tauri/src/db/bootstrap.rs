@@ -19,6 +19,7 @@ pub async fn init_database(
     app_data_dir: impl AsRef<Path>,
     app_version: &str,
 ) -> Result<AppDatabase, DbError> {
+    super::service::conversation_service::install_conversation_enroll_hook();
     super::init_database_with(app_data_dir, app_version, |app_data_dir| {
         // Apply any pending restore BEFORE opening a connection — swapping
         // `codeg.db` under a live SQLite handle would corrupt it. A failure here

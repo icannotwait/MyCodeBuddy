@@ -1518,6 +1518,43 @@ async fn git_output(path: &str, args: &[&str]) -> Result<std::process::Output, A
 /// Resolve the current `HEAD` state. The common cases (on a branch / detached)
 /// cost a single git invocation; the rarer unborn-branch and non-repository
 /// cases fall through to `symbolic-ref` and `--is-inside-work-tree`.
+async fn finish_git_head(path: &str, mut info: GitHeadInfo) -> GitHeadInfo {
+    if !info.is_repo {
+        return info;
+    }
+    if let Ok(out) = git_output(path, &["rev-parse", "--show-toplevel"]).await {
+        if out.status.success() {
+            let repo = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !repo.is_empty() {
+                info.canonical_repo = Some(repo);
+            }
+        }
+    }
+    let Some(repo) = info.canonical_repo.clone() else {
+        return info;
+    };
+    let sha = git_output(path, &["rev-parse", "HEAD"])
+        .await
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|sha| !sha.is_empty());
+    let head = sha
+        .clone()
+        .unwrap_or_else(|| CommitSourceEpoch::UNBORN_HEAD.to_string());
+    info.head_sha = sha;
+    info.reference_source_epoch = Some(
+        CommitSourceEpoch {
+            canonical_repo: repo,
+            branch: info.branch.clone(),
+            detached: info.detached,
+            head,
+        }
+        .opaque(),
+    );
+    info
+}
+
 pub async fn resolve_git_head(path: &str) -> Result<GitHeadInfo, AppCommandError> {
     // `rev-parse --abbrev-ref HEAD` prints the branch name, the literal "HEAD"
     // when detached, and fails on an unborn branch or a non-repository.
@@ -1525,15 +1562,19 @@ pub async fn resolve_git_head(path: &str) -> Result<GitHeadInfo, AppCommandError
     if head.status.success() {
         let name = String::from_utf8_lossy(&head.stdout).trim().to_string();
         if !name.is_empty() && name != "HEAD" {
-            return Ok(GitHeadInfo {
-                is_repo: true,
-                branch: Some(name),
-                detached: false,
-                short_sha: None,
-                canonical_repo: None,
-                head_sha: None,
-                reference_source_epoch: None,
-            });
+            return Ok(finish_git_head(
+                path,
+                GitHeadInfo {
+                    is_repo: true,
+                    branch: Some(name),
+                    detached: false,
+                    short_sha: None,
+                    canonical_repo: None,
+                    head_sha: None,
+                    reference_source_epoch: None,
+                },
+            )
+            .await);
         }
         // Detached HEAD — surface the short commit so the UI can label it.
         let short_sha = git_output(path, &["rev-parse", "--short", "HEAD"])
@@ -1542,15 +1583,19 @@ pub async fn resolve_git_head(path: &str) -> Result<GitHeadInfo, AppCommandError
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .filter(|s| !s.is_empty());
-        return Ok(GitHeadInfo {
-            is_repo: true,
-            branch: None,
-            detached: true,
-            short_sha,
-            canonical_repo: None,
-            head_sha: None,
-            reference_source_epoch: None,
-        });
+        return Ok(finish_git_head(
+            path,
+            GitHeadInfo {
+                is_repo: true,
+                branch: None,
+                detached: true,
+                short_sha,
+                canonical_repo: None,
+                head_sha: None,
+                reference_source_epoch: None,
+            },
+        )
+        .await);
     }
 
     // Unborn branch (after `git init`, before the first commit): `symbolic-ref`
@@ -1559,15 +1604,19 @@ pub async fn resolve_git_head(path: &str) -> Result<GitHeadInfo, AppCommandError
     if sym.status.success() {
         let name = String::from_utf8_lossy(&sym.stdout).trim().to_string();
         if !name.is_empty() {
-            return Ok(GitHeadInfo {
-                is_repo: true,
-                branch: Some(name),
-                detached: false,
-                short_sha: None,
-                canonical_repo: None,
-                head_sha: None,
-                reference_source_epoch: None,
-            });
+            return Ok(finish_git_head(
+                path,
+                GitHeadInfo {
+                    is_repo: true,
+                    branch: Some(name),
+                    detached: false,
+                    short_sha: None,
+                    canonical_repo: None,
+                    head_sha: None,
+                    reference_source_epoch: None,
+                },
+            )
+            .await);
         }
     }
 
@@ -1577,15 +1626,19 @@ pub async fn resolve_git_head(path: &str) -> Result<GitHeadInfo, AppCommandError
     let inside = git_output(path, &["rev-parse", "--is-inside-work-tree"]).await?;
     let is_repo =
         inside.status.success() && String::from_utf8_lossy(&inside.stdout).trim() == "true";
-    Ok(GitHeadInfo {
-        is_repo,
-        branch: None,
-        detached: false,
-        short_sha: None,
-        canonical_repo: None,
-        head_sha: None,
-        reference_source_epoch: None,
-    })
+    Ok(finish_git_head(
+        path,
+        GitHeadInfo {
+            is_repo,
+            branch: None,
+            detached: false,
+            short_sha: None,
+            canonical_repo: None,
+            head_sha: None,
+            reference_source_epoch: None,
+        },
+    )
+    .await)
 }
 
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
@@ -5312,6 +5365,12 @@ fn build_file_tree(
         .filter(|(_, target)| !visited.contains(target))
         .collect();
     let linked_names: HashSet<String> = linked.iter().map(|(name, _)| name.clone()).collect();
+    let gitignore = root.join(".gitignore").is_file().then(|| {
+        let mut builder = ignore::gitignore::GitignoreBuilder::new(root);
+        let _ = builder.add(root.join(".gitignore"));
+        builder.build().ok()
+    });
+    let gitignore = gitignore.flatten();
 
     // Collect all entries, skipping ignored directories
     let mut dir_children: HashMap<PathBuf, Vec<FileTreeNode>> = HashMap::new();
@@ -5323,6 +5382,14 @@ fn build_file_tree(
         .sort_by_file_name()
         .into_iter()
         .filter_entry(|e| {
+            if e.depth() > 0 {
+                if let Some(gitignore) = gitignore.as_ref() {
+                    let is_dir = e.file_type().is_dir();
+                    if gitignore.matched(e.path(), is_dir).is_ignore() {
+                        return false;
+                    }
+                }
+            }
             let name = e.file_name().to_string_lossy();
             if e.depth() == 1 && linked_names.contains(name.as_ref()) {
                 return false;
@@ -7404,18 +7471,13 @@ mod tests {
         let info = resolve_git_head(dir.path().to_str().unwrap())
             .await
             .expect("resolve");
-        assert_eq!(
-            info,
-            GitHeadInfo {
-                is_repo: true,
-                branch: Some("feature".into()),
-                detached: false,
-                short_sha: None,
-                canonical_repo: None,
-                head_sha: None,
-                reference_source_epoch: None,
-            }
-        );
+        assert!(info.is_repo);
+        assert_eq!(info.branch.as_deref(), Some("feature"));
+        assert!(!info.detached);
+        assert!(info.short_sha.is_none());
+        assert!(info.canonical_repo.is_some());
+        assert!(info.head_sha.as_deref().is_some_and(|sha| !sha.is_empty()));
+        assert!(info.reference_source_epoch.is_some());
     }
 
     #[tokio::test]

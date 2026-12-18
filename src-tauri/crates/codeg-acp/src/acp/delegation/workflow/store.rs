@@ -1736,7 +1736,7 @@ fn emit_committed_recovery_events(
     ];
     for event in events {
         if let Err(error) = emit_workflow_recovery_event(emitter, event) {
-            tracing::warn!(
+            tracing::warn!(target: "codeg_lib::acp::delegation::workflow::store",
                 error,
                 workflow_id = %result.workflow_id,
                 manifest_revision = result.manifest_revision,
@@ -1752,7 +1752,7 @@ fn emit_committed_recovery_events(
             target_state: result.new_state,
         };
         if let Err(error) = emit_workflow_recovery_event(emitter, event) {
-            tracing::warn!(
+            tracing::warn!(target: "codeg_lib::acp::delegation::workflow::store",
                 error,
                 workflow_id = %result.workflow_id,
                 manifest_revision = result.manifest_revision,
@@ -1877,7 +1877,7 @@ async fn emit_recover_workflow_rejection_if_designated(
         rejection_code: rejection_code.to_string(),
     };
     if let Err(emit_error) = emit_workflow_recovery_event(emitter, event) {
-        tracing::warn!(
+        tracing::warn!(target: "codeg_lib::acp::delegation::workflow::store",
             error = emit_error,
             workflow_id = %req.workflow_id,
             rejection_code,
@@ -1963,7 +1963,7 @@ async fn emit_plan_lineage_reset_rejection_if_designated(
         rejection_code: rejection_code.to_string(),
     };
     if let Err(emit_error) = emit_workflow_recovery_event(emitter, event) {
-        tracing::warn!(
+        tracing::warn!(target: "codeg_lib::acp::delegation::workflow::store",
             error = emit_error,
             workflow_id,
             rejection_code,

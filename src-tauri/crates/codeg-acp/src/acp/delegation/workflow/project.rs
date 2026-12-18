@@ -241,7 +241,7 @@ async fn enrich_nodes_display_from_children(
     {
         Ok(rows) => rows,
         Err(e) => {
-            tracing::debug!(error = %e, "enrich display: conversation lookup failed");
+            tracing::debug!(target: "codeg_lib::acp::delegation::workflow::project", error = %e, "enrich display: conversation lookup failed");
             return;
         }
     };
@@ -256,7 +256,7 @@ async fn enrich_nodes_display_from_children(
     {
         Ok(rows) => rows,
         Err(e) => {
-            tracing::debug!(error = %e, "enrich display: auto_title_job lookup failed");
+            tracing::debug!(target: "codeg_lib::acp::delegation::workflow::project", error = %e, "enrich display: auto_title_job lookup failed");
             Vec::new()
         }
     };
@@ -346,7 +346,7 @@ pub fn soft_attach_workflow_graph<E: std::fmt::Display>(
     match projected {
         Ok(snapshot) => snapshot,
         Err(err) => {
-            tracing::warn!(
+            tracing::warn!(target: "codeg_lib::acp::delegation::workflow::project",
                 parent_conversation_id,
                 error = %err,
                 "workflow graph projection failed; omitting graph"
@@ -407,7 +407,7 @@ async fn project_manifest_mode(
     .map_err(db_err)?;
 
     let Some(rev_row) = rev_row else {
-        tracing::warn!(
+        tracing::warn!(target: "codeg_lib::acp::delegation::workflow::project",
             workflow_id = %header.workflow_id,
             revision = header.active_manifest_revision,
             "active manifest revision row missing; omitting graph"
@@ -418,7 +418,7 @@ async fn project_manifest_mode(
     let doc: ManifestDocument = match serde_json::from_str(&rev_row.document_json) {
         Ok(d) => d,
         Err(e) => {
-            tracing::warn!(
+            tracing::warn!(target: "codeg_lib::acp::delegation::workflow::project",
                 workflow_id = %header.workflow_id,
                 error = %e,
                 "corrupt manifest json; omitting graph"
@@ -430,7 +430,7 @@ async fn project_manifest_mode(
     let normalized = match validate_manifest_document(&doc) {
         Ok(n) => n,
         Err(e) => {
-            tracing::warn!(
+            tracing::warn!(target: "codeg_lib::acp::delegation::workflow::project",
                 workflow_id = %header.workflow_id,
                 error = %e,
                 "unsupported/invalid manifest; omitting graph"

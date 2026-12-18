@@ -1471,6 +1471,12 @@ mod tests {
             conversation_service::update_title(&self.db.conn, conversation_id, title.into())
                 .await
                 .expect("rename");
+            // Production rename (`update_conversation_title_core`) retires the
+            // durable job and then cancels the in-flight attempt. `update_title`
+            // only locks the row.
+            let _ = auto_title_job::Entity::delete_by_id(conversation_id)
+                .exec(&self.db.conn)
+                .await;
             self.coordinator.cancel_conversation(conversation_id).await;
         }
 

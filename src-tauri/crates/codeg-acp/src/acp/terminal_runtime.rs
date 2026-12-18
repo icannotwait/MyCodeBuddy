@@ -1023,7 +1023,7 @@ impl TerminalRuntime {
         };
         futures::future::join_all(removed.into_iter().map(|terminal| async move {
             if let Err(err) = terminal.kill_command().await {
-                tracing::error!("[ACP] Failed to kill terminal during shutdown: {err:?}");
+                tracing::error!(target: "codeg_lib::acp::terminal_runtime", "[ACP] Failed to kill terminal during shutdown: {err:?}");
             }
         }))
         .await;

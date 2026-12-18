@@ -293,7 +293,7 @@ impl ParentContinuationPort for ManagerContinuationPort {
         };
         let status = state.read().await.status.clone();
         emit_with_state(&state, &emitter, AcpEvent::StatusChanged { status }).await;
-        tracing::debug!(conversation_id, "continuation waiting changed");
+        tracing::debug!(target: "codeg_lib::acp::delegation::continuation::coordinator", conversation_id, "continuation waiting changed");
         Ok(())
     }
 
@@ -550,7 +550,7 @@ impl DelegationContinuationCoordinator {
         };
         self.metrics.record_continuation_cancelled(current.state);
         if let Err(error) = self.port.publish_waiting(parent_connection_id, None).await {
-            tracing::warn!(
+            tracing::warn!(target: "codeg_lib::acp::delegation::continuation::coordinator",
                 parent_connection_id,
                 continuation_id = %winner.continuation_id,
                 "failed to clear continuation waiting projection after user stop: {error}"
@@ -578,7 +578,7 @@ impl DelegationContinuationCoordinator {
                 }
                 Ok(None) => false,
                 Err(error) => {
-                    tracing::warn!(
+                    tracing::warn!(target: "codeg_lib::acp::delegation::continuation::coordinator",
                         parent_connection_id,
                         conversation_id,
                         "failed to load continuation during parent connection cleanup: {error}"
@@ -614,7 +614,7 @@ impl DelegationContinuationCoordinator {
             }
             Ok(_) => return,
             Err(error) => {
-                tracing::warn!(
+                tracing::warn!(target: "codeg_lib::acp::delegation::continuation::coordinator",
                     parent_connection_id,
                     conversation_id,
                     "failed to reload continuation after parent disconnect drain: {error}"
@@ -646,7 +646,7 @@ impl DelegationContinuationCoordinator {
                 self.metrics
                     .record_continuation_failed(current.state, failure_code);
                 if let Err(error) = self.port.publish_waiting(parent_connection_id, None).await {
-                    tracing::warn!(
+                    tracing::warn!(target: "codeg_lib::acp::delegation::continuation::coordinator",
                         parent_connection_id,
                         conversation_id,
                         "failed to clear continuation waiting projection after disconnect: {error}"
@@ -657,7 +657,7 @@ impl DelegationContinuationCoordinator {
                     .publish_failure(parent_connection_id, failure_code)
                     .await
                 {
-                    tracing::warn!(
+                    tracing::warn!(target: "codeg_lib::acp::delegation::continuation::coordinator",
                         parent_connection_id,
                         conversation_id,
                         code = failure_code.as_str(),
@@ -666,11 +666,13 @@ impl DelegationContinuationCoordinator {
                 }
             }
             Ok(None) => {}
-            Err(error) => tracing::warn!(
-                parent_connection_id,
-                conversation_id,
-                "failed to persist continuation disconnect failure: {error}"
-            ),
+            Err(error) => {
+                tracing::warn!(target: "codeg_lib::acp::delegation::continuation::coordinator",
+                    parent_connection_id,
+                    conversation_id,
+                    "failed to persist continuation disconnect failure: {error}"
+                )
+            }
         }
     }
 
@@ -694,7 +696,7 @@ impl DelegationContinuationCoordinator {
                 .failure_code
                 .unwrap_or(ContinuationFailureCode::ParentConnectionLost);
             if let Err(error) = self.port.publish_failure(connection_id, code).await {
-                tracing::warn!(
+                tracing::warn!(target: "codeg_lib::acp::delegation::continuation::coordinator",
                     parent_connection_id = connection_id,
                     conversation_id = winner.record.parent_conversation_id,
                     code = code.as_str(),
@@ -1552,7 +1554,7 @@ async fn resume_and_finish(
         _ = context.cancel.cancelled() => return,
         outcome = foreground_release.wait() => outcome,
     };
-    tracing::debug!(
+    tracing::debug!(target: "codeg_lib::acp::delegation::continuation::coordinator",
         continuation_id = %record.continuation_id,
         generation = record.generation,
         ?release_outcome,
