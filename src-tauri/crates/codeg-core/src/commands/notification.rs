@@ -373,17 +373,21 @@ pub async fn post_system_notification(
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        let icon = image.map(|path| path.to_string_lossy().into_owned());
         if let Some(aid) = click_action {
             let app_for_click = app.clone();
             std::thread::spawn(move || {
                 // XDG: notify-rust exposes wait_for_action; the Tauri plugin
                 // path does not, so use notify-rust directly for click wiring.
-                match notify_rust::Notification::new()
+                let mut notification = notify_rust::Notification::new();
+                notification
                     .summary(&title)
                     .body(&body)
-                    .action("default", "Open")
-                    .show()
-                {
+                    .action("default", "Open");
+                if let Some(path) = icon.as_deref() {
+                    notification.icon(path);
+                }
+                match notification.show() {
                     Ok(handle) => {
                         handle.wait_for_action(|action| {
                             if action != "__closed" {
@@ -394,18 +398,25 @@ pub async fn post_system_notification(
                     Err(_) => {
                         // Fall back to plugin show without navigation.
                         use tauri_plugin_notification::NotificationExt;
-                        let _ = app_for_click
+                        let mut builder = app_for_click
                             .notification()
                             .builder()
                             .title(title)
-                            .body(body)
-                            .show();
+                            .body(body);
+                        if let Some(path) = icon {
+                            builder = builder.icon(path);
+                        }
+                        let _ = builder.show();
                     }
                 }
             });
         } else {
             use tauri_plugin_notification::NotificationExt;
-            let _ = app.notification().builder().title(title).body(body).show();
+            let mut builder = app.notification().builder().title(title).body(body);
+            if let Some(path) = icon {
+                builder = builder.icon(path);
+            }
+            let _ = builder.show();
         }
     }
 

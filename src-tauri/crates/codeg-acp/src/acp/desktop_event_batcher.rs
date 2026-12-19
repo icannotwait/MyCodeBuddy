@@ -164,15 +164,15 @@ impl OutstandingEnvelopes {
 /// enter the stream. Grace extensions may batch with content (not listed).
 /// Tool calls and tool updates are intentionally excluded.
 pub(crate) fn is_flush_sensitive(event: &AcpEvent) -> bool {
-    match event {
+    matches!(
+        event,
         AcpEvent::PermissionRequest { .. }
-        | AcpEvent::PermissionQueueDepth { .. }
-        | AcpEvent::QuestionRequest { .. }
-        | AcpEvent::TurnComplete { .. }
-        | AcpEvent::Error { .. }
-        | AcpEvent::SessionLoadFailed { .. } => true,
-        _ => false,
-    }
+            | AcpEvent::PermissionQueueDepth { .. }
+            | AcpEvent::QuestionRequest { .. }
+            | AcpEvent::TurnComplete { .. }
+            | AcpEvent::Error { .. }
+            | AcpEvent::SessionLoadFailed { .. }
+    )
 }
 
 /// Single-worker batcher with a bounded queue and flush policy.

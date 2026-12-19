@@ -401,12 +401,14 @@ mod tests {
                 let _suite = test_hooks::SuiteGuard::enter();
                 set_title_api_key("sk-real-only").expect("set");
             }
-            assert!(!test_hooks::suite_active());
-            assert!(!test_hooks::is_suite_owner());
-            match get_title_api_key() {
-                TitleKeyState::Present(s) => assert_eq!(s, "sk-real-only"),
-                other => panic!("expected real Present, got {other:?}"),
-            }
+            test_hooks::with_exclusive_idle_suite(|| {
+                assert!(!test_hooks::suite_active());
+                assert!(!test_hooks::is_suite_owner());
+                match get_title_api_key() {
+                    TitleKeyState::Present(s) => assert_eq!(s, "sk-real-only"),
+                    other => panic!("expected real Present, got {other:?}"),
+                }
+            });
         });
     }
 

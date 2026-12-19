@@ -564,7 +564,7 @@ impl ConnectionManager {
                             return;
                         }
                         let result = manager
-                            .send_prompt_linked_with_message_id(
+                            .send_prompt_linked_with_capture(
                                 &db,
                                 &connection_id,
                                 claimed.blocks,
@@ -573,6 +573,7 @@ impl ConnectionManager {
                                 None,
                                 Some(claimed.client_message_id),
                                 crate::acp::prompt_admission::PromptSource::user(),
+                                claimed.capture,
                             )
                             .await;
                         if let Err(error) = result {
@@ -1167,6 +1168,7 @@ impl ConnectionManager {
             Ok(_) | Err(SharedSessionError::GenerationStale) => return,
             Err(error) => {
                 tracing::warn!(
+                    target: "codeg_lib::acp::manager",
                     connection_id,
                     generation,
                     error_code = error.code(),
@@ -1937,6 +1939,7 @@ impl ConnectionManager {
             .await
         {
             tracing::warn!(
+                target: "codeg_lib::acp::manager",
                 "[ACP] shared termination event publication failed connection={} generation={} code={:?}",
                 connection_id,
                 generation,
@@ -2009,6 +2012,7 @@ impl ConnectionManager {
             }
             if tokio::time::Instant::now() >= deadline {
                 tracing::error!(
+                    target: "codeg_lib::acp::manager",
                     "[ACP] shared teardown incomplete connection={} map_absent={} process_absent={}",
                     connection_id,
                     absent,
@@ -2019,18 +2023,6 @@ impl ConnectionManager {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
-
-    /// Bump `last_activity_at` for a live legacy connection so the idle
-    /// sweep won't reap it. Used by the frontend keepalive loop to protect
-    /// connections backing currently-open conversation tabs (the
-    /// frontend is the only side that knows which tabs the user has
-    /// open). Silently no-ops if the connection is missing or already
-    /// in a terminal state — touch must never resurrect a dead
-    /// connection or contend with the spawn/disconnect paths.
-    ///
-    /// Broker-owned roots do not bump `last_activity_at`. Their idle and
-    /// lease clocks stay on the shared session. A live root still returns
-    /// true so callers do not treat the fence as "the ACP child exited".
 
     pub async fn publish_shared_event(
         &self,
@@ -2056,6 +2048,11 @@ impl ConnectionManager {
         self.admission.close();
     }
 
+    /// Wait until every issued admission permit has been released.
+    pub async fn wait_for_admissions(&self) {
+        self.admission.close_and_wait().await;
+    }
+
     pub async fn drain_for_shutdown(
         &self,
         origin: crate::acp::termination::AcpDisconnectOrigin,
@@ -2068,7 +2065,23 @@ impl ConnectionManager {
             } else {
                 Vec::new()
             };
-        let disconnected = self.disconnect_all().await;
+        let mut disconnected = 0usize;
+        loop {
+            let empty = self.connections.lock().await.is_empty();
+            let (accepting, in_flight) = self.admission.snapshot();
+            if !accepting && in_flight == 0 && empty {
+                break;
+            }
+            if empty {
+                self.admission.wait_until_idle().await;
+                continue;
+            }
+            let removed = self.disconnect_all().await;
+            disconnected += removed;
+            if removed == 0 {
+                break;
+            }
+        }
         if origin == crate::acp::termination::AcpDisconnectOrigin::ApplicationShutdown {
             for diagnostic in shutdown_diagnostics {
                 let absent = !self
@@ -2122,9 +2135,13 @@ impl ConnectionManager {
                 })?;
             return Ok(());
         }
-        self.cancel(db, conn_id)
-            .await
-            .map_err(SharedControlAdmissionError::DefinitelyNotAdmitted)
+        match self.cancel(db, conn_id).await {
+            Ok(()) => Ok(()),
+            Err(error @ (AcpError::ConnectionNotFound(_) | AcpError::ProcessExited)) => {
+                Err(SharedControlAdmissionError::DefinitelyNotAdmitted(error))
+            }
+            Err(error) => Err(SharedControlAdmissionError::MayHaveBeenAdmitted(error)),
+        }
     }
 
     async fn respond_permission_with_admission(
@@ -2134,10 +2151,20 @@ impl ConnectionManager {
         option_id: &str,
         origin: PermissionAnswerOrigin,
     ) -> Result<(), SharedControlAdmissionError> {
-        self.submit_permission_answer(connection_id, request_id, option_id, origin)
+        let pending = self
+            .submit_permission_answer(connection_id, request_id, option_id, origin)
             .await
-            .map(|_| ())
-            .map_err(SharedControlAdmissionError::DefinitelyNotAdmitted)
+            .map_err(SharedControlAdmissionError::DefinitelyNotAdmitted)?;
+        match pending.settled().await {
+            Ok(crate::acp::ext_permission::PermissionSettlement::Settled) => Ok(()),
+            Ok(crate::acp::ext_permission::PermissionSettlement::NotFound) => {
+                Err(SharedControlAdmissionError::InteractionAlreadyResolved { local_error: None })
+            }
+            Ok(crate::acp::ext_permission::PermissionSettlement::InvalidState { reason }) => Err(
+                SharedControlAdmissionError::DefinitelyNotAdmitted(AcpError::protocol(reason)),
+            ),
+            Err(error) => Err(SharedControlAdmissionError::MayHaveBeenAdmitted(error)),
+        }
     }
 
     async fn answer_question_with_admission(
@@ -2146,9 +2173,21 @@ impl ConnectionManager {
         question_id: &str,
         answer: QuestionAnswer,
     ) -> Result<(), SharedControlAdmissionError> {
-        self.answer_question(connection_id, question_id, answer)
+        match self
+            .answer_question_from(
+                connection_id,
+                question_id,
+                answer,
+                crate::acp::types::AnswerOrigin::User,
+            )
             .await
-            .map_err(SharedControlAdmissionError::DefinitelyNotAdmitted)
+        {
+            crate::acp::types::AnswerOutcome::Answered(_) => Ok(()),
+            crate::acp::types::AnswerOutcome::AlreadyAnswered(_)
+            | crate::acp::types::AnswerOutcome::Withdrawn => {
+                Err(SharedControlAdmissionError::InteractionAlreadyResolved { local_error: None })
+            }
+        }
     }
 
     async fn answer_plan_approval_with_admission(
@@ -2158,9 +2197,16 @@ impl ConnectionManager {
         answer: PlanApprovalAnswer,
         origin: crate::acp::types::AnswerOrigin,
     ) -> Result<(), SharedControlAdmissionError> {
-        self.answer_plan_approval_from(connection_id, approval_id, answer, origin)
-            .await;
-        Ok(())
+        match self
+            .answer_plan_approval_from(connection_id, approval_id, answer, origin)
+            .await
+        {
+            crate::acp::types::AnswerOutcome::Answered(_) => Ok(()),
+            crate::acp::types::AnswerOutcome::AlreadyAnswered(_)
+            | crate::acp::types::AnswerOutcome::Withdrawn => {
+                Err(SharedControlAdmissionError::InteractionAlreadyResolved { local_error: None })
+            }
+        }
     }
 
     #[cfg(test)]

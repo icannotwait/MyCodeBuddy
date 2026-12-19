@@ -1711,6 +1711,10 @@ impl ConnectionManager {
     /// open). Silently no-ops if the connection is missing or already
     /// in a terminal state — touch must never resurrect a dead
     /// connection or contend with the spawn/disconnect paths.
+    ///
+    /// Broker-owned roots do not bump `last_activity_at`. Their idle and
+    /// lease clocks stay on the shared session. A live root still returns
+    /// true so callers do not treat the fence as "the ACP child exited".
     pub async fn touch(&self, conn_id: &str) -> bool {
         if self
             .shared_session_broker
@@ -2372,6 +2376,41 @@ impl ConnectionManager {
             None,
             source,
             None,
+            None,
+        )
+        .await
+    }
+
+    /// Shared-session dispatch keeps the producer's capture so the first-prompt
+    /// title and the user-message preview use the visible text the sender named.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn send_prompt_linked_with_capture(
+        &self,
+        db: &AppDatabase,
+        conn_id: &str,
+        blocks: Vec<PromptInputBlock>,
+        folder_id: Option<i32>,
+        conversation_id: Option<i32>,
+        delegation: Option<crate::acp::delegation::spawner::DelegationLink>,
+        client_message_id: Option<String>,
+        source: PromptSource,
+        capture: Option<crate::acp::connection_purpose::PromptCaptureContext>,
+    ) -> Result<PromptSendOutcome, AcpError> {
+        self.send_prompt_linked_full(
+            db,
+            conn_id,
+            blocks,
+            folder_id,
+            conversation_id,
+            delegation,
+            client_message_id,
+            Vec::new(),
+            None,
+            None,
+            None,
+            source,
+            None,
+            capture,
         )
         .await
     }
@@ -2435,6 +2474,7 @@ impl ConnectionManager {
                 admission: admitted,
                 reservation: Some(reservation),
             }),
+            None,
         )
         .await
     }
@@ -2464,6 +2504,7 @@ impl ConnectionManager {
             None,
             None,
             PromptSource::assistant(),
+            None,
             None,
         )
         .await
@@ -2502,6 +2543,7 @@ impl ConnectionManager {
             None,
             source,
             None,
+            None,
         )
         .await
     }
@@ -2538,6 +2580,7 @@ impl ConnectionManager {
             None,
             source,
             None,
+            None,
         )
         .await
     }
@@ -2570,6 +2613,7 @@ impl ConnectionManager {
             None,
             PromptSource::assistant(),
             None,
+            None,
         )
         .await
     }
@@ -2597,6 +2641,7 @@ impl ConnectionManager {
         // the handle's reservation: consumed once the prompt is enqueued,
         // refused or kept under a fresh handle; put back otherwise.
         prepared: Option<prompt_admission::PreparedSend>,
+        capture: Option<crate::acp::connection_purpose::PromptCaptureContext>,
     ) -> Result<PromptSendOutcome, AcpError> {
         // Reject an empty prompt up front, BEFORE any side effects: linking /
         // creating the conversation row, flipping it to InProgress, or emitting
@@ -3050,6 +3095,7 @@ impl ConnectionManager {
             let task_conn_id = conn_id.to_string();
             let task_delegation = delegation.clone();
             let task_selection = self.selection.clone();
+            let task_manager = self.clone_ref();
             // Who created the row Branch B may create, for `conversation.created`.
             let task_origin = source.origin().cloned();
             let handle = tokio::spawn(async move {
@@ -3194,6 +3240,14 @@ impl ConnectionManager {
                         None
                     };
 
+                    // Shared-session observers must see the durable key before
+                    // ConversationLinked makes the binding observable.
+                    task_manager
+                        .bind_shared_conversation_if_present(
+                            &task_conn_id,
+                            linked_conversation_id,
+                        )
+                        .await?;
                     // Bound (or nothing to bind). NOW the link is real, so
                     // announce it: this is the write that makes `already_linked`
                     // true for every subsequent prompt on this connection.
@@ -3291,6 +3345,13 @@ impl ConnectionManager {
             guard
         };
 
+        if already_linked {
+            if let Some(cid) = state_arc.read().await.conversation_id {
+                self.bind_shared_conversation_if_present(conn_id, cid)
+                    .await?;
+            }
+        }
+
         // Centralized status transition: every prompt send flips the
         // conversation row to InProgress. This MUST happen on every call
         // (including the already-linked path) so that a follow-up turn whose
@@ -3321,8 +3382,15 @@ impl ConnectionManager {
         // (`delegation.is_none()`): delegation / sub-agent prompts are not user
         // messages. Emitted after the send succeeds (below) so a prompt that
         // never reached the agent produces no "user message" notification.
+        let captured_visible = capture
+            .as_ref()
+            .and_then(|capture| capture.visible_text.as_deref())
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
         let user_prompt_preview = if delegation.is_none() {
-            user_prompt_text_preview(&blocks)
+            captured_visible
+                .map(|text| crate::parsers::truncate_str(text, USER_PROMPT_PREVIEW_MAX_CHARS))
+                .or_else(|| user_prompt_text_preview(&blocks))
         } else {
             None
         };
@@ -3331,7 +3399,9 @@ impl ConnectionManager {
         // (session_info_update) replace this later via refresh_auto_title.
         // Delegation children are already seeded at row create.
         let first_prompt_title = if delegation.is_none() {
-            delegation_child_title_seed(&blocks)
+            captured_visible
+                .map(|text| crate::parsers::truncate_str(text, 100))
+                .or_else(|| delegation_child_title_seed(&blocks))
         } else {
             None
         };
@@ -3835,6 +3905,7 @@ impl ConnectionManager {
             None,
             Some(rewind),
             PromptSource::user(),
+            None,
             None,
         )
         .await
@@ -7342,14 +7413,13 @@ impl ConnectionManager {
             return self.answer_recovery_question(question_id, answer).await;
         }
         // Already answered / canceled / gone elsewhere — idempotent success.
-        self.answer_question_from(
-            conn_id,
-            question_id,
-            answer,
-            crate::acp::types::AnswerOrigin::User,
-        )
-        .await;
-        Ok(())
+        match self
+            .answer_question_with_admission(conn_id, question_id, answer)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(error) => error.into_local_result(),
+        }
     }
 
     async fn answer_recovery_question(
@@ -7695,14 +7765,18 @@ impl ConnectionManager {
         answer: PlanApprovalAnswer,
     ) -> Result<(), AcpError> {
         // Already answered / canceled / gone elsewhere — idempotent success.
-        self.answer_plan_approval_from(
-            conn_id,
-            approval_id,
-            answer,
-            crate::acp::types::AnswerOrigin::User,
-        )
-        .await;
-        Ok(())
+        match self
+            .answer_plan_approval_with_admission(
+                conn_id,
+                approval_id,
+                answer,
+                crate::acp::types::AnswerOrigin::User,
+            )
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(error) => error.into_local_result(),
+        }
     }
 
     /// Answer a pending plan approval as `origin`: the one point every answer
@@ -8372,6 +8446,7 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
                 None,
                 source,
                 prepared,
+                None,
             )
             .await
             .and_then(PromptSendOutcome::into_result)
