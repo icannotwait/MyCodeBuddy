@@ -12,12 +12,27 @@ use std::sync::Arc;
 use axum::{extract::Extension, Json};
 
 use crate::acp::internal_bus::EventBusMetricsSnapshot;
+use crate::acp::shared_session::SharedSessionMetricsSnapshot;
 use crate::app_error::AppCommandError;
 use crate::app_state::AppState;
+
+#[derive(serde::Serialize)]
+pub struct AcpEventMetricsSnapshot {
+    #[serde(flatten)]
+    pub event_bus: EventBusMetricsSnapshot,
+    pub shared_session_broker: SharedSessionMetricsSnapshot,
+}
 
 /// Snapshot the current ACP event bus metrics.
 pub async fn get_event_metrics(
     Extension(state): Extension<Arc<AppState>>,
-) -> Result<Json<EventBusMetricsSnapshot>, AppCommandError> {
-    Ok(Json(state.acp_event_bus.metrics().snapshot()))
+) -> Result<Json<AcpEventMetricsSnapshot>, AppCommandError> {
+    Ok(Json(AcpEventMetricsSnapshot {
+        event_bus: state.acp_event_bus.metrics().snapshot(),
+        shared_session_broker: state
+            .connection_manager
+            .shared_session_broker()
+            .metrics()
+            .snapshot(),
+    }))
 }

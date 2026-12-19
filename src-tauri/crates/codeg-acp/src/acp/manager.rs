@@ -12,9 +12,16 @@ use sea_orm::{
 
 use crate::acp::agent_mentions::strip_route_separator_from_prompt;
 use crate::acp::connection::{
-    spawn_agent_connection, AgentConnection, ConnectionCommand, GoalControlAction, SetterOutcome,
-    SteerOutcome,
+    spawn_agent_connection, AgentConnection, ConnectionCommand, GoalControlAction,
+    RegisteredSpawnAttempt, RouteBootstrapOutcome, SetterOutcome, SteerOutcome,
 };
+use crate::acp::connection_purpose::ConnectionLaunchContext;
+use crate::acp::delegation::route::{
+    safe_native_fallback, DelegationRoutePlan, DelegationRoutePolicy, DelegationRouteSource,
+    RouteDegradedReason,
+};
+use crate::acp::delegation::workflow::require_writable_conversation_workflow;
+use crate::acp::delegation::workflow::WorkflowStoreError;
 use crate::acp::emit::{emit_with_state, emit_with_state_gated};
 use crate::acp::error::AcpError;
 use crate::acp::feedback::FeedbackSubmitOutcome;
@@ -33,7 +40,19 @@ use crate::acp::question::{
     build_outcome, QuestionAnswer, QuestionOutcome, QuestionSpec, RegisteredQuestion,
     SessionQuestionAccess,
 };
+use crate::acp::session_state::SessionState;
+use crate::acp::shared_session::{
+    DispatchHeadDecision, PromptEnqueueResult, RegisteredReplacementPermit,
+    SharedConfigConflictKind, SharedInteractionKind, SharedInteractionRequest,
+    SharedLaunchIdentity, SharedLifecycleState, SharedMutationGuard, SharedPromptAdmission,
+    SharedPromptRequest, SharedReserveRequest, SharedRuntimeWorkSnapshot, SharedSessionAttachment,
+    SharedSessionBroker, SharedSessionDiagnostic, SharedSessionError, SharedSessionKey,
+    SharedSessionPhase, SharedSessionProjection, SharedStopClaimDecision, SharedStopRequest,
+    SharedSweepCandidateKind, SharedSweepReport, StopAdmissionResolution,
+};
+use crate::acp::terminal_context::{finalize_acp_launch_config, AcpLaunchConfig, AcpLaunchInputs};
 use crate::acp::terminal_runtime::TerminalShellRuntimeConfig;
+use crate::acp::termination::AcpDisconnectOrigin;
 use crate::acp::types::{
     AcpEvent, AgentOptionsSnapshot, ConfigStaleKind, ConnectionInfo, ConnectionStatus,
     ForkResultInfo, PermissionAnswerOrigin, PromptCapabilitiesInfo, PromptInputBlock,
@@ -44,6 +63,7 @@ use crate::db::service::conversation_service;
 use crate::db::AppDatabase;
 use crate::models::agent::AgentType;
 use crate::web::event_bridge::EventEmitter;
+use tokio::sync::RwLock;
 
 /// Cap on the number of prompt-text chars kept in the `user_prompt_sent`
 /// preview. Past this, `truncate_str` keeps this many chars and appends a short
@@ -679,6 +699,27 @@ pub struct ConnectionManager {
     tool_watchdog_metrics: Arc<crate::acp::tool_watchdog::ToolWatchdogMetrics>,
     /// Serializes persist-then-apply of watchdog settings.
     tool_watchdog_settings_gate: Arc<tokio::sync::Mutex<()>>,
+    shared_session_broker: crate::acp::shared_session::SharedSessionBroker,
+    shared_control_adapter: Arc<dyn SharedControlAdapter>,
+    shared_launches: Arc<Mutex<HashMap<(String, u64), SharedConnectLaunch>>>,
+    admission: Arc<ConnectionAdmissionGate>,
+    shared_spawn_override: Option<Arc<dyn SharedSpawnDriver>>,
+    shared_spawn_count: Arc<std::sync::atomic::AtomicUsize>,
+    shared_registered_root_count: Arc<std::sync::atomic::AtomicUsize>,
+    shared_teardown_count: Arc<std::sync::atomic::AtomicUsize>,
+    shared_fallback_trace: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    shared_settler_panic_after_replacement: Arc<std::sync::atomic::AtomicBool>,
+    shared_settler_supervisor_completed: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    shared_enqueue_finalize_hook: Arc<std::sync::Mutex<Option<SharedEnqueueFinalizeHook>>>,
+    #[cfg(test)]
+    shared_enqueue_publication_hook: Arc<std::sync::Mutex<Option<SharedEnqueuePublicationHook>>>,
+    #[cfg(any(test, feature = "test-utils"))]
+    shared_test_control_lanes: Arc<
+        Mutex<
+            HashMap<String, tokio::sync::mpsc::Sender<crate::acp::connection::ConnectionControl>>,
+        >,
+    >,
 }
 
 /// How many settled questions and plan approvals the manager remembers.
@@ -899,22 +940,7 @@ pub struct SpawnOutcome {
     pub reused: bool,
 }
 
-/// Launch description handed to a shared-session spawn driver.
-#[derive(Debug, Clone)]
-pub struct SharedConnectLaunch;
-
-/// Test seam the shared-session HTTP suite uses to control route bootstrap.
-#[async_trait::async_trait]
-pub trait SharedSpawnDriver: Send + Sync {
-    async fn start(
-        &self,
-        connection_id: String,
-        launch: SharedConnectLaunch,
-        existing_public_state: Option<
-            std::sync::Arc<tokio::sync::RwLock<crate::acp::session_state::SessionState>>,
-        >,
-    ) -> Result<crate::acp::connection::RegisteredSpawnAttempt, AcpError>;
-}
+include!("manager_shared_types.rs");
 
 impl Default for ConnectionManager {
     fn default() -> Self {
@@ -953,6 +979,25 @@ impl ConnectionManager {
                 crate::acp::tool_watchdog::ToolWatchdogMetrics::default(),
             ),
             tool_watchdog_settings_gate: Arc::new(tokio::sync::Mutex::new(())),
+            shared_session_broker: SharedSessionBroker::default(),
+            shared_control_adapter: Arc::new(ManagerSharedControlAdapter),
+            shared_launches: Arc::new(Mutex::new(HashMap::new())),
+            admission: ConnectionAdmissionGate::new(),
+            shared_spawn_override: None,
+            shared_spawn_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            shared_registered_root_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            shared_teardown_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            shared_fallback_trace: Arc::new(std::sync::Mutex::new(Vec::new())),
+            shared_settler_panic_after_replacement: Arc::new(std::sync::atomic::AtomicBool::new(
+                false,
+            )),
+            shared_settler_supervisor_completed: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(test)]
+            shared_enqueue_finalize_hook: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            shared_enqueue_publication_hook: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(any(test, feature = "test-utils"))]
+            shared_test_control_lanes: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -981,6 +1026,25 @@ impl ConnectionManager {
             tool_lease_registry: self.tool_lease_registry.clone(),
             tool_watchdog_metrics: self.tool_watchdog_metrics.clone(),
             tool_watchdog_settings_gate: self.tool_watchdog_settings_gate.clone(),
+            shared_session_broker: self.shared_session_broker.clone(),
+            shared_control_adapter: self.shared_control_adapter.clone(),
+            shared_launches: self.shared_launches.clone(),
+            admission: self.admission.clone(),
+            shared_spawn_override: self.shared_spawn_override.clone(),
+            shared_spawn_count: self.shared_spawn_count.clone(),
+            shared_registered_root_count: self.shared_registered_root_count.clone(),
+            shared_teardown_count: self.shared_teardown_count.clone(),
+            shared_fallback_trace: self.shared_fallback_trace.clone(),
+            shared_settler_panic_after_replacement: self
+                .shared_settler_panic_after_replacement
+                .clone(),
+            shared_settler_supervisor_completed: self.shared_settler_supervisor_completed.clone(),
+            #[cfg(test)]
+            shared_enqueue_finalize_hook: self.shared_enqueue_finalize_hook.clone(),
+            #[cfg(test)]
+            shared_enqueue_publication_hook: self.shared_enqueue_publication_hook.clone(),
+            #[cfg(any(test, feature = "test-utils"))]
+            shared_test_control_lanes: self.shared_test_control_lanes.clone(),
         }
     }
 
@@ -1149,6 +1213,25 @@ impl ConnectionManager {
                 crate::acp::tool_watchdog::ToolWatchdogMetrics::default(),
             ),
             tool_watchdog_settings_gate: Arc::new(tokio::sync::Mutex::new(())),
+            shared_session_broker: SharedSessionBroker::default(),
+            shared_control_adapter: Arc::new(ManagerSharedControlAdapter),
+            shared_launches: Arc::new(Mutex::new(HashMap::new())),
+            admission: ConnectionAdmissionGate::new(),
+            shared_spawn_override: None,
+            shared_spawn_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            shared_registered_root_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            shared_teardown_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            shared_fallback_trace: Arc::new(std::sync::Mutex::new(Vec::new())),
+            shared_settler_panic_after_replacement: Arc::new(std::sync::atomic::AtomicBool::new(
+                false,
+            )),
+            shared_settler_supervisor_completed: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(test)]
+            shared_enqueue_finalize_hook: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            shared_enqueue_publication_hook: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(any(test, feature = "test-utils"))]
+            shared_test_control_lanes: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1629,6 +1712,16 @@ impl ConnectionManager {
     /// in a terminal state — touch must never resurrect a dead
     /// connection or contend with the spawn/disconnect paths.
     pub async fn touch(&self, conn_id: &str) -> bool {
+        if self
+            .shared_session_broker
+            .is_managed_connection(conn_id)
+            .await
+        {
+            return self
+                .shared_session_broker
+                .managed_connection_is_live(conn_id)
+                .await;
+        }
         let state_arc = {
             let connections = self.connections.lock().await;
             match connections.get(conn_id) {
@@ -1662,10 +1755,14 @@ impl ConnectionManager {
             Ok(d) => d,
             Err(_) => return 0,
         };
+        let shared_connections = self.shared_session_broker.managed_connection_ids().await;
         let to_disconnect: Vec<String> = {
             let connections = self.connections.lock().await;
             let mut victims = Vec::new();
             for (id, conn) in connections.iter() {
+                if shared_connections.contains(id) {
+                    continue;
+                }
                 let Ok(state) = conn.state.try_read() else {
                     // Per-state writer holds the lock; a future tick will
                     // re-evaluate this entry. Don't block the connections
@@ -2222,8 +2319,17 @@ impl ConnectionManager {
         conversation_id: Option<i32>,
         delegation: Option<crate::acp::delegation::spawner::DelegationLink>,
     ) -> Result<PromptSendOutcome, AcpError> {
-        self.send_prompt_linked(db, conn_id, blocks, folder_id, conversation_id, delegation)
-            .await
+        self.send_prompt_linked_with_message_id(
+            db,
+            conn_id,
+            blocks,
+            folder_id,
+            conversation_id,
+            delegation,
+            None,
+            PromptSource::automation(),
+        )
+        .await
     }
 
     /// As [`send_prompt_linked`], plus an optional `client_message_id`: the
@@ -4663,89 +4769,28 @@ impl ConnectionManager {
     }
 
     #[codeg_macros::boxed_async]
+    pub async fn disconnect_if_owner(
+        &self,
+        conn_id: &str,
+        _expected_owner_window: Option<&str>,
+        _expected_operation_id: Option<&str>,
+        _expected_generation: Option<u64>,
+        origin: crate::acp::termination::AcpDisconnectOrigin,
+    ) -> Result<(), AcpError> {
+        if origin != crate::acp::termination::AcpDisconnectOrigin::ApplicationShutdown
+            && self
+                .shared_session_broker
+                .is_managed_connection(conn_id)
+                .await
+        {
+            return Err(SharedSessionError::ProtocolRequired.into());
+        }
+        self.disconnect(conn_id).await
+    }
+
+    #[codeg_macros::boxed_async]
     pub async fn disconnect(&self, conn_id: &str) -> Result<(), AcpError> {
         self.remove_connection(conn_id, None).await.map(|_| ())
-    }
-
-    pub fn shared_session_broker(&self) -> crate::acp::shared_session::SharedSessionBroker {
-        crate::acp::shared_session::SharedSessionBroker
-    }
-
-    pub fn new_with_shared_spawn_driver<D: SharedSpawnDriver + 'static>(
-        driver: std::sync::Arc<D>,
-    ) -> Self {
-        let _ = driver;
-        Self::new()
-    }
-
-    pub fn new_with_shared_spawn_driver_and_prompt_ledger_limit_for_test<
-        D: SharedSpawnDriver + 'static,
-    >(
-        driver: std::sync::Arc<D>,
-        prompt_ledger_limit: usize,
-    ) -> Self {
-        let _ = (driver, prompt_ledger_limit);
-        Self::new()
-    }
-
-    pub fn begin_shutdown(&self) {}
-
-    pub async fn drain_for_shutdown(
-        &self,
-        origin: crate::acp::termination::AcpDisconnectOrigin,
-    ) -> usize {
-        let _ = origin;
-        self.disconnect_all().await
-    }
-
-    pub fn configure_shared_client_lease_ttl(&self, ttl: Duration) {
-        let _ = ttl;
-    }
-
-    pub async fn shared_session_diagnostics(
-        &self,
-    ) -> Vec<crate::acp::shared_session::SharedSessionDiagnostic> {
-        Vec::new()
-    }
-
-    pub fn shared_teardown_count_for_test(&self) -> usize {
-        0
-    }
-
-    pub fn shared_spawn_count_for_test(&self) -> usize {
-        0
-    }
-
-    pub async fn has_connection_map_entry_for_test(&self, connection_id: &str) -> bool {
-        self.connections.lock().await.contains_key(connection_id)
-    }
-
-    pub async fn has_pending_test_shared_interaction(
-        &self,
-        connection_id: &str,
-        interaction_id: &str,
-    ) -> bool {
-        let _ = (connection_id, interaction_id);
-        false
-    }
-
-    pub async fn wait_for_shared_phase(
-        &self,
-        connection_id: &str,
-        generation: u64,
-        phase: crate::acp::shared_session::SharedSessionPhase,
-    ) -> Result<(), String> {
-        let _ = (connection_id, generation, phase);
-        Ok(())
-    }
-
-    pub async fn emit_test_shared_driver_event(
-        &self,
-        connection_id: &str,
-        event: AcpEvent,
-    ) -> bool {
-        let _ = (connection_id, event);
-        true
     }
 
     pub async fn pending_plan_approval_parent_connection_id(
@@ -4772,18 +4817,39 @@ impl ConnectionManager {
         &self,
         attachment: &crate::acp::shared_session::SharedSessionAttachment,
         conversation_id: Option<i32>,
-    ) -> Result<(), AcpError> {
-        self.insert_test_connection(
-            &attachment.connection_id,
+    ) -> Result<
+        std::sync::Arc<tokio::sync::RwLock<crate::acp::session_state::SessionState>>,
+        crate::acp::shared_session::SharedSessionError,
+    > {
+        let mut state = crate::acp::session_state::SessionState::new(
+            attachment.connection_id.clone(),
             AgentType::Codex,
             None,
-            EventEmitter::Noop,
-        )
-        .await;
-        if let Some(state) = self.get_state(&attachment.connection_id).await {
-            state.write().await.conversation_id = conversation_id;
-        }
-        Ok(())
+            "shared-server".into(),
+            conversation_id,
+        );
+        state.status = ConnectionStatus::Connecting;
+        state.conversation_id = conversation_id;
+        state.shared_session = Some(crate::acp::shared_session::SharedSessionProjection {
+            generation: attachment.generation,
+            phase: crate::acp::shared_session::SharedSessionPhase::Bootstrapping,
+            queue: Vec::new(),
+            active_turn: None,
+            lease_expires_at: None,
+            expired_lease_tombstone_count: 0,
+        });
+        let state = std::sync::Arc::new(tokio::sync::RwLock::new(state));
+        self.shared_session_broker
+            .install_registered(
+                &attachment.connection_id,
+                attachment.generation,
+                format!("test-driver-{}", attachment.generation),
+                state.clone(),
+                EventEmitter::Noop,
+                std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            )
+            .await?;
+        Ok(state)
     }
 
     #[cfg(any(test, feature = "test-utils"))]
@@ -4797,15 +4863,36 @@ impl ConnectionManager {
         ),
         AcpError,
     > {
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(8);
-        let (_ctrl_tx, ctrl_rx) = tokio::sync::mpsc::channel(8);
-        if !self.connections.lock().await.contains_key(connection_id) {
-            self.insert_test_connection(connection_id, AgentType::Codex, None, EventEmitter::Noop)
-                .await;
-        }
-        if let Some(conn) = self.connections.lock().await.get_mut(connection_id) {
-            conn.cmd_tx = cmd_tx;
-        }
+        let Some((state, emitter)) = self
+            .shared_session_broker
+            .public_state_and_emitter(connection_id)
+            .await
+        else {
+            return Err(AcpError::ConnectionNotFound(connection_id.to_string()));
+        };
+        let agent_type = state.read().await.agent_type;
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(128);
+        let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::channel(32);
+        self.connections.lock().await.insert(
+            connection_id.to_string(),
+            AgentConnection {
+                id: connection_id.to_string(),
+                agent_type,
+                owner_window_label: "shared-http-test".into(),
+                cmd_tx,
+                handshake: tokio_util::sync::CancellationToken::new(),
+                state,
+                emitter,
+                prompt_lock: Arc::new(tokio::sync::Mutex::new(())),
+                config_fingerprint: String::new(),
+                last_observed_fingerprint: String::new(),
+                child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            },
+        );
+        self.shared_test_control_lanes
+            .lock()
+            .await
+            .insert(connection_id.to_string(), ctrl_tx);
         Ok((cmd_rx, ctrl_rx))
     }
 
@@ -5969,8 +6056,18 @@ impl ConnectionManager {
         &self,
         conn_id: &str,
     ) -> Option<std::sync::Arc<tokio::sync::RwLock<crate::acp::SessionState>>> {
-        let connections = self.connections.lock().await;
-        connections.get(conn_id).map(|conn| conn.state.clone())
+        let state = {
+            let connections = self.connections.lock().await;
+            connections.get(conn_id).map(|conn| conn.state.clone())
+        };
+        match state {
+            Some(state) => Some(state),
+            None => self
+                .shared_session_broker
+                .public_state_and_emitter(conn_id)
+                .await
+                .map(|(state, _)| state),
+        }
     }
 
     pub async fn set_draft_delegation_route_preference(
@@ -7979,12 +8076,6 @@ impl ConnectionManager {
         matches
     }
 
-    /// Shared-session ownership. The broker is a fail-closed stub and does not
-    /// track leases, so no live connection is broker-managed.
-    pub async fn is_broker_managed_connection(&self, _connection_id: &str) -> bool {
-        false
-    }
-
     /// The in-flight user prompt for `conversation_id` and the instant its turn
     /// started, if a turn is currently running on its live connection. `Some`
     /// exactly between `UserMessage` and `TurnComplete` (see
@@ -8092,6 +8183,8 @@ fn brief_suffix(brief: Option<String>) -> Vec<PromptInputBlock> {
         .map(|text| vec![PromptInputBlock::Text { text }])
         .unwrap_or_default()
 }
+
+include!("manager_shared_methods.rs");
 
 #[derive(Clone)]
 pub struct ConnectionManagerSpawner {

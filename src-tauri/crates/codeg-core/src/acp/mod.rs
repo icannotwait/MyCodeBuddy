@@ -15,5 +15,6 @@ pub mod provider_models;
 pub mod registry;
 pub mod reply_step;
 pub mod reported_usage;
+pub mod shared_session_wire;
 pub mod trae;
 pub mod types;

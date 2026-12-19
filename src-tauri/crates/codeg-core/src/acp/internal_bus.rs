@@ -19,12 +19,13 @@
 //!    the global broadcaster, the per-connection stream is the sole path
 //!    and the dedup goes away.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::broadcast;
 
-use crate::acp::types::EventEnvelope;
+use crate::acp::types::{EventEnvelope, TurnCompletionSnapshot};
 
 /// Capacity of the broadcast channel. Sized to the same headroom as
 /// `WebEventBroadcaster` (4096) — they observe the same emit rate so the
@@ -41,12 +42,20 @@ const BUS_CAPACITY: usize = 4096;
 pub struct InternalEventBus {
     sender: broadcast::Sender<Arc<EventEnvelope>>,
     metrics: Arc<EventBusMetrics>,
+    /// Completion sidecars keyed by `(connection_id, seq)`. The public
+    /// envelope stays sidecar-free; title work reads the snapshot back
+    /// after the matching `TurnComplete` is delivered.
+    completions: Mutex<HashMap<(String, u64), Arc<TurnCompletionSnapshot>>>,
 }
 
 impl InternalEventBus {
     pub fn new(metrics: Arc<EventBusMetrics>) -> Self {
         let (sender, _) = broadcast::channel(BUS_CAPACITY);
-        Self { sender, metrics }
+        Self {
+            sender,
+            metrics,
+            completions: Mutex::new(HashMap::new()),
+        }
     }
 
     /// Broadcast `envelope` to every subscriber. No-op if there are none —
@@ -62,6 +71,37 @@ impl InternalEventBus {
         // to deliver to anyway.
         let _ = self.sender.send(envelope);
         self.metrics.emitted_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record an optional completion sidecar, then broadcast `event`.
+    ///
+    /// Title enrollment reads the sidecar by connection and sequence after
+    /// the `TurnComplete` arrives. The call is async so existing emitters
+    /// can keep awaiting it.
+    pub async fn send_lifecycle(
+        &self,
+        event: Arc<EventEnvelope>,
+        completion: Option<Arc<TurnCompletionSnapshot>>,
+    ) {
+        if let Some(completion) = completion {
+            self.completions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert((event.connection_id.clone(), event.seq), completion);
+        }
+        self.send(event);
+    }
+
+    /// Take the completion sidecar stored for this envelope, if any.
+    pub fn take_completion(
+        &self,
+        connection_id: &str,
+        seq: u64,
+    ) -> Option<Arc<TurnCompletionSnapshot>> {
+        self.completions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&(connection_id.to_string(), seq))
     }
 
     /// Subscribe to the bus. The returned receiver buffers up to

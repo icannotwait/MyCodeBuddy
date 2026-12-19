@@ -1,18 +1,8 @@
-use std::sync::Arc;
-
 use sea_orm::DatabaseConnection;
 
 use crate::models::system::AppLocale;
 
-/// Immutable, event-owned snapshot of a completed turn for lifecycle title work.
-/// Built under the SessionState lock at TurnComplete and never re-reads live state.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TurnCompletionSnapshot {
-    pub conversation_id: i32,
-    pub turn_token: String,
-    pub locale: AppLocale,
-    pub final_text: Arc<str>,
-}
+pub use crate::acp::types::TurnCompletionSnapshot;
 
 /// Result of applying a usable completion to an auto-title job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

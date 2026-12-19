@@ -34,15 +34,30 @@ pub enum ConnectionControl {
 }
 
 /// Outcome a shared-session spawn driver reports once route bootstrap settles.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum RouteBootstrapOutcome {
     Ready,
     RouteSpecific(crate::acp::delegation::route::RouteDegradedReason),
+    Fatal(crate::acp::error::AcpError),
+}
+
+/// Receivers the shared-session bootstrap settler waits on.
+pub struct SpawnHandshake {
+    pub session_started_rx: tokio::sync::oneshot::Receiver<()>,
+    pub route_bootstrap_rx: tokio::sync::oneshot::Receiver<RouteBootstrapOutcome>,
 }
 
 /// Handle returned when a shared-session spawn is registered with the manager.
-#[derive(Debug, Clone)]
-pub struct RegisteredSpawnAttempt;
+pub struct RegisteredSpawnAttempt {
+    pub connection_id: String,
+    pub connection_incarnation: String,
+    pub state: std::sync::Arc<tokio::sync::RwLock<crate::acp::session_state::SessionState>>,
+    pub emitter: crate::web::event_bridge::EventEmitter,
+    pub handshake: SpawnHandshake,
+    pub route_plan: crate::acp::delegation::route::DelegationRoutePlan,
+    pub driver_start_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    pub child_pid: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
 
 struct LaneLiveness {
     sender_owners: std::sync::atomic::AtomicUsize,

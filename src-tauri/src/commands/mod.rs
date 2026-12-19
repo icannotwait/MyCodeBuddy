@@ -39,6 +39,7 @@ pub mod config_sync;
 /// (both runtimes).
 pub mod pr_text;
 pub use codeg_core::commands::conversation_ops;
+pub(crate) mod confined_file;
 pub mod conversation_experience;
 pub mod conversation_tags;
 pub mod conversations;
@@ -51,6 +52,7 @@ pub use codeg_harness::commands::custom_skills;
 pub mod deepseek_settings;
 pub mod delegate_access;
 pub mod delegation;
+pub mod document_translate;
 /// The settings page's "Experimental" group, "Experimental: Extensions"
 /// among it (both runtimes).
 pub mod experimental;
@@ -82,6 +84,7 @@ pub use codeg_harness::commands::harness_skills;
 /// The update check of what was installed from Harness (both runtimes).
 pub use codeg_harness::commands::harness_updates;
 pub use codeg_work::commands::forge;
+pub mod grok_session_image;
 /// Folder commands set to run on the desktop's own machine ("Run on this
 /// computer"), even from a remote-desktop window. Desktop-only by design.
 #[cfg(feature = "tauri-runtime")]
@@ -108,6 +111,7 @@ pub mod pet;
 pub mod project_boot;
 pub mod question;
 pub mod quick_messages;
+pub mod reference_search;
 #[cfg(feature = "tauri-runtime")]
 pub mod remote_proxy;
 #[cfg(feature = "tauri-runtime")]
@@ -115,6 +119,7 @@ pub mod remote_workspace;
 pub mod roundtable;
 pub use codeg_harness::commands::science;
 pub mod session_info;
+pub mod simple_workflow;
 /// The desktop's SRN account (`srn_*`). Desktop-only by design: the account
 /// belongs to this app, and no Web route exposes it.
 #[cfg(feature = "tauri-runtime")]

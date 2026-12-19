@@ -339,6 +339,16 @@ pub enum ConversationChange {
 /// emitter never steals the user's focus.
 pub const FOLDER_CHANGED_EVENT: &str = "folder://changed";
 
+/// Why a folder left the open workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderCloseCause {
+    /// Empty auto-close / visibility-only conditional close.
+    AutoEmpty,
+    /// Explicit user "remove from workspace" (sticky until re-open).
+    UserRemove,
+}
+
 /// Payload for [`FOLDER_CHANGED_EVENT`]. The full [`FolderDetail`] rides on the
 /// event so clients apply it without a re-fetch (matching
 /// [`ConversationChange::Upsert`]). `folder` is boxed to keep the enum small
@@ -351,6 +361,11 @@ pub enum FolderChange {
     /// Insert-or-replace by id (create / reopen / field update).
     Upsert {
         folder: Box<crate::models::FolderDetail>,
+    },
+    /// Workspace membership closed (`is_open = false`); history row may remain.
+    Close {
+        folder_id: i32,
+        cause: FolderCloseCause,
     },
     /// Drop by id: the folder row is soft-deleted and will never come back
     /// (today: a work task's worktree folder, once the worktree is off disk).

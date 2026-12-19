@@ -718,6 +718,60 @@ pub async fn soft_delete_folder(conn: &DatabaseConnection, folder_id: i32) -> Re
     Ok(())
 }
 
+/// SQL predicate: no sidebar-visible root conversations on this folder.
+const NO_SIDEBAR_ROOT_CONVERSATIONS_SQL: &str = "NOT EXISTS (\
+    SELECT 1 FROM conversation c \
+    WHERE c.folder_id = folder.id \
+      AND c.deleted_at IS NULL \
+      AND c.parent_id IS NULL \
+      AND c.kind NOT IN ('chat', 'loop')\
+)";
+
+/// Visibility-only auto-close for one folder when it is still open, regular,
+/// not soft-deleted, and has no sidebar-visible root conversations.
+///
+/// Returns `true` only when this statement flipped `is_open` true→false.
+pub async fn close_folder_if_no_live_conversations(
+    conn: &DatabaseConnection,
+    folder_id: i32,
+) -> Result<bool, DbError> {
+    use sea_orm::sea_query::Expr;
+
+    let now = Utc::now();
+    let result = folder::Entity::update_many()
+        .col_expr(folder::Column::IsOpen, Expr::value(false))
+        .col_expr(folder::Column::UpdatedAt, Expr::value(now))
+        .filter(folder::Column::Id.eq(folder_id))
+        .filter(folder::Column::DeletedAt.is_null())
+        .filter(folder::Column::Kind.eq(FolderKind::Regular))
+        .filter(folder::Column::IsOpen.eq(true))
+        .filter(Expr::cust(NO_SIDEBAR_ROOT_CONVERSATIONS_SQL))
+        .exec(conn)
+        .await?;
+
+    Ok(result.rows_affected == 1)
+}
+
+/// Close every open regular folder with no sidebar-visible root conversations.
+pub async fn close_open_folders_with_no_live_conversations(
+    conn: &DatabaseConnection,
+) -> Result<Vec<i32>, DbError> {
+    let candidates = folder::Entity::find()
+        .filter(folder::Column::DeletedAt.is_null())
+        .filter(folder::Column::IsOpen.eq(true))
+        .filter(folder::Column::Kind.eq(FolderKind::Regular))
+        .all(conn)
+        .await?;
+
+    let mut closed = Vec::new();
+    for row in candidates {
+        if close_folder_if_no_live_conversations(conn, row.id).await? {
+            closed.push(row.id);
+        }
+    }
+    Ok(closed)
+}
+
 pub async fn set_folder_open(
     conn: &DatabaseConnection,
     folder_id: i32,

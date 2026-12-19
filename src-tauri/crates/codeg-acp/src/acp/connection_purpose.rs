@@ -27,3 +27,42 @@ impl ConnectionPurpose {
         matches!(self, Self::InternalTitle | Self::InternalTranslate)
     }
 }
+
+/// Launch-time purpose and optional inherited locale for a connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionLaunchContext {
+    pub purpose: ConnectionPurpose,
+    pub inherited_locale: Option<crate::models::system::AppLocale>,
+    pub delegation_can_spawn_child: bool,
+    pub personal_agent: bool,
+}
+
+impl Default for ConnectionLaunchContext {
+    fn default() -> Self {
+        Self {
+            purpose: ConnectionPurpose::User,
+            inherited_locale: Some(crate::models::system::AppLocale::En),
+            delegation_can_spawn_child: false,
+            personal_agent: false,
+        }
+    }
+}
+
+/// Optional explicit visible text and locale supplied by a prompt producer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptCaptureContext {
+    pub visible_text: Option<String>,
+    pub locale: Option<crate::models::system::AppLocale>,
+}
+
+impl PromptCaptureContext {
+    pub fn new(
+        visible_text: Option<String>,
+        locale: Option<crate::models::system::AppLocale>,
+    ) -> Self {
+        Self {
+            visible_text,
+            locale,
+        }
+    }
+}

@@ -455,6 +455,10 @@ async fn automatic_title_root_and_delegated_child_update_once_without_updated_at
         Arc::clone(&state.acp_event_bus),
         None,
     ));
+    tokio::spawn(codeg_lib::auto_title::title_completion_subscriber_task(
+        state.db.conn.clone(),
+        Arc::clone(&state.acp_event_bus),
+    ));
     state
         .auto_title_coordinator
         .recover_and_start()
@@ -886,6 +890,10 @@ async fn concurrent_auto_title_saves_hold_the_gate_through_off_cancellation() {
         Arc::clone(&state.acp_event_bus),
         None,
     ));
+    tokio::spawn(codeg_lib::auto_title::title_completion_subscriber_task(
+        state.db.conn.clone(),
+        Arc::clone(&state.acp_event_bus),
+    ));
 
     let folder_id = seed_folder(&state.db, "/tmp/auto-title-gate").await;
     let conv = create(&state.db.conn, folder_id, AgentType::ClaudeCode, None, None)
@@ -1294,7 +1302,6 @@ async fn get_folder_conversation_accepts_turn_window_params() {
         &state.db.conn,
         folder_id,
         codeg_lib::models::AgentType::ClaudeCode,
-        None,
         None,
     )
     .await

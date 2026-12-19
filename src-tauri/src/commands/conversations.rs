@@ -2111,12 +2111,19 @@ pub async fn create_chat_dir(
 }
 
 pub fn resolve_conversation_window(
-    _tail_turns: Option<usize>,
-    _from_index: Option<usize>,
-    _history_user_turn_limit: Option<u32>,
-    _history_before_turn_id: Option<String>,
+    tail_turns: Option<usize>,
+    from_index: Option<usize>,
+    history_user_turn_limit: Option<u32>,
+    history_before_turn_id: Option<String>,
 ) -> Result<Option<crate::commands::turn_window::TurnWindowReq>, AppCommandError> {
-    Ok(None)
+    let has_index_window = tail_turns.is_some() || from_index.is_some();
+    let has_history_window = history_user_turn_limit.is_some() || history_before_turn_id.is_some();
+    if has_index_window && has_history_window {
+        return Err(AppCommandError::invalid_input(
+            "index and user-turn history windows are mutually exclusive",
+        ));
+    }
+    resolve_turn_window_req(tail_turns, from_index)
 }
 
 pub async fn create_project_conversation_core(

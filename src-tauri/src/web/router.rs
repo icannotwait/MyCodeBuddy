@@ -81,6 +81,14 @@ pub fn build_router_with_srn(
             "/debug/event_metrics",
             get(handlers::event_metrics::get_event_metrics),
         )
+        .route(
+            "/debug/shared_sessions",
+            get(handlers::acp::acp_get_shared_session_diagnostics),
+        )
+        .route(
+            "/debug/delegation_metrics",
+            get(handlers::delegation_metrics::get_delegation_metrics),
+        )
         // ─── Conversations ───
         .route(
             "/list_conversations",
@@ -105,6 +113,26 @@ pub fn build_router_with_srn(
         .route(
             "/set_delegation_settings",
             post(handlers::delegation::set_delegation_settings),
+        )
+        .route(
+            "/get_delegation_run_snapshot",
+            post(handlers::delegation::get_delegation_run_snapshot),
+        )
+        .route(
+            "/get_delegation_profiles",
+            post(handlers::delegation::get_delegation_profiles),
+        )
+        .route(
+            "/get_delegation_profile_catalog",
+            post(handlers::delegation::get_delegation_profile_catalog),
+        )
+        .route(
+            "/set_delegation_profiles",
+            post(handlers::delegation::set_delegation_profiles),
+        )
+        .route(
+            "/set_delegation_bundle",
+            post(handlers::delegation::set_delegation_bundle),
         )
         .merge(roundtable_http_routes(
             web_auth.clone(),
@@ -270,6 +298,52 @@ pub fn build_router_with_srn(
             post(handlers::conversations::get_folder_conversation_outline),
         )
         .route(
+            "/get_conversation_experience_settings",
+            post(handlers::conversation_experience::get_conversation_experience_settings),
+        )
+        .route(
+            "/set_auto_title_api_config",
+            post(handlers::conversation_experience::set_auto_title_api_config),
+        )
+        .route(
+            "/set_document_translate_agent",
+            post(handlers::conversation_experience::set_document_translate_agent),
+        )
+        .route(
+            "/set_reference_search_limit",
+            post(handlers::conversation_experience::set_reference_search_limit),
+        )
+        .route(
+            "/translate_document",
+            post(handlers::document_translate::translate_document),
+        )
+        .route(
+            "/save_translation_as",
+            post(handlers::document_translate::save_translation_as),
+        )
+        .route(
+            "/start_reference_search",
+            post(handlers::reference_search::start_reference_search),
+        )
+        .route(
+            "/next_reference_search_page",
+            post(handlers::reference_search::next_reference_search_page),
+        )
+        .route(
+            "/cancel_reference_search",
+            post(handlers::reference_search::cancel_reference_search),
+        )
+        .route(
+            "/validate_reference_candidate",
+            post(handlers::reference_search::validate_reference_candidate),
+        )
+        .route(
+            "/match_reference_regex",
+            post(handlers::reference_search::match_reference_regex).layer(DefaultBodyLimit::max(
+                handlers::reference_search::MAX_REFERENCE_REGEX_HTTP_BODY_BYTES,
+            )),
+        )
+        .route(
             "/list_opened_tabs",
             post(handlers::conversations::list_opened_tabs),
         )
@@ -324,6 +398,14 @@ pub fn build_router_with_srn(
             post(handlers::conversations::create_chat_dir),
         )
         .route(
+            "/set_conversation_delegation_route",
+            post(handlers::conversations::set_conversation_delegation_route),
+        )
+        .route(
+            "/set_draft_delegation_route_preference",
+            post(handlers::conversations::set_draft_delegation_route_preference),
+        )
+        .route(
             "/update_conversation_status",
             post(handlers::conversations::update_conversation_status),
         )
@@ -334,6 +416,14 @@ pub fn build_router_with_srn(
         .route(
             "/update_conversation_pinned",
             post(handlers::conversations::update_conversation_pinned),
+        )
+        .route(
+            "/save_turn_generation_stat",
+            post(handlers::conversations::save_turn_generation_stat),
+        )
+        .route(
+            "/clear_awaiting_reply",
+            post(handlers::conversations::clear_awaiting_reply),
         )
         .route(
             "/delete_conversation",
@@ -378,6 +468,10 @@ pub fn build_router_with_srn(
         .route(
             "/open_folder_by_id",
             post(handlers::folders::open_folder_by_id),
+        )
+        .route(
+            "/close_folder_if_empty",
+            post(handlers::folders::close_folder_if_empty),
         )
         .route(
             "/remove_folder_from_workspace",
@@ -1039,6 +1133,10 @@ pub fn build_router_with_srn(
             post(handlers::git::git_delete_remote_branch),
         )
         .route("/clone_repository", post(handlers::git::clone_repository))
+        .route(
+            "/resolve_grok_session_image",
+            post(handlers::grok_session_image::resolve_grok_session_image),
+        )
         // ─── Files ───
         .route(
             "/read_file_preview",
@@ -1468,6 +1566,10 @@ pub fn build_router_with_srn(
             "/update_system_terminal_settings",
             post(handlers::system_settings::update_system_terminal_settings),
         )
+        .route(
+            "/record_frontend_turn_trace",
+            post(handlers::logging::record_frontend_turn_trace),
+        )
         // ─── Logging ───
         .route(
             "/get_log_settings",
@@ -1503,12 +1605,26 @@ pub fn build_router_with_srn(
             "/get_workflow_graph_snapshot",
             post(handlers::workflow_graph::get_workflow_graph_snapshot),
         )
+        .route("/acp_release_lease", post(handlers::acp::acp_release_lease))
+        .route(
+            "/acp_cancel_queued_prompt",
+            post(handlers::acp::acp_cancel_queued_prompt),
+        )
+        .route(
+            "/acp_terminate_shared_session",
+            post(handlers::acp::acp_terminate_shared_session),
+        )
         .route("/acp_disconnect", post(handlers::acp::acp_disconnect))
         .route(
             "/acp_touch_connection",
             post(handlers::acp::acp_touch_connection),
         )
-        .route("/acp_prompt", post(handlers::acp::acp_prompt))
+        .route(
+            "/acp_prompt",
+            post(handlers::acp::acp_prompt).layer(DefaultBodyLimit::max(
+                crate::acp::shared_session::MAX_WAITING_BYTES + 1024 * 1024,
+            )),
+        )
         .route(
             "/acp_get_prompt_original",
             post(handlers::acp::acp_get_prompt_original),
@@ -1529,6 +1645,22 @@ pub fn build_router_with_srn(
             post(handlers::acp::acp_describe_agent_options),
         )
         .route("/acp_cancel", post(handlers::acp::acp_cancel))
+        .route(
+            "/acp_get_tool_watchdog_settings",
+            post(handlers::tool_watchdog::acp_get_tool_watchdog_settings),
+        )
+        .route(
+            "/acp_set_tool_watchdog_settings",
+            post(handlers::tool_watchdog::acp_set_tool_watchdog_settings),
+        )
+        .route(
+            "/acp_tool_watchdog_extend",
+            post(handlers::tool_watchdog::acp_tool_watchdog_extend),
+        )
+        .route(
+            "/acp_tool_watchdog_cancel",
+            post(handlers::tool_watchdog::acp_tool_watchdog_cancel),
+        )
         .route("/acp_fork", post(handlers::acp::acp_fork))
         .route(
             "/acp_stop_async_task",
@@ -1569,6 +1701,10 @@ pub fn build_router_with_srn(
         .route(
             "/acp_update_agent_preferences",
             post(handlers::acp::acp_update_agent_preferences),
+        )
+        .route(
+            "/acp_update_agent_display_preferences",
+            post(handlers::acp::acp_update_agent_display_preferences),
         )
         .route(
             "/acp_update_agent_env",
@@ -2757,6 +2893,10 @@ pub fn build_router_with_srn(
     let completion_auth = web_auth;
     let completion_routes = Router::new()
         .route(
+            "/continue_archived_workflow_in_simple",
+            post(handlers::simple_workflow::continue_archived_workflow_in_simple),
+        )
+        .route(
             "/resolve_completion_decision",
             post(handlers::workflow_completion::resolve_completion_decision),
         )
@@ -2866,15 +3006,23 @@ pub fn build_router_with_srn(
     ));
 
     // WebSocket routes (auth via Sec-WebSocket-Protocol)
-    let ws_route = Router::new()
-        .route("/ws/events", get(ws::ws_handler))
-        .route(
-            crate::web::browser_tunnel::frame::TUNNEL_PATH,
-            get(crate::web::browser_tunnel::ws_handler),
-        )
-        .layer(middleware::from_fn(move |req, next| {
-            auth::require_auth(req, next, web_auth_for_ws.clone())
-        }));
+    let ws_route =
+        Router::new()
+            .route("/ws/events", get(ws::ws_handler))
+            .route(
+                crate::web::browser_tunnel::frame::TUNNEL_PATH,
+                get(crate::web::browser_tunnel::ws_handler),
+            )
+            .layer(middleware::from_fn({
+                let completion_authorizations = state.web_server_state.completion_authorizations();
+                move |req, next| {
+                    let web_auth = web_auth_for_ws.clone();
+                    let completion_authorizations = Arc::clone(&completion_authorizations);
+                    async move {
+                        auth::require_web(req, next, web_auth, completion_authorizations).await
+                    }
+                }
+            }));
 
     // Static file serving.
     // Next.js static export produces "folder.html" for "/folder" route.

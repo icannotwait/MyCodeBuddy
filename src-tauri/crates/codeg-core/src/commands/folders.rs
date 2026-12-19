@@ -588,26 +588,49 @@ pub struct CloseFolderIfEmptyResult {
     pub closed: bool,
 }
 
-/// Visibility-only close. Returns whether a folder was closed.
-///
-/// The empty-conversation predicate is not ported onto this schema yet, so
-/// the call reports the folder still open and emits nothing.
+pub(crate) fn emit_folder_close(
+    emitter: &EventEmitter,
+    folder_id: i32,
+    cause: crate::web::event_bridge::FolderCloseCause,
+) {
+    crate::web::event_bridge::emit_event(
+        emitter,
+        crate::web::event_bridge::FOLDER_CHANGED_EVENT,
+        crate::web::event_bridge::FolderChange::Close { folder_id, cause },
+    );
+}
+
+/// Atomic visibility-only close: flip `is_open` false only when the folder is
+/// open, regular, not deleted, and has zero sidebar-visible root conversations.
+/// Emits `Close{AutoEmpty}` only when the flip succeeds. Never cascades tabs,
+/// office watches, or soft-deletes history.
 pub async fn close_folder_if_empty_core(
     db: &AppDatabase,
     emitter: &EventEmitter,
     folder_id: i32,
 ) -> Result<bool, AppCommandError> {
-    let _ = (db, emitter, folder_id);
-    Ok(false)
+    let closed = folder_service::close_folder_if_no_live_conversations(&db.conn, folder_id)
+        .await
+        .map_err(AppCommandError::from)?;
+    if closed {
+        emit_folder_close(
+            emitter,
+            folder_id,
+            crate::web::event_bridge::FolderCloseCause::AutoEmpty,
+        );
+    }
+    Ok(closed)
 }
 
-/// Startup readiness barrier. The empty-conversation predicate is not ported
-/// onto this schema yet, so nothing is closed and the caller logs an empty set.
+/// Startup readiness barrier: close every open regular folder that currently
+/// has zero sidebar-visible root conversations. Returns the closed folder ids.
+/// Does not emit `Close` events.
 pub async fn reconcile_empty_open_folders_core(
     db: &AppDatabase,
 ) -> Result<Vec<i32>, AppCommandError> {
-    let _ = db;
-    Ok(Vec::new())
+    folder_service::close_open_folders_with_no_live_conversations(&db.conn)
+        .await
+        .map_err(AppCommandError::from)
 }
 
 pub async fn get_folder_core(db: &AppDatabase, folder_id: i32) -> Result<FolderDetail, DbError> {

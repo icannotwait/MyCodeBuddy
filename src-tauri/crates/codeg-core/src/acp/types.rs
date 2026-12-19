@@ -28,6 +28,16 @@ pub struct EventEnvelope {
     pub payload: AcpEvent,
 }
 
+/// Immutable, event-owned snapshot of a completed turn for title work.
+/// Built at TurnComplete and never re-read from live session state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnCompletionSnapshot {
+    pub conversation_id: i32,
+    pub turn_token: String,
+    pub locale: crate::models::system::AppLocale,
+    pub final_text: std::sync::Arc<str>,
+}
+
 /// One ACP Session Notice — fire-and-forget advisory text for the user, from
 /// the [Session Notices RFD](https://agentclientprotocol.com/rfds/session-notices)
 /// (claude-agent-acp 0.81+/codex-acp 1.13+, published only because
@@ -607,6 +617,44 @@ pub enum AcpEvent {
     PlanUpdate { entries: Vec<PlanEntryInfo> },
     /// Connection status changed
     StatusChanged { status: ConnectionStatus },
+    /// Shared-session lifecycle projection changed for the installed generation.
+    SharedSessionPhaseChanged {
+        generation: u64,
+        phase: crate::acp::shared_session_wire::SharedSessionPhase,
+    },
+    /// A shared-session prompt was accepted into the waiting queue.
+    PromptQueued {
+        generation: u64,
+        item: crate::acp::shared_session_wire::SharedQueuedPromptSummary,
+    },
+    /// A waiting shared-session prompt was cancelled before dispatch.
+    PromptQueueItemCancelled {
+        generation: u64,
+        queue_item_id: String,
+    },
+    /// A shared-session prompt left the waiting queue and began a turn.
+    PromptDispatchStarted {
+        generation: u64,
+        turn: crate::acp::shared_session_wire::SharedActiveTurnProjection,
+    },
+    /// A waiting shared-session prompt failed before it could dispatch.
+    PromptQueueItemFailed {
+        generation: u64,
+        queue_item_id: String,
+        error_code: String,
+    },
+    /// Aggregate waiting-queue capacity projection.
+    PromptQueueDepthChanged {
+        generation: u64,
+        waiting_count: u32,
+        waiting_bytes: u64,
+    },
+    /// The active shared-session turn reached a terminal outcome.
+    SharedTurnSettled {
+        generation: u64,
+        turn_id: String,
+        outcome: crate::acp::shared_session_wire::SharedTurnOutcome,
+    },
     /// Error occurred
     Error {
         message: String,

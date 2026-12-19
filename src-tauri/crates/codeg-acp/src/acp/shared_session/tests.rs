@@ -836,7 +836,7 @@ mod tests {
                     Some(&binding.lease_id),
                 )
                 .await,
-            Err(crate::web::ws_attach::DetachReason::SessionReplaced)
+            Err(DetachReason::SessionReplaced)
         ));
         assert!(Arc::ptr_eq(&retained_state, &state));
     }
@@ -1580,7 +1580,7 @@ mod tests {
             .await
             .unwrap();
         for event in failed_events {
-            crate::web::event_bridge::emit_with_state(&failed_state, &failed_emitter, event).await;
+            crate::acp::emit::emit_with_state(&failed_state, &failed_emitter, event).await;
         }
 
         let mut old_stream = state.read().await.event_stream().subscribe();
@@ -1610,8 +1610,7 @@ mod tests {
             .is_none());
 
         for event in cleanup_events {
-            crate::web::event_bridge::emit_with_state(&cleanup_state, &cleanup_emitter, event)
-                .await;
+            crate::acp::emit::emit_with_state(&cleanup_state, &cleanup_emitter, event).await;
         }
 
         let envelope = old_stream.recv().await.unwrap();
@@ -1674,10 +1673,6 @@ mod tests {
 
     #[test]
     fn prompt_summaries_expose_only_bounded_text_and_attachment_count() {
-        let private_capture = crate::auto_title::PromptCaptureContext::new(
-            Some("private capture context".into()),
-            None,
-        );
         let long_text = format!("safe:{}", "界".repeat(MAX_QUEUE_VISIBLE_TEXT_CHARS));
         let summary = SharedQueuedPromptSummary::from_prompt(
             "queue-a".into(),
@@ -1705,7 +1700,6 @@ mod tests {
                     description: Some("private-link-description".into()),
                 },
             ],
-            Some(&private_capture),
             chrono::Utc::now(),
             SharedQueuedPromptState::Queued,
         );
@@ -1717,7 +1711,6 @@ mod tests {
         assert_eq!(summary.attachment_count, 3);
         let serialized = serde_json::to_string(&summary).unwrap();
         for private in [
-            "private capture context",
             "private-base64",
             "private-mime",
             "private-image-uri",
@@ -2042,7 +2035,7 @@ mod tests {
                 .await
                 .expect("ready fixture has publication handles");
             for event in events {
-                crate::web::event_bridge::emit_with_state(&state, &emitter, event).await;
+                crate::acp::emit::emit_with_state(&state, &emitter, event).await;
             }
         }
     }
@@ -3835,9 +3828,10 @@ mod tests {
     fn is_interaction_loser(result: &Result<(), AcpError>) -> bool {
         matches!(
             result,
-            Err(AcpError::Shared(
-                SharedSessionError::InteractionAlreadyResolved
-            ))
+            Err(AcpError::Shared {
+                code: "interaction_already_resolved",
+                ..
+            })
         )
     }
 
@@ -4086,7 +4080,10 @@ mod tests {
         let fixture = ready_fixture_with_turn("turn-new").await;
         assert!(matches!(
             fixture.stop("turn-old").await,
-            Err(AcpError::Shared(SharedSessionError::StaleTurn))
+            Err(AcpError::Shared {
+                code: "stale_turn",
+                ..
+            })
         ));
         let (a, b) = tokio::join!(fixture.stop("turn-new"), fixture.stop("turn-new"));
         assert!(a.is_ok() && b.is_ok());
@@ -4325,7 +4322,7 @@ mod tests {
                     EventEmitter::Noop,
                 )
                 .await;
-            let (state, emitter, child_pid, driver_incarnation) = {
+            let (state, emitter, child_pid) = {
                 let connections = manager.connections.lock().await;
                 let connection = connections
                     .get(&attachment.connection_id)
@@ -4334,9 +4331,9 @@ mod tests {
                     connection.state.clone(),
                     connection.emitter.clone(),
                     connection.child_pid.clone(),
-                    connection.connection_incarnation.clone(),
                 )
             };
+            let driver_incarnation = state.read().await.connection_incarnation.clone();
             {
                 let mut state = state.write().await;
                 state.conversation_id = Some(conversation_id);
@@ -4398,14 +4395,17 @@ mod tests {
         }
 
         async fn driver_incarnation(&self) -> String {
-            self.manager
+            let state = self
+                .manager
                 .connections
                 .lock()
                 .await
                 .get(&self.attachment.connection_id)
                 .expect("manager connection remains registered")
-                .connection_incarnation
-                .clone()
+                .state
+                .clone();
+            let incarnation = state.read().await.connection_incarnation.clone();
+            incarnation
         }
 
         async fn attach_new_lease(&self) -> Result<SharedReserveOutcome, SharedSessionError> {
@@ -4581,7 +4581,6 @@ mod tests {
                     }
                 }
                 IdleBlockerCase::ActiveDelegation => {
-                    let now = chrono::Utc::now();
                     self.apply_event(crate::acp::types::AcpEvent::DelegationStarted {
                         parent_connection_id: self.attachment.connection_id.clone(),
                         parent_tool_use_id: "idle-parent-tool".into(),
@@ -4590,12 +4589,6 @@ mod tests {
                         agent_type: crate::models::agent::AgentType::Codex,
                         task_preview: "idle task".into(),
                         task_id: "idle-task".into(),
-                        started_at: now,
-                        runtime_stats:
-                            crate::acp::delegation::runtime_stats::DelegationRuntimeStats::empty(
-                                now,
-                            ),
-                        attention_request: None,
                         assistant_id: None,
                         assistant_name: None,
                         bot_uid: None,
@@ -4681,23 +4674,16 @@ mod tests {
                     state.set_continuation_waiting(self.conversation_id, None);
                 }
                 IdleBlockerCase::ActiveDelegation => {
-                    let now = chrono::Utc::now();
                     self.apply_event(crate::acp::types::AcpEvent::DelegationCompleted {
                         parent_connection_id: self.attachment.connection_id.clone(),
                         parent_tool_use_id: "idle-parent-tool".into(),
                         child_connection_id: "idle-child".into(),
                         child_conversation_id: self.conversation_id + 10_000,
                         agent_type: crate::models::agent::AgentType::Codex,
-                        task_id: "idle-task".into(),
-                        runtime_stats:
-                            crate::acp::delegation::runtime_stats::DelegationRuntimeStats::empty(
-                                now,
-                            ),
                         result: crate::acp::types::DelegationResultSummary::Ok {
                             duration_ms: 1,
                             text_preview: None,
                         },
-                        card_summary: None,
                         assistant_id: None,
                         assistant_name: None,
                         bot_uid: None,
@@ -5221,7 +5207,10 @@ mod tests {
                     crate::acp::termination::AcpDisconnectOrigin::ProviderUnmount,
                 )
                 .await,
-            Err(AcpError::Shared(SharedSessionError::ProtocolRequired))
+            Err(AcpError::Shared {
+                code: "shared_session_protocol_required",
+                ..
+            })
         ));
         assert!(fixture.connection_still_registered().await);
 

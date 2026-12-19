@@ -233,6 +233,10 @@ pub struct ActiveDelegationState {
     pub assistant_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_uid: Option<String>,
+    /// Soft-watchdog health for this still-running card. Absent until the
+    /// supervisor publishes; cleared only when the card is removed on complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<crate::acp::delegation::types::TaskObservation>,
 }
 
 /// The in-flight user prompt for the current turn. Captured from
@@ -262,6 +266,9 @@ pub struct InternalPromptAdmission {
 pub struct SessionState {
     // 身份
     pub connection_id: String,
+    /// Immutable host UUID minted at AgentConnection spawn. Owner-window rebind
+    /// does **not** change this; reconnect/replacement mints a new value.
+    pub connection_incarnation: String,
     pub conversation_id: Option<i32>,
     pub external_id: Option<String>,
     /// Wall-clock instant `external_id` last CHANGED value (SessionStarted
@@ -277,6 +284,9 @@ pub struct SessionState {
     pub working_dir: Option<PathBuf>,
     pub owner_window_label: String,
     pub folder_id: Option<i32>,
+    /// Shared-session broker projection retained across same-generation route
+    /// fallback. Public snapshots expose only this redacted DTO.
+    pub shared_session: Option<crate::acp::shared_session::SharedSessionProjection>,
 
     // 状态
     pub status: ConnectionStatus,
@@ -1106,6 +1116,7 @@ impl SessionState {
         let wants_prompt_suggestions = owner_composes_prompts(&owner_window_label);
         Self {
             connection_id,
+            connection_incarnation: uuid::Uuid::new_v4().to_string(),
             conversation_id: None,
             external_id: None,
             external_id_changed_at: None,
@@ -1114,6 +1125,7 @@ impl SessionState {
             working_dir,
             owner_window_label,
             folder_id,
+            shared_session: None,
             status: ConnectionStatus::Connecting,
             live_message: None,
             active_tool_calls: BTreeMap::new(),
@@ -1264,10 +1276,62 @@ impl SessionState {
     /// more than once on the same state replaces the previous sender,
     /// silently dropping it — the contract is "exactly one install per
     /// connection lifetime" and that's what `spawn_agent_connection` does.
+    /// Install a fresh driver-owned connection state while retaining the one
+    /// public session identity and replay stream already held by attachers.
+    pub fn prepare_registered_replacement(&mut self, replacement: SessionState) {
+        assert_eq!(
+            self.connection_id, replacement.connection_id,
+            "registered replacement must retain the public connection id"
+        );
+
+        let previous = std::mem::replace(self, replacement);
+        self.conversation_id = previous.conversation_id;
+        self.folder_id = previous.folder_id;
+        self.shared_session = previous.shared_session;
+        self.event_seq = previous.event_seq;
+        self.event_stream = previous.event_stream;
+        self.recent_events = previous.recent_events;
+        self.status = ConnectionStatus::Connecting;
+    }
+
+    /// Route snapshot is recorded by the live connection after launch.
+    pub fn set_route_plan_snapshot(
+        &mut self,
+        _plan: &crate::acp::delegation::route::DelegationRoutePlan,
+    ) {
+    }
+
     pub fn install_session_started_signal(&mut self) -> tokio::sync::oneshot::Receiver<()> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.session_started_tx = Some(tx);
         rx
+    }
+
+    pub(crate) fn shared_runtime_work_snapshot(
+        &self,
+        conversation_write_error: Option<&'static str>,
+    ) -> crate::acp::shared_session::SharedRuntimeWorkSnapshot {
+        crate::acp::shared_session::SharedRuntimeWorkSnapshot {
+            event_seq: self.event_seq,
+            status: self.status.clone(),
+            turn_in_flight: self.turn_in_flight,
+            pending_permission_id: self
+                .pending_permission
+                .as_ref()
+                .map(|pending| pending.request_id.clone()),
+            pending_question_id: self
+                .pending_question
+                .as_ref()
+                .map(|pending| pending.question_id.clone()),
+            pending_plan_approval_id: self
+                .pending_plan_approval
+                .as_ref()
+                .map(|pending| pending.approval_id.clone()),
+            continuation_wait: self.waiting_for_subagents.is_some(),
+            active_delegations: self.active_delegations.len(),
+            background_outstanding: self.background_outstanding,
+            conversation_write_error,
+        }
     }
 
     /// 单一分发器：把一个 AcpEvent 应用到 self。注意此方法**不**自增 event_seq——
@@ -1512,6 +1576,83 @@ impl SessionState {
                     self.remote_control = None;
                 }
                 self.status = status.clone();
+            }
+            AcpEvent::SharedSessionPhaseChanged { generation, phase } => {
+                if let Some(shared) = self
+                    .shared_session
+                    .as_mut()
+                    .filter(|shared| shared.generation == *generation)
+                {
+                    shared.phase = phase.clone();
+                    self.status = phase.connection_status();
+                }
+            }
+            AcpEvent::PromptQueued { generation, item } => {
+                if let Some(shared) = self
+                    .shared_session
+                    .as_mut()
+                    .filter(|shared| shared.generation == *generation)
+                {
+                    shared
+                        .queue
+                        .retain(|queued| queued.queue_item_id != item.queue_item_id);
+                    shared.queue.push(item.clone());
+                    shared.queue.sort_by_key(|queued| queued.enqueue_seq);
+                }
+            }
+            AcpEvent::PromptQueueItemCancelled {
+                generation,
+                queue_item_id,
+            }
+            | AcpEvent::PromptQueueItemFailed {
+                generation,
+                queue_item_id,
+                ..
+            } => {
+                if let Some(shared) = self
+                    .shared_session
+                    .as_mut()
+                    .filter(|shared| shared.generation == *generation)
+                {
+                    shared
+                        .queue
+                        .retain(|queued| queued.queue_item_id != *queue_item_id);
+                }
+            }
+            AcpEvent::PromptDispatchStarted { generation, turn } => {
+                if let Some(shared) = self
+                    .shared_session
+                    .as_mut()
+                    .filter(|shared| shared.generation == *generation)
+                {
+                    shared
+                        .queue
+                        .retain(|queued| queued.queue_item_id != turn.queue_item_id);
+                    shared.active_turn = Some(turn.clone());
+                }
+            }
+            AcpEvent::PromptQueueDepthChanged { .. } => {
+                // Queue entries remain the authoritative replayable projection.
+                // The aggregate depth event is intentionally presentation-only.
+            }
+            AcpEvent::SharedTurnSettled {
+                generation,
+                turn_id,
+                ..
+            } => {
+                if let Some(shared) = self
+                    .shared_session
+                    .as_mut()
+                    .filter(|shared| shared.generation == *generation)
+                {
+                    if shared
+                        .active_turn
+                        .as_ref()
+                        .is_some_and(|turn| turn.turn_id == *turn_id)
+                    {
+                        shared.active_turn = None;
+                    }
+                }
             }
             AcpEvent::SessionModes { modes } => {
                 self.current_mode = Some(modes.current_mode_id.clone());
@@ -2075,6 +2216,7 @@ impl SessionState {
                         assistant_id: *assistant_id,
                         assistant_name: assistant_name.clone(),
                         bot_uid: bot_uid.clone(),
+                        observation: None,
                     },
                 );
             }
@@ -3025,7 +3167,7 @@ impl SessionState {
     pub fn to_snapshot(&self) -> LiveSessionSnapshot {
         LiveSessionSnapshot {
             connection_id: self.connection_id.clone(),
-            shared_session: None,
+            shared_session: self.shared_session.clone(),
             conversation_id: self.conversation_id,
             folder_id: self.folder_id,
             status: self.status.clone(),
@@ -3227,20 +3369,13 @@ pub fn background_keepalive_max_age() -> chrono::Duration {
     chrono::Duration::seconds(secs)
 }
 
-/// Lease expiry the websocket attach path writes onto a snapshot.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct SharedSessionSnapshotView {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lease_expires_at: Option<chrono::DateTime<chrono::Utc>>,
-}
-
 /// `to_snapshot()` 的输出——前端可消费的 wire shape。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveSessionSnapshot {
     pub connection_id: String,
-    /// Shared-session lease view. Absent until the broker is wired back in.
+    /// Shared broker projection. Omitted for legacy/non-shared sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shared_session: Option<SharedSessionSnapshotView>,
+    pub shared_session: Option<crate::acp::shared_session::SharedSessionProjection>,
     pub conversation_id: Option<i32>,
     pub folder_id: Option<i32>,
     pub status: ConnectionStatus,

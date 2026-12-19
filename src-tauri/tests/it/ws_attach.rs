@@ -14,8 +14,9 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use codeg_lib::acp::emit::emit_with_state;
 use codeg_lib::acp::session_attach::SessionAttachMode;
 use codeg_lib::acp::shared_session::{
-    SharedLaunchIdentity, SharedReserveRequest, SharedRouteCapability, SharedSessionAttachment,
-    SharedSessionKey,
+    SharedActiveTurnProjection, SharedLaunchIdentity, SharedQueuedPromptState,
+    SharedQueuedPromptSummary, SharedReserveRequest, SharedRouteCapability,
+    SharedSessionAttachment, SharedSessionKey,
 };
 use codeg_lib::acp::types::{AcpEvent, EventEnvelope};
 use codeg_lib::app_state::AppState;
@@ -454,6 +455,55 @@ async fn ws_lag_reconnect_snapshot_restores_shared_state_and_lease_expiry() {
         .get_state(&attached.connection_id)
         .await
         .expect("retained shared state");
+    let submitted_at = chrono::DateTime::parse_from_rfc3339("2026-08-16T00:00:00Z")
+        .expect("valid fixture timestamp")
+        .with_timezone(&chrono::Utc);
+    let queued = |queue_item_id: &str, enqueue_seq: u64, client_message_id: &str| {
+        SharedQueuedPromptSummary {
+            queue_item_id: queue_item_id.into(),
+            enqueue_seq,
+            client_message_id: client_message_id.into(),
+            visible_text: Some(format!("prompt-{enqueue_seq}")),
+            visible_text_truncated: false,
+            attachment_count: 0,
+            submitted_at,
+            state: SharedQueuedPromptState::Queued,
+        }
+    };
+    emit_with_state(
+        &state_arc,
+        &state.emitter,
+        AcpEvent::PromptQueued {
+            generation: attached.generation,
+            item: queued("queue-active", 1, "message-active"),
+        },
+    )
+    .await;
+    emit_with_state(
+        &state_arc,
+        &state.emitter,
+        AcpEvent::PromptDispatchStarted {
+            generation: attached.generation,
+            turn: SharedActiveTurnProjection {
+                turn_id: "turn-active".into(),
+                queue_item_id: "queue-active".into(),
+                enqueue_seq: 1,
+                client_message_id: "message-active".into(),
+                stop_requested: false,
+            },
+        },
+    )
+    .await;
+    emit_with_state(
+        &state_arc,
+        &state.emitter,
+        AcpEvent::PromptQueued {
+            generation: attached.generation,
+            item: queued("queue-waiting", 2, "message-waiting"),
+        },
+    )
+    .await;
+
     let receiver = state_arc.read().await.event_stream().subscribe();
     let (outbound_tx, mut outbound_rx) = mpsc::channel(1);
     let (cleanup_tx, _cleanup_rx) = mpsc::channel(1);
@@ -726,7 +776,9 @@ async fn ws_hot_attach_with_cursor_receives_replay() {
 #[tokio::test]
 async fn ws_cold_attach_retains_watchdog_and_does_not_touch_activity_clocks() {
     use chrono::Utc;
+    use codeg_lib::acp::delegation::types::TaskObservation;
     use codeg_lib::acp::session_state::ActiveDelegationState;
+    use codeg_lib::acp::tool_watchdog::{ToolCategory, ToolWatchdogPhase, ToolWatchdogProjection};
 
     let (server, state, _d, _s) = build_ws_server().await;
     let conn_id = "parent-live";
@@ -756,6 +808,23 @@ async fn ws_cold_attach_retains_watchdog_and_does_not_touch_activity_clocks() {
                 assistant_id: None,
                 assistant_name: None,
                 bot_uid: None,
+                observation: Some(TaskObservation::Active),
+            },
+        );
+        let now = Utc::now();
+        s.tool_watchdog_projections.insert(
+            "lease-live".into(),
+            ToolWatchdogProjection {
+                lease_id: "lease-live".into(),
+                version: 2,
+                tool_title: ToolCategory::Delegation,
+                phase: ToolWatchdogPhase::Grace,
+                last_progress_at: now.to_rfc3339(),
+                transition_at: now.to_rfc3339(),
+                transition_seq: 1,
+                grace_deadline: Some((now + chrono::Duration::seconds(600)).to_rfc3339()),
+                cancellation_scope: None,
+                error_code: None,
             },
         );
     }

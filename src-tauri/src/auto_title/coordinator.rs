@@ -88,6 +88,59 @@ pub fn notify_live_coordinator_ready() {
     coord.notify_ready();
 }
 
+/// Apply completion sidecars carried beside `TurnComplete`.
+///
+/// `subscribe()` runs before the future is returned, matching the lifecycle
+/// subscriber, so a completion sent after this call is not dropped.
+pub fn title_completion_subscriber_task(
+    db: sea_orm::DatabaseConnection,
+    bus: Arc<crate::acp::InternalEventBus>,
+) -> impl std::future::Future<Output = ()> + Send + 'static {
+    use sea_orm::TransactionTrait;
+
+    let mut rx = bus.subscribe();
+    async move {
+        loop {
+            match rx.recv().await {
+                Ok(envelope) => {
+                    let crate::acp::types::AcpEvent::TurnComplete { stop_reason, .. } =
+                        &envelope.payload
+                    else {
+                        continue;
+                    };
+                    let Some(snapshot) = bus.take_completion(&envelope.connection_id, envelope.seq)
+                    else {
+                        continue;
+                    };
+                    let applied = async {
+                        let txn = db.begin().await?;
+                        crate::auto_title::apply_usable_completion(
+                            &txn,
+                            snapshot.as_ref(),
+                            stop_reason,
+                        )
+                        .await?;
+                        txn.commit().await?;
+                        Ok::<(), crate::db::error::DbError>(())
+                    }
+                    .await;
+                    match applied {
+                        Ok(()) => notify_live_coordinator_ready(),
+                        Err(error) => tracing::warn!(
+                            connection_id = %envelope.connection_id,
+                            conversation_id = snapshot.conversation_id,
+                            error = %error,
+                            "auto-title completion was not applied"
+                        ),
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }
+}
+
 /// Per-conversation active attempt registration (claim-scoped cancel).
 #[derive(Debug, Clone)]
 struct ActiveTitleAttempt {

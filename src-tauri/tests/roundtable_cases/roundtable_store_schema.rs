@@ -435,7 +435,9 @@ async fn rt_launch_intents_and_internal_bindings_round_trip() {
 #[test]
 fn schema_source_does_not_depend_on_begin_immediate_or_full() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let schema = std::fs::read_to_string(root.join("src/roundtable/schema.rs")).expect("schema");
+    let schema =
+        std::fs::read_to_string(root.join("crates/codeg-db-schema/src/db/roundtable_schema.rs"))
+            .expect("schema");
     let store = std::fs::read_to_string(root.join("src/roundtable/store.rs")).expect("store");
     for source in [&schema, &store] {
         assert!(!source.contains("BEGIN IMMEDIATE"));

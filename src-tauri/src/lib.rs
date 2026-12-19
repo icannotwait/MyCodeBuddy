@@ -2516,11 +2516,14 @@ mod tauri_app {
                         .inner()
                         .clone();
                     tauri::async_runtime::spawn(crate::acp::lifecycle_subscriber_task(
-                        db_conn,
+                        db_conn.clone(),
                         cm,
-                        bus,
+                        bus.clone(),
                         Some(broker_for_lifecycle),
                     ));
+                    tauri::async_runtime::spawn(
+                        crate::auto_title::title_completion_subscriber_task(db_conn, bus),
+                    );
                 }
 
                 // Headless `codeg-cli` runs: the service and its loopback

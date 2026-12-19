@@ -148,6 +148,12 @@ pub enum AcpError {
     CompletionInstructionBindingFailed(String),
     #[error("completion protocol configuration was removed")]
     CompletionProtocolConfigurationRemoved,
+    #[error("server is shutting down")]
+    ServerShuttingDown,
+    #[error("{message}")]
+    Shared { code: &'static str, message: String },
+    #[error("delegation route unavailable")]
+    RouteUnavailable,
 }
 
 impl AcpError {
@@ -217,6 +223,9 @@ impl AcpError {
             Self::CompletionProtocolConfigurationRemoved => {
                 Some("completion_protocol_configuration_removed")
             }
+            Self::ServerShuttingDown => Some("server_shutting_down"),
+            Self::Shared { code, .. } => Some(code),
+            Self::RouteUnavailable => Some("route_unavailable"),
             Self::Protocol(_) => None,
         }
     }

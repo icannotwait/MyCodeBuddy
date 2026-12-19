@@ -2,11 +2,16 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::{extract::Extension, Json};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::acp::error::AcpError;
 use crate::acp::opencode_plugins::PluginList;
 use crate::acp::preflight::PreflightResult;
+use crate::acp::shared_session::{
+    PromptEnqueueResult, SharedDisposition, SharedInteractionRequest, SharedLaunchIdentity,
+    SharedMutationGuard, SharedPromptRequest, SharedRouteCapability, SharedSessionBroker,
+    SharedSessionError, SharedSessionKey, SharedSessionPhase, SharedStopRequest,
+};
 use crate::acp::types::{
     AcpAgentInfo, AcpAgentStatus, AgentDiagnosticsReport, AgentSkillContent, AgentSkillItem,
     AgentSkillLayout, AgentSkillScope, AgentSkillsListResult, ConnectionInfo, ForkResultInfo,
@@ -27,6 +32,364 @@ pub(crate) fn delegate_access_error(error: AcpError) -> AppCommandError {
         )
         .with_detail(reason.as_str()),
         other => AppCommandError::task_execution_failed(other.to_string()),
+    }
+}
+
+fn map_acp_error(error: crate::acp::error::AcpError) -> AppCommandError {
+    if matches!(error, AcpError::DelegateViewerOnly { .. }) {
+        return delegate_access_error(error);
+    }
+    let message = error.to_string();
+    let code = match error.code() {
+        Some("shared_session_config_conflict") => AppErrorCode::SharedSessionConfigConflict,
+        Some("shared_session_protocol_required") => AppErrorCode::SharedSessionProtocolRequired,
+        Some("shared_session_generation_stale") => AppErrorCode::SharedSessionGenerationStale,
+        Some("shared_session_closing") => AppErrorCode::SharedSessionClosing,
+        Some("shared_session_cleanup_in_progress") => AppErrorCode::SharedSessionCleanupInProgress,
+        Some("client_lease_missing") => AppErrorCode::ClientLeaseMissing,
+        Some("client_lease_expired") => AppErrorCode::ClientLeaseExpired,
+        Some("client_lease_capacity_exceeded") => AppErrorCode::ClientLeaseCapacityExceeded,
+        Some("connect_idempotency_capacity_exceeded") => {
+            AppErrorCode::ConnectIdempotencyCapacityExceeded
+        }
+        Some("prompt_idempotency_capacity_exceeded") => {
+            AppErrorCode::PromptIdempotencyCapacityExceeded
+        }
+        Some("prompt_queue_full") => AppErrorCode::PromptQueueFull,
+        Some("idempotency_key_conflict") => AppErrorCode::IdempotencyKeyConflict,
+        Some("queue_item_not_found") => AppErrorCode::QueueItemNotFound,
+        Some("queue_item_already_dispatching") => AppErrorCode::QueueItemAlreadyDispatching,
+        Some("interaction_already_resolved") => AppErrorCode::InteractionAlreadyResolved,
+        Some("stale_turn") => AppErrorCode::StaleTurn,
+        Some("session_unavailable") => AppErrorCode::SessionUnavailable,
+        Some("companion_initialization_failed") => AppErrorCode::CompanionInitializationFailed,
+        Some("shared_session_conversation_key_conflict") => {
+            AppErrorCode::SharedSessionConversationKeyConflict
+        }
+        Some("invalid_shared_session_field") => AppErrorCode::InvalidSharedSessionField,
+        Some("server_shutting_down") => AppErrorCode::ServerShuttingDown,
+        Some("route_unavailable") => AppErrorCode::RouteUnavailable,
+        Some("turn_in_progress") => AppErrorCode::TurnInProgress,
+        Some("delegate_viewer_only") => AppErrorCode::DelegateViewerOnly,
+        Some("legacy_completion_protocol_read_only") => {
+            AppErrorCode::LegacyCompletionProtocolReadOnly
+        }
+        Some("unsupported_completion_protocol") => AppErrorCode::UnsupportedCompletionProtocol,
+        Some("workflow_v2_retired") => AppErrorCode::WorkflowV2Retired,
+        Some("workflow_identity_corrupt") => AppErrorCode::WorkflowIdentityCorrupt,
+        _ => return AppCommandError::task_execution_failed(message),
+    };
+    AppCommandError::new(code, message)
+}
+
+fn invalid_shared_field(field: &'static str) -> AppCommandError {
+    map_acp_error(SharedSessionError::InvalidField { field }.into())
+}
+
+fn shared_mutation_guard(
+    connection_id: &str,
+    generation: Option<u64>,
+    lease_id: Option<String>,
+) -> Result<SharedMutationGuard, AppCommandError> {
+    let (Some(generation), Some(lease_id)) = (generation, lease_id) else {
+        return Err(map_acp_error(SharedSessionError::ProtocolRequired.into()));
+    };
+    Ok(SharedMutationGuard {
+        connection_id: connection_id.to_string(),
+        generation,
+        lease_id,
+    })
+}
+
+async fn validate_shared_mutation_if_managed(
+    manager: &crate::acp::manager::ConnectionManager,
+    connection_id: &str,
+    generation: Option<u64>,
+    lease_id: Option<String>,
+) -> Result<(), AppCommandError> {
+    if !manager.is_broker_managed_connection(connection_id).await {
+        return Ok(());
+    }
+    let guard = shared_mutation_guard(connection_id, generation, lease_id)?;
+    manager
+        .shared_session_broker()
+        .validate_guard(&guard)
+        .await
+        .map_err(|error| map_acp_error(error.into()))
+}
+
+async fn interaction_is_broker_managed(
+    manager: &crate::acp::manager::ConnectionManager,
+    supplied_connection_id: &str,
+    authoritative_owner: Option<String>,
+) -> Result<bool, AppCommandError> {
+    let routing_connection_id = match authoritative_owner {
+        Some(owner) if owner != supplied_connection_id => {
+            if manager.is_broker_managed_connection(&owner).await
+                || manager
+                    .is_broker_managed_connection(supplied_connection_id)
+                    .await
+            {
+                return Err(map_acp_error(
+                    SharedSessionError::InteractionAlreadyResolved.into(),
+                ));
+            }
+            owner
+        }
+        Some(owner) => owner,
+        None => supplied_connection_id.to_string(),
+    };
+    Ok(manager
+        .is_broker_managed_connection(&routing_connection_id)
+        .await)
+}
+
+fn shared_prompt_capture(
+    visible_text: Option<String>,
+    locale: Option<String>,
+) -> Option<crate::acp::connection_purpose::PromptCaptureContext> {
+    let capture = crate::auto_title::prompt_capture_from_wire(visible_text, locale)?;
+    Some(crate::acp::connection_purpose::PromptCaptureContext::new(
+        capture.visible_text,
+        capture.locale,
+    ))
+}
+
+struct SharedConnectTarget {
+    key: SharedSessionKey,
+    conversation_id: Option<i32>,
+    folder_id: Option<i32>,
+    working_dir: Option<String>,
+    external_session_id: Option<String>,
+}
+
+async fn resolve_shared_connect_target(
+    state: &AppState,
+    params: &AcpConnectOrAttachRequest,
+) -> Result<SharedConnectTarget, AppCommandError> {
+    for (field, value) in [
+        ("device_id", params.device_id.as_str()),
+        ("client_instance_id", params.client_instance_id.as_str()),
+        ("request_id", params.request_id.as_str()),
+    ] {
+        crate::acp::shared_session::validate_client_label(field, value)
+            .map_err(|error| map_acp_error(error.into()))?;
+    }
+
+    if params.conversation_id.is_some_and(|id| id <= 0) {
+        return Err(invalid_shared_field("conversation_id"));
+    }
+
+    let conversation_target = if let Some(conversation_id) = params.conversation_id {
+        let conversation =
+            crate::db::service::conversation_service::get_by_id(&state.db.conn, conversation_id)
+                .await
+                .map_err(|_| invalid_shared_field("conversation_id"))?;
+        if conversation.agent_type != params.agent_type {
+            return Err(invalid_shared_field("agent_type"));
+        }
+        let folder = crate::db::service::folder_service::get_folder_by_id(
+            &state.db.conn,
+            conversation.folder_id,
+        )
+        .await
+        .map_err(|_| invalid_shared_field("folder_id"))?
+        .ok_or_else(|| invalid_shared_field("folder_id"))?;
+        if params.working_dir.as_deref().is_some_and(|working_dir| {
+            crate::parsers::normalize_path_for_matching(working_dir)
+                != crate::parsers::normalize_path_for_matching(&folder.path)
+        }) {
+            return Err(invalid_shared_field("working_dir"));
+        }
+        if let (Some(persisted), Some(requested)) = (
+            conversation.external_id.as_deref(),
+            params.external_session_id.as_deref(),
+        ) {
+            if persisted != requested {
+                return Err(invalid_shared_field("external_session_id"));
+            }
+        }
+        Some((conversation, folder))
+    } else {
+        None
+    };
+
+    crate::commands::delegate_access::ensure_connect_delegate_interactive(
+        &state.db,
+        &state.connection_manager,
+        params.agent_type,
+        params.external_session_id.as_deref(),
+        params.conversation_id,
+    )
+    .await
+    .map_err(map_acp_error)?;
+
+    if let Some((conversation, folder)) = conversation_target {
+        let conversation_id = conversation.id;
+        crate::commands::delegate_access::ensure_delegate_interactive(
+            &state.db,
+            &state.connection_manager,
+            conversation_id,
+        )
+        .await
+        .map_err(map_acp_error)?;
+        return Ok(SharedConnectTarget {
+            key: SharedSessionKey::Conversation(conversation_id),
+            conversation_id: Some(conversation_id),
+            folder_id: Some(conversation.folder_id),
+            working_dir: Some(folder.path),
+            external_session_id: params
+                .external_session_id
+                .clone()
+                .or(conversation.external_id),
+        });
+    }
+
+    let normalized_working_dir = params
+        .working_dir
+        .as_deref()
+        .map(crate::parsers::normalize_path_for_matching)
+        .filter(|value| !value.is_empty());
+    let external_session_id = params
+        .external_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let key = match (&normalized_working_dir, &external_session_id) {
+        (Some(normalized_working_dir), Some(external_session_id)) => {
+            SharedSessionKey::ExternalSession {
+                agent_type: params.agent_type,
+                normalized_working_dir: normalized_working_dir.clone(),
+                external_session_id: external_session_id.clone(),
+            }
+        }
+        _ => SharedSessionBroker::ephemeral_key(
+            &params.device_id,
+            &params.client_instance_id,
+            &params.request_id,
+        )
+        .map_err(|error| map_acp_error(error.into()))?,
+    };
+    Ok(SharedConnectTarget {
+        key,
+        conversation_id: None,
+        folder_id: None,
+        working_dir: params.working_dir.clone(),
+        external_session_id,
+    })
+}
+
+async fn validate_and_bind_shared_prompt_target(
+    state: &AppState,
+    guard: &SharedMutationGuard,
+    conversation_id: Option<i32>,
+    folder_id: Option<i32>,
+) -> Result<(), AppCommandError> {
+    if conversation_id.is_some() && folder_id.is_none() {
+        return Err(invalid_shared_field("folder_id"));
+    }
+    let broker = state.connection_manager.shared_session_broker();
+    broker
+        .validate_guard(guard)
+        .await
+        .map_err(|error| map_acp_error(error.into()))?;
+    let snapshot = broker
+        .authoritative_snapshot(&guard.connection_id)
+        .await
+        .map_err(|error| map_acp_error(error.into()))?;
+    if snapshot.generation != guard.generation {
+        return Err(map_acp_error(SharedSessionError::GenerationStale.into()));
+    }
+    let current_conversation = snapshot.canonical_conversation_id;
+    let current_folder = snapshot.folder_id;
+    let agent_type = snapshot.agent_type;
+    if let Some(current) = current_conversation {
+        if conversation_id != Some(current) {
+            return Err(map_acp_error(
+                SharedSessionError::ConversationKeyConflict.into(),
+            ));
+        }
+    }
+    if let Some(current) = current_folder {
+        if folder_id != Some(current) {
+            return Err(invalid_shared_field("folder_id"));
+        }
+    }
+
+    let Some(conversation_id) = conversation_id else {
+        let folder_id = folder_id.ok_or_else(|| invalid_shared_field("folder_id"))?;
+        crate::db::service::folder_service::get_folder_by_id(&state.db.conn, folder_id)
+            .await
+            .map_err(|_| invalid_shared_field("folder_id"))?
+            .ok_or_else(|| invalid_shared_field("folder_id"))?;
+        return Ok(());
+    };
+    let conversation =
+        crate::db::service::conversation_service::get_by_id(&state.db.conn, conversation_id)
+            .await
+            .map_err(|_| invalid_shared_field("conversation_id"))?;
+    if conversation.agent_type != agent_type || Some(conversation.folder_id) != folder_id {
+        return Err(invalid_shared_field("conversation_id"));
+    }
+    crate::acp::delegation::workflow::require_writable_conversation_workflow(
+        &state.db.conn,
+        conversation_id,
+    )
+    .await
+    .map_err(|error| map_acp_error(error.into()))?;
+
+    if current_conversation.is_none() {
+        broker
+            .bind_conversation_key_guarded(
+                guard,
+                conversation_id,
+                folder_id.expect("conversation target requires a folder"),
+            )
+            .await
+            .map_err(|error| map_acp_error(error.into()))?;
+    }
+    Ok(())
+}
+
+fn public_shared_phase(
+    phase: &SharedSessionPhase,
+) -> Result<(SharedPublicPhase, Option<AcpConnectOrAttachFailure>), AppCommandError> {
+    match phase {
+        SharedSessionPhase::Reserved => {
+            Err(map_acp_error(SharedSessionError::SessionUnavailable.into()))
+        }
+        SharedSessionPhase::Bootstrapping => Ok((SharedPublicPhase::Bootstrapping, None)),
+        SharedSessionPhase::Ready => Ok((SharedPublicPhase::Ready, None)),
+        SharedSessionPhase::Closing => Ok((SharedPublicPhase::Closing, None)),
+        SharedSessionPhase::Failed {
+            error_code,
+            cleanup_complete,
+        } => Ok((
+            SharedPublicPhase::Failed,
+            Some(AcpConnectOrAttachFailure {
+                code: error_code.clone(),
+                retryable: *cleanup_complete
+                    && matches!(
+                        error_code.as_str(),
+                        "companion_initialization_failed" | "session_unavailable"
+                    ),
+                cleanup_complete: *cleanup_complete,
+            }),
+        )),
+    }
+}
+
+fn select_shared_connect_response_state(
+    attachment_generation: u64,
+    attachment_phase: &SharedSessionPhase,
+    authoritative_snapshot: Option<(u64, &SharedSessionPhase, u64)>,
+) -> (SharedSessionPhase, u64) {
+    match authoritative_snapshot {
+        Some((generation, phase, event_seq)) if generation == attachment_generation => {
+            (phase.clone(), event_seq)
+        }
+        _ => (attachment_phase.clone(), 0),
     }
 }
 
@@ -93,46 +456,10 @@ pub struct AcpConnectParams {
 }
 
 pub async fn acp_connect(
-    Extension(state): Extension<Arc<AppState>>,
-    Json(params): Json<AcpConnectParams>,
+    Extension(_state): Extension<Arc<AppState>>,
+    Json(_params): Json<AcpConnectParams>,
 ) -> Result<Json<String>, AppCommandError> {
-    let db = &state.db;
-    let manager = &state.connection_manager;
-
-    let runtime_env = acp_commands::build_session_runtime_env(
-        db,
-        params.agent_type,
-        params.session_id.as_deref(),
-        &state.data_dir,
-    )
-    .await
-    .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
-
-    // Guard: the session page must never trigger a download or install.
-    // If the agent isn't ready, return SdkNotInstalled here so the frontend
-    // can prompt the user to install it from Agent Settings.
-    acp_commands::verify_agent_installed(params.agent_type)
-        .await
-        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
-
-    let emitter = state.emitter.clone();
-    let connection_id = acp_commands::spawn_with_conversation_selection(
-        manager,
-        &db.conn,
-        params.agent_type,
-        params.working_dir,
-        params.session_id,
-        runtime_env,
-        "web".to_string(),
-        emitter,
-        params.conversation_id,
-        params.preferred_mode_id,
-        params.preferred_config_values.unwrap_or_default(),
-    )
-    .await
-    .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
-
-    Ok(Json(connection_id))
+    Err(map_acp_error(SharedSessionError::ProtocolRequired.into()))
 }
 
 #[derive(Deserialize)]
@@ -169,11 +496,121 @@ pub struct AcpDisconnectParams {
     pub only_if_idle: bool,
 }
 
+pub async fn acp_get_shared_session_diagnostics(
+    Extension(state): Extension<Arc<AppState>>,
+) -> Result<Json<Vec<crate::acp::shared_session::SharedSessionDiagnostic>>, AppCommandError> {
+    Ok(Json(
+        state.connection_manager.shared_session_diagnostics().await,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpSharedLeaseParams {
+    pub connection_id: String,
+    pub generation: u64,
+    pub lease_id: String,
+}
+
+pub async fn acp_release_lease(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AcpSharedLeaseParams>,
+) -> Result<Json<()>, AppCommandError> {
+    crate::commands::delegate_access::ensure_web_shared_or_delegate_interactive(
+        &state.db,
+        &state.connection_manager,
+        &params.connection_id,
+        None,
+    )
+    .await
+    .map_err(map_acp_error)?;
+    state
+        .connection_manager
+        .shared_session_broker()
+        .release_lease(&SharedMutationGuard {
+            connection_id: params.connection_id,
+            generation: params.generation,
+            lease_id: params.lease_id,
+        })
+        .await
+        .map_err(|error| map_acp_error(error.into()))?;
+    Ok(Json(()))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpCancelQueuedPromptParams {
+    pub connection_id: String,
+    pub generation: u64,
+    pub lease_id: String,
+    pub queue_item_id: String,
+}
+
+pub async fn acp_cancel_queued_prompt(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AcpCancelQueuedPromptParams>,
+) -> Result<Json<()>, AppCommandError> {
+    crate::commands::delegate_access::ensure_web_shared_or_delegate_interactive(
+        &state.db,
+        &state.connection_manager,
+        &params.connection_id,
+        None,
+    )
+    .await
+    .map_err(map_acp_error)?;
+    state
+        .connection_manager
+        .cancel_shared_queued_prompt(
+            SharedMutationGuard {
+                connection_id: params.connection_id,
+                generation: params.generation,
+                lease_id: params.lease_id,
+            },
+            &params.queue_item_id,
+        )
+        .await
+        .map_err(map_acp_error)?;
+    Ok(Json(()))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpTerminateSharedSessionParams {
+    pub connection_id: String,
+    pub generation: u64,
+}
+
+pub async fn acp_terminate_shared_session(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AcpTerminateSharedSessionParams>,
+) -> Result<Json<()>, AppCommandError> {
+    crate::commands::delegate_access::ensure_web_shared_or_delegate_interactive(
+        &state.db,
+        &state.connection_manager,
+        &params.connection_id,
+        None,
+    )
+    .await
+    .map_err(map_acp_error)?;
+    state
+        .connection_manager
+        .terminate_shared_session(&params.connection_id, params.generation)
+        .await
+        .map_err(map_acp_error)?;
+    Ok(Json(()))
+}
+
 pub async fn acp_disconnect(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpDisconnectParams>,
 ) -> Result<Json<Option<bool>>, AppCommandError> {
     let manager = &state.connection_manager;
+    if manager
+        .is_broker_managed_connection(&params.connection_id)
+        .await
+    {
+        return Err(map_acp_error(SharedSessionError::ProtocolRequired.into()));
+    }
     let result = if params.only_if_idle {
         manager
             .release_idle(&params.connection_id, chrono::Utc::now())
@@ -212,7 +649,19 @@ pub struct AcpPromptParams {
     pub folder_id: Option<i32>,
     pub conversation_id: Option<i32>,
     #[serde(default)]
+    pub generation: Option<u64>,
+    #[serde(default)]
+    pub lease_id: Option<String>,
+    #[serde(default)]
+    pub client_instance_id: Option<String>,
+    #[serde(default)]
+    pub client_request_id: Option<String>,
+    #[serde(default)]
     pub client_message_id: Option<String>,
+    #[serde(default)]
+    pub visible_text: Option<String>,
+    #[serde(default)]
+    pub locale: Option<String>,
     /// An edited message's rewind (see the Tauri command of the same name).
     #[serde(default)]
     pub rewind: Option<crate::acp::rewind::RewindTarget>,
@@ -222,10 +671,17 @@ pub struct AcpPromptParams {
     pub prompt_handle: Option<crate::acp::types::PromptHandle>,
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum AcpPromptHttpResponse {
+    Shared(PromptEnqueueResult),
+    Outcome(crate::acp::types::PromptSendOutcome),
+}
+
 pub async fn acp_prompt(
     Extension(state): Extension<Arc<AppState>>,
-    Json(params): Json<AcpPromptParams>,
-) -> Result<Json<crate::acp::types::PromptSendOutcome>, AppCommandError> {
+    Json(mut params): Json<AcpPromptParams>,
+) -> Result<Json<AcpPromptHttpResponse>, AppCommandError> {
     let manager = &state.connection_manager;
     crate::commands::delegate_access::ensure_web_shared_or_delegate_interactive(
         &state.db,
@@ -234,7 +690,71 @@ pub async fn acp_prompt(
         params.conversation_id,
     )
     .await
-    .map_err(delegate_access_error)?;
+    .map_err(map_acp_error)?;
+    if manager
+        .is_broker_managed_connection(&params.connection_id)
+        .await
+    {
+        let guard = shared_mutation_guard(
+            &params.connection_id,
+            params.generation,
+            params.lease_id.take(),
+        )?;
+        let client_instance_id = params
+            .client_instance_id
+            .take()
+            .ok_or_else(|| map_acp_error(SharedSessionError::ProtocolRequired.into()))?;
+        let client_request_id = params
+            .client_request_id
+            .take()
+            .ok_or_else(|| map_acp_error(SharedSessionError::ProtocolRequired.into()))?;
+        let client_message_id = params
+            .client_message_id
+            .take()
+            .ok_or_else(|| map_acp_error(SharedSessionError::ProtocolRequired.into()))?;
+        for (field, value) in [
+            ("client_instance_id", client_instance_id.as_str()),
+            ("client_request_id", client_request_id.as_str()),
+        ] {
+            crate::acp::shared_session::validate_client_label(field, value)
+                .map_err(|error| map_acp_error(error.into()))?;
+        }
+        if client_message_id.is_empty() {
+            return Err(invalid_shared_field("client_message_id"));
+        }
+        if params.blocks.is_empty() {
+            return Err(invalid_shared_field("blocks"));
+        }
+        crate::acp::prompt_hydration::hydrate_prompt_blocks(
+            &mut params.blocks,
+            &crate::paths::codeg_uploads_root(),
+        )
+        .await
+        .map_err(map_acp_error)?;
+        validate_and_bind_shared_prompt_target(
+            &state,
+            &guard,
+            params.conversation_id,
+            params.folder_id,
+        )
+        .await?;
+        let capture = shared_prompt_capture(params.visible_text, params.locale);
+        let result = manager
+            .enqueue_shared_prompt(SharedPromptRequest {
+                guard,
+                client_instance_id,
+                client_request_id,
+                blocks: params.blocks,
+                folder_id: params.folder_id,
+                conversation_id: params.conversation_id,
+                client_message_id,
+                capture,
+                submitted_at: chrono::Utc::now(),
+            })
+            .await
+            .map_err(map_acp_error)?;
+        return Ok(Json(AcpPromptHttpResponse::Shared(result)));
+    }
     let sent = match (params.rewind, params.prompt_handle) {
         (Some(_), Some(_)) => Err(AcpError::protocol(
             "a prompt handle cannot carry an edited message's rewind".to_string(),
@@ -309,7 +829,7 @@ pub async fn acp_prompt(
     ) {
         crate::personal_agent::note_owner_prompt(&params.connection_id, params.conversation_id);
     }
-    Ok(Json(outcome))
+    Ok(Json(AcpPromptHttpResponse::Outcome(outcome)))
 }
 
 #[derive(Deserialize)]
@@ -497,6 +1017,12 @@ pub async fn acp_delete_agent_skill(
 #[serde(rename_all = "camelCase")]
 pub struct AcpConnectionIdParams {
     pub connection_id: String,
+    #[serde(default)]
+    pub generation: Option<u64>,
+    #[serde(default)]
+    pub lease_id: Option<String>,
+    #[serde(default)]
+    pub turn_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -522,6 +1048,10 @@ pub struct AcpForkParams {
 pub struct AcpSetModeParams {
     pub connection_id: String,
     pub mode_id: String,
+    #[serde(default)]
+    pub generation: Option<u64>,
+    #[serde(default)]
+    pub lease_id: Option<String>,
 }
 
 pub async fn acp_set_mode(
@@ -536,6 +1066,13 @@ pub async fn acp_set_mode(
     .await
     .map_err(delegate_access_error)?;
     let manager = &state.connection_manager;
+    validate_shared_mutation_if_managed(
+        manager,
+        &params.connection_id,
+        params.generation,
+        params.lease_id,
+    )
+    .await?;
     manager
         .set_mode(&params.connection_id, params.mode_id)
         .await
@@ -549,6 +1086,10 @@ pub struct AcpSetConfigOptionParams {
     pub connection_id: String,
     pub config_id: String,
     pub value_id: String,
+    #[serde(default)]
+    pub generation: Option<u64>,
+    #[serde(default)]
+    pub lease_id: Option<String>,
 }
 
 pub async fn acp_set_config_option(
@@ -563,6 +1104,13 @@ pub async fn acp_set_config_option(
     .await
     .map_err(delegate_access_error)?;
     let manager = &state.connection_manager;
+    validate_shared_mutation_if_managed(
+        manager,
+        &params.connection_id,
+        params.generation,
+        params.lease_id,
+    )
+    .await?;
     manager
         .set_config_option(&params.connection_id, params.config_id, params.value_id)
         .await
@@ -575,6 +1123,10 @@ pub async fn acp_set_config_option(
 pub struct AcpGoalControlParams {
     pub connection_id: String,
     pub action: crate::acp::connection::GoalControlAction,
+    #[serde(default)]
+    pub generation: Option<u64>,
+    #[serde(default)]
+    pub lease_id: Option<String>,
 }
 
 pub async fn acp_goal_control(
@@ -582,6 +1134,13 @@ pub async fn acp_goal_control(
     Json(params): Json<AcpGoalControlParams>,
 ) -> Result<Json<()>, AppCommandError> {
     let manager = &state.connection_manager;
+    validate_shared_mutation_if_managed(
+        manager,
+        &params.connection_id,
+        params.generation,
+        params.lease_id,
+    )
+    .await?;
     manager
         .goal_control(&state.db.conn, &params.connection_id, params.action)
         .await
@@ -643,6 +1202,21 @@ pub async fn acp_cancel(
         return Ok(Json(()));
     }
     let manager = &state.connection_manager;
+    if manager
+        .is_broker_managed_connection(&params.connection_id)
+        .await
+    {
+        let guard =
+            shared_mutation_guard(&params.connection_id, params.generation, params.lease_id)?;
+        let turn_id = params
+            .turn_id
+            .ok_or_else(|| map_acp_error(SharedSessionError::ProtocolRequired.into()))?;
+        manager
+            .stop_shared_turn(&state.db.conn, SharedStopRequest { guard, turn_id })
+            .await
+            .map_err(map_acp_error)?;
+        return Ok(Json(()));
+    }
     manager
         .cancel(&state.db.conn, &params.connection_id)
         .await
@@ -663,6 +1237,12 @@ pub async fn acp_fork(
     )
     .await
     .map_err(delegate_access_error)?;
+    if manager
+        .is_broker_managed_connection(&params.connection_id)
+        .await
+    {
+        return Err(map_acp_error(SharedSessionError::ProtocolRequired.into()));
+    }
     let result = manager
         .fork_session(
             &state.db,
@@ -714,6 +1294,10 @@ pub struct AcpRespondPermissionParams {
     pub connection_id: String,
     pub request_id: String,
     pub option_id: String,
+    #[serde(default)]
+    pub generation: Option<u64>,
+    #[serde(default)]
+    pub lease_id: Option<String>,
 }
 
 pub async fn acp_respond_permission(
@@ -721,6 +1305,32 @@ pub async fn acp_respond_permission(
     Json(params): Json<AcpRespondPermissionParams>,
 ) -> Result<Json<crate::acp::ext_permission::PermissionSettlement>, AppCommandError> {
     let manager = &state.connection_manager;
+    if manager
+        .is_broker_managed_connection(&params.connection_id)
+        .await
+    {
+        crate::commands::delegate_access::ensure_web_shared_or_delegate_interactive(
+            &state.db,
+            manager,
+            &params.connection_id,
+            None,
+        )
+        .await
+        .map_err(map_acp_error)?;
+        let guard =
+            shared_mutation_guard(&params.connection_id, params.generation, params.lease_id)?;
+        manager
+            .respond_shared_permission(SharedInteractionRequest {
+                guard,
+                interaction_id: params.request_id,
+                answer: params.option_id,
+            })
+            .await
+            .map_err(map_acp_error)?;
+        return Ok(Json(
+            crate::acp::ext_permission::PermissionSettlement::Settled,
+        ));
+    }
     let settlement = manager
         .respond_permission(&params.connection_id, &params.request_id, &params.option_id)
         .await
@@ -734,12 +1344,41 @@ pub struct AcpAnswerQuestionParams {
     pub connection_id: String,
     pub question_id: String,
     pub answer: crate::acp::question::QuestionAnswer,
+    #[serde(default)]
+    pub generation: Option<u64>,
+    #[serde(default)]
+    pub lease_id: Option<String>,
 }
 
 pub async fn acp_answer_question(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpAnswerQuestionParams>,
 ) -> Result<Json<()>, AppCommandError> {
+    let manager = &state.connection_manager;
+    let authoritative_owner = manager
+        .pending_question_parent_connection_id(&params.question_id)
+        .await;
+    if interaction_is_broker_managed(manager, &params.connection_id, authoritative_owner).await? {
+        crate::commands::delegate_access::ensure_web_shared_or_delegate_interactive(
+            &state.db,
+            manager,
+            &params.connection_id,
+            None,
+        )
+        .await
+        .map_err(map_acp_error)?;
+        let guard =
+            shared_mutation_guard(&params.connection_id, params.generation, params.lease_id)?;
+        manager
+            .answer_shared_question(SharedInteractionRequest {
+                guard,
+                interaction_id: params.question_id,
+                answer: params.answer,
+            })
+            .await
+            .map_err(map_acp_error)?;
+        return Ok(Json(()));
+    }
     crate::commands::delegate_access::ensure_pending_question_delegate_interactive(
         &state.db,
         &state.connection_manager,
@@ -747,7 +1386,6 @@ pub async fn acp_answer_question(
     )
     .await
     .map_err(delegate_access_error)?;
-    let manager = &state.connection_manager;
     manager
         .answer_question(&params.connection_id, &params.question_id, params.answer)
         .await
@@ -761,6 +1399,10 @@ pub struct AcpAnswerPlanApprovalParams {
     pub connection_id: String,
     pub approval_id: String,
     pub answer: crate::acp::plan_approval::PlanApprovalAnswer,
+    #[serde(default)]
+    pub generation: Option<u64>,
+    #[serde(default)]
+    pub lease_id: Option<String>,
 }
 
 pub async fn acp_answer_plan_approval(
@@ -768,6 +1410,30 @@ pub async fn acp_answer_plan_approval(
     Json(params): Json<AcpAnswerPlanApprovalParams>,
 ) -> Result<Json<()>, AppCommandError> {
     let manager = &state.connection_manager;
+    if manager
+        .is_broker_managed_connection(&params.connection_id)
+        .await
+    {
+        crate::commands::delegate_access::ensure_web_shared_or_delegate_interactive(
+            &state.db,
+            manager,
+            &params.connection_id,
+            None,
+        )
+        .await
+        .map_err(map_acp_error)?;
+        let guard =
+            shared_mutation_guard(&params.connection_id, params.generation, params.lease_id)?;
+        manager
+            .answer_shared_plan_approval(SharedInteractionRequest {
+                guard,
+                interaction_id: params.approval_id,
+                answer: params.answer,
+            })
+            .await
+            .map_err(map_acp_error)?;
+        return Ok(Json(()));
+    }
     manager
         .answer_plan_approval(&params.connection_id, &params.approval_id, params.answer)
         .await
@@ -797,32 +1463,141 @@ pub async fn get_delegate_access(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AcpConnectOrAttachParams {
-    pub agent_type: AgentType,
-    #[serde(default)]
-    pub external_session_id: Option<String>,
-    #[serde(default)]
+pub struct AcpConnectOrAttachRequest {
     pub conversation_id: Option<i32>,
+    pub agent_type: AgentType,
+    pub working_dir: Option<String>,
+    pub external_session_id: Option<String>,
+    pub delegation_route_override: Option<crate::acp::delegation::route::DelegationRoutePolicy>,
+    pub preferred_mode_id: Option<String>,
+    #[serde(default)]
+    pub preferred_config_values: BTreeMap<String, String>,
+    pub device_id: String,
+    pub client_instance_id: String,
+    pub request_id: String,
+    pub retry_failed_generation: Option<u64>,
 }
 
-/// Admission for a shared attach. A locked delegate is refused before any
-/// process is spawned. A passing admission is not a live attach in this build.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SharedPublicPhase {
+    Bootstrapping,
+    Ready,
+    Failed,
+    Closing,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpConnectOrAttachFailure {
+    pub code: String,
+    pub retryable: bool,
+    pub cleanup_complete: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpConnectOrAttachResponse {
+    pub connection_id: String,
+    pub generation: u64,
+    pub lease_id: String,
+    pub lease_expires_at: chrono::DateTime<chrono::Utc>,
+    pub disposition: SharedDisposition,
+    pub phase: SharedPublicPhase,
+    pub event_seq: u64,
+    pub error: Option<AcpConnectOrAttachFailure>,
+}
+
 pub async fn acp_connect_or_attach(
     Extension(state): Extension<Arc<AppState>>,
-    Json(params): Json<AcpConnectOrAttachParams>,
-) -> Result<Json<serde_json::Value>, AppCommandError> {
-    crate::commands::delegate_access::ensure_connect_delegate_interactive(
+    Json(params): Json<AcpConnectOrAttachRequest>,
+) -> Result<Json<AcpConnectOrAttachResponse>, AppCommandError> {
+    let target = resolve_shared_connect_target(&state, &params).await?;
+    let runtime = state.delegation_runtime_settings.snapshot();
+    let launch_inputs = crate::acp::terminal_context::build_acp_launch_inputs(
         &state.db,
-        &state.connection_manager,
         params.agent_type,
-        params.external_session_id.as_deref(),
-        params.conversation_id,
+        target.external_session_id.as_deref(),
+        &state.data_dir,
+        crate::acp::terminal_context::AcpRouteRequest::root(
+            target.conversation_id,
+            params.delegation_route_override,
+        ),
+        &runtime,
     )
     .await
-    .map_err(delegate_access_error)?;
-    Err(AppCommandError::task_execution_failed(
-        "connect_or_attach is not wired".to_string(),
-    ))
+    .map_err(map_acp_error)?;
+    let launch_identity = SharedLaunchIdentity {
+        agent_type: params.agent_type,
+        working_dir_fingerprint: crate::parsers::normalize_path_for_matching(
+            target.working_dir.as_deref().unwrap_or_default(),
+        ),
+        external_session_id: target.external_session_id.clone(),
+        attach_mode: crate::acp::session_attach::SessionAttachMode::Default,
+        route_fingerprint: launch_inputs.route_plan.fingerprint.clone(),
+        route_capability: SharedRouteCapability::from_route_plan(&launch_inputs.route_plan),
+        terminal_shell_fingerprint: crate::terminal::shell::terminal_shell_selection_key(
+            &launch_inputs.terminal_settings,
+        ),
+        purpose: crate::acp::connection_purpose::ConnectionPurpose::User,
+    };
+    let root_launch = crate::auto_title::user_launch_context_from_db(&state.db.conn).await;
+    let launch_context = crate::acp::connection_purpose::ConnectionLaunchContext {
+        purpose: root_launch.purpose,
+        inherited_locale: root_launch.inherited_locale,
+        delegation_can_spawn_child: root_launch.delegation_can_spawn_child,
+        personal_agent: root_launch.personal_agent,
+    };
+    let attachment = state
+        .connection_manager
+        .connect_or_attach_shared(crate::acp::manager::SharedConnectLaunch {
+            database: state.db.conn.clone(),
+            key: target.key,
+            conversation_id: target.conversation_id,
+            folder_id: target.folder_id,
+            launch_identity,
+            agent_type: params.agent_type,
+            working_dir: target.working_dir,
+            external_session_id: target.external_session_id,
+            launch_inputs,
+            emitter: state.emitter.clone(),
+            preferred_mode_id: params.preferred_mode_id,
+            preferred_config_values: params.preferred_config_values,
+            launch_context,
+            session_attach_mode: crate::acp::session_attach::SessionAttachMode::Default,
+            device_id: params.device_id,
+            client_instance_id: params.client_instance_id,
+            request_id: params.request_id,
+            retry_failed_generation: params.retry_failed_generation,
+        })
+        .await
+        .map_err(map_acp_error)?;
+
+    tokio::task::yield_now().await;
+    let snapshot = state
+        .connection_manager
+        .shared_session_broker()
+        .authoritative_snapshot(&attachment.connection_id)
+        .await
+        .ok();
+    let (phase, event_seq) = select_shared_connect_response_state(
+        attachment.generation,
+        &attachment.phase,
+        snapshot
+            .as_ref()
+            .map(|snapshot| (snapshot.generation, &snapshot.phase, snapshot.event_seq)),
+    );
+    let (phase, error) = public_shared_phase(&phase)?;
+    Ok(Json(AcpConnectOrAttachResponse {
+        connection_id: attachment.connection_id,
+        generation: attachment.generation,
+        lease_id: attachment.lease_id,
+        lease_expires_at: attachment.lease_expires_at,
+        disposition: attachment.disposition,
+        phase,
+        event_seq,
+        error,
+    }))
 }
 
 pub async fn acp_list_connections(
@@ -910,6 +1685,28 @@ pub struct AcpUpdateAgentPreferencesParams {
     pub config_json: Option<String>,
     pub codex_auth_json: Option<String>,
     pub codex_config_toml: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpUpdateAgentDisplayPreferencesParams {
+    pub agent_type: AgentType,
+    pub show_thinking: bool,
+}
+
+pub async fn acp_update_agent_display_preferences(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AcpUpdateAgentDisplayPreferencesParams>,
+) -> Result<Json<()>, AppCommandError> {
+    acp_commands::acp_update_agent_display_preferences_core(
+        params.agent_type,
+        params.show_thinking,
+        &state.db,
+        &state.emitter,
+    )
+    .await
+    .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    Ok(Json(()))
 }
 
 pub async fn acp_update_agent_preferences(
@@ -1979,27 +2776,77 @@ mod tests {
     }
 }
 
-/// Builds the spawn handle the shared-session HTTP integration test returns
-/// from its controlled driver. The admission broker is still a fail-closed
-/// stub, so the handle carries no live route.
+/// Constructs a process-free registered shared root for HTTP integration
+/// tests. The feature gate keeps the fake driver surface out of production
+/// builds while allowing `tests/shared_session_http.rs` to exercise the real
+/// router and manager registration path.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn registered_shared_spawn_attempt_for_http_test(
     connection_id: String,
-    incarnation: String,
+    connection_incarnation: String,
     launch: crate::acp::manager::SharedConnectLaunch,
     existing_public_state: Option<
-        std::sync::Arc<tokio::sync::RwLock<crate::acp::session_state::SessionState>>,
+        Arc<tokio::sync::RwLock<crate::acp::session_state::SessionState>>,
     >,
-    outcome: tokio::sync::oneshot::Receiver<crate::acp::connection::RouteBootstrapOutcome>,
+    route_bootstrap_rx: tokio::sync::oneshot::Receiver<
+        crate::acp::connection::RouteBootstrapOutcome,
+    >,
     agent_stderr: Option<String>,
 ) -> crate::acp::connection::RegisteredSpawnAttempt {
-    let _ = (
+    let state = match existing_public_state {
+        Some(state) => {
+            let mut replacement = crate::acp::session_state::SessionState::new(
+                connection_id.clone(),
+                launch.agent_type,
+                launch.working_dir.clone().map(std::path::PathBuf::from),
+                "shared-server".into(),
+                launch.folder_id,
+            );
+            replacement.connection_incarnation = connection_incarnation.clone();
+            replacement.set_route_plan_snapshot(&launch.launch_inputs.route_plan);
+            state
+                .write()
+                .await
+                .prepare_registered_replacement(replacement);
+            state
+        }
+        None => {
+            let mut state = crate::acp::session_state::SessionState::new(
+                connection_id.clone(),
+                launch.agent_type,
+                launch.working_dir.clone().map(std::path::PathBuf::from),
+                "shared-server".into(),
+                launch.folder_id,
+            );
+            state.connection_incarnation = connection_incarnation.clone();
+            state.set_route_plan_snapshot(&launch.launch_inputs.route_plan);
+            Arc::new(tokio::sync::RwLock::new(state))
+        }
+    };
+    if let Some(agent_stderr) = agent_stderr {
+        state
+            .write()
+            .await
+            .apply_event(&crate::acp::types::AcpEvent::Error {
+                message: agent_stderr,
+                agent_type: launch.agent_type.as_wire().into_owned(),
+                code: Some("agent_stderr".into()),
+                details: None,
+                terminal: false,
+            });
+    }
+    let (_session_started_tx, session_started_rx) = tokio::sync::oneshot::channel();
+    crate::acp::connection::RegisteredSpawnAttempt {
         connection_id,
-        incarnation,
-        launch,
-        existing_public_state,
-        outcome,
-        agent_stderr,
-    );
-    crate::acp::connection::RegisteredSpawnAttempt
+        connection_incarnation,
+        state,
+        emitter: crate::web::event_bridge::EventEmitter::Noop,
+        handshake: crate::acp::connection::SpawnHandshake {
+            session_started_rx,
+            route_bootstrap_rx,
+        },
+        route_plan: launch.launch_inputs.route_plan,
+        driver_start_tx: None,
+        child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+    }
 }

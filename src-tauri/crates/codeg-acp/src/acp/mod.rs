@@ -83,6 +83,7 @@ pub use codeg_core::acp::reply_step;
 pub mod remote_registry;
 pub mod reply_turn;
 pub use codeg_core::acp::reported_usage;
+pub use codeg_core::acp::shared_session_wire;
 pub mod result_tool;
 pub mod rewind;
 pub mod scratch_dir;

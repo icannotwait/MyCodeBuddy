@@ -783,6 +783,10 @@ async fn async_main(
         state.acp_event_bus.clone(),
         Some(state.delegation_broker.clone()),
     ));
+    tokio::spawn(codeg_lib::auto_title::title_completion_subscriber_task(
+        state.db.conn.clone(),
+        state.acp_event_bus.clone(),
+    ));
 
     // Spawn the desktop pet state mapper so server-mode browsers viewing
     // /pet receive `pet://state` and `pet://oneshot` over the WebSocket

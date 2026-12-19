@@ -275,6 +275,28 @@ impl AppState {
     /// `tempfile::tempdir()` and pass the resulting path in.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn new_for_test(db: crate::db::AppDatabase, data_dir: PathBuf) -> Self {
+        Self::build_for_test(db, data_dir, None)
+    }
+
+    /// Test constructor that injects a deterministic title runner.
+    /// Shares the same conversation-experience mutation gate as the other
+    /// `AppState` constructors, so settings updates and title cancellation
+    /// serialize on one lock.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn new_for_test_with_title_runner(
+        db: crate::db::AppDatabase,
+        data_dir: PathBuf,
+        runner: Arc<dyn crate::auto_title::TitleAgentRunner>,
+    ) -> Self {
+        Self::build_for_test(db, data_dir, Some(runner))
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    fn build_for_test(
+        db: crate::db::AppDatabase,
+        data_dir: PathBuf,
+        title_runner: Option<Arc<dyn crate::auto_title::TitleAgentRunner>>,
+    ) -> Self {
         use crate::acp::{EventBusMetrics, InternalEventBus};
         use crate::web::event_bridge::WebEventBroadcaster;
 
@@ -328,15 +350,25 @@ impl AppState {
         let conversation_experience_gate = Arc::new(
             crate::commands::conversation_experience::ConversationExperienceMutationGate::default(),
         );
-        let auto_title_coordinator = crate::auto_title::build_production_coordinator(
-            Arc::new(crate::db::AppDatabase {
-                conn: db.conn.clone(),
-            }),
-            connection_manager.clone_ref(),
-            chat_channel_manager.clone_ref(),
-            emitter.clone(),
-            conversation_experience_gate.clone(),
-        );
+        let auto_title_coordinator = match title_runner {
+            Some(runner) => crate::auto_title::AutoTitleCoordinator::new_with_gate(
+                Arc::new(crate::db::AppDatabase {
+                    conn: db.conn.clone(),
+                }),
+                runner,
+                conversation_experience_gate.clone(),
+                EventEmitter::Noop,
+            ),
+            None => crate::auto_title::build_production_coordinator(
+                Arc::new(crate::db::AppDatabase {
+                    conn: db.conn.clone(),
+                }),
+                connection_manager.clone_ref(),
+                chat_channel_manager.clone_ref(),
+                emitter.clone(),
+                conversation_experience_gate.clone(),
+            ),
+        };
         let document_translation =
             crate::document_translate::build_production_document_translation_service(
                 Arc::new(crate::db::AppDatabase {
