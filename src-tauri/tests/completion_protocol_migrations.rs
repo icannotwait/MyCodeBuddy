@@ -228,7 +228,7 @@ async fn apply_named(db: &DatabaseConnection, name: &str) -> Result<(), DbErr> {
 }
 
 async fn table_columns(db: &DatabaseConnection, table: &str) -> Vec<TableColumn> {
-    db.query_all(sql(format!("PRAGMA table_info({table})")))
+    db.query_all_raw(sql(format!("PRAGMA table_info({table})")))
         .await
         .unwrap()
         .into_iter()
@@ -244,7 +244,7 @@ async fn table_columns(db: &DatabaseConnection, table: &str) -> Vec<TableColumn>
 }
 
 async fn table_foreign_keys(db: &DatabaseConnection, table: &str) -> Vec<ForeignKey> {
-    db.query_all(sql(format!("PRAGMA foreign_key_list({table})")))
+    db.query_all_raw(sql(format!("PRAGMA foreign_key_list({table})")))
         .await
         .unwrap()
         .into_iter()
@@ -262,7 +262,7 @@ async fn table_foreign_keys(db: &DatabaseConnection, table: &str) -> Vec<Foreign
 }
 
 async fn table_indexes(db: &DatabaseConnection, table: &str) -> Vec<TableIndex> {
-    db.query_all(sql(format!("PRAGMA index_list({table})")))
+    db.query_all_raw(sql(format!("PRAGMA index_list({table})")))
         .await
         .unwrap()
         .into_iter()
@@ -277,7 +277,7 @@ async fn table_indexes(db: &DatabaseConnection, table: &str) -> Vec<TableIndex> 
 }
 
 async fn table_index_sql(db: &DatabaseConnection, table: &str) -> BTreeMap<String, Option<String>> {
-    db.query_all(sql(format!(
+    db.query_all_raw(sql(format!(
         "SELECT name, sql FROM sqlite_master \
          WHERE type = 'index' AND tbl_name = '{table}' ORDER BY name"
     )))
@@ -294,7 +294,7 @@ async fn table_index_sql(db: &DatabaseConnection, table: &str) -> BTreeMap<Strin
 }
 
 async fn table_sql(db: &DatabaseConnection, table: &str) -> String {
-    db.query_one(sql(format!(
+    db.query_one_raw(sql(format!(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = '{table}'"
     )))
     .await
@@ -305,7 +305,7 @@ async fn table_sql(db: &DatabaseConnection, table: &str) -> String {
 }
 
 async fn table_exists(db: &DatabaseConnection, table: &str) -> bool {
-    db.query_one(sql(format!(
+    db.query_one_raw(sql(format!(
         "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = '{table}'"
     )))
     .await
@@ -369,7 +369,7 @@ async fn settlement_v1_projection(
         .collect::<Vec<_>>()
         .join(", ");
     let row = db
-        .query_one(sql(format!(
+        .query_one_raw(sql(format!(
             "SELECT {select_list} FROM delegation_workflow_gate_settlements \
              WHERE workflow_id = '{workflow_id}' AND gate_id = '{gate_id}' \
                AND gate_cycle = {gate_cycle}"
@@ -396,7 +396,7 @@ async fn seed_v1_gate_settlement(
         "{\"kind\":\"author\"}",
     )
     .await;
-    db.execute(sql(format!(
+    db.execute_raw(sql(format!(
         "INSERT INTO delegation_workflow_gate_settlements (\
            workflow_id,gate_id,gate_cycle,manifest_revision,structural_revision,\
            content_fingerprint,outcome,critical_count,important_count,minor_count,\
@@ -412,7 +412,7 @@ async fn seed_v1_gate_settlement(
 
     let columns = table_columns(db, "delegation_workflow_gate_settlements").await;
     if columns.iter().any(|column| column.name == "review_scope") {
-        db.execute(sql(format!(
+        db.execute_raw(sql(format!(
             "UPDATE delegation_workflow_gate_settlements SET \
                review_scope = 'scoped', revision_kind = 'localized', \
                scope_reason = 'scope-v1', required_reviewer_node_ids_json = '[\"reviewer\"]', \
@@ -430,7 +430,7 @@ async fn seed_v1_gate_settlement(
         .iter()
         .any(|column| column.name == "lineage_reset_authorization_id")
     {
-        db.execute(sql(format!(
+        db.execute_raw(sql(format!(
             "UPDATE delegation_workflow_gate_settlements \
              SET lineage_reset_authorization_id = 'authorization-v1' \
              WHERE workflow_id = '{workflow_id}' AND gate_id = '{gate_id}' \
@@ -443,7 +443,7 @@ async fn seed_v1_gate_settlement(
 
 async fn assert_foreign_key_check_clean(db: &DatabaseConnection) {
     assert!(
-        db.query_all(sql("PRAGMA foreign_key_check"))
+        db.query_all_raw(sql("PRAGMA foreign_key_check"))
             .await
             .unwrap()
             .is_empty(),
@@ -462,10 +462,10 @@ async fn run_settlement_rebuild_with_failpoint(
         "foreign_key_check" => FAILPOINT_FOREIGN_KEY_CHECK,
         other => panic!("unknown failpoint {other}"),
     };
-    db.execute(sql(format!("PRAGMA application_id = {value}")))
+    db.execute_raw(sql(format!("PRAGMA application_id = {value}")))
         .await?;
     let result = apply_named(db, MIGRATION_2).await;
-    db.execute(sql("PRAGMA application_id = 0")).await?;
+    db.execute_raw(sql("PRAGMA application_id = 0")).await?;
     result
 }
 
@@ -480,10 +480,10 @@ async fn run_attention_rebuild_with_failpoint(
         "foreign_key_check" => FAILPOINT_FOREIGN_KEY_CHECK,
         other => panic!("unknown failpoint {other}"),
     };
-    db.execute(sql(format!("PRAGMA application_id = {value}")))
+    db.execute_raw(sql(format!("PRAGMA application_id = {value}")))
         .await?;
     let result = apply_named(db, MIGRATION_4).await;
-    db.execute(sql("PRAGMA application_id = 0")).await?;
+    db.execute_raw(sql("PRAGMA application_id = 0")).await?;
     result
 }
 
@@ -595,13 +595,13 @@ async fn seed_legacy_workflow_and_run(
     task_id: &str,
     card_summary_json: &str,
 ) {
-    db.execute(sql("INSERT INTO folder \
+    db.execute_raw(sql("INSERT INTO folder \
          (id,name,path,last_opened_at,created_at,updated_at,is_open,sort_order,color,kind) \
          VALUES (1,'repo','C:/completion-protocol-fixture','2026-08-04','2026-08-04',\
                  '2026-08-04',1,1,'inherit','regular')"))
         .await
         .unwrap();
-    db.execute(sql("INSERT INTO conversation \
+    db.execute_raw(sql("INSERT INTO conversation \
          (id,folder_id,agent_type,status,kind,message_count,title_locked,auto_title_finalized, \
           parent_id,created_at,updated_at) VALUES \
          (1,1,'codex','completed','regular',0,0,0,NULL,\
@@ -610,7 +610,7 @@ async fn seed_legacy_workflow_and_run(
           '2026-08-04T00:01:00Z','2026-08-04T00:02:00Z')"))
         .await
         .unwrap();
-    db.execute(sql(format!(
+    db.execute_raw(sql(format!(
         "INSERT INTO delegation_workflows (\
            workflow_id,parent_conversation_id,workflow_kind,schema_version,\
            active_manifest_revision,graph_revision,workflow_state,capability_version,\
@@ -624,7 +624,7 @@ async fn seed_legacy_workflow_and_run(
     )))
     .await
     .unwrap();
-    db.execute(sql(format!(
+    db.execute_raw(sql(format!(
         "INSERT INTO delegation_task_runs (\
            task_id,root_task_id,generation,parent_conversation_id,child_conversation_id,\
            agent_type,admission_class,lineage_root_task_id,history_only,status,\
@@ -645,14 +645,14 @@ async fn seed_workflow(
     completion_protocol_version: i64,
     completion_protocol_mode: &str,
 ) {
-    db.execute(sql("INSERT OR IGNORE INTO folder \
+    db.execute_raw(sql("INSERT OR IGNORE INTO folder \
          (id,name,path,last_opened_at,created_at,updated_at,is_open,sort_order,color,kind) \
          VALUES (1,'repo','C:/completion-protocol-fixture','2026-08-04','2026-08-04',\
                  '2026-08-04',1,1,'inherit','regular')"))
         .await
         .unwrap();
     let parent_conversation_id = db
-        .query_one(sql(
+        .query_one_raw(sql(
             "SELECT COALESCE(MAX(id), 0) + 1 AS next_id FROM conversation",
         ))
         .await
@@ -660,7 +660,7 @@ async fn seed_workflow(
         .unwrap()
         .try_get::<i32>("", "next_id")
         .unwrap();
-    db.execute(sql(format!(
+    db.execute_raw(sql(format!(
         "INSERT INTO conversation (\
            id,folder_id,agent_type,status,kind,message_count,title_locked,\
            auto_title_finalized,parent_id,created_at,updated_at\
@@ -671,7 +671,7 @@ async fn seed_workflow(
     )))
     .await
     .unwrap();
-    db.execute(sql(format!(
+    db.execute_raw(sql(format!(
         "INSERT INTO delegation_workflows (\
            workflow_id,parent_conversation_id,workflow_kind,schema_version,\
            active_manifest_revision,graph_revision,workflow_state,capability_version,\
@@ -694,7 +694,7 @@ async fn set_legacy_source(
     workflow_id: &str,
     legacy_source_workflow_id: &str,
 ) -> Result<(), DbErr> {
-    db.execute(sql(format!(
+    db.execute_raw(sql(format!(
         "UPDATE delegation_workflows \
          SET legacy_source_workflow_id = '{legacy_source_workflow_id}' \
          WHERE workflow_id = '{workflow_id}'"
@@ -704,7 +704,7 @@ async fn set_legacy_source(
 }
 
 async fn legacy_source(db: &DatabaseConnection, workflow_id: &str) -> Option<String> {
-    db.query_one(sql(format!(
+    db.query_one_raw(sql(format!(
         "SELECT legacy_source_workflow_id FROM delegation_workflows \
          WHERE workflow_id = '{workflow_id}'"
     )))
@@ -723,7 +723,7 @@ async fn insert_tool_intent(
     accepted_ordinal: i64,
     request_digest: &str,
 ) -> Result<(), DbErr> {
-    db.execute(sql(format!(
+    db.execute_raw(sql(format!(
         "INSERT INTO delegation_completion_tool_intents (\
            intent_id,task_id,child_tool_call_id,accepted_ordinal,outcome,summary,\
            report_hint,request_digest,created_at\
@@ -745,13 +745,13 @@ async fn seed_open_child_question(
     child_tool_call_id: &str,
     message: &str,
 ) {
-    db.execute(sql("INSERT OR IGNORE INTO folder \
+    db.execute_raw(sql("INSERT OR IGNORE INTO folder \
          (id,name,path,last_opened_at,created_at,updated_at,is_open,sort_order,color,kind) \
          VALUES (1,'repo','C:/completion-protocol-fixture','2026-08-04','2026-08-04',\
                  '2026-08-04',1,1,'inherit','regular')"))
         .await
         .unwrap();
-    db.execute(sql(format!(
+    db.execute_raw(sql(format!(
         "INSERT INTO conversation (\
            id,folder_id,agent_type,status,kind,message_count,title_locked,\
            auto_title_finalized,parent_id,created_at,updated_at\
@@ -765,7 +765,7 @@ async fn seed_open_child_question(
     )))
     .await
     .unwrap();
-    db.execute(sql(format!(
+    db.execute_raw(sql(format!(
         "INSERT INTO delegation_attention_requests (\
            request_id,task_id,parent_conversation_id,child_conversation_id,\
            child_tool_call_id,status,message,reply,resolution_code,created_at,resolved_at\
@@ -787,7 +787,7 @@ async fn seed_resolved_child_question(
     child_conversation_id: i32,
     child_tool_call_id: &str,
 ) {
-    db.execute(sql(format!(
+    db.execute_raw(sql(format!(
         "INSERT INTO delegation_attention_requests (\
            request_id,task_id,parent_conversation_id,child_conversation_id,\
            child_tool_call_id,status,message,reply,resolution_code,created_at,resolved_at\
@@ -806,7 +806,7 @@ async fn child_question_projection(
     request_id: &str,
 ) -> ChildQuestionProjection {
     let row = db
-        .query_one(sql(format!(
+        .query_one_raw(sql(format!(
             "SELECT request_id,task_id,parent_conversation_id,child_conversation_id,\
                     child_tool_call_id,status,message,reply,resolution_code,created_at,resolved_at \
              FROM delegation_attention_requests WHERE request_id = '{request_id}'"
@@ -830,7 +830,7 @@ async fn child_question_projection(
 }
 
 async fn attention_kind(db: &DatabaseConnection, request_id: &str) -> String {
-    db.query_one(sql(format!(
+    db.query_one_raw(sql(format!(
         "SELECT kind FROM delegation_attention_requests WHERE request_id = '{request_id}'"
     )))
     .await
@@ -854,7 +854,7 @@ async fn insert_completion_attention(
     let child_tool_call_id = child_tool_call_id
         .map(|value| format!("'{value}'"))
         .unwrap_or_else(|| "NULL".to_owned());
-    db.execute(sql(format!(
+    db.execute_raw(sql(format!(
         "INSERT INTO delegation_attention_requests (\
            request_id,task_id,parent_conversation_id,child_conversation_id,\
            child_tool_call_id,status,message,kind,created_at\
@@ -875,7 +875,7 @@ async fn insert_outbox_event(
     event_kind: &str,
     subject_key: &str,
 ) -> Result<(), DbErr> {
-    db.execute(sql(format!(
+    db.execute_raw(sql(format!(
         "INSERT INTO delegation_workflow_outbox_events (\
            event_id,workflow_id,graph_revision,event_kind,subject_key,payload_json,created_at\
          ) VALUES (\
@@ -896,7 +896,7 @@ async fn migration_1_labels_history_v1_without_touching_card_bytes() {
     Migrator::up(&db, None).await.unwrap();
 
     let row = db
-        .query_one(sql(
+        .query_one_raw(sql(
             "SELECT completion_protocol_version, completion_protocol_mode \
              FROM delegation_workflows WHERE workflow_id = 'wf-v1'",
         ))
@@ -915,7 +915,7 @@ async fn migration_1_labels_history_v1_without_touching_card_bytes() {
     );
 
     let run = db
-        .query_one(sql(
+        .query_one_raw(sql(
             "SELECT card_summary_json, completion_state, completion_outcome, \
                     completion_evidence_json \
              FROM delegation_task_runs WHERE task_id = 'task-v1'",
@@ -1399,7 +1399,7 @@ async fn migration_4_preserves_child_questions_and_permits_typed_terminal_rows()
         .await
         .unwrap();
     let attempts = db
-        .query_one(sql(
+        .query_one_raw(sql(
             "SELECT dispatch_attempts FROM delegation_workflow_outbox_events \
              WHERE event_id = 'event-1'",
         ))
@@ -1494,7 +1494,7 @@ async fn open_before_completion_protocol_v2_only() -> DatabaseConnection {
 }
 
 async fn seed_trigger_folder(db: &DatabaseConnection) {
-    db.execute(sql("INSERT INTO folder \
+    db.execute_raw(sql("INSERT INTO folder \
          (id,name,path,last_opened_at,created_at,updated_at,is_open,sort_order,color,kind) \
          VALUES (1,'repo','C:/completion-protocol-v2-only','2026-08-09','2026-08-09',\
                  '2026-08-09',1,1,'inherit','regular')"))
@@ -1503,7 +1503,7 @@ async fn seed_trigger_folder(db: &DatabaseConnection) {
 }
 
 async fn seed_trigger_conversation(db: &DatabaseConnection, conversation_id: i32) {
-    db.execute(Statement::from_sql_and_values(
+    db.execute_raw(Statement::from_sql_and_values(
         DbBackend::Sqlite,
         "INSERT INTO conversation (\
            id,folder_id,agent_type,status,kind,message_count,title_locked,\
@@ -1524,7 +1524,7 @@ async fn insert_trigger_workflow(
     mode: &str,
     legacy_source_workflow_id: Option<&str>,
 ) -> Result<(), DbErr> {
-    db.execute(Statement::from_sql_and_values(
+    db.execute_raw(Statement::from_sql_and_values(
         DbBackend::Sqlite,
         "INSERT INTO delegation_workflows (\
            workflow_id,parent_conversation_id,workflow_kind,schema_version,\
@@ -1553,7 +1553,7 @@ async fn insert_trigger_workflow_without_protocol(
     workflow_id: &str,
     parent_conversation_id: i32,
 ) -> Result<(), DbErr> {
-    db.execute(Statement::from_sql_and_values(
+    db.execute_raw(Statement::from_sql_and_values(
         DbBackend::Sqlite,
         "INSERT INTO delegation_workflows (\
            workflow_id,parent_conversation_id,workflow_kind,schema_version,\
@@ -1579,7 +1579,7 @@ async fn seed_trigger_cascade_dependents(
     parent_conversation_id: i32,
     child_conversation_id: i32,
 ) {
-    db.execute(Statement::from_sql_and_values(
+    db.execute_raw(Statement::from_sql_and_values(
         DbBackend::Sqlite,
         "INSERT INTO delegation_workflow_manifest_revisions (\
            workflow_id,manifest_revision,manifest_state,document_json,document_digest,created_at\
@@ -1589,7 +1589,7 @@ async fn seed_trigger_cascade_dependents(
     ))
     .await
     .unwrap();
-    db.execute(Statement::from_sql_and_values(
+    db.execute_raw(Statement::from_sql_and_values(
         DbBackend::Sqlite,
         "INSERT INTO delegation_task_runs (\
            task_id,root_task_id,generation,parent_conversation_id,child_conversation_id,\
@@ -1617,7 +1617,7 @@ async fn workflow_rows_snapshot(db: &DatabaseConnection) -> Vec<String> {
         .map(|column| format!("quote({})", column.name))
         .collect::<Vec<_>>()
         .join(" || char(31) || ");
-    db.query_all(sql(format!(
+    db.query_all_raw(sql(format!(
         "SELECT {projection} AS snapshot FROM delegation_workflows ORDER BY workflow_id"
     )))
     .await
@@ -1628,7 +1628,7 @@ async fn workflow_rows_snapshot(db: &DatabaseConnection) -> Vec<String> {
 }
 
 async fn trigger_names(db: &DatabaseConnection) -> Vec<String> {
-    db.query_all(sql(
+    db.query_all_raw(sql(
         "SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name",
     ))
     .await
@@ -1644,7 +1644,7 @@ async fn assert_statement_aborts_with(
     expected_marker: &str,
 ) {
     let error = db
-        .execute(statement)
+        .execute_raw(statement)
         .await
         .expect_err("statement unexpectedly succeeded");
     assert!(
@@ -1654,7 +1654,7 @@ async fn assert_statement_aborts_with(
 }
 
 async fn count_rows_by_id(db: &DatabaseConnection, table: &str, column: &str, value: &str) -> i64 {
-    db.query_one(Statement::from_sql_and_values(
+    db.query_one_raw(Statement::from_sql_and_values(
         DbBackend::Sqlite,
         format!("SELECT COUNT(*) AS count FROM {table} WHERE {column} = ?"),
         vec![value.into()],
@@ -1805,7 +1805,7 @@ async fn v2_only_trigger_matrix_preserves_history_and_freezes_writes() {
     }
 
     for workflow_id in ["wf-historical", "wf-current"] {
-        db.execute(Statement::from_sql_and_values(
+        db.execute_raw(Statement::from_sql_and_values(
             DbBackend::Sqlite,
             "UPDATE delegation_workflows \
              SET graph_revision = graph_revision + 1,\
@@ -1817,7 +1817,7 @@ async fn v2_only_trigger_matrix_preserves_history_and_freezes_writes() {
         ))
         .await
         .unwrap();
-        db.execute(Statement::from_sql_and_values(
+        db.execute_raw(Statement::from_sql_and_values(
             DbBackend::Sqlite,
             "UPDATE delegation_workflows \
              SET graph_revision = graph_revision + 1,\
@@ -1860,7 +1860,7 @@ async fn v2_only_trigger_matrix_preserves_history_and_freezes_writes() {
         "legacy_source_workflow_frozen",
     )
     .await;
-    db.execute(sql("UPDATE delegation_workflows \
+    db.execute_raw(sql("UPDATE delegation_workflows \
          SET legacy_source_workflow_id = legacy_source_workflow_id \
          WHERE workflow_id = 'wf-linked-successor'"))
         .await
@@ -1870,7 +1870,7 @@ async fn v2_only_trigger_matrix_preserves_history_and_freezes_writes() {
         Some("wf-historical")
     );
 
-    db.execute(sql("DELETE FROM conversation WHERE id = 103"))
+    db.execute_raw(sql("DELETE FROM conversation WHERE id = 103"))
         .await
         .unwrap();
     assert_eq!(

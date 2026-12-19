@@ -38,6 +38,7 @@ function folder(
     path,
     git_branch: null,
     default_agent_type: null,
+    last_agent_type: null,
     last_opened_at: "2026-11-12T00:00:00Z",
     sort_order: id,
     color: "inherit",

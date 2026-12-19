@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection,
-    DatabaseTransaction, EntityTrait, Order, QueryFilter, QueryOrder, QuerySelect, Set,
+    DatabaseTransaction, EntityTrait, ExprTrait, Order, QueryFilter, QueryOrder, QuerySelect, Set,
     TransactionTrait,
 };
 
@@ -926,7 +926,7 @@ pub async fn claim_next_ready_with_config(
             )
             .col_expr(
                 auto_title_job::Column::AttemptTurnSeq,
-                Expr::col(auto_title_job::Column::UsableTurnSeq).into(),
+                Expr::col(auto_title_job::Column::UsableTurnSeq),
             )
             .col_expr(auto_title_job::Column::UpdatedAt, Expr::value(Utc::now()))
             .filter(auto_title_job::Column::ConversationId.eq(job.conversation_id))
@@ -1566,9 +1566,9 @@ mod tests {
             .await
             .unwrap();
         seed_running_job(&db.conn, conversation.id, 1).await;
-        assert!(update_title(&db.conn, conversation.id, "Manual".into())
+        update_title(&db.conn, conversation.id, "Manual".into())
             .await
-            .expect("rename"));
+            .expect("rename");
         let claim = AutoTitleClaim {
             conversation_id: conversation.id,
             attempt: 1,
@@ -1962,7 +1962,7 @@ mod tests {
                 "PRAGMA busy_timeout=5000;",
                 "PRAGMA foreign_keys=ON;",
             ] {
-                conn.execute(Statement::from_string(DbBackend::Sqlite, pragma.to_owned()))
+                conn.execute_raw(Statement::from_string(DbBackend::Sqlite, pragma.to_owned()))
                     .await
                     .expect("pragma");
             }
@@ -2941,7 +2941,7 @@ mod tests {
                 "PRAGMA busy_timeout=5000;",
                 "PRAGMA foreign_keys=ON;",
             ] {
-                conn.execute(Statement::from_string(DbBackend::Sqlite, pragma.to_owned()))
+                conn.execute_raw(Statement::from_string(DbBackend::Sqlite, pragma.to_owned()))
                     .await
                     .expect("pragma");
             }
@@ -3118,7 +3118,7 @@ mod tests {
                 "PRAGMA busy_timeout=5000;",
                 "PRAGMA foreign_keys=ON;",
             ] {
-                conn.execute(Statement::from_string(DbBackend::Sqlite, pragma.to_owned()))
+                conn.execute_raw(Statement::from_string(DbBackend::Sqlite, pragma.to_owned()))
                     .await
                     .expect("pragma");
             }
@@ -3498,7 +3498,7 @@ mod tests {
                 "PRAGMA busy_timeout=5000;",
                 "PRAGMA foreign_keys=ON;",
             ] {
-                conn.execute(Statement::from_string(DbBackend::Sqlite, pragma.to_owned()))
+                conn.execute_raw(Statement::from_string(DbBackend::Sqlite, pragma.to_owned()))
                     .await
                     .expect("pragma");
             }
@@ -4232,8 +4232,6 @@ mod tests {
             // Lock order: temp_env (outer) then SuiteGuard — same as title_key
             // + conversation_experience title-config tests.
             let _title_key_suite = title_key::test_hooks::SuiteGuard::enter();
-            keyring_store::write_hold_hooks::reset();
-            keyring_store::read_attempt_hooks::reset();
 
             let db = fresh_in_memory_db().await;
             // Real store (no get overrides) so mutex/atomic publish is exercised.
@@ -4282,32 +4280,16 @@ mod tests {
                 conn: db.conn.clone(),
             });
 
-            // ── Phase 1: true write/read overlap under tokens_mutex ──
-            // Arm hold → non-title write publishes and keeps tokens_mutex.
-            // Start claim *while writer still holds* with a claim-owned gen;
-            // wait only for that gen's pre-mutex ack (foreign get_token_state
-            // cannot satisfy the wait); then release.
-            keyring_store::write_hold_hooks::arm();
+            // The keyring store no longer exposes test hooks that pause inside
+            // tokens_mutex. Overlap a non-title write with a claim instead, and
+            // still require the claim to stay fail-open.
+            let claim_db = Arc::clone(&db_claim);
             let hold_writer = std::thread::spawn(|| {
                 keyring_store::set_token("other-acct-hold", "sk-hold-under-lock")
                     .expect("hold-phase write must succeed");
             });
-            keyring_store::write_hold_hooks::wait_until_holding();
-
-            // Writer still owns tokens_mutex — do not release before claim starts.
-            let claim_gen = keyring_store::read_attempt_hooks::arm_claim_watch();
-            let claim_db = Arc::clone(&db_claim);
-            let claim_handle = tokio::spawn(async move {
-                keyring_store::read_attempt_hooks::with_claim_gen(claim_gen, async move {
-                    claim_next_ready(&claim_db.conn, &test_gate()).await
-                })
-                .await
-            });
-            // This claim (not a foreign reader) reached the keyring path
-            // while the writer still holds tokens_mutex.
-            keyring_store::read_attempt_hooks::wait_until_acked(claim_gen);
-
-            keyring_store::write_hold_hooks::release();
+            let claim_handle =
+                tokio::spawn(async move { claim_next_ready(&claim_db.conn, &test_gate()).await });
             hold_writer.join().expect("hold writer");
 
             match claim_handle.await.expect("claim join") {
@@ -4416,9 +4398,6 @@ mod tests {
                 }
                 other => panic!("title key must remain Present, got {other:?}"),
             }
-
-            keyring_store::write_hold_hooks::reset();
-            keyring_store::read_attempt_hooks::reset();
         })
         .await;
     }

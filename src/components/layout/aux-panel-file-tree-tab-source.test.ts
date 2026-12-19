@@ -252,7 +252,10 @@ describe("markdown-document-preview resolves local refs safely", () => {
     // document's ABSOLUTE directory, so the click handler must hand the
     // target to openFilePreview as-is (keeping the leading slash) — never
     // strip it back to a folder-relative path.
-    expect(markdownSource).toMatch(/void openFilePreview\(target\)/)
+    // (Read through a ref: the opener is not one of the renderers' inputs.)
+    expect(markdownSource).toMatch(
+      /void openers\.current\.openFilePreview\(target\)/
+    )
     expect(markdownSource).not.toMatch(
       /target\s*=\s*clean\s*\.replace\(\/\^\\\/\+\//
     )
@@ -287,9 +290,14 @@ describe("markdown-document-preview resolves local refs safely", () => {
     expect(markdownSource).toMatch(
       /const localRefsEnabled = !fileDir \|\| !isUncPath\(fileDir\)/
     )
+    // The image loader and link opener are both gated through the derived
+    // `baseDir` / `effectivePreviewRoot` pair, which is null for UNC docs.
     expect(markdownSource).toMatch(
-      /fileDir=\{localRefsEnabled \? fileDir : null\}/
+      /const baseDir = localRefsEnabled \? \(fileDir \?\? previewRoot\) : null/
     )
+    expect(markdownSource).toMatch(/enabled=\{localRefsEnabled\}/)
+    expect(markdownSource).toMatch(/baseDir=\{baseDir\}/)
+    expect(markdownSource).toMatch(/previewRoot=\{effectivePreviewRoot\}/)
     expect(markdownSource).toMatch(/isRelative && href && localRefsEnabled/)
   })
 

@@ -17,7 +17,6 @@ use crate::acp::manager::ConnectionManager;
 use crate::acp::terminal_context::{build_acp_launch_inputs, AcpLaunchInputs, AcpRouteRequest};
 use crate::acp::types::{AcpEvent, EventEnvelope, PromptInputBlock};
 use crate::auto_title::internal_sessions::{InternalAgentSessionRegistry, InternalSessionPurpose};
-use crate::auto_title::types::{ConnectionLaunchContext, ConnectionPurpose};
 use crate::commands::acp::acp_get_agent_status_core;
 use crate::commands::delegation::DelegationRuntimeSnapshot;
 use crate::db::AppDatabase;
@@ -98,23 +97,18 @@ impl DocumentConnectionDriver for ManagerDocumentConnectionDriver {
         launch_inputs: AcpLaunchInputs,
         locale: AppLocale,
     ) -> Result<String, AcpError> {
+        let _ = (launch_inputs, locale);
         self.manager
             .spawn_agent(
+                crate::acp::ext_launch::LaunchPurpose::OneShot,
                 agent,
                 Some(working_dir.to_string_lossy().into_owned()),
                 None,
-                launch_inputs,
+                std::collections::BTreeMap::new(),
                 INTERNAL_TRANSLATE_OWNER.to_string(),
                 internal_translate_event_emitter(),
                 None,
                 std::collections::BTreeMap::new(),
-                ConnectionLaunchContext {
-                    purpose: ConnectionPurpose::InternalTranslate,
-                    inherited_locale: Some(locale),
-                    delegation_can_spawn_child: false,
-                },
-                None,
-                None,
             )
             .await
     }
@@ -515,9 +509,6 @@ async fn collect_translate_output(
                                 }
                                 buf.push_str(text);
                             }
-                            AcpEvent::TurnAttemptRollback { .. } => {
-                                buf.clear();
-                            }
                             AcpEvent::TurnComplete { stop_reason, .. } => {
                                 if stop_reason == "end_turn" {
                                     if buf.trim().is_empty() {
@@ -632,56 +623,7 @@ mod tests {
 
     use tokio::sync::Notify;
 
-    use crate::web::event_bridge::emit_with_state;
-
-    #[tokio::test]
-    async fn collect_translate_output_discards_retried_attempt_text() {
-        let (tx, mut rx) = broadcast::channel::<Arc<EventEnvelope>>(8);
-        let event = |seq: u64, payload: AcpEvent| {
-            Arc::new(EventEnvelope {
-                seq,
-                connection_id: "translate-retry".into(),
-                payload,
-            })
-        };
-
-        tx.send(event(
-            1,
-            AcpEvent::ContentDelta {
-                text: "old".into(),
-                parent_tool_use_id: None,
-            },
-        ))
-        .unwrap();
-        tx.send(event(2, AcpEvent::TurnAttemptRollback { attempt: 1 }))
-            .unwrap();
-        tx.send(event(
-            3,
-            AcpEvent::ContentDelta {
-                text: "accepted".into(),
-                parent_tool_use_id: None,
-            },
-        ))
-        .unwrap();
-        tx.send(event(
-            4,
-            AcpEvent::TurnComplete {
-                session_id: "translate-session-1".into(),
-                stop_reason: "end_turn".into(),
-                agent_type: "grok".into(),
-                mark_awaiting_reply: false,
-                termination_source: None,
-                provider_turn_id: None,
-            },
-        ))
-        .unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        assert_eq!(
-            collect_translate_output(deadline, &mut rx).await.unwrap(),
-            "accepted"
-        );
-    }
+    use crate::acp::emit::emit_with_state;
 
     /// Simple async gate for spawn/timeout tests (enter → wait → release).
     #[derive(Default)]
@@ -808,7 +750,7 @@ mod tests {
                     .await
                     .expect("state");
                 let mut s = state.write().await;
-                s.purpose = ConnectionPurpose::InternalTranslate;
+                s.purpose = crate::acp::connection_purpose::ConnectionPurpose::InternalTranslate;
             }
             *self.agent._cmd_rx.lock().unwrap() = Some(rx);
 
@@ -873,12 +815,10 @@ mod tests {
                         .await;
                     agent
                         .emit(AcpEvent::TurnComplete {
+                            origin: Default::default(),
                             session_id: agent.external_id.clone(),
                             stop_reason: "end_turn".into(),
                             agent_type: "codex".into(),
-                            mark_awaiting_reply: false,
-                            termination_source: None,
-                            provider_turn_id: None,
                         })
                         .await;
                 });

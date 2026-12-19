@@ -178,6 +178,7 @@ function pdfTab(content: string, loading = false): FileWorkspaceTab {
     content,
     loading,
     readonly: true,
+    hasLoadedSuccessfully: !loading,
   }
 }
 

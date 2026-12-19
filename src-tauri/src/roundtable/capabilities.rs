@@ -315,7 +315,60 @@ pub fn classify_service_failure(
     stop_reason: Option<&str>,
     http_status: Option<u16>,
 ) -> FailureClassification {
-    crate::acp::connection::classify_service_failure(meta, source, stop_reason, http_status)
+    let mut records = Vec::new();
+    let mut incompatible = false;
+    if let Some(raw) = air_session_failure(meta) {
+        match parse_failure_identity(raw) {
+            Some((id, revision, severity)) => records.push(ParsedFailure {
+                id,
+                revision,
+                severity,
+                source,
+            }),
+            None => incompatible = true,
+        }
+    } else if meta
+        .and_then(|value| value.get("jetbrains"))
+        .and_then(|value| value.get("air"))
+        .and_then(|value| value.get("sessionFailure"))
+        .is_some()
+    {
+        incompatible = true;
+    }
+    FailureClassification {
+        records,
+        incompatible,
+        http_status,
+        stop_reason: stop_reason.map(str::to_string),
+    }
+}
+
+fn air_session_failure(meta: Option<&serde_json::Map<String, Value>>) -> Option<&Value> {
+    let air = meta?.get("jetbrains")?.get("air")?;
+    let version = air.get("version").and_then(Value::as_i64)?;
+    if version < 1 {
+        return None;
+    }
+    air.get("sessionFailure")
+}
+
+fn parse_failure_identity(value: &Value) -> Option<(String, u64, String)> {
+    let id = value.get("id")?.as_str()?.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let revision = value.get("revision")?.as_u64()?;
+    if revision < 1 {
+        return None;
+    }
+    let severity = value
+        .get("severity")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or("error")
+        .to_string();
+    Some((id.to_string(), revision, severity))
 }
 
 pub(crate) fn decide_service_turn(
@@ -471,5 +524,13 @@ pub fn drain_recorded_failures(connection_id: &str) -> Vec<FailureObservation> {
 }
 
 pub fn service_client_capabilities_value() -> Value {
-    crate::acp::connection::service_client_capabilities_value()
+    serde_json::json!({
+        "_meta": {
+            "jetbrains": {
+                "air": {
+                    "capabilities": ["sessionFailure"]
+                }
+            }
+        }
+    })
 }

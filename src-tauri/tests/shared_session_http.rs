@@ -533,10 +533,11 @@ async fn conversation_attach_after_session_id_is_persisted_reuses_the_live_root(
         .assert_status_ok()
         .json::<AcpConnectOrAttachResponse>();
 
-    codeg_lib::db::service::conversation_service::update_external_id(
+    codeg_lib::db::service::conversation_service::bind_external_id(
         &fixture.state.db.conn,
         fixture.conversation_id,
-        "bound-session-id".into(),
+        "bound-session-id",
+        &[],
     )
     .await
     .expect("persist conversation external id");
@@ -573,10 +574,11 @@ async fn invalid_identity_fields_reject_before_reservation_or_spawn() {
         .await
         .assert_status_bad_request();
 
-    codeg_lib::db::service::conversation_service::update_external_id(
+    codeg_lib::db::service::conversation_service::bind_external_id(
         &fixture.state.db.conn,
         fixture.conversation_id,
-        "persisted-external".into(),
+        "persisted-external",
+        &[],
     )
     .await
     .expect("persist conversation external id");
@@ -713,7 +715,6 @@ async fn debug_metrics_and_diagnostics_are_authenticated_complete_and_secret_saf
                 multi_select: false,
                 options: Vec::new(),
                 is_secret: true,
-                recovery: None,
                 allow_other: true,
             }],
         )
@@ -1434,12 +1435,10 @@ async fn concurrent_prompts_dispatch_once_in_exact_enqueue_sequence_order() {
                 .emit_test_shared_driver_event(
                     &attached.connection_id,
                     AcpEvent::TurnComplete {
+                        origin: Default::default(),
                         session_id: "dispatch-session".into(),
                         stop_reason: "end_turn".into(),
                         agent_type: "codex".into(),
-                        mark_awaiting_reply: true,
-                        termination_source: None,
-                        provider_turn_id: None,
                     },
                 )
                 .await
@@ -2070,6 +2069,7 @@ async fn two_clients_have_one_permission_question_and_plan_responder_winner() {
             request_id,
             option_id,
             origin: _,
+            reply: _,
         } => {
             assert_eq!(request_id, "permission-race");
             assert_eq!(option_id, "allow");
@@ -2101,7 +2101,6 @@ async fn two_clients_have_one_permission_question_and_plan_responder_winner() {
                 multi_select: false,
                 options: Vec::new(),
                 is_secret: false,
-                recovery: None,
                 allow_other: true,
             }],
         )
@@ -2308,12 +2307,10 @@ async fn exact_turn_concurrent_stops_call_cancel_once_and_preserve_the_queue_tai
             .emit_test_shared_driver_event(
                 &first.connection_id,
                 AcpEvent::TurnComplete {
+                    origin: Default::default(),
                     session_id: "stop-session".into(),
                     stop_reason: "user_stop".into(),
                     agent_type: "codex".into(),
-                    mark_awaiting_reply: true,
-                    termination_source: Some(codeg_lib::models::TurnTerminationSource::UserStop),
-                    provider_turn_id: None,
                 },
             )
             .await
@@ -2464,12 +2461,10 @@ async fn dispatch_racing_queue_cancel_has_exactly_one_terminal_owner() {
                 .emit_test_shared_driver_event(
                     &attached.connection_id,
                     AcpEvent::TurnComplete {
+                        origin: Default::default(),
                         session_id: "dispatch-cancel-session".into(),
                         stop_reason: "end_turn".into(),
                         agent_type: "codex".into(),
-                        mark_awaiting_reply: true,
-                        termination_source: None,
-                        provider_turn_id: None,
                     },
                 )
                 .await

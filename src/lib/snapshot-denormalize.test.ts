@@ -76,6 +76,19 @@ describe("denormalizeSnapshot — active_delegations", () => {
   })
 })
 
+describe("denormalizeSnapshot — usage report", () => {
+  it("carries the report the session's own login draws on", () => {
+    expect(
+      denormalizeSnapshot(baseSnapshot({ usage_report_id: "claude:work" }))
+        .usageReportId
+    ).toBe("claude:work")
+  })
+
+  it("is null when the server omitted it (no binding, or an older server)", () => {
+    expect(denormalizeSnapshot(baseSnapshot()).usageReportId).toBeNull()
+  })
+})
+
 describe("denormalizeSnapshot — hasPrompted", () => {
   it("is false for a connection no prompt has linked yet", () => {
     // A new conversation's draft, or a reopened one before its first prompt:
@@ -173,6 +186,7 @@ describe("denormalizeSnapshot — subagent attribution on live blocks", () => {
   it("forwards parent_tool_use_id onto text/thinking, absent field stays undefined", () => {
     const patch = denormalizeSnapshot(
       baseSnapshot({
+        status: "prompting",
         live_message: {
           id: "lm-1",
           role: "assistant",
@@ -227,71 +241,56 @@ describe("denormalizeSnapshot — config staleness", () => {
   })
 })
 
-describe("denormalizeSnapshot — delegation route", () => {
-  it("denormalizes route snapshot without deriving it from settings", () => {
+describe("denormalizeSnapshot — failed turn", () => {
+  // A snapshot taken between the turn's terminal failure and `TurnComplete`
+  // (an attach, a reconnect) closes the turn on the same failure line the
+  // watching clients drew from the event.
+  it("hydrates the failure line the backend kept, as the agent's words", () => {
     const patch = denormalizeSnapshot(
       baseSnapshot({
-        delegation_route: {
-          requested: "codeg",
-          effective: "native",
-          source: "safe_fallback",
-          managed: true,
-          degraded_reason: "companion_binary_unavailable",
-          delegation_available: false,
+        status: "prompting",
+        live_message: {
+          id: "lm-1",
+          role: "assistant",
+          started_at: "2026-11-24T00:00:00Z",
+          content: [{ kind: "text", text: "Let me look." }],
+          turn_error: "Not eligible.",
         },
       })
     )
-    expect(patch.delegationRoute).toEqual({
-      requested: "codeg",
-      effective: "native",
-      source: "safe_fallback",
-      managed: true,
-      degraded_reason: "companion_binary_unavailable",
-      delegation_available: false,
-    })
-  })
-
-  it("defaults delegationRoute to null when the field is absent", () => {
-    const snap = baseSnapshot()
-    delete (snap as { delegation_route?: unknown }).delegation_route
-    const patch = denormalizeSnapshot(snap)
-    expect(patch.delegationRoute).toBeNull()
+    expect(patch.liveMessage?.content).toEqual([
+      { type: "text", text: "Let me look.", parentToolUseId: undefined },
+      { type: "turn_error", message: "Not eligible.", fromAgent: true },
+    ])
   })
 })
 
-describe("denormalizeSnapshot — waiting_for_subagents", () => {
-  const waiting = {
-    conversation_id: 42,
-    state: "waiting" as const,
-    generation: 3,
-    armed_at: "2026-01-01T00:00:00.000Z",
-    wake_at: "2026-01-01T00:04:00.000Z",
+describe("denormalizeSnapshot — live message between turns", () => {
+  const outOfTurn = {
+    id: "lm-bg",
+    role: "assistant" as const,
+    started_at: "2026-12-08T00:18:36Z",
+    content: [{ kind: "text" as const, text: "The tests passed." }],
   }
 
-  it("hydrates waiting_for_subagents into the patch so send can be gated", () => {
+  // What Claude Code streams in a turn it opened on its own (a background
+  // task's result) reaches the backend's live message while the connection
+  // reads `connected`. Hydrated, a read-only viewer took it for the reply of
+  // the round in progress and showed only those steps.
+  it("drops what the agent streamed out of turn", () => {
     const patch = denormalizeSnapshot(
-      baseSnapshot({
-        status: "connected",
-        waiting_for_subagents: waiting,
-      })
+      baseSnapshot({ status: "connected", live_message: outOfTurn })
     )
-    expect(patch.waitingForSubagents).toEqual(waiting)
-    // Waiting is independent of connection status / turn_in_flight.
-    expect(patch.status).toBe("connected")
+    expect(patch.liveMessage).toBeNull()
   })
 
-  it("defaults waitingForSubagents to null when the field is absent", () => {
-    const snap = baseSnapshot()
-    delete (snap as { waiting_for_subagents?: unknown }).waiting_for_subagents
-    const patch = denormalizeSnapshot(snap)
-    expect(patch.waitingForSubagents).toBeNull()
-  })
-
-  it("clears waiting when snapshot projects null", () => {
+  it("keeps the reply of a turn in flight", () => {
     const patch = denormalizeSnapshot(
-      baseSnapshot({ waiting_for_subagents: null })
+      baseSnapshot({ status: "prompting", live_message: outOfTurn })
     )
-    expect(patch.waitingForSubagents).toBeNull()
+    expect(patch.liveMessage?.content).toEqual([
+      { type: "text", text: "The tests passed.", parentToolUseId: undefined },
+    ])
   })
 })
 
@@ -300,6 +299,7 @@ describe("denormalizeSnapshot — tool call raw output", () => {
     output: ToolCallState["output"]
   ): LiveSessionSnapshot {
     return baseSnapshot({
+      status: "prompting",
       live_message: {
         id: "lm-1",
         role: "assistant",

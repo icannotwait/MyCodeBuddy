@@ -7,6 +7,7 @@
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
+use codeg_lib::acp::emit::emit_with_state;
 use codeg_lib::acp::types::PermissionOptionInfo;
 use codeg_lib::acp::{AcpEvent, EventBusMetrics, InternalEventBus, SessionState};
 use codeg_lib::auto_title::ConnectionPurpose;
@@ -15,9 +16,7 @@ use codeg_lib::roundtable::{
     bind_private_ingress, BarrierFact, CompletionCoordinator, CompletionMarker, ConnectionOwner,
     IngressKind, PrivateRuntimeSink, RuntimeIngress,
 };
-use codeg_lib::web::event_bridge::{
-    emit_event, emit_with_state, EventEmitter, WebEventBroadcaster,
-};
+use codeg_lib::web::event_bridge::{emit_event, EventEmitter, WebEventBroadcaster};
 use roundtable_protocol::{
     canonical_bytes, submit_candidate, AcpUpdate, ActorEffect, AttemptId, BindingId,
     CandidateState, DecisionKind, Epoch, ErrorCode, Fence, FinishKind, GateTraceEvent, HandlerId,
@@ -88,9 +87,7 @@ fn contains_roundtable_body(value: &serde_json::Value) -> bool {
     value.to_string().contains("roundtable-raw-")
 }
 
-fn bus_bodies(
-    rx: &mut broadcast::Receiver<Arc<codeg_lib::acp::InternalEventEnvelope>>,
-) -> Vec<AcpEvent> {
+fn bus_bodies(rx: &mut broadcast::Receiver<Arc<codeg_lib::acp::EventEnvelope>>) -> Vec<AcpEvent> {
     let mut events = Vec::new();
     while let Ok(envelope) = rx.try_recv() {
         events.push(envelope.payload.clone());

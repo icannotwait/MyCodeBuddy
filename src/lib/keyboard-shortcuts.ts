@@ -22,6 +22,18 @@ export type ShortcutActionId =
   | "switch_tab_7"
   | "switch_tab_8"
   | "switch_tab_9"
+  | "switch_assistant_1"
+  | "switch_assistant_2"
+  | "switch_assistant_3"
+  | "switch_assistant_4"
+  | "switch_assistant_5"
+  | "switch_assistant_6"
+  | "switch_assistant_7"
+  | "switch_assistant_8"
+  | "switch_assistant_9"
+  | "prev_assistant"
+  | "next_assistant"
+  | "cycle_assistant"
   | "send_message"
   | "newline_in_message"
   | "toggle_custom_style"
@@ -85,6 +97,18 @@ export const SHORTCUT_DEFINITIONS: ShortcutDefinition[] = [
   { id: "switch_tab_7" },
   { id: "switch_tab_8" },
   { id: "switch_tab_9" },
+  { id: "switch_assistant_1" },
+  { id: "switch_assistant_2" },
+  { id: "switch_assistant_3" },
+  { id: "switch_assistant_4" },
+  { id: "switch_assistant_5" },
+  { id: "switch_assistant_6" },
+  { id: "switch_assistant_7" },
+  { id: "switch_assistant_8" },
+  { id: "switch_assistant_9" },
+  { id: "prev_assistant" },
+  { id: "next_assistant" },
+  { id: "cycle_assistant" },
   {
     id: "send_message",
   },
@@ -120,10 +144,55 @@ const SHARED_SHORTCUT_PAIRS: Array<[ShortcutActionId, ShortcutActionId]> = [
   ["close_current_terminal_tab", "close_current_tab"],
 ]
 
+/** The assistants page's own keys (10.9): they act only while that page is
+ *  the current page. */
+export const ASSISTANT_SHORTCUT_IDS = [
+  "switch_assistant_1",
+  "switch_assistant_2",
+  "switch_assistant_3",
+  "switch_assistant_4",
+  "switch_assistant_5",
+  "switch_assistant_6",
+  "switch_assistant_7",
+  "switch_assistant_8",
+  "switch_assistant_9",
+  "prev_assistant",
+  "next_assistant",
+  "cycle_assistant",
+] as const satisfies readonly ShortcutActionId[]
+
+/** The workspace's tab keys. Under the assistants page the tabs are not
+ *  shown, and there the assistant keys win (the workspace's listener
+ *  stands down), so any of these can share a chord with any assistant key:
+ *  ⌘1–⌘9 switch tabs everywhere else and assistants there, and Ctrl+Tab —
+ *  `mod+tab`, the next tab — cycles the assistants there. */
+const TAB_NAVIGATION_IDS: ReadonlySet<ShortcutActionId> = new Set([
+  "switch_tab_1",
+  "switch_tab_2",
+  "switch_tab_3",
+  "switch_tab_4",
+  "switch_tab_5",
+  "switch_tab_6",
+  "switch_tab_7",
+  "switch_tab_8",
+  "switch_tab_9",
+  "next_tab",
+  "prev_tab",
+])
+const ASSISTANT_SHORTCUTS: ReadonlySet<ShortcutActionId> = new Set(
+  ASSISTANT_SHORTCUT_IDS
+)
+
 export function canShareShortcut(
   a: ShortcutActionId,
   b: ShortcutActionId
 ): boolean {
+  if (
+    (TAB_NAVIGATION_IDS.has(a) && ASSISTANT_SHORTCUTS.has(b)) ||
+    (ASSISTANT_SHORTCUTS.has(a) && TAB_NAVIGATION_IDS.has(b))
+  ) {
+    return true
+  }
   return SHARED_SHORTCUT_PAIRS.some(
     ([left, right]) =>
       (left === a && right === b) || (left === b && right === a)
@@ -156,6 +225,22 @@ export const DEFAULT_SHORTCUTS: ShortcutSettings = {
   switch_tab_7: "mod+7",
   switch_tab_8: "mod+8",
   switch_tab_9: "mod+9",
+  // The assistants page's (10.9). The same chords as the tab keys, which
+  // stand down there.
+  switch_assistant_1: "mod+1",
+  switch_assistant_2: "mod+2",
+  switch_assistant_3: "mod+3",
+  switch_assistant_4: "mod+4",
+  switch_assistant_5: "mod+5",
+  switch_assistant_6: "mod+6",
+  switch_assistant_7: "mod+7",
+  switch_assistant_8: "mod+8",
+  switch_assistant_9: "mod+9",
+  prev_assistant: "alt+arrowup",
+  next_assistant: "alt+arrowdown",
+  // Ctrl+Tab. `mod` is Ctrl or ⌘ alike (⌘Tab never reaches the page on
+  // macOS), so this is the chord the next tab has.
+  cycle_assistant: "mod+tab",
   send_message: "enter",
   newline_in_message: "shift+enter",
   // 自定义样式的逃生舱：用户把界面改到不可用时，这一路必须仍然按得动，所以选一个
@@ -544,6 +629,37 @@ export function numberedTabIndexFromEvent(
   return null
 }
 
+/** An assistants page key (10.9) an event is. */
+export type AssistantShortcut =
+  /** The `index`th assistant in the roster's order (0: the primary). */
+  | { kind: "switch"; index: number }
+  | { kind: "prev" }
+  | { kind: "next" }
+  /** The assistants in the order they were last opened. */
+  | { kind: "cycle" }
+
+export function assistantShortcutFromEvent(
+  event: ShortcutEventLike,
+  shortcuts: ShortcutSettings
+): AssistantShortcut | null {
+  for (let index = 0; index < 9; index += 1) {
+    const id = ASSISTANT_SHORTCUT_IDS[index]
+    if (matchShortcutEvent(event, shortcuts[id])) {
+      return { kind: "switch", index }
+    }
+  }
+  if (matchShortcutEvent(event, shortcuts.prev_assistant)) {
+    return { kind: "prev" }
+  }
+  if (matchShortcutEvent(event, shortcuts.next_assistant)) {
+    return { kind: "next" }
+  }
+  if (matchShortcutEvent(event, shortcuts.cycle_assistant)) {
+    return { kind: "cycle" }
+  }
+  return null
+}
+
 export function matchShortcutEvent(
   event: ShortcutEventLike,
   shortcut: string
@@ -652,4 +768,65 @@ export function formatShortcutLabel(shortcut: string, isMac: boolean): string {
 
   if (modifiers.length === 0) return keyLabel
   return `${modifiers.join("+")}+${keyLabel}`
+}
+
+// ── Dynamic entries ──
+//
+// Shortcuts registered while the app runs rather than declared above: an
+// extension command's keybinding (plan §8.2, deltas D47). They are not part
+// of `ShortcutSettings` — never stored, never shown as rebindable — and a
+// built-in binding always wins over them: whoever registers one checks it
+// with `findBuiltInShortcutConflict` first and leaves out what clashes.
+// One table per window; the owner replaces it whole.
+
+/** One shortcut registered at run time. */
+export interface DynamicShortcut {
+  /** Unique across the table, e.g. `ext:<instance>:<command>`. */
+  key: string
+  /** In the registry's syntax (`parseShortcut` reads it). */
+  shortcut: string
+}
+
+/** Opens the command palette. Fixed, not rebindable; counts as built-in. */
+export const COMMAND_PALETTE_SHORTCUT = "mod+shift+p"
+
+const NO_DYNAMIC_SHORTCUTS: readonly DynamicShortcut[] = []
+let dynamicShortcuts: readonly DynamicShortcut[] = NO_DYNAMIC_SHORTCUTS
+const dynamicShortcutListeners = new Set<() => void>()
+
+/** Replace the table (`[]` clears it). */
+export function setDynamicShortcuts(entries: readonly DynamicShortcut[]): void {
+  const next = entries.length === 0 ? NO_DYNAMIC_SHORTCUTS : entries
+  if (next === dynamicShortcuts) return
+  dynamicShortcuts = next
+  for (const listener of [...dynamicShortcutListeners]) listener()
+}
+
+/** The table as of now; its identity only changes when it is replaced. */
+export function getDynamicShortcuts(): readonly DynamicShortcut[] {
+  return dynamicShortcuts
+}
+
+/** Hear every replacement of the table. Returns the unsubscribe. */
+export function subscribeDynamicShortcuts(listener: () => void): () => void {
+  dynamicShortcutListeners.add(listener)
+  return () => {
+    dynamicShortcutListeners.delete(listener)
+  }
+}
+
+/**
+ * The built-in action whose current binding collides with `shortcut`
+ * (matcher semantics, see `shortcutsConflict`), or `null`. An unbound action
+ * (`""`) collides with nothing.
+ */
+export function findBuiltInShortcutConflict(
+  shortcut: string,
+  settings: ShortcutSettings
+): ShortcutActionId | null {
+  for (const { id } of SHORTCUT_DEFINITIONS) {
+    const bound = settings[id]
+    if (bound && shortcutsConflict(bound, shortcut)) return id
+  }
+  return null
 }

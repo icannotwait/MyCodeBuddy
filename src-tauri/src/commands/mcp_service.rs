@@ -445,7 +445,7 @@ pub async fn set_codeg_mcp_tool_group(
     {
         // `app.emit` fans out to every window, so the settings window's own
         // switch for this group converges with the one just flipped here.
-        let emitter = EventEmitter::Tauri(app);
+        let emitter = EventEmitter::from_app(&app);
         set_codeg_mcp_tool_group_core(
             &db.conn,
             CodegMcpToolGroupTargets {
@@ -481,7 +481,6 @@ mod tests {
     };
     use crate::acp::delegation::listener::TokenEntry;
     use crate::acp::delegation::spawner::{mock::MockSpawner, ConnectionSpawner};
-    use crate::acp::delegation::transport::CompanionRole;
     use crate::acp::delegation::types::DelegationError;
     use crate::acp::feedback::FeedbackConfig;
     use async_trait::async_trait;
@@ -851,12 +850,6 @@ mod tests {
                         agent_hosts_tools: false,
                         parent_connection_id: "conn-a".into(),
                         working_dir: std::path::PathBuf::from("/tmp"),
-                        bound_task_id: None,
-                        completion_v2: false,
-                        coordination_v1: false,
-                        delegation_continuation_v1: false,
-                        role: CompanionRole::Root,
-                        workflow_v2: false,
                     },
                 )
                 .await;
@@ -868,12 +861,6 @@ mod tests {
                     agent_hosts_tools: false,
                     parent_connection_id: "conn-b".into(),
                     working_dir: std::path::PathBuf::from("/tmp"),
-                    bound_task_id: None,
-                    completion_v2: false,
-                    coordination_v1: false,
-                    delegation_continuation_v1: false,
-                    role: CompanionRole::Root,
-                    workflow_v2: false,
                 },
             )
             .await;

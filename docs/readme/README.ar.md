@@ -48,6 +48,25 @@
 <tr>
 <td width="50%" valign="middle">
 
+### المساعدون الشخصيون
+
+مساعدون لكل منهم شخصيته وذاكرته. تحدّث معهم في صفحتهم أو اذكرهم بـ `@` في أي محادثة؛ يوزّعون العمل ويتابعونه حتى طلب الدمج (PR).
+
+[التوثيق ←](https://docs.codeg.app/guide/assistants) · [التفضيلات ←](https://docs.codeg.app/guide/assistant-preferences)
+
+</td>
+<td width="50%" valign="middle">
+
+- **يوزّعون العمل** ويتحقّقون من النتائج
+- **يراقبون طلبات الدمج** وينقلون ملاحظات المراجعة
+- **يجيبون عن أسئلة الوكلاء** نيابةً عنك
+- **يُطلعونك أولًا بأول** بموجز صباحي
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="middle">
+
 ### واجهة واحدة لكل الوكلاء
 
 يضم Codeg عشرين وكيلاً مدمجًا، ويمكن لأي وكيل آخر متوافق مع ACP الانضمام من السجل العام أو عبر ملف distribution JSON الخاص به. ويتواصل Codeg مع كلٍّ منهم عبر Agent Client Protocol، فيحصلون جميعًا على المحادثة الغنية نفسها — بطاقات الأدوات، والفروقات الحيّة، والخطط، وطلبات الأذونات — بدلاً من طرفية تُضطر إلى التحديق فيها.
@@ -203,6 +222,28 @@ git diff | codeg-cli -a codex \
 
 </td>
 </tr>
+<tr>
+<td width="50%" valign="middle">
+
+### الامتدادات
+
+أضف إلى Codeg لوحات وأوامر وسمات وخطافات، أو امنح الوكلاء أدوات جديدة. ثبّتها من مركز الامتدادات أو npm أو GitHub.
+
+[التوثيق ←](https://docs.codeg.app/guide/extensions) · [اكتب امتدادًا ←](https://docs.codeg.app/reference/extensions/) · [دع وكيلًا يكتبها ←](https://docs.codeg.app/reference/extensions/#let-an-agent-write-it)
+
+</td>
+<td width="50%" valign="middle">
+
+```bash
+codeg-cli extension init my-board \
+  --template panel --id acme.my-board
+cd my-board
+npm install && npm run build
+codeg-cli extension dev dist
+```
+
+</td>
+</tr>
 </table>
 
 **ويتضمن أيضًا:**
@@ -269,7 +310,7 @@ git diff | codeg-cli -a codex \
 # or:
 irm https://raw.githubusercontent.com/icannotwait/MyCodeBuddy/main/uninstall-server.ps1 | iex
 
-.\install.ps1 -Version v0.45.0-mycodebuddy.1
+.\install.ps1 -Version v0.55.0-mycodebuddy.1
 # or:
 irm https://raw.githubusercontent.com/icannotwait/MyCodeBuddy/main/install.ps1 | iex
 $env:CODEG_STATIC_DIR="$env:LOCALAPPDATA\codeg-server\web"; codeg-server

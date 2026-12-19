@@ -8,9 +8,10 @@ import {
   DEFAULT_SECTION_ORDER,
   normalizeSectionOrder,
   type SidebarRecentFilter,
+  type SidebarRecentGroupingMode,
+  type SidebarSortMode,
   type SidebarSectionKey,
   type SidebarSectionOrder,
-  type SidebarSortMode,
 } from "@/lib/sidebar-view-mode-storage"
 import {
   EMPTY_OPTIMISTIC_ACTIVITY_BY_ID,
@@ -105,11 +106,10 @@ export function compareByPinnedAtDesc(
 
 /**
  * Relative time label (e.g. "5m", "3h", "2d"). `now` is passed in rather than
- * read from `Date.now()` so a whole render tick shares one value: every
- * unchanged row then produces an identical label string and the card `memo`
- * stays hit. The list refreshes `now` once a minute (see
- * `SidebarConversationList`), bounding label staleness without making a single
- * status event re-render every card.
+ * read from `Date.now()` so every label reads the same instant: the list's
+ * shared once-a-minute clock (see `createSidebarRelativeClock`). Each label
+ * subscribes to that clock on its own and re-renders only when its formatted
+ * text changes, so neither a tick nor a status event re-renders every card.
  */
 export function formatRelative(iso: string, now: number): string {
   const ts = parseTimestamp(iso)
@@ -143,8 +143,8 @@ export function formatRelative(iso: string, now: number): string {
  *   parent whatever the sidebar's `sortMode` says (see
  *   {@link mergeChildrenById}), so the copies under a Recent parent also read
  *   the same as their twins under the folder. Told apart by `parent_id`, the
- *   card's own test, not by depth: a folder's own rows sit at depth 1 too
- *   inside a folder group, and under Show worktrees.
+ *   card's own test, not by depth: a folder's own rows sit at depth ≥ 1 too,
+ *   one level under their folder header.
  * - Recent's and Chat's own rows read `updated_at`. Both sections order by
  *   last activity whatever `sortMode` says (see
  *   {@link selectRecentConversationsWithReuse} and
@@ -346,6 +346,59 @@ export function selectChatConversationsWithReuse(
   )
   return arraysShallowEqual(prev, next) ? prev : next
 }
+
+/**
+ * Which time group of the "Recent" section a conversation lands in when the
+ * section is grouped by time (see `recentGroupingMode` on {@link buildRows}).
+ *
+ * - A RUNNING conversation (`in_progress`, the same status the card spins on)
+ *   goes to "priorities" whatever its stamp says, so work under way sits on
+ *   top. A `pending_review` one has finished its turn and is dated like any
+ *   other.
+ * - Everything else is dated by `updated_at`, the stamp the section is ordered
+ *   and labelled by (see {@link selectRecentConversationsWithReuse}), so each
+ *   group is a contiguous run of the flat order.
+ * - Day boundaries are LOCAL midnights, built from calendar fields rather than
+ *   by subtracting 24 h multiples, so a DST change never shifts a boundary by
+ *   an hour. "previous7Days" / "previous30Days" cover the 7 / 30 calendar days
+ *   ending today (today and yesterday are claimed first).
+ */
+export function classifyRecentConversation(
+  conv: DbConversationSummary,
+  now: number
+): RecentTimeGroupId {
+  if (conv.status === "in_progress") return "priorities"
+  const ts = parseTimestamp(conv.updated_at || conv.created_at)
+  if (!ts) return "older"
+  const today = new Date(now)
+  const dayStart = (daysAgo: number) =>
+    new Date(
+      today.getFullYear(),
+      today.getMonth(),
+      today.getDate() - daysAgo
+    ).getTime()
+  if (ts >= dayStart(0)) return "today"
+  if (ts >= dayStart(1)) return "yesterday"
+  if (ts >= dayStart(6)) return "previous7Days"
+  if (ts >= dayStart(29)) return "previous30Days"
+  return "older"
+}
+
+/** Local midnight starting the calendar day `now` falls on. */
+export function localDayStart(now: number = Date.now()): number {
+  const d = new Date(now)
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
+}
+
+/** Display order of the time groups; an empty group is omitted. */
+const RECENT_TIME_GROUP_ORDER: readonly RecentTimeGroupId[] = [
+  "priorities",
+  "today",
+  "yesterday",
+  "previous7Days",
+  "previous30Days",
+  "older",
+]
 
 /**
  * Select the flat "Recent" bucket: every conversation the sidebar can reach,
@@ -977,9 +1030,11 @@ export interface ConversationRow {
    */
   conversation: DbConversationSummary
   /**
-   * Nesting depth in the delegation tree: 0 for a root / pinned / chat
-   * conversation, 1 for its direct delegation children, 2 for grandchildren,
-   * etc. Drives the card's per-level indent (a pure function of this number).
+   * Visual nesting depth: 0 for a pinned / chat / recent root, one below its
+   * folder header for a folder's own root (1 for a top-level folder, more
+   * inside a group or a worktree sub-group), then +1 per delegation level
+   * beneath that root. Drives the card's per-level indent (a pure function of
+   * this number).
    */
   depth: number
   /**
@@ -1047,6 +1102,28 @@ export interface FoldersEmptyRow {
  */
 export interface RecentEmptyRow {
   kind: "recent-empty"
+}
+
+/** A time group of the "Recent" section (see
+ *  {@link classifyRecentConversation}). */
+export type RecentTimeGroupId =
+  | "priorities"
+  | "today"
+  | "yesterday"
+  | "previous7Days"
+  | "previous30Days"
+  | "older"
+
+/**
+ * The heading of one time group inside the "Recent" section, emitted only when
+ * the section is grouped by time and the group has rows on the current page.
+ * `count` is how many of the SHOWN rows the group holds; rows still behind the
+ * paging footer are not counted (the section header carries the total).
+ */
+export interface RecentTimeGroupRow {
+  kind: "recent-time-group"
+  groupId: RecentTimeGroupId
+  count: number
 }
 
 /**
@@ -1137,8 +1214,20 @@ export interface SubsessionLoadingRow {
   recent?: true
 }
 
+/**
+ * The owner's personal assistants, under the "assistants" section header:
+ * one row holding all of them (the roster, drawn whole — a few dozen at
+ * most), so its own groups, its dragging between them and its hover cards
+ * work as one piece; `virtua` measures it like any other row, so it scrolls
+ * with the rest of the list.
+ */
+export interface AssistantsRow {
+  kind: "assistants"
+}
+
 export type SidebarRow =
   | SectionHeaderRow
+  | AssistantsRow
   | FolderGroupHeaderRow
   | GroupEmptyRow
   | FolderHeaderRow
@@ -1148,6 +1237,7 @@ export type SidebarRow =
   | ChatsEmptyRow
   | FoldersEmptyRow
   | RecentEmptyRow
+  | RecentTimeGroupRow
   | RecentMoreRow
   | SubsessionLoadingRow
 
@@ -1171,6 +1261,9 @@ export function sidebarRowKey(row: SidebarRow): string {
       ? `recent-subloading-${row.parentId}`
       : `subloading-${row.parentId}`
   }
+  if (row.kind === "assistants") return "assistants"
+  if (row.kind === "workspace-empty") return "workspace-empty"
+  if (row.kind === "recent-time-group") return `recent-time-${row.groupId}`
   if (row.kind === "conversation" && row.recent) {
     return `recent-conv-${row.conversation.agent_type}-${row.conversation.id}`
   }
@@ -1300,10 +1393,12 @@ function pushConversationRow(
  * linear row list for windowing by the one Virtualizer — pinned conversations
  * are ordinary conversation rows in the SAME array, never a separate list.
  *
- * Pure and deliberately **does not take `now`**: the per-minute `now` tick that
+ * Deliberately **does not take the minute clock**: the per-minute tick that
  * refreshes relative time labels must not rebuild this array (that would defeat
- * the Phase 1 memo chain). `timeLabel` stays computed at the row renderer from
- * the shared `now` against the row's `conversation`.
+ * the Phase 1 memo chain). The row renderer passes only the row's timestamp;
+ * each card's `SidebarRelativeTime` formats it against the shared clock. The
+ * one time input is `currentTime`, which only Recent's time groups read and
+ * whose caller passes the local day's start, so it changes once a day.
  *
  * Structure (top to bottom): the "Pinned" section (when present) is always
  * first; the "Folders", "Chat" and "Recent" sections follow in the order set by
@@ -1333,7 +1428,9 @@ function pushConversationRow(
  *   `showRecent` — it is the one section the user can switch off, and a
  *   permanently-visible header for a hidden section would defeat that. When
  *   shown it mirrors the Chat section: header always, then either a single
- *   `recent-empty` hint or its flat conversation rows. Its rows are tagged
+ *   `recent-empty` hint or its conversation rows — under time-group headings
+ *   (`recent-time-group`) unless `recentGroupingMode` is `"flat"`, see
+ *   {@link classifyRecentConversation}. Its rows are tagged
  *   `recent` because they intentionally duplicate rows already emitted by
  *   Folders / Chat (see {@link ConversationRow.recent}).
  */
@@ -1388,9 +1485,10 @@ export function buildRows(args: {
   /** "Show worktrees" container map: `repoId → [worktreeChildId, ...]`. A repo
    *  present here renders as a CONTAINER — its header is followed (when the
    *  container is expanded via `folderExpanded[repoId]`) by a `root-group` header
-   *  + the repo's own sessions (depth 1), then each worktree's header + sessions
-   *  (depth 1). Absent/empty (the default) = the flat model: every folder renders
-   *  its header + its own bucket at depth 0, exactly as before. Optional. */
+   *  (depth 1) + the repo's own sessions (depth 2), then each worktree's header
+   *  (depth 1) + sessions (depth 2). Absent/empty (the default) = the flat
+   *  model: every folder renders its header (depth 0) + its own bucket one
+   *  level under it (depth 1). Optional. */
   containerChildren?: ReadonlyMap<number, readonly number[]>
   /** Repo ids whose `root-group` sub-group is collapsed (its own sessions
    *  hidden). Absent = expanded (the default). Only consulted for container
@@ -1417,6 +1515,19 @@ export function buildRows(args: {
    * omitted keeps every folder, as before.
    */
   hideEmptyFolders?: boolean
+  /** The assistants' section: its header's count and whether it is open.
+   *  Optional — omitted (e.g. in tests) emits no assistants rows, matching
+   *  the row model from before them. */
+  assistants?: { expanded: boolean; count: number }
+  /**
+   * How the "Recent" section lays out its page: under time-group headings
+   * (`"time"`, the default) or as one flat `updated_at`-ordered run
+   * (`"flat"`). See {@link classifyRecentConversation}.
+   */
+  recentGroupingMode?: SidebarRecentGroupingMode
+  /** The instant the time groups are measured from; only its local calendar
+   *  day matters. Defaults to `Date.now()`. */
+  currentTime?: number
 }): SidebarRow[] {
   const {
     pinned,
@@ -1441,6 +1552,9 @@ export function buildRows(args: {
     layout,
     groupExpanded = EMPTY_GROUP_EXPANDED,
     hideEmptyFolders = false,
+    assistants,
+    recentGroupingMode = "time",
+    currentTime = Date.now(),
   } = args
   const rows: SidebarRow[] = []
 
@@ -1481,9 +1595,10 @@ export function buildRows(args: {
   // bottom — the row logic inside each (headers always present, each with its
   // own empty hint) stays intact regardless of position.
   // Emit one folder's body (its conversation rows, or a single empty hint) at
-  // `baseDepth` — 0 for a plain top-level folder, 1 for a container's root
-  // sub-group or a worktree sub-group. The empty hint carries no depth; the
-  // renderer derives its indent from the folder id (worktree/container → 1).
+  // `baseDepth` — always one level below the header it sits under, the way a
+  // delegation child sits under its parent: 1 for a plain top-level folder, 2
+  // for a container's root sub-group or a worktree sub-group. The empty hint
+  // carries no depth; the renderer derives its indent from the folder id.
   const pushFolderBody = (folderId: number, baseDepth: number) => {
     const convs = byFolder.get(folderId)
     if (!convs || convs.length === 0) {
@@ -1508,18 +1623,21 @@ export function buildRows(args: {
     }
   }
 
-  // Emit one folder's header + (when expanded) its body, at `baseDepth`.
-  // `baseDepth` is 0 for a top-level folder and 1 for a folder inside a group —
+  // Emit one folder's header + (when expanded) its body. `baseDepth` is the
+  // HEADER's depth: 0 for a top-level folder and 1 for a folder inside a group —
   // a group member reuses the SAME depth machinery as a worktree sub-group, so
-  // its indent, connector rails and conversation rows all shift together.
+  // its indent, connector rails and conversation rows all shift together. The
+  // body sits one level below its header.
   const pushFolderEntry = (folderId: number, baseDepth: number) => {
     if (hideEmptyFolders && !entryHasRows(folderId)) return
     const worktrees = containerChildren.get(folderId)
     if (!worktrees || worktrees.length === 0) {
       // Plain folder (or, under Show worktrees, a repo with no open worktrees):
-      // header + its own bucket — the flat model.
+      // header + its own bucket, indented one level under it.
       rows.push({ kind: "folder", folderId })
-      if (folderExpanded[folderId] ?? true) pushFolderBody(folderId, baseDepth)
+      if (folderExpanded[folderId] ?? true) {
+        pushFolderBody(folderId, baseDepth + 1)
+      }
       return
     }
     // Container repo: its header gates the WHOLE subtree (root sub-group +
@@ -1528,17 +1646,18 @@ export function buildRows(args: {
     rows.push({ kind: "folder", folderId })
     if (!(folderExpanded[folderId] ?? true)) return
     // The repo's OWN sessions move into an indented "root" sub-group, first.
+    // Sub-group headers sit at `baseDepth + 1`, their sessions one below that.
     if (!hideEmptyFolders || bucketHasRows(folderId)) {
       rows.push({ kind: "root-group", folderId })
       if (!rootGroupCollapsed.has(folderId))
-        pushFolderBody(folderId, baseDepth + 1)
+        pushFolderBody(folderId, baseDepth + 2)
     }
     // Then each worktree as its own indented sub-group.
     for (const worktreeId of worktrees) {
       if (hideEmptyFolders && !bucketHasRows(worktreeId)) continue
       rows.push({ kind: "folder", folderId: worktreeId })
       if (folderExpanded[worktreeId] ?? true) {
-        pushFolderBody(worktreeId, baseDepth + 1)
+        pushFolderBody(worktreeId, baseDepth + 2)
       }
     }
   }
@@ -1546,9 +1665,9 @@ export function buildRows(args: {
   const pushFolders = () => {
     // The Folders section header is always present (a permanent entry point),
     // mirroring the Chat section — so a workspace with chats but no open folders
-    // still shows the "Folders" heading and its "add a folder" actions. The
-    // fully-empty initial workspace (no folders AND no conversations) never
-    // reaches buildRows; the list renders a dedicated open-folder CTA there.
+    // still shows the "Folders" heading and its "add a folder" actions — and so
+    // does the fully empty first-start workspace (no folders, no conversations),
+    // which gets the same sections and empty hints as any other state.
     //
     // The count is FOLDERS, not top-level entries: groups are containers, and a
     // header reading "3" next to three groups holding a dozen folders would
@@ -1647,21 +1766,56 @@ export function buildRows(args: {
       recentLimit == null
         ? recentConversations
         : recentConversations.slice(0, Math.max(0, recentLimit))
-    for (const conv of shown) {
-      const bucketKey: SidebarBucketKey =
-        conv.kind === "chat" ? "chat" : `folder:${conv.folder_id}`
-      pushConversationRow(
-        rows,
-        conv,
-        0,
-        conv.id,
-        bucketKey,
-        conversationExpanded,
-        childrenByParent,
-        childrenLoading,
-        true
-      )
+
+    if (recentGroupingMode === "flat") {
+      for (const conv of shown) {
+        pushConversationRow(
+          rows,
+          conv,
+          0,
+          conv.id,
+          conv.kind === "chat" ? "chat" : `folder:${conv.folder_id}`,
+          conversationExpanded,
+          childrenByParent,
+          childrenLoading,
+          true
+        )
+      }
+    } else {
+      // Grouped by time. `shown` is ordered by `updated_at`, so each date
+      // group is a contiguous run of it; only "priorities" pulls rows (the
+      // running ones) out of place, and only from the page being shown.
+      const buckets = new Map<RecentTimeGroupId, DbConversationSummary[]>()
+      for (const conv of shown) {
+        const gid = classifyRecentConversation(conv, currentTime)
+        const bucket = buckets.get(gid)
+        if (bucket) bucket.push(conv)
+        else buckets.set(gid, [conv])
+      }
+      for (const gid of RECENT_TIME_GROUP_ORDER) {
+        const bucket = buckets.get(gid)
+        if (!bucket) continue
+        rows.push({
+          kind: "recent-time-group",
+          groupId: gid,
+          count: bucket.length,
+        })
+        for (const conv of bucket) {
+          pushConversationRow(
+            rows,
+            conv,
+            0,
+            conv.id,
+            conv.kind === "chat" ? "chat" : `folder:${conv.folder_id}`,
+            conversationExpanded,
+            childrenByParent,
+            childrenLoading,
+            true
+          )
+        }
+      }
     }
+
     const remaining = recentConversations.length - shown.length
     // The gate is "more than a page is on screen", not "recentLimit is past a
     // page": a raised limit outlives the conversations it revealed (delete them
@@ -1679,9 +1833,18 @@ export function buildRows(args: {
   // Normalized (not consumed raw) so a truncated / repeated / unknown-entry
   // order can never drop a section off the sidebar or emit one twice.
   for (const section of normalizeSectionOrder(sectionOrder)) {
-    if (section === "folders") pushFolders()
+    if (section === "assistants") {
+      if (!assistants) continue
+      rows.push({
+        kind: "section",
+        section: "assistants",
+        expanded: assistants.expanded,
+        count: assistants.count,
+      })
+      if (assistants.expanded) rows.push({ kind: "assistants" })
+    } else if (section === "folders") pushFolders()
     else if (section === "chats") pushChats()
-    else if (showRecent) pushRecent()
+    else if (section === "recent" && showRecent) pushRecent()
   }
 
   return rows

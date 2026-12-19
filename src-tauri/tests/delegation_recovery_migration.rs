@@ -15,7 +15,7 @@ async fn open_db() -> DatabaseConnection {
     let db = Database::connect("sqlite::memory:")
         .await
         .expect("database");
-    db.execute(sql("PRAGMA foreign_keys=ON;"))
+    db.execute_raw(sql("PRAGMA foreign_keys=ON;"))
         .await
         .expect("enable foreign keys");
     db
@@ -34,14 +34,14 @@ async fn apply_recovery_migration(db: &DatabaseConnection) {
 }
 
 async fn seed_historical_state(db: &DatabaseConnection) {
-    db.execute(sql("INSERT INTO folder \
+    db.execute_raw(sql("INSERT INTO folder \
          (id,name,path,last_opened_at,created_at,updated_at,is_open,sort_order,color,kind) \
          VALUES (1,'repo','C:/recovery-fixture','2026-07-29','2026-07-29',\
                  '2026-07-29',1,1,'inherit','regular')"))
         .await
         .expect("seed folder");
 
-    db.execute(sql("INSERT INTO conversation \
+    db.execute_raw(sql("INSERT INTO conversation \
          (id,folder_id,agent_type,status,kind,message_count,title_locked,auto_title_finalized,\
           parent_id,delegation_call_id,delegation_task_status,delegation_error_code,\
           delegation_started_at,delegation_finished_at,delegation_run_generation,\
@@ -139,7 +139,9 @@ async fn seed_historical_state(db: &DatabaseConnection) {
          (parent_conversation_id,work_unit_key,unexpected_continue_count,replacement_count) \
          VALUES (1,'task|1|implementer|codex|none',4,5)",
     ] {
-        db.execute(sql(statement)).await.expect("seed run history");
+        db.execute_raw(sql(statement))
+            .await
+            .expect("seed run history");
     }
 
     for statement in [
@@ -212,7 +214,7 @@ async fn seed_historical_state(db: &DatabaseConnection) {
              '["reports/plan-cycle-2.md"]','2026-07-29T02:00:00Z'
            )"#,
     ] {
-        db.execute(sql(statement))
+        db.execute_raw(sql(statement))
             .await
             .expect("seed workflow history");
     }
@@ -279,7 +281,7 @@ async fn selected_historical_bytes(db: &DatabaseConnection) -> Vec<String> {
     let mut snapshots = Vec::new();
     for query in queries {
         snapshots.extend(
-            db.query_all(sql(query))
+            db.query_all_raw(sql(query))
                 .await
                 .expect("load historical snapshot")
                 .into_iter()
@@ -303,7 +305,7 @@ async fn insert_authorization(
     } else {
         ",NULL,NULL,NULL,NULL"
     };
-    db.execute(sql(format!(
+    db.execute_raw(sql(format!(
         "INSERT INTO recovery_authorizations (\
            authorization_id,parent_conversation_id,subject_kind,subject_id,\
            source_state_fingerprint,allowed_action,action_payload_json,cause_code,\
@@ -328,7 +330,7 @@ async fn recovery_migration_preserves_existing_workflow_and_run_bytes() {
     apply_recovery_migration(&db).await;
 
     let run_columns = db
-        .query_all(sql("PRAGMA table_info(delegation_task_runs)"))
+        .query_all_raw(sql("PRAGMA table_info(delegation_task_runs)"))
         .await
         .expect("task run columns");
     assert!(
@@ -338,7 +340,7 @@ async fn recovery_migration_preserves_existing_workflow_and_run_bytes() {
         "migration 43 must add delegation_task_runs.recovery_authorization_id"
     );
     let manifest_columns = db
-        .query_all(sql(
+        .query_all_raw(sql(
             "PRAGMA table_info(delegation_workflow_manifest_revisions)",
         ))
         .await
@@ -358,7 +360,7 @@ async fn recovery_migration_preserves_existing_workflow_and_run_bytes() {
         );
     }
     let historical_graph_revision = db
-        .query_one(sql(
+        .query_one_raw(sql(
             "SELECT graph_revision,recovery_source_state_fingerprint,recovery_risk_class \
              FROM delegation_workflow_manifest_revisions \
              WHERE workflow_id='workflow-recovery' AND manifest_revision=8",
@@ -371,7 +373,7 @@ async fn recovery_migration_preserves_existing_workflow_and_run_bytes() {
     assert_eq!(historical_graph_revision, None);
     for column in ["recovery_source_state_fingerprint", "recovery_risk_class"] {
         assert_eq!(
-            db.query_one(sql(format!(
+            db.query_one_raw(sql(format!(
                 "SELECT {column} FROM delegation_workflow_manifest_revisions \
                  WHERE workflow_id='workflow-recovery' AND manifest_revision=8"
             )))
@@ -446,7 +448,7 @@ async fn recovery_migration_adds_one_active_challenge_and_provenance_columns() {
     .expect("consumed history may share a fingerprint");
 
     let indexes = db
-        .query_all(sql("SELECT name FROM sqlite_master \
+        .query_all_raw(sql("SELECT name FROM sqlite_master \
              WHERE type='index' AND tbl_name='recovery_authorizations' \
                AND name LIKE 'idx_ra_%' ORDER BY name"))
         .await
@@ -466,7 +468,7 @@ async fn recovery_migration_adds_one_active_challenge_and_provenance_columns() {
     );
 
     let index_sql = db
-        .query_one(sql("SELECT sql FROM sqlite_master \
+        .query_one_raw(sql("SELECT sql FROM sqlite_master \
              WHERE type='index' AND name='idx_ra_one_active_challenge'"))
         .await
         .expect("active index query")
@@ -488,7 +490,7 @@ async fn recovery_migration_adds_one_active_challenge_and_provenance_columns() {
     );
 
     let pending = db
-        .query_one(sql(
+        .query_one_raw(sql(
             "SELECT source_task_id,child_conversation_id,lineage_root_task_id,work_unit_key,\
                     display_reason,question_id,approved_at,expires_at,consumed_at,\
                     consumed_by_kind,consumed_by_id,consumer_correlation_id \
@@ -520,7 +522,7 @@ async fn recovery_migration_adds_one_active_challenge_and_provenance_columns() {
     );
 
     let conversation = db
-        .query_one(sql(
+        .query_one_raw(sql(
             "SELECT last_termination_audit_json FROM conversation WHERE id=2",
         ))
         .await
@@ -533,7 +535,7 @@ async fn recovery_migration_adds_one_active_challenge_and_provenance_columns() {
         None
     );
     let run = db
-        .query_one(sql(
+        .query_one_raw(sql(
             "SELECT recovery_authorization_id FROM delegation_task_runs \
              WHERE task_id='task-parent-disconnect'",
         ))
@@ -546,7 +548,7 @@ async fn recovery_migration_adds_one_active_challenge_and_provenance_columns() {
         None
     );
     let workflow = db
-        .query_one(sql(
+        .query_one_raw(sql(
             "SELECT block_cause_code,block_source_manifest_revision \
              FROM delegation_workflows WHERE workflow_id='workflow-recovery'",
         ))
@@ -566,7 +568,7 @@ async fn recovery_migration_adds_one_active_challenge_and_provenance_columns() {
         None
     );
     let revision = db
-        .query_one(sql(
+        .query_one_raw(sql(
             "SELECT revision_kind,source_manifest_revision,recovery_authorization_id,\
                     transition_reason_code,consumer_correlation_id,\
                     recovery_source_state_fingerprint,recovery_risk_class \
@@ -596,7 +598,7 @@ async fn recovery_migration_adds_one_active_challenge_and_provenance_columns() {
         None
     );
     let settlement = db
-        .query_one(sql(
+        .query_one_raw(sql(
             "SELECT lineage_reset_authorization_id \
              FROM delegation_workflow_gate_settlements \
              WHERE workflow_id='workflow-recovery' AND gate_id='plan' AND gate_cycle=2",
@@ -642,11 +644,11 @@ async fn deleting_parent_conversation_removes_recovery_authorizations() {
     .await
     .expect("workflow authorization");
 
-    db.execute(sql("DELETE FROM conversation WHERE id=1"))
+    db.execute_raw(sql("DELETE FROM conversation WHERE id=1"))
         .await
         .expect("delete parent conversation");
     let count = db
-        .query_one(sql("SELECT COUNT(*) AS count FROM recovery_authorizations"))
+        .query_one_raw(sql("SELECT COUNT(*) AS count FROM recovery_authorizations"))
         .await
         .expect("authorization count")
         .expect("count row")

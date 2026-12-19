@@ -2,44 +2,36 @@
 
 import { useCallback, useEffect, useRef, useState } from "react"
 import { useTranslations } from "next-intl"
-import {
-  useAcpActions,
-  type ConnectionIntent,
-} from "@/contexts/acp-connections-context"
+import { useAcpActions } from "@/contexts/acp-connections-context"
 import { useTaskContext } from "@/contexts/task-context"
 import { useConnection, type UseConnectionReturn } from "@/hooks/use-connection"
-import { notify } from "@/lib/notify"
-import { TurnBusyError } from "@/lib/turn-busy"
-import { ContinuationWaitingError } from "@/lib/continuation-waiting"
-import { getCurrentEffectiveAppLocale } from "@/lib/i18n"
 import { extractAppCommandError } from "@/lib/app-error"
+import { notify } from "@/lib/notify"
 import {
   isConnectionBusy,
   type ConnectionWork,
 } from "@/lib/connection-teardown"
+import { TurnBusyError } from "@/lib/turn-busy"
 import { ConversationMovedError } from "@/lib/conversation-moved"
+import { RewindRefusedError } from "@/lib/rewind-refused"
+import {
+  heldPromptOf,
+  PromptDeniedError,
+  type HeldPrompt,
+} from "@/lib/extensions/acp-compat"
+import type { PromptRewindTarget } from "@/lib/api"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import {
   type AgentType,
-  type DelegationRoutePolicy,
   type PromptDraft,
-  type PromptEnqueueResult,
+  type PromptHandle,
 } from "@/lib/types"
 import { getAgentLabel } from "@/lib/custom-agents"
-import { isDelegateViewerOnlyRejection } from "@/lib/delegate-access"
-import { recordFrontendTurnTrace } from "@/lib/acp/frontend-turn-trace"
 
 interface UseConnectionLifecycleOptions {
   contextKey: string
   agentType: AgentType
   isActive: boolean
-  /**
-   * When false, auto-connect and focus-retry are suppressed. Explicit
-   * `handleReconnect` still works (e.g. terminal reconnect UI).
-   * Optional for pre-Task-5 callers; defaults to true (legacy auto-connect).
-   * Task 5 must still pass durable policy explicitly.
-   */
-  autoConnectAllowed?: boolean
   workingDir?: string
   sessionId?: string
   /**
@@ -67,33 +59,12 @@ interface UseConnectionLifecycleOptions {
    */
   preparing?: boolean
   /**
-   * Memory-only draft/session route override. Passed at connect time; changing
-   * it on an already-connected draft marks stale via a separate API (does not
-   * auto-reconnect).
+   * Read at unmount-cleanup time: true when the component is unmounting
+   * because the view is being REPARENTED (its tab moved between split groups /
+   * an unsplit merged it), not closed. A transient unmount must not
+   * disconnect — the remounted instance re-attaches to the same live
+   * connection under the same contextKey.
    */
-  delegationRouteOverride?: DelegationRoutePolicy | null
-  /**
-   * Detached pop-out operation id. When set, cold `acpConnect` joins the
-   * incarnation/tombstone lifecycle and disconnects use lease CAS.
-   */
-  ownerOperationId?: string | null
-  /**
-   * Connection intent for auto/focus/explicit reconnect. Defaults to
-   * `own_or_observe` (legacy owner path). Delegate open uses
-   * `observe_existing` while the child is viewer-locked.
-   */
-  connectionIntent?: ConnectionIntent
-  /**
-   * When true, observer discovery polls the full delay schedule
-   * (access reason `task_running`). Defaults to false (single lookup).
-   */
-  retryObserverDiscovery?: boolean
-  /**
-   * Shared surface handler for a typed `delegate_viewer_only` rejection on
-   * non-prompt paths (cancel / config). Prompt paths may override via send opts.
-   */
-  onDelegateViewerOnly?: () => void
-  /** True only while a split-group move reparents this still-open tab. */
   isTransientUnmount?: () => boolean
 }
 
@@ -104,7 +75,6 @@ export interface UseConnectionLifecycleReturn {
   selectorsLoading: boolean
   autoConnectError: string | null
   handleFocus: () => void
-  handleReconnect: () => Promise<void>
   handleSend: (
     draft: PromptDraft,
     modeId?: string | null,
@@ -112,28 +82,68 @@ export interface UseConnectionLifecycleReturn {
       folderId?: number | null
       conversationId?: number | null
       clientMessageId?: string | null
+      /** An edited message's rewind, done with the send (`acpPrompt`). */
+      rewind?: PromptRewindTarget | null
+      /**
+       * Called instead of the error toast when the agent declined the
+       * `rewind`: nothing changed and nothing was sent.
+       */
+      onRewindRefused?: (reason: string) => void
+      /**
+       * Called when nothing was sent because there was no connection to send
+       * on (a reconnect removed it while the send waited for a setter).
+       */
+      onNotSent?: () => void
       /**
        * Called when the backend rejected the send because a turn was already
        * in flight (a second, concurrent prompt). The caller re-queues the
        * draft instead of treating it as an error.
        */
       onTurnInProgress?: () => void
-      /** Called when subagent continuation owns admission for this conversation. */
-      onContinuationWaiting?: () => void
       /**
-       * Typed `delegate_viewer_only` race — surface restores draft / refreshes
-       * access. Prefer this over the top-level option for prompt paths.
+       * Called for every OTHER send failure (413, hydration failure, network
+       * drop) after the error toast is shown. The caller must settle any
+       * optimistic state it created for this send — roll back the optimistic
+       * user turn so the conversation doesn't stay `awaiting_persist` (which
+       * would block queue auto-flush) and doesn't display the failed prompt
+       * as though it were sent. The draft is deliberately NOT re-queued: a
+       * deterministic failure would otherwise retry forever.
        */
-      onDelegateViewerOnly?: () => void
-      /** Settles caller-owned optimistic state after any other send failure. */
       onSendFailed?: (error: unknown) => void
-      /** Called only after broker queue admission is authoritative. */
-      onPromptAdmitted?: (result: PromptEnqueueResult | null) => void
+      /** Send this held prompt's handle instead of `draft` (a queued row an
+       *  extension already admitted; plan §7.3). */
+      promptHandle?: PromptHandle | null
+      /**
+       * Called instead of `onTurnInProgress` when the backend admitted the
+       * prompt but a turn was in flight, and holds it for a later send: the
+       * caller queues the handle and its approved display copy rather than
+       * the draft. Without it the rejection takes the busy path as before.
+       */
+      onRerouted?: (held: HeldPrompt) => void
+      /**
+       * Called instead of the error toast when an extension refused the
+       * prompt: nothing changed, the caller gives the draft back and says why.
+       */
+      onPromptDenied?: (error: PromptDeniedError) => void
     }
-  ) => Promise<PromptEnqueueResult | null>
-  handleSetConfigOption: (configId: string, valueId: string) => void
+  ) => Promise<void>
+  /** `saveAsDefault`: the pick also becomes the new-conversation default —
+   *  only for an explicit pick in a draft (codeg#1179). */
+  handleSetConfigOption: (
+    configId: string,
+    valueId: string,
+    opts?: { saveAsDefault?: boolean }
+  ) => void
   handleCancel: () => void
   handleRespondPermission: (requestId: string, optionId: string) => void
+  /**
+   * A prompt this surface sent is still being admitted — the extensions'
+   * `prompt.before` hooks run before the agent's turn starts, so the
+   * connection does not read `prompting` yet — and a stop would take it back
+   * (`handleCancel` voids it: the backend answers `cancelled`). The composer
+   * offers its stop button meanwhile.
+   */
+  admitting: boolean
 }
 
 /**
@@ -147,8 +157,6 @@ export interface UseConnectionLifecycleReturn {
  * max-age valve expires it). Viewers always tear down: their disconnect only
  * detaches (never kills the owner's agent), and the sweep skips viewers so
  * leaving one attached would leak its subscription.
- * Shared roots only release a lease; they never terminate the process, so a
- * busy shared session still tears down.
  * EXCEPT on a transient unmount (tab reparented across split groups, not
  * closed): the remounted view re-attaches to the same connection, so neither
  * owners nor viewers tear down.
@@ -159,13 +167,10 @@ export interface UseConnectionLifecycleReturn {
 export function shouldDisconnectOnUnmount(
   args: ConnectionWork & {
     isViewer: boolean
-    /** Shared roots only release a lease; they never terminate the process. */
-    isSharedSession?: boolean
     transientUnmount?: boolean
   }
 ): boolean {
   if (args.transientUnmount) return false
-  if (args.isSharedSession) return true
   if (args.isViewer) return true
   return !isConnectionBusy(args)
 }
@@ -184,16 +189,10 @@ export function useConnectionLifecycle({
   contextKey,
   agentType,
   isActive,
-  autoConnectAllowed = true,
   workingDir,
   sessionId,
   conversationId,
   preparing = false,
-  delegationRouteOverride,
-  ownerOperationId,
-  connectionIntent = "own_or_observe",
-  retryObserverDiscovery = false,
-  onDelegateViewerOnly,
   isTransientUnmount,
 }: UseConnectionLifecycleOptions): UseConnectionLifecycleReturn {
   const t = useTranslations("Folder.chat.connectionLifecycle")
@@ -204,7 +203,6 @@ export function useConnectionLifecycle({
   // Destructure stable callbacks (depend only on actions + contextKey)
   // vs. volatile derived state (status, modes, etc.)
   const {
-    connectionId,
     status,
     selectorsReady,
     connect: connConnect,
@@ -217,7 +215,6 @@ export function useConnectionLifecycle({
     modes,
     configOptions,
     hasCachedSelectors,
-    sharedSession,
   } = conn
   const isInteractiveStatus = status === "connected" || status === "prompting"
   const hasSelectorsData = modes !== null || configOptions !== null
@@ -295,26 +292,6 @@ export function useConnectionLifecycle({
   useEffect(() => {
     conversationIdRef.current = conversationId
   }, [conversationId])
-  const routeOverrideRef = useRef(delegationRouteOverride)
-  useEffect(() => {
-    routeOverrideRef.current = delegationRouteOverride
-  }, [delegationRouteOverride])
-  const ownerOperationIdRef = useRef(ownerOperationId)
-  useEffect(() => {
-    ownerOperationIdRef.current = ownerOperationId
-  }, [ownerOperationId])
-  const connectionIntentRef = useRef(connectionIntent)
-  useEffect(() => {
-    connectionIntentRef.current = connectionIntent
-  }, [connectionIntent])
-  const retryObserverDiscoveryRef = useRef(retryObserverDiscovery)
-  useEffect(() => {
-    retryObserverDiscoveryRef.current = retryObserverDiscovery
-  }, [retryObserverDiscovery])
-  const onDelegateViewerOnlyRef = useRef(onDelegateViewerOnly)
-  useEffect(() => {
-    onDelegateViewerOnlyRef.current = onDelegateViewerOnly
-  }, [onDelegateViewerOnly])
   const modeIdRef = useRef<string | null>(modes?.current_mode_id ?? null)
   useEffect(() => {
     modeIdRef.current = modes?.current_mode_id ?? null
@@ -327,16 +304,16 @@ export function useConnectionLifecycle({
     }
   }, [isActive, contextKey, setActiveKey, touchActivity])
 
-  // Auto-connect when tab becomes active, auto-connect is allowed, and
-  // workingDir is available. Depends on isActive + autoConnectAllowed +
-  // workingDir + agentType + connectionIntent + retryObserverDiscovery so that
-  // connections wait for folder info to load (workingDir transitions from
-  // undefined → folder.path), changing folders/agents reconnects, and intent
-  // flips (observe_existing ↔ own_or_observe) re-run connect. Status changes
-  // must NOT re-trigger this to avoid infinite reconnect loops on transient
-  // errors. Explicit reconnect uses handleReconnect instead.
+  // Auto-connect when tab becomes active and workingDir is available.
+  // Depends on isActive + workingDir + agentType so that connections wait
+  // for folder info to load (workingDir transitions from undefined →
+  // folder.path), and so that changing folders or agents on an already-
+  // connected tab triggers a reconnect. The context's connect() dedups
+  // same-param calls and disconnects+reconnects when workingDir or
+  // agentType differs. Status changes must NOT re-trigger this to avoid
+  // infinite reconnect loops on transient errors.
   useEffect(() => {
-    if (!isActive || !autoConnectAllowed) return
+    if (!isActive) return
     if (!workingDir) return
     let cancelled = false
     connConnectRef
@@ -344,11 +321,7 @@ export function useConnectionLifecycle({
         agentType,
         workingDir,
         sessionIdRef.current,
-        conversationIdRef.current,
-        routeOverrideRef.current,
-        ownerOperationIdRef.current,
-        connectionIntentRef.current,
-        retryObserverDiscoveryRef.current
+        conversationIdRef.current
       )
       .then(() => {
         if (!cancelled) {
@@ -370,14 +343,7 @@ export function useConnectionLifecycle({
     return () => {
       cancelled = true
     }
-  }, [
-    isActive,
-    autoConnectAllowed,
-    workingDir,
-    agentType,
-    connectionIntent,
-    retryObserverDiscovery,
-  ])
+  }, [isActive, workingDir, agentType])
 
   // Status-bar task for the two legs that precede a usable session:
   //   "preparing"  — the caller is resolving what to connect to (see `preparing`)
@@ -499,10 +465,6 @@ export function useConnectionLifecycle({
   useEffect(() => {
     isTransientUnmountRef.current = isTransientUnmount
   }, [isTransientUnmount])
-  const sharedSessionRef = useRef(sharedSession)
-  useEffect(() => {
-    sharedSessionRef.current = sharedSession
-  }, [sharedSession])
 
   // Clean up on unmount (e.g. tab closed): disconnect the ACP connection
   // so it doesn't leak, and remove lingering tasks.
@@ -530,15 +492,10 @@ export function useConnectionLifecycle({
           ...liveWorkRef.current,
           status: statusRef.current,
           isViewer: isViewerRef.current,
-          // Absent (`undefined` from a caller that has no shared-session
-          // field, or `null` when this root is not shared) is not a shared
-          // session. `!== null` treated `undefined` as shared and tore the
-          // owner down while background work was still live.
-          isSharedSession: sharedSessionRef.current != null,
           transientUnmount,
         })
       ) {
-        connDisconnectRef.current("provider_unmount").catch(() => {})
+        connDisconnectRef.current(true).catch(() => {})
       }
       // The active key names the view on screen, and this one is gone. Left
       // claimed, it would hold the busy owner kept running above out of both
@@ -556,82 +513,31 @@ export function useConnectionLifecycle({
   }, [removeTask, clearSelectorTask])
 
   const handleFocus = useCallback(() => {
-    // isActive alone still drives activity bookkeeping; auto-connect and
-    // focus-retry also require autoConnectAllowed (explicit reconnect is
-    // handleReconnect).
+    // Respect the caller's readiness gate — e.g. historical conversations
+    // set isActive=false until the session's external_id resolves, to
+    // avoid connecting with sessionId=undefined and orphaning context.
     if (!isActive) return
     touchActivity(contextKey)
-    if (!autoConnectAllowed) return
     if (!status || status === "disconnected" || status === "error") {
       setLastAutoConnectError(null)
-      // Same incarnation stamp as auto-connect so focus-retry cold reconnect
-      // cannot create an unstamped detached process that close cannot reap.
-      connConnect(
-        agentType,
-        workingDir,
-        sessionId,
-        conversationId,
-        delegationRouteOverride,
-        ownerOperationIdRef.current,
-        connectionIntentRef.current,
-        retryObserverDiscoveryRef.current
-      ).catch((e: unknown) => {
-        if (!isExpectedConnectError(e)) {
-          console.error("[ConnLifecycle] connect:", e)
+      connConnect(agentType, workingDir, sessionId, conversationId).catch(
+        (e: unknown) => {
+          if (!isExpectedConnectError(e)) {
+            console.error("[ConnLifecycle] connect:", e)
+          }
         }
-      })
+      )
     }
   }, [
     isActive,
-    autoConnectAllowed,
     agentType,
     workingDir,
     sessionId,
     conversationId,
-    delegationRouteOverride,
     status,
     connConnect,
     contextKey,
     touchActivity,
-  ])
-
-  // Explicit reconnect: uses stored session identity; does not touch the
-  // prompt queue or conversation status. Independent of autoConnectAllowed.
-  // Contract: never reject to callers (surface uses void handleReconnect()).
-  // Failures project through autoConnectError like auto-connect/focus, and
-  // do not schedule a retry — reconnect remains an explicit user action.
-  // Preserves the current connectionIntent / retryObserverDiscovery.
-  const handleReconnect = useCallback(async () => {
-    setLastAutoConnectError(null)
-    try {
-      await connConnect(
-        agentType,
-        workingDir,
-        sessionId,
-        conversationId,
-        delegationRouteOverride,
-        ownerOperationIdRef.current,
-        connectionIntentRef.current,
-        retryObserverDiscoveryRef.current
-      )
-    } catch (e: unknown) {
-      setLastAutoConnectError({
-        contextKey: contextKeyRef.current,
-        agentType,
-        message: normalizeErrorMessage(e),
-      })
-      if (!isExpectedConnectError(e)) {
-        console.error("[ConnLifecycle] reconnect:", e)
-      }
-      // Consume rejection — do not rethrow or schedule retry.
-    }
-  }, [
-    agentType,
-    workingDir,
-    sessionId,
-    conversationId,
-    delegationRouteOverride,
-    connConnect,
   ])
 
   // Why connecting failed, for the composer's inline banner. The auto-connect's
@@ -653,6 +559,13 @@ export function useConnectionLifecycle({
           ? (publishedConnectError.detail ?? publishedConnectError.title)
           : null
 
+  // How many of this surface's sends went to the backend and are still
+  // waiting for its answer (`acp_prompt` returns once the prompt is admitted
+  // and sent, or refused). Counted rather than flagged: a second send can
+  // overlap the first's answer.
+  const [sendsInFlight, setSendsInFlight] = useState(0)
+  const admitting = sendsInFlight > 0 && status === "connected"
+
   // sendPrompt, connCancel, connRespondPermission are stable (depend
   // only on actions + contextKey), so these callbacks are effectively stable.
   const handleSend = useCallback(
@@ -663,81 +576,60 @@ export function useConnectionLifecycle({
         folderId?: number | null
         conversationId?: number | null
         clientMessageId?: string | null
+        rewind?: PromptRewindTarget | null
+        onRewindRefused?: (reason: string) => void
+        onNotSent?: () => void
         onTurnInProgress?: () => void
-        onContinuationWaiting?: () => void
-        onDelegateViewerOnly?: () => void
         onSendFailed?: (error: unknown) => void
-        /** Called only after broker queue admission is authoritative. */
-        onPromptAdmitted?: (result: PromptEnqueueResult | null) => void
+        promptHandle?: PromptHandle | null
+        onRerouted?: (held: HeldPrompt) => void
+        onPromptDenied?: (error: PromptDeniedError) => void
       }
-    ): Promise<PromptEnqueueResult | null> => {
+    ) => {
       touchActivity(contextKey)
       const onTurnInProgress = opts?.onTurnInProgress
-      const onContinuationWaiting = opts?.onContinuationWaiting
-      const onViewerOnly =
-        opts?.onDelegateViewerOnly ??
-        (() => onDelegateViewerOnlyRef.current?.())
       const onSendFailed = opts?.onSendFailed
-      const onPromptAdmitted = opts?.onPromptAdmitted
-      const traceStartedAt = performance.now()
-      const traceIdentity = {
-        contextKey,
-        ...(connectionId ? { connectionId } : {}),
-        ...(opts?.conversationId != null
-          ? { conversationId: opts.conversationId }
-          : {}),
-        ...(opts?.clientMessageId
-          ? { clientMessageId: opts.clientMessageId }
-          : {}),
+      // Counted from when the prompt goes to the backend, not while it waits
+      // for a mode or option change: a stop before then would not reach it.
+      let dispatched = false
+      const onDispatch = () => {
+        dispatched = true
+        setSendsInFlight((count) => count + 1)
       }
-      recordFrontendTurnTrace({
-        phase: "send_started",
-        ...traceIdentity,
-      })
+      // Returned (handled: it never rejects) so a draft's first send can hold
+      // its selector lock until the prompt was acknowledged or failed.
       return (async () => {
-        const currentModeId = modeIdRef.current
-        if (modeId && modeId !== currentModeId) {
-          await connSetMode(modeId)
-          // Optimistically track selected mode to avoid duplicate set_mode
-          // calls before CurrentModeUpdate arrives from the agent.
-          modeIdRef.current = modeId
+        try {
+          const currentModeId = modeIdRef.current
+          if (modeId && modeId !== currentModeId) {
+            await connSetMode(modeId)
+            // Optimistically track selected mode to avoid duplicate set_mode
+            // calls before CurrentModeUpdate arrives from the agent.
+            modeIdRef.current = modeId
+          }
+          if (!(await sendPrompt(draft.blocks, { ...opts, onDispatch }))) {
+            opts?.onNotSent?.()
+          }
+        } finally {
+          // Answered (sent, held, refused or failed): no longer admitting.
+          if (dispatched) setSendsInFlight((count) => Math.max(0, count - 1))
         }
-        const result = await sendPrompt(draft.blocks, {
-          folderId: opts?.folderId,
-          conversationId: opts?.conversationId,
-          clientMessageId: opts?.clientMessageId,
-          promptContext: {
-            visibleText: draft.displayText,
-            locale: getCurrentEffectiveAppLocale(),
-          },
-        })
-        recordFrontendTurnTrace({
-          phase: "send_completed",
-          ...traceIdentity,
-          elapsedMs: performance.now() - traceStartedAt,
-          outcome: "success",
-        })
-        onPromptAdmitted?.(result)
-        return result
       })().catch((e: unknown) => {
-        const outcome =
-          e instanceof ContinuationWaitingError
-            ? "continuation_waiting"
-            : e instanceof TurnBusyError
-              ? "turn_busy"
-              : isDelegateViewerOnlyRejection(e)
-                ? "viewer_only"
-                : "failed"
-        recordFrontendTurnTrace({
-          phase: "send_completed",
-          ...traceIdentity,
-          elapsedMs: performance.now() - traceStartedAt,
-          outcome,
-        })
-        if (e instanceof ContinuationWaitingError) {
-          onContinuationWaiting?.()
-          if (conn.sharedSession) throw e
-          return null
+        if (e instanceof RewindRefusedError && opts?.onRewindRefused) {
+          opts.onRewindRefused(e.reason)
+          return
+        }
+        // Admitted, then held for later because a turn was in flight: queue
+        // the held prompt. Ahead of the busy check, as the rejection IS the
+        // busy one for a caller that does not take held prompts.
+        const held = heldPromptOf(e)
+        if (held && opts?.onRerouted) {
+          opts.onRerouted(held)
+          return
+        }
+        if (e instanceof PromptDeniedError && opts?.onPromptDenied) {
+          opts.onPromptDenied(e)
+          return
         }
         if (e instanceof TurnBusyError) {
           // A turn was already in flight on the connection (another
@@ -745,13 +637,7 @@ export function useConnectionLifecycle({
           // observed yet). Not an error — the draft is re-queued by the caller
           // so it auto-sends when the current turn finishes.
           onTurnInProgress?.()
-          if (conn.sharedSession) throw e
-          return null
-        }
-        if (isDelegateViewerOnlyRejection(e)) {
-          onViewerOnly()
-          if (conn.sharedSession) throw e
-          return null
+          return
         }
         if (e instanceof ConversationMovedError) {
           // The conversation was moved to another project and this connection
@@ -772,9 +658,14 @@ export function useConnectionLifecycle({
           })
           void useAppWorkspaceStore.getState().refreshConversations()
           onSendFailed?.(e)
-          return null
+          return
         }
         console.error("[ConnLifecycle] sendPrompt:", e)
+        // The composer already cleared itself (sends are fire-and-forget), so
+        // without a toast a failed send — an oversized body 413'd by the
+        // server, a hydration failure, a network drop — looks like the message
+        // simply vanished. Surface the failure; prefer the structured backend
+        // message over a bare stringification.
         const appError = extractAppCommandError(e)
         const message =
           appError?.message ??
@@ -786,36 +677,22 @@ export function useConnectionLifecycle({
         })
         // Let the caller settle its optimistic state (roll back the phantom
         // user turn, drop out of awaiting_persist so the queue keeps
-        // flushing). Runs after the notification so the state rollback can't hide
+        // flushing). Runs after the toast so the state rollback can't hide
         // the failure.
         onSendFailed?.(e)
-        if (conn.sharedSession) throw e
-        return null
       })
     },
-    [
-      connSetMode,
-      sendPrompt,
-      contextKey,
-      connectionId,
-      touchActivity,
-      t,
-      conn.sharedSession,
-    ]
+    [connSetMode, sendPrompt, contextKey, touchActivity, t]
   )
 
   const handleCancel = useCallback(() => {
-    connCancel().catch((e: unknown) => {
-      if (isDelegateViewerOnlyRejection(e)) {
-        onDelegateViewerOnlyRef.current?.()
-        return
-      }
+    connCancel().catch((e: unknown) =>
       console.error("[ConnLifecycle] cancel:", e)
-    })
+    )
   }, [connCancel])
 
   const handleSetConfigOption = useCallback(
-    (configId: string, valueId: string) => {
+    (configId: string, valueId: string, opts?: { saveAsDefault?: boolean }) => {
       // The connection here still belongs to another agent (a draft mid-switch,
       // or one whose new pick could not connect), so the options on screen are
       // the selected agent's cached ones. Applying the edit would hand the
@@ -824,13 +701,9 @@ export function useConnectionLifecycle({
       // no connection here at all.
       if (connAgentType != null && connAgentType !== agentType) return
       touchActivity(contextKey)
-      connSetConfigOption(configId, valueId).catch((e: unknown) => {
-        if (isDelegateViewerOnlyRejection(e)) {
-          onDelegateViewerOnlyRef.current?.()
-          return
-        }
+      connSetConfigOption(configId, valueId, opts).catch((e: unknown) =>
         console.error("[ConnLifecycle] setConfigOption:", e)
-      })
+      )
     },
     [agentType, connAgentType, connSetConfigOption, contextKey, touchActivity]
   )
@@ -852,10 +725,10 @@ export function useConnectionLifecycle({
     selectorsLoading,
     autoConnectError,
     handleFocus,
-    handleReconnect,
     handleSend,
     handleSetConfigOption,
     handleCancel,
     handleRespondPermission,
+    admitting,
   }
 }

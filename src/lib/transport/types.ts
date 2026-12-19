@@ -24,16 +24,6 @@ export type AttachDetachReason =
   | "connection_gone"
   | "lagged"
   | "server_shutdown"
-  | "generation_stale"
-  | "lease_missing"
-  | "lease_expired"
-  | "session_replaced"
-
-/**
- * Recoverable attach-protocol errors. Distinct from `AttachDetachReason`:
- * the live agent connection stays up and the client may retry.
- */
-export type AttachErrorCode = "snapshot_budget_exceeded" | "oversized_frame"
 
 /**
  * Per-subscription callbacks delivered by `EventStream.attach`. Exactly one
@@ -46,15 +36,9 @@ export type AttachErrorCode = "snapshot_budget_exceeded" | "oversized_frame"
  */
 export interface AttachHandlers {
   onSnapshot(snapshot: LiveSessionSnapshot, eventSeq: number): void
-  onReplay(
-    events: EventEnvelope[],
-    highWaterSeq: number,
-    /** Cursor sent on the attach that produced this replay; absent is untrusted. */
-    resumedFromSeq?: number
-  ): void
+  onReplay(events: EventEnvelope[], highWaterSeq: number): void
   onEvent(envelope: EventEnvelope): void
   onDetached(reason: AttachDetachReason): void
-  onAttachError(code: AttachErrorCode, retryable: boolean): void
 }
 
 export interface AttachOptions {
@@ -65,14 +49,6 @@ export interface AttachOptions {
    * too large or the cursor is older than the ring buffer.
    */
   sinceSeq?: number
-  /**
-   * `cold` always requests a full snapshot after WS reconnect (omit
-   * `since_seq` on the wire). Default `resume` re-attaches with the
-   * running cursor so the server can replay from `lastAppliedSeq`.
-   */
-  reconnectMode?: "resume" | "cold"
-  /** Lease/generation fence for a broker-managed shared root session. */
-  shared?: { generation: number; leaseId: string }
 }
 
 export interface EventStreamSubscription {
@@ -117,12 +93,11 @@ export interface CallOptions {
    */
   timeoutMs?: number
   /**
-   * Caller-owned abort signal. WebTransport maps pre-/mid-fetch aborts
-   * to a DOM `AbortError` (distinct from the internal timeout's
-   * `Error("Request timed out")`). Tauri and remote-desktop check
-   * `throwIfAborted()` before dispatch only — they cannot cancel an
-   * already-dispatched IPC command; callers must send guarded
-   * `cancel_reference_search` and reject late results by generation.
+   * Cancels the call: WebTransport aborts the request (it rejects with the
+   * signal's reason), freeing its connection — a browser has only a few
+   * per host, and a long-poll nobody waits for any more would hold one
+   * until it answers. The Tauri and remote-desktop transports ignore this
+   * (their calls hold no browser connection).
    */
   signal?: AbortSignal
 }

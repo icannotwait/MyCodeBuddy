@@ -10,6 +10,7 @@ import {
 } from "react"
 import Link from "next/link"
 import {
+  DraftingCompass,
   Crosshair,
   Eye,
   FolderSync,
@@ -20,6 +21,7 @@ import {
   Map as MapIcon,
   Menu,
   MessagesSquare,
+  Puzzle,
   SquarePen,
   Zap,
   type LucideIcon,
@@ -31,6 +33,7 @@ import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useSidebarContext } from "@/contexts/sidebar-context"
 import { useTabActions } from "@/contexts/tab-context"
 import { useAutomationsView } from "@/contexts/automations-view-context"
+import { useHarnessView } from "@/contexts/harness-view-context"
 import { useTasksView } from "@/contexts/tasks-view-context"
 import { useWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { useFolderTabsStore } from "@/stores/folder-tabs-store"
@@ -38,6 +41,14 @@ import {
   SidebarConversationList,
   type SidebarConversationListHandle,
 } from "@/components/conversations/sidebar-conversation-list"
+import { HarnessUpdatesBadge } from "@/components/harness/harness-updates-badge"
+import { ExtensionIcon } from "@/components/extensions/extension-icon"
+import {
+  ExtensionNavBadge,
+  ExtensionNavVisibilityItems,
+  ExtensionSidebarNavRows,
+} from "@/components/extensions/nav-rows"
+import { LabelWithHint } from "@/components/layout/label-with-hint"
 import { Button } from "@/components/ui/button"
 import {
   DropdownMenu,
@@ -65,6 +76,7 @@ import {
   loadNavItemVisibility,
   loadTagFilter,
   saveTagFilter,
+  loadShowAssistant,
   loadShowCompleted,
   loadShowRecent,
   loadShowWorktrees,
@@ -72,13 +84,16 @@ import {
   loadSectionOrder,
   moveSectionInOrder,
   saveNavItemVisibility,
+  saveShowAssistant,
   saveShowCompleted,
   saveShowRecent,
   saveShowWorktrees,
   saveSortMode,
   saveSectionOrder,
+  withExtensionNavItem,
   DEFAULT_SECTION_ORDER,
   SIDEBAR_NAV_ITEM_IDS,
+  type ExtensionNavItemKey,
   type SidebarNavItemId,
   type SidebarNavItemVisibility,
   type SidebarSectionId,
@@ -98,6 +113,11 @@ import {
 } from "@/components/conversations/sidebar-tag-filter"
 import { SidebarSectionOrderControl } from "./sidebar-section-order-control"
 import { cn } from "@/lib/utils"
+import {
+  ExtensionSidebarView,
+  ExtensionSidebarViewItems,
+  useActiveExtensionSidebarView,
+} from "@/components/extensions/mounts/sidebar-views"
 
 // Keyboard-shortcut hint at the trailing edge of the New chat row.
 // Mirrors the folder count badge exactly — same chip (0.9375rem height,
@@ -123,12 +143,13 @@ const RECENT_HIDDEN: ReadonlySet<SidebarSectionId> = new Set(["recent"])
 
 // Icon per optional nav row. The visibility checkboxes in the view-options menu
 // carry the same glyph as the row they switch, so that group reads as a mirror
-// of the nav block rather than three bare labels.
+// of the nav block rather than a column of bare labels.
 const NAV_ITEM_ICONS: Record<SidebarNavItemId, LucideIcon> = {
   automations: Zap,
   tasks: ListTodo,
   forge: LayoutTemplate,
   canvas: MapIcon,
+  harness: DraftingCompass,
 }
 
 /**
@@ -140,15 +161,23 @@ const NAV_ITEM_ICONS: Record<SidebarNavItemId, LucideIcon> = {
  */
 function SidebarNavButton({
   icon: Icon,
+  leading,
   label,
   onClick,
   active,
+  hint,
   trailing,
 }: {
   icon: LucideIcon
+  /** Drawn in the icon's place (the personal agent's avatar). It takes the
+   *  icon's width in the row, whatever its own, so every label starts on
+   *  the same line. */
+  leading?: ReactNode
   label: string
   onClick: () => void
   active?: boolean
+  /** Small text after the label: what the page holds. */
+  hint?: string
   trailing?: ReactNode
 }) {
   return (
@@ -165,12 +194,26 @@ function SidebarNavButton({
         active && "bg-sidebar-primary/8"
       )}
     >
-      <Icon className="h-[0.875rem] w-[0.875rem] shrink-0 text-muted-foreground" />
-      <span className="truncate">{label}</span>
+      {leading ? (
+        <span className="flex w-[0.875rem] shrink-0 justify-center">
+          {leading}
+        </span>
+      ) : (
+        <Icon className="h-[0.875rem] w-[0.875rem] shrink-0 text-muted-foreground" />
+      )}
+      {hint ? (
+        <LabelWithHint label={label} hint={hint} />
+      ) : (
+        <span className="truncate">{label}</span>
+      )}
       {trailing}
     </button>
   )
 }
+
+// The assistants' badge lives with the assistants; the window title reads
+// it from here as before.
+export { useAssistantsBadge } from "@/components/personal-agent/use-assistants-badge"
 
 export function Sidebar() {
   const t = useTranslations("Folder.sidebar")
@@ -180,6 +223,7 @@ export function Sidebar() {
   const { openNewConversationTab, openChatModeTab } = useTabActions()
   const { unseenFailures } = useAutomationsView()
   const { attentionCount } = useTasksView()
+  const { updatesCount: harnessUpdates } = useHarnessView()
   const { routeId, setRoute, openConversations } = useWorkbenchRoute()
   const isMac = useIsMac()
   const { isMac: platformIsMac } = usePlatform()
@@ -187,17 +231,22 @@ export function Sidebar() {
   const { shortcuts } = useShortcutSettings()
   const isMobile = useIsMobile()
   const listRef = useRef<SidebarConversationListHandle>(null)
+  // An extension's sidebar view (plan §8.5), when one is chosen; always
+  // `null` while extensions are off.
+  const activeExtensionView = useActiveExtensionSidebarView()
   // On desktop the header's top-left is owned by the fixed window-chrome overlay
   // (sidebar toggle + remote); reserve exactly its width so the view controls
   // and drag region clear it. The reserve scales with the app zoom to track the
   // rem-sized overlay buttons. Mobile has no overlay (the sidebar is a Drawer).
   const leftReserve = leftChromeReserve(platformIsMac && isDesktop(), zoomLevel)
 
-  // `showCompleted` defaults OFF; `showWorktrees` and `showRecent` default ON
+  // `showCompleted` and `showAssistant` default OFF; `showWorktrees` and
+  // `showRecent` default ON
   // (the mount effect below reconciles a persisted override). Each initial
   // value matches its own default so the pre-hydration render doesn't flash as
   // the stored preference is applied.
   const [showCompleted, setShowCompleted] = useState(false)
+  const [showAssistant, setShowAssistant] = useState(false)
   const [showWorktrees, setShowWorktrees] = useState(true)
   const [showRecent, setShowRecent] = useState(true)
   // Empty = every nav row shown, which is also the hydrated default — so the
@@ -246,6 +295,7 @@ export function Sidebar() {
     // Hydrate from localStorage after mount to keep SSR/CSR markup consistent.
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setShowCompleted(loadShowCompleted())
+    setShowAssistant(loadShowAssistant())
     setShowWorktrees(loadShowWorktrees())
     setShowRecent(loadShowRecent())
     setNavItems(loadNavItemVisibility())
@@ -266,6 +316,11 @@ export function Sidebar() {
     saveShowCompleted(value)
   }, [])
 
+  const handleSetShowAssistant = useCallback((value: boolean) => {
+    setShowAssistant(value)
+    saveShowAssistant(value)
+  }, [])
+
   const handleSetShowWorktrees = useCallback((value: boolean) => {
     setShowWorktrees(value)
     saveShowWorktrees(value)
@@ -280,6 +335,17 @@ export function Sidebar() {
     (id: SidebarNavItemId, visible: boolean) => {
       setNavItems((prev) => {
         const next = { ...prev, [id]: visible }
+        saveNavItemVisibility(next)
+        return next
+      })
+    },
+    []
+  )
+
+  const handleSetExtensionNavItem = useCallback(
+    (key: ExtensionNavItemKey, visible: boolean) => {
+      setNavItems((prev) => {
+        const next = withExtensionNavItem(prev, key, visible)
         saveNavItemVisibility(next)
         return next
       })
@@ -437,6 +503,9 @@ export function Sidebar() {
                 clips overflow-x — 48 would start truncating longer localized
                 section names. */}
             <DropdownMenuContent align="end" className="min-w-56">
+              {/* The extensions' sidebar views (plan §8.5); nothing while
+                  extensions are off. */}
+              <ExtensionSidebarViewItems />
               {/* Five groups: what the list shows → which nav rows exist →
                   which tabs the window shows → how the list is sorted → how its
                   sections are stacked. The first group is the tag filter plus
@@ -481,6 +550,13 @@ export function Sidebar() {
                     {t("showCompleted")}
                   </DropdownMenuCheckboxItem>
                   <DropdownMenuCheckboxItem
+                    checked={showAssistant}
+                    onCheckedChange={handleSetShowAssistant}
+                    onSelect={(event) => event.preventDefault()}
+                  >
+                    {t("showAssistant")}
+                  </DropdownMenuCheckboxItem>
+                  <DropdownMenuCheckboxItem
                     checked={showWorktrees}
                     onCheckedChange={handleSetShowWorktrees}
                     onSelect={(event) => event.preventDefault()}
@@ -521,6 +597,12 @@ export function Sidebar() {
                       </DropdownMenuCheckboxItem>
                     )
                   })}
+                  {/* The extension pages' rows: under their own heading,
+                      kept while the extension is away. */}
+                  <ExtensionNavVisibilityItems
+                    visibility={navItems}
+                    onChange={handleSetExtensionNavItem}
+                  />
                 </DropdownMenuSubContent>
               </DropdownMenuSub>
               <DropdownMenuSeparator />
@@ -602,7 +684,7 @@ export function Sidebar() {
             "Navigation items" group — for a workspace that never uses one of
             them, this block is pure noise above the list. The routes stay
             reachable from the status bar's quick-actions menu either way.
-            All three close the mobile Drawer on the way out, like tapping a
+            They all close the mobile Drawer on the way out, like tapping a
             conversation card (handled by the list wrapper below) — otherwise the
             page they just opened stays hidden behind the sidebar. */}
         {isNavItemVisible(navItems, "automations") && (
@@ -671,6 +753,63 @@ export function Sidebar() {
             }}
           />
         )}
+        {isNavItemVisible(navItems, "harness") && (
+          <SidebarNavButton
+            icon={DraftingCompass}
+            label={t("harness")}
+            hint={t("harnessHint")}
+            active={routeId === "harness"}
+            onClick={() => {
+              if (isMobile) toggle()
+              // Opens on the section the page was last on: which one that is
+              // lives in HarnessViewProvider, not in the route.
+              setRoute("harness")
+            }}
+            trailing={
+              harnessUpdates > 0 ? (
+                // Updates waiting (not a failure): the To-dos chip's primary
+                // tint.
+                <HarnessUpdatesBadge
+                  count={harnessUpdates}
+                  className="ml-auto"
+                />
+              ) : null
+            }
+          />
+        )}
+        {/* Extension pages, after the built-in routes, one per extension by
+            id. The icon is the panel's own (a packaged image or a lucide
+            name), in the glyph's slot; the extension name follows the
+            title in grey unless the two are the same. */}
+        <ExtensionSidebarNavRows
+          visibility={navItems}
+          renderRow={({ row, active, onOpen }) => (
+            <SidebarNavButton
+              icon={Puzzle}
+              leading={
+                <ExtensionIcon
+                  icon={row.icon}
+                  extension={row.extension}
+                  fallback={Puzzle}
+                  className="h-[0.875rem] w-[0.875rem] shrink-0 text-muted-foreground"
+                />
+              }
+              label={row.title}
+              hint={row.hint ?? undefined}
+              active={active}
+              onClick={onOpen}
+              trailing={
+                row.badge ? (
+                  <ExtensionNavBadge
+                    count={row.badge.count}
+                    tone={row.badge.tone}
+                    className="ml-auto"
+                  />
+                ) : null
+              }
+            />
+          )}
+        />
       </div>
 
       {/* On mobile, clicking a conversation card auto-closes the Drawer */}
@@ -680,17 +819,34 @@ export function Sidebar() {
           isMobile
             ? (e) => {
                 const target = e.target as HTMLElement
-                if (target.closest("[data-conversation-id]")) {
+                // A conversation card, or an assistant on its group's row
+                // (`data-pa-roster-bot`, its set-up row too).
+                if (
+                  target.closest(
+                    "[data-conversation-id], [data-pa-roster-bot], [data-pa-roster-setup]"
+                  )
+                ) {
                   toggle()
                 }
               }
             : undefined
         }
       >
-        <SidebarTagFilterBar filter={tagFilter} onChange={handleSetTagFilter} />
+        {/* An extension's sidebar view takes the list's place (plan §8.5).
+            The list stays mounted, hidden by itself while the view shows,
+            so its scroll, expansion and `listRef` survive the switch. */}
+        {activeExtensionView ? (
+          <ExtensionSidebarView panelKey={activeExtensionView} />
+        ) : (
+          <SidebarTagFilterBar
+            filter={tagFilter}
+            onChange={handleSetTagFilter}
+          />
+        )}
         <SidebarConversationList
           ref={listRef}
           showCompleted={showCompleted}
+          showAssistant={showAssistant}
           showWorktrees={showWorktrees}
           showRecent={showRecent}
           sortMode={sortMode}

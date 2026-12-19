@@ -9,6 +9,8 @@ type TauriEventListenersWindow = {
   }
 }
 
+function ignorePayload() {}
+
 export class TauriTransport implements Transport {
   async call<T>(
     command: string,
@@ -16,14 +18,10 @@ export class TauriTransport implements Transport {
     options?: CallOptions
   ): Promise<T> {
     // Tauri invoke() has no client-side timeout — the IPC channel runs
-    // for as long as the command needs. `options.timeoutMs` is part
-    // of the Transport contract for web-mode parity, ignored here.
-    // Caller AbortSignal is checked only before dispatch: an already-
-    // dispatched IPC command cannot be physically aborted. Controllers
-    // must send guarded cancel commands and reject late results by
-    // generation.
-    options?.signal?.throwIfAborted()
-    void options?.timeoutMs
+    // for as long as the command needs. `options.timeoutMs` and
+    // `options.signal` are part of the Transport contract for web-mode
+    // parity, ignored here.
+    void options
     const { invoke } = await import("@tauri-apps/api/core")
     return invoke(command, args)
   }
@@ -45,6 +43,9 @@ export class TauriTransport implements Transport {
       handler(e.payload)
     })
     const releaseCallback = () => {
+      // A retained cleanup (or queued payload wrapper) can share this scope.
+      // Drop the subscriber explicitly; minifiers can inline cleanup factories.
+      handler = ignorePayload
       const internals = (window as unknown as TauriEventListenersWindow)
         .__TAURI_INTERNALS__
       internals?.unregisterCallback?.(handlerId)

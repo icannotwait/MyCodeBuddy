@@ -494,7 +494,7 @@ async fn runtime_fix_startup_loads_persisted_internal_binding() {
     let harness = open_harness(19).await;
     let binding = harness.authority.binding_of(&harness.token).unwrap();
     let external = uuid::Uuid::new_v4().to_string();
-    harness.conn.execute(Statement::from_sql_and_values(
+    harness.conn.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
         "INSERT INTO rt_internal_bindings (agent_type,external_id,room_id,binding_id,incarnation,reserved_root,running) VALUES ('codex',?,?,?,?,?,0)",
         vec![external.clone().into(), harness.room_id.to_string().into(),
@@ -780,7 +780,7 @@ async fn socket_receipt_survives_disconnect_after_durable_commit() {
     });
     paused.wait_until_entered().await;
     assert_eq!(authority.pending_handlers(), 1);
-    let row = harness.conn.query_one(Statement::from_sql_and_values(
+    let row = harness.conn.query_one_raw(Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
         "SELECT receipt_json,candidate_ref FROM rt_submissions WHERE room_id=? AND attempt_id=? AND submission_id=? AND sealed=1",
         vec![harness.room_id.to_string().into(), harness.attempt_id.to_string().into(), "socket-seal".into()],

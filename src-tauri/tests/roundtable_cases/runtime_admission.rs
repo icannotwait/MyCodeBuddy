@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use codeg_lib::acp::agent_process::roundtable_process_exec_count;
-use codeg_lib::acp::connection::{connection_channel_for_test, ConnectionCommand};
+use codeg_lib::acp::connection::{connection_channel, ConnectionCommand};
 use codeg_lib::acp::manager::ConnectionManager;
 use codeg_lib::acp::types::PromptInputBlock;
 use codeg_lib::auto_title::ConnectionPurpose;
@@ -272,7 +272,6 @@ async fn roundtable_policy_is_not_hidden_generation() {
             assert!(!state.purpose.is_hidden_generation());
             assert_eq!(state.owner_window_label, ROUNDTABLE_SERVICE_LABEL);
             assert!(state.conversation_id.is_none());
-            assert!(state.active_turn.is_none());
             drop(state);
             let attached = sink.attached.lock().expect("sink").clone();
             assert_eq!(attached.len(), 1);
@@ -307,7 +306,6 @@ async fn try_write_failure_does_not_mutate_turn() {
         assert!(guard.active_turn_generation.is_none());
         assert!(!guard.turn_in_flight);
         assert_eq!(guard.active_provider_turn_id.as_deref(), Some("keep"));
-        assert!(guard.active_turn.is_none());
         assert!(guard.conversation_id.is_none());
     }
 
@@ -350,7 +348,6 @@ async fn generation_is_updated_before_send() {
         assert!(state.active_turn_generation.is_none());
         assert!(!state.turn_in_flight);
         assert_eq!(state.active_provider_turn_id.as_deref(), Some("stale"));
-        assert!(state.active_turn.is_none());
         assert!(state.conversation_id.is_none());
     }
 
@@ -369,7 +366,6 @@ async fn generation_is_updated_before_send() {
         assert_eq!(state.active_turn_generation, Some(4));
         assert!(state.turn_in_flight);
         assert!(state.active_provider_turn_id.is_none());
-        assert!(state.active_turn.is_none());
         assert!(
             hook_inbox.lock().expect("inbox").try_recv().is_err(),
             "generation must be visible before permit.send"
@@ -383,15 +379,9 @@ async fn generation_is_updated_before_send() {
         ConnectionCommand::Prompt {
             blocks,
             user_message,
-            mark_awaiting_reply,
-            bypass_autonomous_hold,
-            turn_generation,
-            internal_suffix: _,
+            ..
         } => {
             assert!(user_message.is_none());
-            assert!(!mark_awaiting_reply);
-            assert!(!bypass_autonomous_hold);
-            assert_eq!(turn_generation, 4);
             assert!(matches!(
                 blocks.as_slice(),
                 [PromptInputBlock::Text { text }] if text == "turn"
@@ -499,7 +489,7 @@ async fn observer_close_does_not_reap_service() {
 
 #[tokio::test]
 async fn last_sender_drop_with_pending_permit() {
-    let (tx, mut rx, closed) = connection_channel_for_test::<u8>(1);
+    let (tx, mut rx, closed) = connection_channel::<u8>(1);
     let permit = tx.reserve_owned().await.expect("reserve");
     drop(tx);
     assert!(
@@ -516,7 +506,7 @@ async fn last_sender_drop_with_pending_permit() {
 
 #[tokio::test]
 async fn cancel_owned_reservation_releases_capacity() {
-    let (tx, _rx, _closed) = connection_channel_for_test::<u8>(1);
+    let (tx, _rx, _closed) = connection_channel::<u8>(1);
     let permit = tx.reserve_owned().await.expect("reserve");
     assert!(
         tx.try_reserve_owned().is_err(),

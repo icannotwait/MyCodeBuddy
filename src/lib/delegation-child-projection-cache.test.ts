@@ -1,4 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type Mock,
+} from "vitest"
 import type {
   ConversationChange,
   DbConversationDetail,
@@ -102,16 +110,16 @@ describe("mapSummaryToChildCardProjection", () => {
 })
 
 describe("DelegationChildProjectionCache", () => {
-  let fetchConversation: ReturnType<typeof vi.fn>
-  let getBackendKey: ReturnType<typeof vi.fn>
+  let fetchConversation: Mock<(id: number) => Promise<DbConversationDetail>>
+  let getBackendKey: Mock<() => string>
   let cache: DelegationChildProjectionCache
 
   beforeEach(() => {
-    fetchConversation = vi.fn()
-    getBackendKey = vi.fn(() => "backend-a")
+    fetchConversation = vi.fn<(id: number) => Promise<DbConversationDetail>>()
+    getBackendKey = vi.fn<() => string>(() => "backend-a")
     cache = new DelegationChildProjectionCache({
       fetchConversation: (id) => fetchConversation(id),
-      getBackendKey: () => getBackendKey() as string,
+      getBackendKey: () => getBackendKey(),
       maxSoftEntries: 4,
       maxConcurrent: 2,
     })

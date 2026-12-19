@@ -13,7 +13,6 @@ use crate::commands::conversations::{
 };
 use crate::db::test_helpers::{fresh_in_memory_db, seed_folder};
 use crate::models::agent::AgentType;
-use crate::models::ConversationStatePatch;
 use crate::web::event_bridge::EventEmitter;
 use crate::web::handlers::conversations::{
     update_conversation_status, UpdateConversationStatusParams,
@@ -26,13 +25,7 @@ async fn hook_emit_conversation_state_schedules() {
     let _guard = hook_test_lock().await;
     reset_schedule_calls();
 
-    let patch = ConversationStatePatch {
-        id: 1,
-        status: "pending_review".into(),
-        awaiting_reply_token: Some("tok".into()),
-        updated_at: chrono::Utc::now(),
-    };
-    emit_conversation_state(&EventEmitter::Noop, patch);
+    emit_conversation_state(&EventEmitter::Noop, 1, "pending_review".into());
 
     assert!(
         schedule_call_count() >= 1,
@@ -47,15 +40,13 @@ async fn hook_soft_delete_schedules() {
 
     let db = fresh_in_memory_db().await;
     let folder_id = seed_folder(&db, "/tmp/badge-hook-soft-delete").await;
-    let id = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None, None)
+    let id = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None)
         .await
         .expect("create conversation");
-    let coordinator = crate::auto_title::AutoTitleCoordinator::new_inert_for_test(db.conn.clone());
 
     delete_conversation_with_cleanup_core(
         &EventEmitter::Noop,
         &db.conn,
-        coordinator.as_ref(),
         &crate::acp::manager::ConnectionManager::new(),
         id,
     )
@@ -75,7 +66,7 @@ async fn hook_http_status_schedules() {
 
     let db = fresh_in_memory_db().await;
     let folder_id = seed_folder(&db, "/tmp/badge-hook-http-status").await;
-    let id = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None, None)
+    let id = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None)
         .await
         .expect("create conversation");
     let dir = tempfile::tempdir().expect("tempdir");
@@ -104,7 +95,7 @@ async fn hook_shared_status_notify_schedules() {
 
     let db = fresh_in_memory_db().await;
     let folder_id = seed_folder(&db, "/tmp/badge-hook-shared-status").await;
-    let id = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None, None)
+    let id = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None)
         .await
         .expect("create conversation");
 

@@ -148,6 +148,7 @@ function seed(input: {
           batchBoundaryPrefixHash: null,
           loadingOlderTurns: false,
           olderTurnsPrependEpoch: 0,
+          pendingCancelledTurnReports: null,
           pendingCleanup: false,
           pendingOutOfTurnContent: false,
           delegateSyncError: null,

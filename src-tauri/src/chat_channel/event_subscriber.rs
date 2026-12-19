@@ -354,7 +354,12 @@ async fn resolve_session_context(
         serde_json::from_value::<AgentType>(serde_json::Value::String(row.agent_type.clone()))
             .ok()
             .map(|agent| agent.to_string());
-    let parent = match row.parent_id {
+    // Only a delegation is a sub-session: an ask conversation's parent is the
+    // conversation it was asked from, but the user drives it like any root.
+    let delegation_parent = row
+        .parent_id
+        .filter(|_| row.kind == conversation::ConversationKind::Delegate);
+    let parent = match delegation_parent {
         Some(parent_id) => Some(ParentSession {
             conversation_id: parent_id,
             title: conversation::Entity::find_by_id(parent_id)
@@ -645,7 +650,7 @@ fn parse_acp_event(payload: &AcpEvent, lang: Lang) -> Option<(String, RichMessag
             "permission_request".to_string(),
             message_formatter::format_permission_request(tool_call, lang),
         )),
-        AcpEvent::UserPromptSent { text_preview } => Some((
+        AcpEvent::UserPromptSent { text_preview, .. } => Some((
             "user_prompt_sent".to_string(),
             message_formatter::format_user_prompt_sent(text_preview, lang),
         )),
@@ -795,12 +800,10 @@ mod permission_push_tests {
             seq: 1,
             connection_id: connection_id.into(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
-                mark_awaiting_reply: false,
-                termination_source: None,
-                provider_turn_id: None,
             },
         }
     }
@@ -827,6 +830,7 @@ mod permission_push_tests {
             connection_id: connection_id.into(),
             payload: AcpEvent::UserPromptSent {
                 text_preview: text.into(),
+                origin: None,
             },
         }
     }
@@ -854,7 +858,6 @@ mod permission_push_tests {
                         },
                     ],
                     is_secret: false,
-                    recovery: None,
                     allow_other: true,
                 }],
             },
@@ -1081,12 +1084,10 @@ mod permission_push_tests {
             seq: 1,
             connection_id: "c".into(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
-                mark_awaiting_reply: false,
-                termination_source: None,
-                provider_turn_id: None,
             },
         };
         process_envelope(
@@ -1132,12 +1133,10 @@ mod permission_push_tests {
             seq: 1,
             connection_id: "c".into(),
             payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
                 session_id: "s".into(),
                 stop_reason: "end_turn".into(),
                 agent_type: "claude_code".into(),
-                mark_awaiting_reply: false,
-                termination_source: None,
-                provider_turn_id: None,
             },
         };
         process_envelope(
@@ -2024,11 +2023,13 @@ mod permission_push_tests {
                 parent_tool_use_id: "tu-1".into(),
                 delegation_call_id: "call-1".into(),
                 assistant: Some(AssistantLink {
-                    id: 3,
+                    id: Some(3),
+                    bot_uid: None,
                     snapshot: AssistantRunSnapshot {
                         name: "Tester".into(),
                         agent_options: Default::default(),
                         instructions: String::new(),
+                        avatar: None,
                     },
                 }),
             }),

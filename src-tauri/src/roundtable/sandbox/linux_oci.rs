@@ -3237,7 +3237,7 @@ pub(super) fn prepare_spawn(
 pub(super) fn spawn_prepared(
     launch: PendingLaunch,
 ) -> RtResult<(SandboxInstance, tokio::process::Child)> {
-    let child = crate::acp::agent_process::spawn_attached_roundtable_oci(
+    let child = crate::roundtable::process::spawn_attached_roundtable_oci(
         &launch.runtime_path,
         &launch.args,
         &launch.bundle,
@@ -3251,7 +3251,7 @@ async fn control(profile: &QualifiedOciProfile, tail: &[&str]) -> RtResult<std::
     secure_directory(&profile.runtime_root.join("state"))?;
     let mut args = command_args(profile);
     args.extend(tail.iter().map(|arg| (*arg).to_owned()));
-    let mut child = crate::acp::agent_process::spawn_attached_roundtable_oci(
+    let mut child = crate::roundtable::process::spawn_attached_roundtable_oci(
         Path::new(&profile.runtime.absolute_path),
         &args,
         &profile.runtime_root,

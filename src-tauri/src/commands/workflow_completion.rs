@@ -13,12 +13,12 @@ use crate::acp::delegation::workflow::{
     resolve_design_self_review_txn, retry_completion_artifact_for_user_txn,
     CompletionMutationError, WorkflowStoreError,
 };
-use crate::acp::error::AcpError;
 use crate::app_error::{AppCommandError, AppErrorCode};
 use crate::db::entities::delegation_attention_request;
 use crate::db::AppDatabase;
 use chrono::Utc;
 use sea_orm::EntityTrait;
+use std::collections::BTreeMap;
 
 pub async fn completion_attention_parent_conversation_id(
     db: &AppDatabase,
@@ -60,7 +60,7 @@ pub async fn resolve_completion_decision_core(
         context.parent_conversation_id(),
         request.cas,
         request.outcome,
-        context.actor_identity(),
+        &context.actor_identity(),
     )
     .await;
     let result = match result {
@@ -120,7 +120,7 @@ pub async fn resolve_design_self_review_core(
         context.parent_conversation_id(),
         request.cas,
         request.outcome,
-        context.actor_identity(),
+        &context.actor_identity(),
     )
     .await;
     let result = match result {
@@ -157,11 +157,61 @@ async fn require_writable_completion_context(
 }
 
 fn map_workflow_store_error(error: WorkflowStoreError) -> AppCommandError {
-    let error = AcpError::from(error);
-    error.app_command_error().unwrap_or_else(|| {
-        AppCommandError::invalid_input(error.to_string())
-            .with_detail(error.code().unwrap_or("workflow_invalid"))
-    })
+    let code = error.code();
+    let message = error.to_string();
+    match error {
+        WorkflowStoreError::LegacyCompletionProtocolReadOnly => {
+            AppCommandError::new(AppErrorCode::LegacyCompletionProtocolReadOnly, message)
+                .with_detail(code)
+        }
+        WorkflowStoreError::UnsupportedCompletionProtocol { .. }
+        | WorkflowStoreError::UnsupportedCompletionProtocolHeader(_) => {
+            AppCommandError::new(AppErrorCode::UnsupportedCompletionProtocol, message)
+                .with_detail(code)
+        }
+        WorkflowStoreError::WorkflowV2Retired {
+            source_conversation_id,
+            successor_conversation_id,
+            can_create_simple_successor,
+        } => {
+            let mut params = BTreeMap::new();
+            if let Some(id) = source_conversation_id {
+                params.insert("source_conversation_id".into(), id.to_string());
+            }
+            if let Some(id) = successor_conversation_id {
+                params.insert("successor_conversation_id".into(), id.to_string());
+            }
+            params.insert(
+                "can_create_simple_successor".into(),
+                can_create_simple_successor.to_string(),
+            );
+            AppCommandError::new(AppErrorCode::WorkflowV2Retired, message)
+                .with_detail(code)
+                .with_i18n(code, params)
+        }
+        WorkflowStoreError::WorkflowIdentityCorrupt {
+            source_conversation_id,
+        } => {
+            let mut params = BTreeMap::new();
+            params.insert(
+                "source_conversation_id".into(),
+                source_conversation_id.to_string(),
+            );
+            AppCommandError::new(AppErrorCode::WorkflowIdentityCorrupt, message)
+                .with_detail(code)
+                .with_i18n(code, params)
+        }
+        WorkflowStoreError::CrossParent { .. } => {
+            AppCommandError::permission_denied(message).with_detail(code)
+        }
+        WorkflowStoreError::NotFound(_) | WorkflowStoreError::ParentNotFound(_) => {
+            AppCommandError::not_found(message).with_detail(code)
+        }
+        WorkflowStoreError::Persistence(_) => {
+            AppCommandError::database_error(message).with_detail(code)
+        }
+        other => AppCommandError::invalid_input(other.to_string()).with_detail(other.code()),
+    }
 }
 
 fn map_completion_mutation_error(error: CompletionMutationError) -> AppCommandError {
@@ -297,6 +347,15 @@ async fn desktop_completion_context(
 }
 
 #[cfg(feature = "tauri-runtime")]
+fn parse_conversation_id_from_label(label: &str) -> Option<i32> {
+    label
+        .strip_prefix("conversation-")?
+        .parse::<i32>()
+        .ok()
+        .filter(|id| *id > 0)
+}
+
+#[cfg(feature = "tauri-runtime")]
 fn desktop_completion_context_for_label(
     parent_conversation_id: i32,
     window_label: &str,
@@ -304,10 +363,10 @@ fn desktop_completion_context_for_label(
     if window_label == "main" {
         return Ok(CompletionMutationContext::authenticated(
             parent_conversation_id,
-            "desktop_main_window",
+            "desktop_main_window".to_string(),
         ));
     }
-    match crate::commands::conversation_popout::parse_conversation_id_from_label(window_label) {
+    match parse_conversation_id_from_label(window_label) {
         Some(window_root) if window_root == parent_conversation_id => {
             Ok(CompletionMutationContext::authenticated(
                 parent_conversation_id,

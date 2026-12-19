@@ -14,6 +14,7 @@ import {
 import { toErrorMessage } from "@/lib/app-error"
 import type { WorkTask, WorkTaskDraft } from "@/lib/types"
 import {
+  hasNothingToMerge,
   isAnotherTaskMerging,
   isDeferred,
   isMergeQueued,
@@ -23,8 +24,12 @@ import { TaskCancelDialog } from "./task-cancel-dialog"
 import { TaskCompleteDialog } from "./task-complete-dialog"
 import { TaskDeliverPrDialog } from "./task-deliver-pr-dialog"
 import { TaskDetailSheet } from "./task-detail-sheet"
-import { TaskEditorDialog } from "./task-editor-dialog"
+import {
+  TaskEditorDialog,
+  type TaskEditorSubmitFlags,
+} from "./task-editor-dialog"
 import { TaskFollowUpDialog } from "./task-follow-up-dialog"
+import { TaskGuideDialog } from "./task-guide-dialog"
 import { TaskMergeDialog } from "./task-merge-dialog"
 import { TaskRestartDialog, type TaskRestartKind } from "./task-restart-dialog"
 import { TaskScheduleDialog } from "./task-schedule-dialog"
@@ -40,6 +45,10 @@ interface UseTaskDialogsOptions {
   /** The project a NEW task starts in — the board's folder filter, or the aux
    *  panel's project. */
   defaultFolderId: number | null
+  /** A cancel, merge or delivery acts on the run its dialog was opened on
+   *  only — one run again since is refused. Off (the board): on the run
+   *  there is when it is sent. */
+  pinRuns?: boolean
 }
 
 export interface TaskDialogs {
@@ -71,10 +80,20 @@ export function useTaskDialogs({
   refetch,
   folderNames,
   defaultFolderId,
+  pinRuns = false,
 }: UseTaskDialogsOptions): TaskDialogs {
   const [editorOpen, setEditorOpen] = useState(false)
   const [editorTask, setEditorTask] = useState<WorkTask | null>(null)
   const [detailTaskId, setDetailTaskId] = useState<number | null>(null)
+  // The sheet is keyed by the last task it opened on: opening another task
+  // while one is shown (a task focus arriving on an open board) starts a
+  // fresh sheet, so the nested session drawer and its connection go with
+  // the old task; closing keeps the key, so the sheet still animates out.
+  const [detailSheetKey, setDetailSheetKey] = useState<number | null>(null)
+  const openDetail = useCallback((taskId: number) => {
+    setDetailTaskId(taskId)
+    setDetailSheetKey(taskId)
+  }, [])
   const [mergeTask, setMergeTask] = useState<WorkTask | null>(null)
   const [mergeOpen, setMergeOpen] = useState(false)
   // The merge dialog's counterpart for a task that changed nothing.
@@ -97,6 +116,10 @@ export function useTaskDialogs({
   // the restart's: the dialog seeds from it once per open.
   const [followUpTask, setFollowUpTask] = useState<WorkTask | null>(null)
   const [followUpOpen, setFollowUpOpen] = useState(false)
+  // "引导" from a card — guidance for a running agent. The drawer and the
+  // session viewer unfold their own box instead.
+  const [guideTask, setGuideTask] = useState<WorkTask | null>(null)
+  const [guideOpen, setGuideOpen] = useState(false)
   // Planning a to-do task's start — tracked by id so the dialog reads the live
   // row (a task claimed while it is open no longer accepts a plan).
   const [scheduleTaskId, setScheduleTaskId] = useState<number | null>(null)
@@ -118,6 +141,31 @@ export function useTaskDialogs({
         : (tasks.find((task) => task.id === mergeTask.id) ?? null),
     [tasks, mergeTask]
   )
+  // The LIVE row behind the open guide dialog: the box follows the task as it
+  // moves on while the user writes (see `GuideMode`) and never re-seeds from
+  // the row, so a fresh object per refetch costs it nothing. A row that left
+  // the list (deleted, archived out of view) leaves the one captured at the
+  // click, marked gone: nothing takes the text any more.
+  const guideLiveTask = useMemo(
+    () =>
+      guideTask == null
+        ? null
+        : (tasks.find((task) => task.id === guideTask.id) ?? null),
+    [tasks, guideTask]
+  )
+  // Whether the task behind the open complete dialog still has nothing to
+  // merge, read off the LIVE row. The dialog keeps the captured `completeTask`
+  // for the same reason the merge dialog does (its form re-seeds whenever that
+  // object changes — an unchecked "delete the worktree" would come back
+  // checked on any refetch); this is the one thing it needs from the live row:
+  // once the counters show changes (re-measured after a turn outside the task,
+  // or by the refused completion itself), completing is no longer on offer.
+  // A row that vanished from the list leaves the dialog to its own devices.
+  const completeStillApplies = useMemo(() => {
+    if (completeTask == null) return true
+    const live = tasks.find((task) => task.id === completeTask.id)
+    return live == null || hasNothingToMerge(live)
+  }, [tasks, completeTask])
   // The sheet renders the LIVE row from the provider so status flips (e.g.
   // merging → done) update in place while it is open.
   const detailTask = useMemo(
@@ -153,8 +201,8 @@ export function useTaskDialogs({
   }, [])
 
   const submitEditor = useCallback(
-    async (draft: WorkTaskDraft) => {
-      if (editorTask) await workTaskUpdate(editorTask.id, draft)
+    async (draft: WorkTaskDraft, flags?: TaskEditorSubmitFlags) => {
+      if (editorTask) await workTaskUpdate(editorTask.id, draft, flags)
       else await workTaskCreate(draft)
       setEditorOpen(false)
       void refetch()
@@ -193,6 +241,11 @@ export function useTaskDialogs({
     setFollowUpOpen(true)
   }, [])
 
+  const openGuide = useCallback((task: WorkTask) => {
+    setGuideTask(task)
+    setGuideOpen(true)
+  }, [])
+
   const openSchedule = useCallback((task: WorkTask) => {
     setScheduleTaskId(task.id)
     setScheduleOpen(true)
@@ -227,6 +280,7 @@ export function useTaskDialogs({
       onSchedule: () => openSchedule(task),
       onStopBackgroundWait: () =>
         void act(() => workTaskStopBackgroundWait(task.id)),
+      onGuide: () => openGuide(task),
     }),
     [
       act,
@@ -235,6 +289,7 @@ export function useTaskDialogs({
       openDeliver,
       openEdit,
       openFollowUp,
+      openGuide,
       openMerge,
       openRestart,
       openSchedule,
@@ -252,6 +307,7 @@ export function useTaskDialogs({
         onSubmit={submitEditor}
       />
       <TaskDetailSheet
+        key={detailSheetKey ?? undefined}
         open={detailTaskId != null}
         onOpenChange={(o) => {
           if (!o) setDetailTaskId(null)
@@ -278,16 +334,19 @@ export function useTaskDialogs({
           mergeTask != null && isAnotherTaskMerging(tasks, mergeTask)
         }
         alreadyQueued={mergeLiveTask != null && isMergeQueued(mergeLiveTask)}
+        expectRunSeq={pinRuns ? mergeTask?.run_seq : undefined}
       />
       <TaskCompleteDialog
         open={completeOpen}
         onOpenChange={setCompleteOpen}
         task={completeTask}
+        stillApplies={completeStillApplies}
       />
       <TaskDeliverPrDialog
         open={deliverOpen}
         onOpenChange={setDeliverOpen}
         task={deliverTask}
+        expectRunSeq={pinRuns ? deliverTask?.run_seq : undefined}
       />
       {/* Rendered after the sheet, like the transcript viewer: both portal to
           body and the later mount stacks above, so a cancel / restart asked
@@ -296,6 +355,7 @@ export function useTaskDialogs({
         open={cancelOpen}
         onOpenChange={setCancelOpen}
         task={cancelTask}
+        expectRunSeq={pinRuns ? cancelTask?.run_seq : undefined}
       />
       <TaskRestartDialog
         open={restartOpen}
@@ -307,6 +367,12 @@ export function useTaskDialogs({
         open={followUpOpen}
         onOpenChange={setFollowUpOpen}
         task={followUpTask}
+      />
+      <TaskGuideDialog
+        open={guideOpen}
+        onOpenChange={setGuideOpen}
+        task={guideLiveTask ?? guideTask}
+        gone={guideTask != null && guideLiveTask == null}
       />
       <TaskScheduleDialog
         open={scheduleOpen && scheduleTask != null}
@@ -328,7 +394,7 @@ export function useTaskDialogs({
   return {
     act,
     handlersFor,
-    openDetail: setDetailTaskId,
+    openDetail,
     openNewTask,
     dialogs,
   }

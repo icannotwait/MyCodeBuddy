@@ -13,24 +13,15 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
+  useState,
   type ReactNode,
 } from "react"
 import { useTranslations } from "next-intl"
-import { getEventStream } from "@/lib/platform"
-import { getTransport, isRemoteDesktopMode } from "@/lib/transport"
-import { subscribeDesktopAcpEvents } from "@/lib/transport/desktop-acp-events"
-import { EventIngestor, prepareEventEnvelope } from "@/lib/acp/event-ingestor"
-import { recordFrontendTurnTrace } from "@/lib/acp/frontend-turn-trace"
-import {
-  getStreamingPerformanceConfig,
-  initializeStreamingPerformanceConfig,
-  __resetStreamingPerformanceConfigForTests,
-} from "@/lib/acp/streaming-performance-config"
-import type { LiveTranscriptFrameSink } from "@/stores/live-transcript-store"
+import { subscribe, getEventStream } from "@/lib/platform"
 import type {
-  AttachErrorCode,
   AttachHandlers,
   EventStreamSubscription,
 } from "@/lib/transport/types"
@@ -44,117 +35,45 @@ import {
   toolStatusUnsettled,
 } from "@/lib/tool-call-lifecycle"
 import {
-  accumulateRequestUsage,
-  EMPTY_REQUEST_USAGE,
-  resolveRequestUsageSample,
-} from "@/lib/request-usage-speed"
-import {
-  createRequestTokenEstimator,
-  discardEstimatedRequest,
-  hasUnsettledEstimatedRequest,
-  observeEstimatedDelta,
-  observeEstimatedSnapshot,
-  replaceEstimatorFromHydration,
-  settleEstimatedRequest,
-  type EstimatorHydrationSeed,
-  type EstimatorObservation,
-  type RequestTokenEstimatorState,
-} from "@/lib/request-token-estimator"
-import {
-  aliasRequestUsageIds,
-  publishRequestUsage,
-} from "@/lib/request-usage-live"
-import {
-  continuationFailureI18nKey,
-  isContinuationFailureCode,
-} from "@/lib/continuation-waiting"
-import {
   acpConnect,
-  acpConnectOrAttach,
+  acpCursorTrustWorkspace,
   acpGetAgentStatus,
-  acpPrompt,
+  acpPromptOutcome,
   acpSetMode,
   acpSetConfigOption,
+  acpSetComposerMode,
   acpGoalControl,
   acpCancel,
-  acpCancelQueuedPrompt,
   acpRespondPermission,
   acpAnswerQuestion,
   acpAnswerPlanApproval,
   acpDisconnect,
-  acpReleaseLease,
-  acpTerminateSharedSession,
   acpTouchConnection,
   acpGetSessionSnapshot,
   acpFindConnectionForConversation,
-  acpGetDesktopDeliveryCapabilities,
-  acpGetEventMetrics,
-  acpReplayStreamingPerfFixture,
-  getSystemRenderingSettings,
   openSettingsWindow,
-  type AcpDisconnectLease,
-  type AcpDisconnectOrigin,
+  type PromptRewindTarget,
 } from "@/lib/api"
-import {
-  getSharedClientIdentity,
-  newSharedRequestId,
-} from "@/lib/acp/shared-session-client"
-import {
-  getTransferFence,
-  isFrontendDisconnectSuppressed,
-  isTransferringOut,
-  leaseArgsForDisconnect,
-  markMainReleased,
-  registerPopoutAcpBridge,
-} from "@/lib/conversation-popout-acp-bridge"
-import {
-  streamingPerfRecorder,
-  type PerfRateProfile,
-} from "@/lib/perf/streaming-perf-recorder"
-import {
-  downloadStreamingPerfReport,
-  extractWebviewVersion,
-  GROK_RICH_V1_EXPECTED_EVENTS,
-  GROK_RICH_V1_EXPECTED_TEXT_SHA256,
-  legacyStreamingPerformanceFlags,
-  type StreamingPerfReport,
-} from "@/lib/perf/streaming-perf-report"
 import { denormalizeSnapshot } from "@/lib/snapshot-denormalize"
-import {
-  filterSessionConfigOptions,
-  isHiddenSessionConfigOptionId,
-} from "@/lib/session-config-filter"
 import { buildDelegationSeedEnvelopes } from "@/lib/delegation-seed"
-import { reduceToolWatchdogProjection as reduceToolWatchdogProjectionMap } from "@/lib/tool-watchdog-projection"
-import { isNewerDiagnostic as isNewerDiagnosticProjection } from "@/lib/tool-watchdog-diagnostic"
 import {
-  extractAppCommandError,
-  toLocalizedErrorMessage,
-} from "@/lib/app-error"
-import {
-  CONNECTION_NOT_FOUND_CODE,
   isConnectionBusy,
   isConnectionGoneError,
 } from "@/lib/connection-teardown"
 import {
-  completeLiveTranscriptTurn,
-  enterOwnerPreserve,
   getConversationIdByExternalIdFromStore,
-  getUserStopFenceToken,
-  hasCurrentUserStopTurnOwnership,
-  isStaleUserStopEnvelope,
-  isUserStopNoCoordinatorCompletion,
-  markUserStopNoCoordinatorCompletion,
-  noteUserStopTurnOwnership,
-  resolveRuntimeConversationIdForOwnership,
   useConversationRuntimeStore,
 } from "@/stores/conversation-runtime-store"
-import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import {
+  delegatesPermission,
+  delegatesPlan,
+  delegatesQuestion,
+} from "@/lib/ask-delegate"
 import type {
   AgentType,
   AcpAgentStatus,
   AcpEvent,
-  AcpEventDeliverySource,
+  AskDelegate,
   ActiveDelegationState,
   AsyncTaskDelta,
   AsyncTaskRecord,
@@ -164,8 +83,6 @@ import type {
   ConnectionStatus,
   ContentBlock,
   ConversationConnectionInfo,
-  DelegationRoutePolicy,
-  DelegationRouteSnapshot,
   EventEnvelope,
   PlanEntryInfo,
   PermissionOptionInfo,
@@ -175,32 +92,21 @@ import type {
   PlanApprovalAnswer,
   SessionConfigKindInfo,
   SessionConfigOptionInfo,
+  SessionConfigSelectOptionInfo,
   SessionFailureRecord,
   SessionModeStateInfo,
   SessionUsageUpdateInfo,
-  MessageTurn,
   PromptCapabilitiesInfo,
-  AcceptedConnectionFrame,
-  AcceptedEventFrame,
-  DesktopAcpEventBatch,
-  DesktopDeliveryCapabilities,
-  DesktopDeliveryFailure,
-  SequenceGap,
-  AcpPromptContext,
+  PromptHandle,
   PromptInputBlock,
   RemoteControlInfo,
   ToolApprovalInfo,
   ToolCallImageWire,
-  SnapshotTruncation,
-  TurnOutcome,
   UserMessageBlock,
-  PromptEnqueueResult,
-  AcpConnectOrAttachResponse,
-  SharedSessionPhase,
 } from "@/lib/types"
 import {
   dismissSessionFailures,
-  hasSettleableRetryIncident,
+  hasActiveRetryIncident,
   knownSessionFailureActions,
   latestActiveTerminalFailure,
   mergeSessionFailures,
@@ -211,12 +117,6 @@ import {
   type SessionFailureAction,
   type SessionFailureSettleScope,
 } from "@/lib/session-failures"
-import type {
-  SharedActiveTurn,
-  SharedQueuedPrompt,
-  SharedSessionPhaseView,
-  SnapshotPatch,
-} from "@/lib/snapshot-denormalize"
 import {
   adoptUnknownAsyncTasks,
   mergeAsyncTasks,
@@ -232,6 +132,7 @@ import { presentSessionNotice, splitHeadline } from "@/lib/session-notices"
 import { presentPluginLoadFailures } from "@/lib/plugin-load-failures"
 import {
   acpErrorNotifiesDesktop,
+  cursorUntrustedFolder,
   isFailedTurnVerdict,
   isTurnFailureCode,
   rejectedPromptText,
@@ -239,7 +140,12 @@ import {
   type AcpErrorLevel,
 } from "@/lib/acp-error-presentation"
 import { dismissNotification, notify, type NotifyAction } from "@/lib/notify"
-import { useAlertContext, type AlertAction } from "@/contexts/alert-context"
+import {
+  admittedOrThrow,
+  PermissionAnswerRefusedError,
+  promptSendArgs,
+} from "@/lib/extensions/acp-compat"
+import type { SnapshotPatch } from "@/lib/snapshot-denormalize"
 import {
   appendLiveToolRawOutput,
   replaceLiveToolRawOutput,
@@ -254,7 +160,6 @@ import {
   CONNECTION_KEEPALIVE_INTERVAL_MS,
   IDLE_SWEEP_INTERVAL_MS,
 } from "@/lib/constants"
-import { sendSystemNotification } from "@/lib/notification"
 import {
   notifyDesktop,
   withDesktopNotificationsSuppressed,
@@ -271,12 +176,20 @@ import {
 } from "@/lib/window-attention"
 import {
   getSavedPrefsForConnect,
-  saveModePreference,
   saveConfigPreference,
 } from "@/lib/selector-prefs-storage"
 import { rememberAdvertisedCommands } from "@/lib/advertised-commands-store"
+import { blockingPrompts } from "@/lib/blocking-prompts"
+import {
+  buildAttentionIndex,
+  EMPTY_ATTENTION_INDEX,
+  sameAttentionIndex,
+  type AttentionCandidate,
+  type AttentionIndex,
+} from "@/lib/conversation-attention"
 import { rememberModelLabels } from "@/lib/model-label-store"
 import { useActiveFolder } from "@/contexts/active-folder-context"
+import { noteTurnFailure } from "@/lib/usage-limits/turn-failures"
 
 /**
  * A session id we are willing to interpolate into a shell command we hand the
@@ -322,6 +235,11 @@ export interface ToolCallInfo {
   images: ToolCallImage[]
 }
 
+type PermissionToolContext = Pick<
+  ToolCallInfo,
+  "tool_call_id" | "title" | "kind" | "raw_input" | "meta"
+>
+
 export interface PendingPermission {
   request_id: string
   tool_call: unknown
@@ -339,29 +257,6 @@ export interface PendingUserMessage {
   blocks: UserMessageBlock[]
 }
 
-/** Build the runtime user turn shared by live and snapshot viewer projection. */
-export function buildUserTurnFromMessageBlocks(
-  messageId: string,
-  blocks: UserMessageBlock[]
-): MessageTurn {
-  const contentBlocks: ContentBlock[] = blocks.map((block) =>
-    block.type === "image"
-      ? {
-          type: "image",
-          data: block.data,
-          mime_type: block.mime_type,
-          uri: null,
-        }
-      : { type: "text", text: block.text }
-  )
-  return {
-    id: messageId,
-    role: "user",
-    blocks: contentBlocks,
-    timestamp: new Date().toISOString(),
-  }
-}
-
 export interface PendingQuestion {
   tool_call_id: string
   question: string
@@ -374,11 +269,27 @@ export interface ClaudeApiRetryState {
   error: string | null
   errorStatus: number | null
   retryDelayMs: number | null
-  /** Whether this agent reports an error cause for retry events. */
+  /**
+   * Whether the SOURCE reports error text for a retry at all — not whether this
+   * particular record carries it.
+   *
+   * Claude's `api_retry` and codex's `_meta.codex.error` both do, and a missing
+   * `error` there means "we didn't catch the cause this time", which is what
+   * `claudeApiRetry.fallbackError` covers. pi (#525) reports no cause at any
+   * time — only the counters — so the fallback would assert an authentication
+   * failure that never happened. False makes the banner render from the
+   * counters alone instead of inventing a reason.
+   */
   reportsError: boolean
 }
 
 export type LiveContentBlock =
+  /**
+   * `parentToolUseId`: subagent attribution (claude-agent-acp ≥0.63,
+   * `_meta.claudeCode.parentToolUseId`). Parented text/thinking belongs to
+   * the live Agent capsule of that tool call — the runtime store routes it
+   * out of the main thread. `undefined` = main-thread content.
+   */
   | { type: "text"; text: string; parentToolUseId?: string }
   | { type: "thinking"; text: string; parentToolUseId?: string }
   | { type: "plan"; entries: PlanEntryInfo[] }
@@ -435,17 +346,6 @@ export interface LiveMessage {
   role: "assistant" | "tool"
   content: LiveContentBlock[]
   startedAt: number
-  /**
-   * Active tool calls the attach snapshot did not include. `0` or absent
-   * when this message was not hydrated from a truncated snapshot.
-   */
-  snapshotOmittedToolCalls?: number
-  /**
-   * `tool_call_ref`s in that snapshot whose tool state was missing. Hydrate
-   * will not receive a follow-up `tool_call` for those ids, so the saved
-   * transcript has to fill them.
-   */
-  snapshotOmittedLiveToolRefs?: number
 }
 
 /** A stopped turn's record (see `ConnectionState.cancelledTurn`). */
@@ -468,15 +368,29 @@ export interface ConnectionState {
   status: ConnectionStatus
   promptCapabilities: PromptCapabilitiesInfo
   supportsFork: boolean
+  /** Whether a sent message can be edited and resent in place
+   *  (`_session/rewind`; see the `rewind_supported` event). */
+  supportsRewind: boolean
   selectorsReady: boolean
+  /**
+   * The composer's pending mode pick on this connection (codeg#1179): a mode
+   * the user picked for a persisted conversation, which the tab applies at
+   * its next send. Recorded by the backend (`acp_set_composer_mode`), carried
+   * on the snapshot, cleared by the backend once the agent's mode reached it.
+   * Absent / `null` when there is none.
+   */
+  composerModeId?: string | null
+  /**
+   * True while a draft's first send is being admitted (`beginFirstSend` →
+   * `releaseFirstSend`): the surfaces disable the mode / option selectors so
+   * the prompt runs with exactly what was showing at submit.
+   */
+  selectorsLocked?: boolean
   sessionId: string | null
   modes: SessionModeStateInfo | null
   configOptions: SessionConfigOptionInfo[] | null
   availableCommands: AvailableCommandInfo[] | null
   usage: SessionUsageUpdateInfo | null
-  requestUsage?: import("@/lib/request-usage-speed").RequestUsageSnapshot
-  requestEstimator?: import("@/lib/request-token-estimator").RequestTokenEstimatorState
-  generationClockStartedAt?: number | null
   /**
    * The prompt the agent predicts the user will send next (claude-agent-acp
    * 0.92.0), offered as gray text in the empty composer, where Tab fills it in.
@@ -491,14 +405,18 @@ export interface ConnectionState {
    * phone for as long as the agent CLI runs. Set by `remote_control`, cleared
    * by its `null`, by a fork (codeg closes the session it leaves) and when the
    * connection goes. While it is set the idle sweep leaves the connection
-   * alone. The backend keeps the same value for the snapshot.
+   * alone — unless it started with the session on its own (`at_startup`,
+   * 0.113.0). The backend keeps the same value for the snapshot.
    */
   remoteControl: RemoteControlInfo | null
+  /**
+   * The usage-limits report this session's own login draws on (its passive
+   * binding; an extension's `session.open.before` may have moved it off the
+   * configured account). Set by `usage_limits_report`, once per connection;
+   * absent or `null` while there is none. The composer's limits follow it.
+   */
+  usageReportId?: string | null
   liveMessage: LiveMessage | null
-  /** Final live message admitted by a runtime-owned turn_complete commit. */
-  acceptedCompletionMessageId?: string | null
-  /** Runtime aliases allowed to adopt the retained accepted completion. */
-  acceptedCompletionRuntimeConversationIds?: readonly number[] | null
   pendingPermission: PendingPermission | null
   /** In-flight user prompt for the current turn — set from a `user_message`
    *  event or a snapshot's `pending_user_message`. A VIEWER mirrors this into
@@ -527,6 +445,12 @@ export interface ConnectionState {
    *  blocked on). Set from a `plan_approval_request` event or a snapshot's
    *  `pending_plan_approval`; cleared on `plan_approval_resolved` or turn end. */
   pendingPlanApproval: PendingPlanApprovalState | null
+  /** What the assistant that dispatched this session answers here for the
+   *  owner (personal agent 7.3.1): its questions and plan approvals are not
+   *  notified here — one forwarded to the owner (`ask_forwarded`) is the
+   *  assistant's own notification (1.13). Set from an `ask_delegate` event
+   *  or a snapshot's `ask_delegate`. */
+  askDelegate?: AskDelegate | null
   claudeApiRetry: ClaudeApiRetryState | null
   /** AIR typed session failure table (see `lib/session-failures.ts` for the
    *  merge/settle contract). Retained resolved — entries double as per-id
@@ -558,11 +482,6 @@ export interface ConnectionState {
   /** `error` (red) or `warning` (amber) — how the popover tints `error`. */
   errorLevel: AcpErrorLevel
   /**
-   * Recoverable attach-protocol error. The agent process is still alive.
-   * Cleared on a successful snapshot hydrate or when the user/WS retries.
-   */
-  attachError?: { code: AttachErrorCode; retryable: boolean } | null
-  /**
    * Set when the agent rejected `session/load` in a way codeg cannot paper
    * over: no record of the session, the session/process died, or it is
    * archived. Distinct from `error` because the UI surfaces it inline in the
@@ -571,8 +490,6 @@ export interface ConnectionState {
    * CLEAR_ACP_LOAD_ERROR (Reload button).
    */
   loadError: string | null
-  /** Stable backend code for `loadError`, used to choose valid recovery actions. */
-  loadErrorCode: string | null
   /**
    * A shell command that undoes the failure in `loadError`, when one exists
    * (today: `codex unarchive <id>` for an archived rollout). Kept beside the
@@ -645,22 +562,13 @@ export interface ConnectionState {
    * Launched-but-unresolved background tasks (async sub-agents / background
    * shells) on this connection, mirrored from `background_activity` events
    * (authoritative accounting lives in the backend transcript watcher).
-   * Non-zero exempts the connection from the frontend idle sweep — killing
-   * the connection kills the agent CLI and the background work with it —
-   * and drives the "background tasks running" chip.
+   * The count itself is never rendered — it is a busy signal. Non-zero exempts
+   * the connection from the frontend idle sweep and the unmount/preview
+   * teardowns (killing the connection kills the agent CLI and the background
+   * work with it), and marks a manual reconnect destructive so the status
+   * popover warns before interrupting that work.
    */
   backgroundOutstanding: number
-  /**
-   * Epoch ms of the most recent `background_activity` event that settled a
-   * task, cleared when the follow-up overlay turns start arriving. Bridges
-   * the otherwise-blank gap between "N tasks running" disappearing and the
-   * agent's reaction to the results surfacing (model time-to-first-block +
-   * the transcript's record granularity — typically 3–15s): the chip shows a
-   * "syncing results" state while this is set. Client-local UI state (not in
-   * the snapshot); the chip additionally expires it from display after a
-   * fixed window so a killed CLI can't strand the indicator.
-   */
-  backgroundSettleSyncingSince: number | null
   /**
    * The same tasks one by one, mirrored from the event's `outstanding_tasks`
    * (and the snapshot's `background_outstanding_tasks`): the composer's
@@ -692,7 +600,7 @@ export interface ConnectionState {
    * out-of-turn stand-in. Cleared when the next prompting turn starts.
    * `null` when empty (the common case allocates nothing).
    */
-  outOfTurnToolCalls: ReadonlyMap<string, ToolCallInfo> | null
+  outOfTurnToolCalls: ReadonlyMap<string, PermissionToolContext> | null
   /**
    * Whether a turn has run on this connection: it has been `prompting` at
    * least once, or the snapshot it was hydrated from says one has (it is
@@ -727,283 +635,28 @@ export interface ConnectionState {
    * the snapshot — dismissal is per-client UI state.
    */
   configStaleDismissed: boolean
-  /**
-   * Authoritative route snapshot from the backend (HYDRATE / availability
-   * events). Optional so older direct test fixtures remain valid; production
-   * constructors set it explicitly (`null` until snapshot arrives).
-   */
-  delegationRoute?: DelegationRouteSnapshot | null
-  /**
-   * Conversation id used for the winning connect request (viewer discovery +
-   * reapply). Optional for older fixtures.
-   */
-  conversationId?: number | null
-  /**
-   * Route override supplied at connect time (reused by reapplyConfig). Optional
-   * for older fixtures.
-   */
-  delegationRouteOverride?: DelegationRoutePolicy | null
-  /**
-   * Durable continuation waiting projection for this connection's conversation.
-   * Independent of `status` and turn_in_flight. `null` when not waiting.
-   * Optional on older fixtures; production constructors always set it.
-   */
-  waitingForSubagents?:
-    | import("@/lib/types").ContinuationWaitingProjection
-    | null
-  /**
-   * Currently actionable tool-watchdog projections keyed by `lease_id`.
-   * Reduced from snapshot hydrate + live `tool_watchdog_changed` events.
-   * Optional on older fixtures; production constructors always set `{}`.
-   */
-  toolWatchdogProjections?: Record<
-    string,
-    import("@/lib/types").ToolWatchdogProjection
-  >
-  /**
-   * Per-lease max projection version seen (including after terminal remove).
-   * Tombstones block late lower-version Cancelling from resurrecting banners.
-   * Optional on older fixtures; production constructors always set `{}`.
-   */
-  toolWatchdogMaxVersions?: Record<string, number>
-  /**
-   * Most recent tool-watchdog projection observed on this connection (includes
-   * terminal timed_out/cleared). Session details reads secret-safe fields only.
-   * Optional on older fixtures.
-   */
-  lastToolWatchdogDiagnostic?:
-    | import("@/lib/types").ToolWatchdogProjection
-    | null
-  /**
-   * Pop-out ownership lease (detached claim). Used so disconnect paths can
-   * prefer incarnation-aware teardown and avoid killing a reclaimed main
-   * session after reverse rebind. Optional for older fixtures / main-window
-   * connects that never rebound.
-   */
-  ownershipGeneration?: number | null
-  ownerOperationId?: string | null
-  ownerWindowLabel?: string | null
-  /** Server-broker lease and authoritative queue projection. */
-  sharedSession: SharedConnectionState | null
-  /**
-   * Omission counts from the latest accepted snapshot. `null` until a snapshot
-   * arrives, and a stale snapshot must not replace a newer value.
-   */
-  snapshotTruncation: SnapshotTruncation | null
 }
-
-export interface SharedConnectionState {
-  generation: number
-  leaseId: string
-  leaseExpiresAt: string
-  /** Client-local idempotency key; never serialized into snapshots or events. */
-  connectRequestId: string
-  phase: SharedSessionPhaseView
-  queue: SharedQueuedPrompt[]
-  activeTurn: SharedActiveTurn | null
-}
-
-/** Owner spawn path vs attach-only observation of an existing broker ACP. */
-export type ConnectionIntent = "own_or_observe" | "observe_existing"
 
 type ConnectRequest = {
   agentType: AgentType
   workingDir?: string
   sessionId?: string
   // Persisted conversation id (when known) — drives the cross-client viewer
-  // discovery gate in connect() and is sent to acpConnect.
+  // discovery gate in connect(). Not part of `sameConnectRequest` equality
+  // (sessionId already distinguishes), but carried so a re-fired pending
+  // request still runs discovery.
   conversationId?: number
-  // Draft/session route override for managed agents (null = inherit global).
-  delegationRouteOverride?: DelegationRoutePolicy | null
-  /** Detached cold-connect incarnation (pop-out operation id). */
-  ownerOperationId?: string | null
-  /** Stable for an attach/reconnect incarnation; broker idempotency key. */
-  sharedRequestId?: string
-  /** Explicit retry fence for a cleanup-complete failed shared generation. */
-  retryFailedGeneration?: number
-  /** Cursor carried from a terminal shared detach into broker reattachment. */
-  sharedReconnect?: { generation: number; sinceSeq: number }
-  intent: ConnectionIntent
-  /** When true, poll discovery on the full delay schedule (task_running). */
-  retryObserverDiscovery: boolean
 }
 
 function sameConnectRequest(a: ConnectRequest, b: ConnectRequest) {
   return (
     a.agentType === b.agentType &&
     (a.workingDir ?? null) === (b.workingDir ?? null) &&
-    (a.sessionId ?? null) === (b.sessionId ?? null) &&
-    (a.conversationId ?? null) === (b.conversationId ?? null) &&
-    (a.delegationRouteOverride ?? null) ===
-      (b.delegationRouteOverride ?? null) &&
-    (a.ownerOperationId ?? null) === (b.ownerOperationId ?? null) &&
-    (a.sharedRequestId ?? null) === (b.sharedRequestId ?? null) &&
-    (a.retryFailedGeneration ?? null) === (b.retryFailedGeneration ?? null) &&
-    (a.sharedReconnect?.generation ?? null) ===
-      (b.sharedReconnect?.generation ?? null) &&
-    (a.sharedReconnect?.sinceSeq ?? null) ===
-      (b.sharedReconnect?.sinceSeq ?? null) &&
-    a.intent === b.intent &&
-    a.retryObserverDiscovery === b.retryObserverDiscovery
+    (a.sessionId ?? null) === (b.sessionId ?? null)
   )
 }
-
-/**
- * Classify observer/handoff discovery failures (Amendment 21).
- * Retryable: transport timeout, network reset, HTTP 5xx, temporary "not ready".
- * Non-retryable: auth/401/403, permanent not-found, malformed payload,
- * explicit protocol permanent errors. Auth never spins.
- */
-export function isRetryableObserverDiscoveryError(error: unknown): boolean {
-  const status = readErrorHttpStatus(error)
-  if (status != null) {
-    if (status === 401 || status === 403) return false
-    if (status === 404) return false
-    if (status >= 500 && status <= 599) return true
-    if (status >= 400 && status < 500) return false
-  }
-
-  const appError = extractAppCommandError(error)
-  if (appError) {
-    const code = appError.code.toLowerCase()
-    if (
-      code === "unauthorized" ||
-      code === "forbidden" ||
-      code === "auth_required" ||
-      code === "authentication_failed" ||
-      code === "http_401" ||
-      code === "http_403" ||
-      code.includes("auth")
-    ) {
-      return false
-    }
-    if (
-      code === "not_found" ||
-      code === "conversation_not_found" ||
-      code === "permanent_not_found" ||
-      code === "http_404"
-    ) {
-      return false
-    }
-    if (
-      code === "malformed" ||
-      code === "invalid_payload" ||
-      code === "malformed_payload" ||
-      code === "protocol_error" ||
-      code === "permanent_error"
-    ) {
-      return false
-    }
-    if (
-      code === "timeout" ||
-      code === "request_timeout" ||
-      code === "network_error" ||
-      code === "network_reset" ||
-      code === "not_ready" ||
-      code === "temporarily_unavailable" ||
-      code === "service_unavailable" ||
-      code === "internal_error" ||
-      /^http_5\d\d$/.test(code)
-    ) {
-      return true
-    }
-  }
-
-  const message = normalizeErrorMessage(error).toLowerCase()
-  if (
-    /\b401\b|\b403\b|unauthorized|forbidden|authentication|not authorized/.test(
-      message
-    )
-  ) {
-    return false
-  }
-  if (
-    /malformed|invalid payload|protocol (permanent |)error|permanent not.?found/.test(
-      message
-    )
-  ) {
-    return false
-  }
-  // Permanent conversation not-found — but not "not ready".
-  if (
-    /not found|conversation.*missing|no such conversation/.test(message) &&
-    !/not ready/.test(message)
-  ) {
-    return false
-  }
-  if (
-    /timeout|timed out|network|econnreset|econnrefused|socket hang up|5\d\d|not ready|temporarily|service unavailable/.test(
-      message
-    )
-  ) {
-    return true
-  }
-
-  // Unknown errors: fail closed (do not spin discovery).
-  return false
-}
-
-function readErrorHttpStatus(error: unknown): number | null {
-  if (!error || typeof error !== "object") return null
-  const obj = error as Record<string, unknown>
-  if (typeof obj.status === "number" && Number.isFinite(obj.status)) {
-    return obj.status
-  }
-  if (typeof obj.statusCode === "number" && Number.isFinite(obj.statusCode)) {
-    return obj.statusCode
-  }
-  if (typeof obj.httpStatus === "number" && Number.isFinite(obj.httpStatus)) {
-    return obj.httpStatus
-  }
-  // Nested transport shapes: `{ response: { status } }`, `{ cause: { status } }`.
-  for (const nestedKey of ["response", "cause", "error"] as const) {
-    const nested = obj[nestedKey]
-    if (!nested || typeof nested !== "object") continue
-    const n = nested as Record<string, unknown>
-    if (typeof n.status === "number" && Number.isFinite(n.status)) {
-      return n.status
-    }
-    if (typeof n.statusCode === "number" && Number.isFinite(n.statusCode)) {
-      return n.statusCode
-    }
-  }
-  if (typeof obj.code === "string") {
-    const fromCode = obj.code.match(/^http[_-]?(\d{3})$/i)
-    if (fromCode) return Number(fromCode[1])
-  }
-  return null
-}
-
-/**
- * Fail-closed validation for observer/handoff discovery payloads.
- * Missing/empty connection_id or non-finite event_seq is treated as malformed
- * (non-retryable) so we never attach/spawn on garbage identity.
- */
-export function isValidConversationConnectionInfo(
-  value: unknown
-): value is ConversationConnectionInfo {
-  if (!value || typeof value !== "object") return false
-  const obj = value as Record<string, unknown>
-  return (
-    typeof obj.connection_id === "string" &&
-    obj.connection_id.length > 0 &&
-    typeof obj.event_seq === "number" &&
-    Number.isFinite(obj.event_seq)
-  )
-}
-
-/** Fixed observer discovery delays (ms). Never falls through to acpConnect. */
-const OBSERVER_DISCOVERY_DELAYS_MS = [0, 300, 700, 1500, 2500] as const
 
 // ── Reducer actions ──
-
-type EstimatorActionContext = {
-  receivedAt: number
-}
-
-type ToolEstimatorActionContext = EstimatorActionContext & {
-  raw_input_is_model_authored?: boolean
-}
 
 type Action =
   | {
@@ -1015,71 +668,11 @@ type Action =
       // Set when attaching to a connection another client owns (viewer).
       // Defaults to false (owner) when omitted.
       isViewer?: boolean
-      conversationId?: number | null
-      delegationRouteOverride?: DelegationRoutePolicy | null
-      /** Pop-out claim lease fields (detached owner). */
-      ownershipGeneration?: number | null
-      ownerOperationId?: string | null
-      ownerWindowLabel?: string | null
-      sharedSession?: SharedConnectionState | null
-    }
-  | {
-      /** In-place lease refresh after reverse while main still holds the conn. */
-      type: "OWNERSHIP_LEASE_UPDATED"
-      contextKey: string
-      ownershipGeneration?: number | null
-      ownerOperationId?: string | null
-      ownerWindowLabel?: string | null
-    }
-  | {
-      type: "DELEGATION_ROUTE_AVAILABILITY"
-      contextKey: string
-      available: boolean
-    }
-  | {
-      type: "CONTINUATION_WAITING_CHANGED"
-      contextKey: string
-      waiting: import("@/lib/types").ContinuationWaitingProjection | null
-    }
-  | {
-      type: "TOOL_WATCHDOG_CHANGED"
-      contextKey: string
-      projection: import("@/lib/types").ToolWatchdogProjection
     }
   | {
       type: "HYDRATE_FROM_SNAPSHOT"
       contextKey: string
       patch: import("@/lib/snapshot-denormalize").SnapshotPatch
-    }
-  | {
-      type: "SHARED_SESSION_UPDATED"
-      contextKey: string
-      generation: number
-      update: Partial<
-        Pick<
-          SharedConnectionState,
-          "phase" | "queue" | "activeTurn" | "leaseExpiresAt"
-        >
-      >
-    }
-  | {
-      type: "SHARED_SESSION_EVENT"
-      contextKey: string
-      event: Extract<
-        AcpEvent,
-        | { type: "shared_session_phase_changed" }
-        | { type: "prompt_queued" }
-        | { type: "prompt_queue_item_cancelled" }
-        | { type: "prompt_dispatch_started" }
-        | { type: "prompt_queue_item_failed" }
-        | { type: "prompt_queue_depth_changed" }
-        | { type: "shared_turn_settled" }
-      > & { seq: number }
-    }
-  | {
-      type: "DISMISS_FAILED_SHARED_PROMPT"
-      contextKey: string
-      queueItemId: string
     }
   | { type: "CONNECTION_REMOVED"; contextKey: string }
   | { type: "REMOVE_ALL" }
@@ -1088,21 +681,9 @@ type Action =
       type: "STATUS_CHANGED"
       contextKey: string
       status: ConnectionStatus
-      eventSeq?: number
       /** The ending turn's stop reason, when `turn_complete` is what moved
        *  the status. */
       stopReason?: string
-    }
-  | {
-      type: "PENDING_USER_MESSAGE_CHANGED"
-      contextKey: string
-      message: PendingUserMessage | null
-    }
-  | {
-      type: "TURN_COMPLETION_ACCEPTED"
-      contextKey: string
-      messageId: string
-      runtimeConversationIds: readonly number[]
     }
   | {
       // One AIR typed session-failure upsert (`session_failure` event).
@@ -1138,19 +719,13 @@ type Action =
       ids: string[]
     }
   | {
-      // Mirror of a `background_activity` event onto the connection: the
-      // `outstanding` count (the backend transcript watcher's authoritative
-      // accounting) plus whether this event settled tasks / carried overlay
-      // turns, which drive the settle-syncing bridge state. No-op when
-      // nothing it mirrors changed, so repeat events don't re-render
-      // connection consumers. `outOfTurnSettleCount` counts only settles whose
-      // reply arrives OUT OF TURN (a separate overlay turn) — i.e. NOT
-      // wire-visible; those are the ones the "syncing results" hint bridges.
+      // Mirror of a `background_activity` event's `outstanding` count (the
+      // backend transcript watcher's authoritative accounting) onto the
+      // connection, where it gates the teardowns. No-op when the count didn't
+      // change, so repeat events don't re-render connection consumers.
       type: "SET_BACKGROUND_OUTSTANDING"
       contextKey: string
       outstanding: number
-      outOfTurnSettleCount: number
-      turnsCount: number
       /** The event's `outstanding_tasks`, whole (absent on the wire = none). */
       tasks: readonly BackgroundOutstandingTask[]
     }
@@ -1164,7 +739,7 @@ type Action =
     }
   | StreamingAction
   | { type: "STREAM_BATCH"; actions: StreamingAction[] }
-  | ({
+  | {
       type: "TOOL_CALL"
       contextKey: string
       tool_call_id: string
@@ -1178,8 +753,8 @@ type Action =
       meta: ToolCallMeta
       /** `null` when the wire event omitted the field (no images). */
       images: ToolCallImage[] | null
-    } & ToolEstimatorActionContext)
-  | ({
+    }
+  | {
       type: "TOOL_CALL_UPDATE"
       contextKey: string
       tool_call_id: string
@@ -1199,28 +774,26 @@ type Action =
        * `[a, b]` to replace.
        */
       images: ToolCallImage[] | null
-    } & ToolEstimatorActionContext)
+    }
   | {
       type: "BATCH_TOOL_CALL_UPDATES"
-      actions: Array<
-        {
-          contextKey: string
-          tool_call_id: string
-          title: string | null
-          fallback_title: string
-          fallback_kind: string
-          status: string | null
-          content: string | null
-          raw_input: string | null
-          raw_output: string | null
-          raw_output_append?: boolean
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          locations: any | null
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          meta: any | null
-          images: ToolCallImage[] | null
-        } & ToolEstimatorActionContext
-      >
+      actions: Array<{
+        contextKey: string
+        tool_call_id: string
+        title: string | null
+        fallback_title: string
+        fallback_kind: string
+        status: string | null
+        content: string | null
+        raw_input: string | null
+        raw_output: string | null
+        raw_output_append?: boolean
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        locations: any | null
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        meta: any | null
+        images: ToolCallImage[] | null
+      }>
     }
   | {
       type: "PERMISSION_REQUEST"
@@ -1285,13 +858,12 @@ type Action =
        *  late `plan_approval_resolved` from wiping a freshly-raised approval). */
       approvalId?: string
     }
-  | { type: "SESSION_STARTED"; contextKey: string; sessionId: string }
   | {
-      /** Backend bound a draft/live connection to a persisted conversation row. */
-      type: "CONVERSATION_LINKED"
+      type: "SET_ASK_DELEGATE"
       contextKey: string
-      conversationId: number
+      askDelegate: AskDelegate | null
     }
+  | { type: "SESSION_STARTED"; contextKey: string; sessionId: string }
   | {
       type: "SESSION_MODES"
       contextKey: string
@@ -1326,19 +898,29 @@ type Action =
       contextKey: string
       supported: boolean
     }
+  | {
+      type: "REWIND_SUPPORTED"
+      contextKey: string
+      supported: boolean
+    }
   | { type: "MODE_CHANGED"; contextKey: string; modeId: string }
+  | {
+      type: "COMPOSER_MODE_CHANGED"
+      contextKey: string
+      modeId: string | null
+    }
+  | { type: "SELECTORS_LOCKED"; contextKey: string; locked: boolean }
   | {
       type: "CONFIG_OPTION_CHANGED"
       contextKey: string
       configId: string
       valueId: string
     }
-  | ({
+  | {
       type: "PLAN_UPDATE"
       contextKey: string
       entries: PlanEntryInfo[]
-    } & EstimatorActionContext)
-  | { type: "TURN_ATTEMPT_ROLLBACK"; contextKey: string }
+    }
   | {
       type: "STEERING_MESSAGE"
       contextKey: string
@@ -1356,11 +938,20 @@ type Action =
       message: string
       /** The agent's own words, as opposed to codeg's verdict. */
       fromAgent: boolean
+      /** `message` also streamed as reply text, which the line replaces
+       *  (`SessionFailureRecord.echoed_in_reply`). */
+      echoedInReply?: boolean
+      /** The failure record's category is `limit`. */
+      limit?: boolean
+      failedAt?: number
     }
   | {
       type: "CLAUDE_API_RETRY"
       contextKey: string
       retry: ClaudeApiRetryState | null
+      /** The retried failure's account, which also streamed as reply text
+       *  and is cut out of the live message (`turn_retrying.echoed_in_reply`). */
+      echoedText?: string
     }
   | {
       // A `session`-kind `error` event (see `routeAcpError`), localized.
@@ -1370,17 +961,9 @@ type Action =
       level: AcpErrorLevel
     }
   | {
-      type: "ATTACH_ERROR"
-      contextKey: string
-      code: AttachErrorCode
-      retryable: boolean
-    }
-  | { type: "CLEAR_ATTACH_ERROR"; contextKey: string }
-  | {
       type: "ACP_LOAD_ERROR"
       contextKey: string
       message: string
-      code: string
       /** Runnable recovery for this failure, or null when there is none. */
       command?: string | null
     }
@@ -1394,19 +977,6 @@ type Action =
       type: "USAGE_UPDATE"
       contextKey: string
       usage: SessionUsageUpdateInfo
-      boundaryAt: number
-    }
-  | {
-      type: "REQUEST_USAGE"
-      contextKey: string
-      outputTokens: number
-      durationMs: number | null
-      endedAt: number
-    }
-  | {
-      type: "GENERATION_CLOCK_START"
-      contextKey: string
-      at: number
     }
   | {
       type: "PROMPT_SUGGESTION"
@@ -1417,6 +987,11 @@ type Action =
       type: "REMOTE_CONTROL"
       contextKey: string
       remoteControl: RemoteControlInfo | null
+    }
+  | {
+      type: "USAGE_LIMITS_REPORT"
+      contextKey: string
+      reportId: string
     }
   | {
       type: "EVENT_APPLIED"
@@ -1442,69 +1017,25 @@ type Action =
       /**
        * Remove the synthetic child entry once the delegation has wound
        * down (delegation_completed) and any grace window has elapsed.
-       * When `retainObserver` is true, clear only the three delegation
-       * fields and keep the canonical viewer entry (an open tab alias
-       * still needs the attach).
        * No-op when the entry is already gone.
        */
       type: "DELEGATION_CHILD_DETACH"
       contextKey: string
-      retainObserver?: boolean
-    }
-  | {
-      /**
-       * Merge non-destructive observer metadata into an existing
-       * canonical connection (e.g. a second tab aliases the same
-       * backend connectionId). Preserves live stream fields.
-       */
-      type: "OBSERVER_METADATA_MERGED"
-      contextKey: string
-      conversationId: number | null
-      workingDir: string | null
-    }
-  | {
-      type: "APPLY_EVENT_FRAME"
-      frames: readonly PreparedConnectionFrame[]
     }
 
 type StreamingAction =
-  | ({
+  | {
       type: "CONTENT_DELTA"
       contextKey: string
       text: string
       parentToolUseId?: string
-    } & EstimatorActionContext)
-  | ({
+    }
+  | {
       type: "THINKING"
       contextKey: string
       text: string
       parentToolUseId?: string
-    } & EstimatorActionContext)
-
-type MapLevelAction = Extract<
-  Action,
-  {
-    type:
-      | "CONNECTION_CREATED"
-      | "CONNECTION_REMOVED"
-      | "REMOVE_ALL"
-      | "REKEY_CONNECTION"
-      | "DELEGATION_CHILD_ATTACH"
-      | "DELEGATION_CHILD_DETACH"
-  }
->
-
-type FrameAction = Exclude<
-  Action,
-  MapLevelAction | { type: "APPLY_EVENT_FRAME" }
->
-
-interface PreparedConnectionFrame {
-  contextKey: string
-  deliveryIds: readonly number[]
-  actions: readonly FrameAction[]
-  highestSeq: number
-}
+    }
 
 /** One display frame: the narrowest window streaming deltas coalesce into. */
 export const STREAM_FLUSH_FRAME_MS = 16
@@ -1545,6 +1076,12 @@ const STREAM_FLUSH_BLOCK_CHARS = 16
  * window it pre-empts.
  */
 const STREAM_QUEUE_CAP = 256
+/**
+ * Backstop for the frame `tool_call_update` batches wait for. A visible page's
+ * frame comes first; a hidden page runs none, and the browser stretches this
+ * timer to its own hidden-page cadence instead.
+ */
+const TOOL_CALL_UPDATE_FLUSH_FALLBACK_MS = 250
 
 /**
  * What the next batch will re-render, in prose-equivalent characters, read off
@@ -1632,168 +1169,6 @@ export function streamFlushDelayMs(liveRunChars: number): number {
 }
 
 type ConnectionsMap = Map<string, ConnectionState>
-type ReducerEffect = () => void
-
-/** Test-only: counts outer-map clones from writableConnections. */
-let writableConnectionsCloneCount = 0
-
-function writableConnections(
-  state: ConnectionsMap,
-  mutateUnpublished: boolean
-): ConnectionsMap {
-  if (mutateUnpublished) return state
-  if (process.env.NODE_ENV === "test") {
-    writableConnectionsCloneCount += 1
-  }
-  return new Map(state)
-}
-
-/** @internal */
-export function __getWritableConnectionsCloneCount(): number {
-  return writableConnectionsCloneCount
-}
-
-/** @internal */
-export function __resetWritableConnectionsCloneCount(): void {
-  if (process.env.NODE_ENV !== "test") return
-  writableConnectionsCloneCount = 0
-}
-
-/** @internal */
-/** @internal Clear durable desktop delivery failure (tests / HMR). */
-export function __resetDesktopDeliveryFailedForTests(): void {
-  if (process.env.NODE_ENV !== "test") return
-  writeDesktopDeliveryFailed(false)
-}
-
-export function __resetStreamingConfigForProviderTests(): void {
-  __resetStreamingPerformanceConfigForTests()
-}
-
-/** Test-only: keep `pushMapped` on the rAF so one act can mix sources. */
-let holdIngestorFlushForTests = false
-export function __setHoldIngestorFlushForTests(hold: boolean): void {
-  if (process.env.NODE_ENV !== "test") return
-  holdIngestorFlushForTests = hold
-}
-
-type AcpTranslate = (
-  key: string,
-  params?: Record<string, string | number>
-) => string
-
-/**
- * Localize a backend `error` by its stable `code`. Live events and a
- * snapshot's `last_error` share this so a late attach reads the same sentence.
- * Continuation codes stay param-free (cold projection uses the same keys).
- * Unknown codes fall back to the raw message.
- */
-function localizeBackendErrorMessage(
-  translate: AcpTranslate,
-  code: string | null | undefined,
-  message: string,
-  agentLabel: string
-): string {
-  if (isContinuationFailureCode(code)) {
-    return translate(continuationFailureI18nKey(code))
-  }
-  switch (code) {
-    case "initialize_timeout":
-      return translate("backendErrors.initializeTimeout", { agent: agentLabel })
-    case "mcp_rejected_by_agent":
-      return translate("backendErrors.mcpRejectedByAgent", {
-        agent: agentLabel,
-        message,
-      })
-    case "agent_auth_required":
-      return translate("backendErrors.agentAuthRequired", { agent: agentLabel })
-    case "agent_runtime_outdated":
-      return translate("backendErrors.agentRuntimeOutdated", {
-        agent: agentLabel,
-      })
-    case "sdk_not_installed":
-      return translate("blocked.sdkMissing", { agent: agentLabel })
-    case "platform_not_supported":
-      return translate("blocked.unavailable", { agent: agentLabel })
-    case "process_exited":
-      return translate("backendErrors.processExited", { agent: agentLabel })
-    case "spawn_failed":
-      return translate("backendErrors.spawnFailed", {
-        agent: agentLabel,
-        message,
-      })
-    case "download_failed":
-      return translate("backendErrors.downloadFailed", {
-        agent: agentLabel,
-        message,
-      })
-    case "turn_failed_refusal":
-      return translate("backendErrors.turnFailedRefusal", { agent: agentLabel })
-    case "turn_failed_max_tokens":
-      return translate("backendErrors.turnFailedMaxTokens", {
-        agent: agentLabel,
-      })
-    case "turn_failed_max_turn_requests":
-      return translate("backendErrors.turnFailedMaxTurnRequests", {
-        agent: agentLabel,
-      })
-    case "turn_failed_unknown":
-      return translate("backendErrors.turnFailedUnknown", { agent: agentLabel })
-    case "turn_failed_auth_required":
-      return translate("backendErrors.turnFailedAuthRequired", {
-        agent: agentLabel,
-      })
-    case "turn_failed_empty":
-      return translate("backendErrors.turnFailedEmpty", { agent: agentLabel })
-    case "turn_failed_empty_protocol":
-      return translate("backendErrors.turnFailedEmptyProtocol", {
-        agent: agentLabel,
-      })
-    case "turn_failed_empty_metadata":
-      return translate("backendErrors.turnFailedEmptyMetadata", {
-        agent: agentLabel,
-      })
-    case "grok_model_switch_incompatible_agent":
-      return translate("backendErrors.grokModelSwitchIncompatibleAgent", {
-        agent: agentLabel,
-      })
-    case "set_mode_failed":
-      return translate("backendErrors.setModeFailed", { agent: agentLabel })
-    case "set_config_option_failed":
-      return translate("backendErrors.setConfigOptionFailed", {
-        agent: agentLabel,
-      })
-    case "goal_control_failed":
-      return translate("backendErrors.goalControlFailed", { agent: agentLabel })
-    case "image_dropped":
-      return translate("backendErrors.imageDropped", { agent: agentLabel })
-    case "session_load_fallback":
-      return translate("backendErrors.sessionLoadFallback", {
-        agent: agentLabel,
-      })
-    default:
-      return message
-  }
-}
-
-/** Route + localize one backend error. `evidence` stays out of `text`. */
-function presentBackendError(
-  translate: AcpTranslate,
-  code: string | null | undefined,
-  message: string,
-  details: string | null | undefined,
-  agentLabel: string
-) {
-  const route = routeAcpError(code)
-  const text = localizeBackendErrorMessage(translate, code, message, agentLabel)
-  const raw = (message ?? "").trim()
-  return {
-    route,
-    text,
-    reason: route.rawAsDetail && raw && raw !== text ? raw : undefined,
-    evidence: details?.trim() || undefined,
-  }
-}
 const MAX_BUFFERED_UNMAPPED_EVENTS_PER_CONNECTION = 64
 const MAX_BUFFERED_UNMAPPED_CONNECTIONS = 128
 /**
@@ -1872,6 +1247,8 @@ function parseClaudeApiRetryEvent(
     error: typeof message.error === "string" ? message.error : null,
     errorStatus: asFiniteNumber(message.error_status),
     retryDelayMs: asFiniteNumber(message.retry_delay_ms),
+    // Claude's api_retry always carries a cause in principle; an absent one is a
+    // gap in THIS message, so keep the existing fallback wording for it.
     reportsError: true,
   }
 }
@@ -2044,7 +1421,7 @@ function fillStrippedEditInput(
 
 function mergePermissionToolCallWithLiveInfo(
   toolCall: unknown,
-  liveInfo: ToolCallInfo | null
+  liveInfo: PermissionToolContext | null
 ): unknown {
   if (!liveInfo) return toolCall
 
@@ -2110,7 +1487,7 @@ function mergePermissionToolCallWithLiveInfo(
 
 function mergePendingPermissionWithLiveInfo(
   pendingPermission: PendingPermission | null,
-  liveInfo: ToolCallInfo | null
+  liveInfo: PermissionToolContext | null
 ): PendingPermission | null {
   if (!pendingPermission || !liveInfo) return pendingPermission
   const permissionCallId = extractPermissionToolCallId(
@@ -2238,6 +1615,87 @@ function samePlanEntries(a: PlanEntryInfo[], b: PlanEntryInfo[]): boolean {
   return true
 }
 
+/**
+ * One select entry against another, everything rendered included: a model
+ * entry's `reasoning_efforts` sets the effort range on its row, and an agent
+ * can change it without touching anything else (a codex catalog refresh that
+ * gives an unselected model another level) — a push swallowed here would leave
+ * the row's range stale.
+ */
+function sameSelectEntry(
+  a: SessionConfigSelectOptionInfo,
+  b: SessionConfigSelectOptionInfo
+): boolean {
+  if (
+    a.value !== b.value ||
+    a.name !== b.name ||
+    a.description !== b.description
+  ) {
+    return false
+  }
+  const left = a.reasoning_efforts ?? null
+  const right = b.reasoning_efforts ?? null
+  if (left === right) return true
+  if (!left || !right) return false
+  return (
+    (left.recommended ?? null) === (right.recommended ?? null) &&
+    left.values.length === right.values.length &&
+    left.values.every((level, index) => level === right.values[index])
+  )
+}
+
+/**
+ * The session modes once they follow the agent's mode selector (a `select`
+ * under the `mode` category or id), when that selector names one of the
+ * session's own modes — the live twin of the backend's `SessionState`
+ * handling of `SessionConfigOptions`. Antigravity 1.5.2 answers a mode pick
+ * made through the selector without a `current_mode_update` (#1309). Grok's
+ * effort list shares the category, but its values are no mode, so it never
+ * moves one. Returns `modes` itself when nothing changes.
+ */
+function isModeOption(option: SessionConfigOptionInfo): boolean {
+  return option.category === "mode" || option.id === "mode"
+}
+
+/**
+ * The options with every mode selector that lists `modeId` pointed at it —
+ * the live twin of `SessionState`'s handling of `ModeChanged`: Antigravity
+ * 1.5.2 answers `session/set_mode` with `{}` and pushes no option list
+ * (#1309). Returns `options` itself when nothing changes.
+ */
+export function modeOptionsPointedAt(
+  options: SessionConfigOptionInfo[],
+  modeId: string
+): SessionConfigOptionInfo[] {
+  let next: SessionConfigOptionInfo[] | null = null
+  options.forEach((option, i) => {
+    if (!isModeOption(option) || option.kind.type !== "select") return
+    const kind = option.kind
+    const listed =
+      kind.options.some((o) => o.value === modeId) ||
+      kind.groups.some((g) => g.options.some((o) => o.value === modeId))
+    if (!listed || kind.current_value === modeId) return
+    next ??= [...options]
+    next[i] = { ...option, kind: { ...kind, current_value: modeId } }
+  })
+  return next ?? options
+}
+
+export function modesFollowingModeOption(
+  modes: SessionModeStateInfo | null,
+  options: SessionConfigOptionInfo[]
+): SessionModeStateInfo | null {
+  if (!modes) return modes
+  for (const option of options) {
+    if (!isModeOption(option) || option.kind.type !== "select") continue
+    const value = option.kind.current_value
+    if (!modes.available_modes.some((mode) => mode.id === value)) continue
+    if (value === modes.current_mode_id) return modes
+    return { ...modes, current_mode_id: value }
+  }
+  return modes
+}
+
 function sameConfigOptions(
   a: SessionConfigOptionInfo[] | null,
   b: SessionConfigOptionInfo[]
@@ -2284,13 +1742,7 @@ function sameConfigOptions(
     if (leftKind.groups.length !== rightKind.groups.length) return false
 
     for (let j = 0; j < leftKind.options.length; j += 1) {
-      const lo = leftKind.options[j]
-      const ro = rightKind.options[j]
-      if (
-        lo.value !== ro.value ||
-        lo.name !== ro.name ||
-        lo.description !== ro.description
-      ) {
+      if (!sameSelectEntry(leftKind.options[j], rightKind.options[j])) {
         return false
       }
     }
@@ -2301,15 +1753,7 @@ function sameConfigOptions(
       if (lg.group !== rg.group || lg.name !== rg.name) return false
       if (lg.options.length !== rg.options.length) return false
       for (let k = 0; k < lg.options.length; k += 1) {
-        const lgo = lg.options[k]
-        const rgo = rg.options[k]
-        if (
-          lgo.value !== rgo.value ||
-          lgo.name !== rgo.name ||
-          lgo.description !== rgo.description
-        ) {
-          return false
-        }
+        if (!sameSelectEntry(lg.options[k], rg.options[k])) return false
       }
     }
   }
@@ -2410,17 +1854,47 @@ function ensureLiveMessage(prev: LiveMessage | null): LiveMessage {
   }
 }
 
-function rollbackLiveMessageAttempt(prev: LiveMessage): LiveMessage {
-  let boundary = -1
-  for (let index = prev.content.length - 1; index >= 0; index--) {
-    if (prev.content[index].type === "tool_call") {
-      boundary = index
+/**
+ * `content` without the failure account `message` a reply chunk told (see
+ * `SessionFailureRecord.echoed_in_reply`): its LAST occurrence in the last
+ * main-thread text block is cut out — anything the agent appended after it
+ * (Antigravity's citation notice) stays — and the block goes once nothing is
+ * left. Returned as is (same reference) when there is no such occurrence.
+ *
+ * With `continued` (a retry: the agent is about to be asked to continue, and
+ * its reply streams on into this block) what is left ends a paragraph, so the
+ * continued reply neither runs into the text before it nor lands on a line it
+ * would break (a closing code fence).
+ *
+ * The backend's `drop_echoed_failure_text` (`acp/session_state.rs`) is the
+ * same rule, so a snapshot and a watching client agree; keep them in step.
+ */
+export function dropEchoedFailureText(
+  content: LiveContentBlock[],
+  message: string,
+  continued = false
+): LiveContentBlock[] {
+  const account = message.trim()
+  if (!account) return content
+  let index = -1
+  for (let i = content.length - 1; i >= 0; i--) {
+    const block = content[i]
+    if (block.type === "text" && block.parentToolUseId === undefined) {
+      index = i
       break
     }
   }
-  const retainedLength = boundary + 1
-  if (retainedLength === prev.content.length) return prev
-  return { ...prev, content: prev.content.slice(0, retainedLength) }
+  if (index < 0) return content
+  const block = content[index] as Extract<LiveContentBlock, { type: "text" }>
+  const at = block.text.lastIndexOf(account)
+  if (at < 0) return content
+  const before = block.text.slice(0, at).trimEnd()
+  const after = block.text.slice(at + account.length).trimStart()
+  const joined = before && after ? `${before}\n\n${after}` : before || after
+  const rest = joined && continued ? `${joined.trimEnd()}\n\n` : joined
+  return rest
+    ? content.map((b, i) => (i === index ? { ...block, text: rest } : b))
+    : content.filter((_, i) => i !== index)
 }
 
 /** Shared empty `steeredMessageIds`, so a turn that steers nothing (almost all
@@ -2431,11 +1905,10 @@ const EMPTY_BACKGROUND_TASKS: readonly BackgroundOutstandingTask[] = []
 
 /** Whether two outstanding-task sets list the same tasks, the same way. */
 function sameBackgroundTasks(
-  a: readonly BackgroundOutstandingTask[] | null | undefined,
-  b: readonly BackgroundOutstandingTask[] | null | undefined
+  a: readonly BackgroundOutstandingTask[],
+  b: readonly BackgroundOutstandingTask[]
 ): boolean {
   if (a === b) return true
-  if (a == null || b == null) return false
   if (a.length !== b.length) return false
   return a.every((task, i) => {
     const other = b[i]
@@ -2451,87 +1924,6 @@ function sameBackgroundTasks(
 
 /** Last time an out-of-turn drop was logged — module-level sampling clock. */
 let lastOutOfTurnDropLogAt = 0
-
-function estimatorFor(conn: ConnectionState): RequestTokenEstimatorState {
-  return conn.requestEstimator ?? createRequestTokenEstimator()
-}
-
-function estimatorHydrationSeed(
-  liveMessage: LiveMessage | null
-): EstimatorHydrationSeed {
-  const planEntries: string[] = []
-  const toolInputs: Array<readonly [string, string]> = []
-  for (const block of liveMessage?.content ?? []) {
-    if (block.type === "plan") {
-      for (const entry of block.entries) planEntries.push(entry.content)
-    }
-    if (block.type === "tool_call" && block.info.raw_input != null) {
-      toolInputs.push([`tool:${block.info.tool_call_id}`, block.info.raw_input])
-    }
-  }
-  return { planText: planEntries.join("\n"), toolInputs }
-}
-
-function estimatorObservation(
-  conn: ConnectionState,
-  receivedAt: number
-): EstimatorObservation {
-  return {
-    agentType: conn.agentType === "grok" ? "grok" : "codex",
-    configOptions: conn.configOptions,
-    receivedAt,
-  }
-}
-
-function requiredReceivedAt(event: EventEnvelope): number {
-  if (event.received_at == null) {
-    throw new Error("accepted ACP event is missing received_at")
-  }
-  return event.received_at
-}
-
-function turnTraceFrameMilestones(
-  previous: ConnectionState | undefined,
-  next: ConnectionState,
-  frame: AcceptedConnectionFrame
-): Array<{
-  phase: "prompting_frame" | "first_content"
-  event: EventEnvelope
-}> {
-  const milestones: Array<{
-    phase: "prompting_frame" | "first_content"
-    event: EventEnvelope
-  }> = []
-  const promptingIndex = frame.applyEvents.findIndex(
-    (event) => event.type === "status_changed" && event.status === "prompting"
-  )
-  if (promptingIndex >= 0) {
-    milestones.push({
-      phase: "prompting_frame",
-      event: frame.applyEvents[promptingIndex]!,
-    })
-  }
-
-  const hadContent =
-    promptingIndex < 0 && (previous?.liveMessage?.content.length ?? 0) > 0
-  const hasContent = (next.liveMessage?.content.length ?? 0) > 0
-  if (!hadContent && hasContent) {
-    const firstOutput = frame.applyEvents.find(
-      (event, index) =>
-        index > promptingIndex &&
-        ((event.type === "content_delta" &&
-          event.text.length > 0 &&
-          !event.parent_tool_use_id) ||
-          (event.type === "thinking" && !event.parent_tool_use_id) ||
-          event.type === "tool_call" ||
-          (event.type === "plan_update" && event.entries.length > 0))
-    )
-    if (firstOutput) {
-      milestones.push({ phase: "first_content", event: firstOutput })
-    }
-  }
-  return milestones
-}
 
 function applyStreamingAction(
   conn: ConnectionState,
@@ -2554,7 +1946,7 @@ function applyStreamingAction(
     if (now - lastOutOfTurnDropLogAt > 5_000) {
       lastOutOfTurnDropLogAt = now
       console.debug(
-        "[acp] dropping out-of-turn streaming deltas (provider policy owns out-of-turn rendering)",
+        "[acp] dropping out-of-turn streaming deltas (transcript overlay renders them)",
         { contextKey: conn.contextKey, type: action.type }
       )
     }
@@ -2566,11 +1958,18 @@ function applyStreamingAction(
   // redact thinking text entirely, keeping the empty block as the signal).
   if (action.type === "CONTENT_DELTA" && action.text.length === 0) return null
 
+  // Orphan gate for subagent-attributed chunks: the parent Agent tool_call
+  // always precedes its subagent's chunks on the seq-ordered wire (and
+  // `tool_call` dispatch flushes the streaming queue first), so a parented
+  // delta whose parent is absent from liveMessage is out-of-turn residue —
+  // e.g. an async subagent still streaming after its parent turn settled.
+  // Dropping it here keeps liveMessage, its runtime-store sinks, and
+  // COMPLETE_TURN promotion consistent, and bounds memory (orphan text never
+  // accumulates).
   if (action.parentToolUseId) {
     const parentPresent = conn.liveMessage?.content.some(
-      (block) =>
-        block.type === "tool_call" &&
-        block.info.tool_call_id === action.parentToolUseId
+      (b) =>
+        b.type === "tool_call" && b.info.tool_call_id === action.parentToolUseId
     )
     if (!parentPresent) return null
   }
@@ -2579,6 +1978,10 @@ function applyStreamingAction(
   const lastBlock = prev.content[prev.content.length - 1]
   let newContent: LiveContentBlock[] | null = null
 
+  // Merge only into a trailing block of the same kind AND the same subagent
+  // attribution — main → subagent → main must produce three blocks. Mirrors
+  // the backend's `append_text_delta` predicate so a snapshot-hydrated client
+  // converges on identical block boundaries.
   if (action.type === "CONTENT_DELTA") {
     if (
       lastBlock?.type === "text" &&
@@ -2608,7 +2011,10 @@ function applyStreamingAction(
       lastBlock?.type === "thinking" &&
       lastBlock.parentToolUseId === action.parentToolUseId
     ) {
-      // Already have a thinking block; an empty follow-up event is a no-op.
+      // Already have a thinking block of this attribution; an empty
+      // follow-up event is a no-op. (A parented empty chunk must not
+      // suppress the main thread's "Thinking..." placeholder, nor vice
+      // versa — hence the attribution check.)
       return null
     }
     if (
@@ -2636,22 +2042,9 @@ function applyStreamingAction(
   }
 
   if (!newContent) return null
-  const sessionFailures = hasSettleableRetryIncident(conn.sessionFailures)
-    ? settleSessionFailures(conn.sessionFailures, "retry_incidents")
-    : conn.sessionFailures
-  const requestEstimator =
-    conn.agentType === "codex" && !action.parentToolUseId
-      ? observeEstimatedDelta(
-          estimatorFor(conn),
-          action.text,
-          estimatorObservation(conn, action.receivedAt)
-        )
-      : conn.requestEstimator
   return {
     ...conn,
     liveMessage: { ...prev, content: newContent },
-    sessionFailures,
-    requestEstimator,
     // Streaming content implies the SDK has recovered from any in-flight
     // Claude API retry, so hide the retry banner immediately instead of
     // waiting for the prompt cycle to end.
@@ -2682,52 +2075,12 @@ const OVERLAY_FOLD_MIN_INTERVAL_MS = 30_000
  *  active background overlay). */
 const overlayFoldRefetchAt = new Map<number, number>()
 
-/**
- * Desktop-only: emit one hidden-app system notification per
- * `(lease_id, version)`. Server/Web never reaches this path for watchdog
- * (caller gates on desktop runtime). Never includes tool input.
- */
-const notifiedToolWatchdogKeys = new Set<string>()
-
-function maybeNotifyToolWatchdog(
-  leaseId: string,
-  version: number,
-  title: string,
-  body: string,
-  conversationId: number | null
-): void {
-  if (!getTransport().isDesktop()) return
-  if (typeof document !== "undefined" && !document.hidden) return
-  const key = `${leaseId}:${version}`
-  // Renderer-local fast path (single window). Host `dedupeKey` is the
-  // multi-window authority so two Tauri webviews cannot each notify.
-  if (notifiedToolWatchdogKeys.has(key)) return
-  notifiedToolWatchdogKeys.add(key)
-  // Bound memory: drop oldest when the set grows large (many leases / versions).
-  if (notifiedToolWatchdogKeys.size > 256) {
-    const first = notifiedToolWatchdogKeys.values().next().value
-    if (first !== undefined) notifiedToolWatchdogKeys.delete(first)
-  }
-  const target =
-    conversationId != null && Number.isFinite(conversationId)
-      ? { kind: "conversation" as const, conversationId }
-      : undefined
-  sendSystemNotification(title, body, target, { dedupeKey: key }).catch(
-    () => {}
-  )
-}
-
-/** @internal test helper */
-export function __resetToolWatchdogNotifyDedupeForTests(): void {
-  notifiedToolWatchdogKeys.clear()
-}
-
 /** Upsert one out-of-turn tool-call info into the bounded registry,
  *  evicting the oldest entry past the cap. Returns a fresh map. */
 function recordOutOfTurnToolCall(
-  existing: ReadonlyMap<string, ToolCallInfo> | null,
-  info: ToolCallInfo
-): ReadonlyMap<string, ToolCallInfo> {
+  existing: ReadonlyMap<string, PermissionToolContext> | null,
+  info: PermissionToolContext
+): ReadonlyMap<string, PermissionToolContext> {
   const next = new Map(existing ?? [])
   next.delete(info.tool_call_id)
   next.set(info.tool_call_id, info)
@@ -2835,15 +2188,13 @@ function foldCancelledTurnReport(
   return { ...turn, message: { ...turn.message, content: next } }
 }
 
-function reduceSingleAction(
+function connectionsReducer(
   state: ConnectionsMap,
-  action: Exclude<Action, { type: "APPLY_EVENT_FRAME" }>,
-  mutateUnpublished = false,
-  effects?: ReducerEffect[]
+  action: Action
 ): ConnectionsMap {
   switch (action.type) {
     case "CONNECTION_CREATED": {
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         connectionId: action.connectionId,
         contextKey: action.contextKey,
@@ -2856,20 +2207,16 @@ function reduceSingleAction(
           embedded_context: false,
         },
         supportsFork: false,
+        supportsRewind: false,
         selectorsReady: false,
         sessionId: null,
         modes: null,
         configOptions: null,
         availableCommands: null,
         usage: null,
-        requestUsage: EMPTY_REQUEST_USAGE,
-        requestEstimator: createRequestTokenEstimator(),
-        generationClockStartedAt: null,
         promptSuggestion: null,
         remoteControl: null,
         liveMessage: null,
-        acceptedCompletionMessageId: null,
-        acceptedCompletionRuntimeConversationIds: null,
         pendingPermission: null,
         pendingUserMessage: null,
         steeredMessageIds: EMPTY_STEERED_MESSAGE_IDS,
@@ -2881,10 +2228,8 @@ function reduceSingleAction(
         toolApprovals: EMPTY_TOOL_APPROVALS,
         asyncTasks: [],
         error: null,
-        attachError: null,
         errorLevel: "error",
         loadError: null,
-        loadErrorCode: null,
         loadErrorCommand: null,
         lastAppliedSeq: 0,
         isDelegationChild: false,
@@ -2895,258 +2240,27 @@ function reduceSingleAction(
         configStaleKind: null,
         configStaleDismissed: false,
         backgroundOutstanding: 0,
-        backgroundSettleSyncingSince: null,
         backgroundTasks: EMPTY_BACKGROUND_TASKS,
         delegatedChildren: EMPTY_DELEGATED_CHILDREN,
         outOfTurnToolCalls: null,
         hasPrompted: false,
         cancelledTurn: null,
-        delegationRoute: null,
-        conversationId: action.conversationId ?? null,
-        delegationRouteOverride: action.delegationRouteOverride ?? null,
-        waitingForSubagents: null,
-        toolWatchdogProjections: {},
-        toolWatchdogMaxVersions: {},
-        lastToolWatchdogDiagnostic: null,
-        ownershipGeneration: action.ownershipGeneration ?? null,
-        ownerOperationId: action.ownerOperationId ?? null,
-        ownerWindowLabel: action.ownerWindowLabel ?? null,
-        sharedSession: action.sharedSession ?? null,
-        snapshotTruncation: null,
-      })
-      return next
-    }
-
-    case "OWNERSHIP_LEASE_UPDATED": {
-      const current = state.get(action.contextKey)
-      if (!current) return state
-      const next = writableConnections(state, mutateUnpublished)
-      next.set(action.contextKey, {
-        ...current,
-        ownershipGeneration:
-          action.ownershipGeneration !== undefined
-            ? action.ownershipGeneration
-            : current.ownershipGeneration,
-        ownerOperationId:
-          action.ownerOperationId !== undefined
-            ? action.ownerOperationId
-            : current.ownerOperationId,
-        ownerWindowLabel:
-          action.ownerWindowLabel !== undefined
-            ? action.ownerWindowLabel
-            : current.ownerWindowLabel,
-      })
-      return next
-    }
-
-    case "SHARED_SESSION_UPDATED": {
-      const current = state.get(action.contextKey)
-      const shared = current?.sharedSession
-      if (!current || !shared || shared.generation !== action.generation) {
-        return state
-      }
-      const next = writableConnections(state, mutateUnpublished)
-      next.set(action.contextKey, {
-        ...current,
-        sharedSession: { ...shared, ...action.update },
-      })
-      return next
-    }
-
-    case "SHARED_SESSION_EVENT": {
-      const current = state.get(action.contextKey)
-      const shared = current?.sharedSession
-      if (
-        !current ||
-        !shared ||
-        shared.generation !== action.event.generation
-      ) {
-        return state
-      }
-      let nextShared = shared
-      switch (action.event.type) {
-        case "shared_session_phase_changed":
-          nextShared = {
-            ...shared,
-            phase: sharedPhaseFromWire(action.event.phase),
-          }
-          break
-        case "prompt_queued": {
-          const item = sharedQueueItemFromWire(action.event.item)
-          const without = shared.queue.filter(
-            (queued) => queued.queueItemId !== item.queueItemId
-          )
-          nextShared = { ...shared, queue: [...without, item] }
-          break
-        }
-        case "prompt_queue_item_cancelled": {
-          const event = action.event as Extract<
-            AcpEvent,
-            { type: "prompt_queue_item_cancelled" }
-          >
-          nextShared = {
-            ...shared,
-            queue: shared.queue.filter(
-              (item) => item.queueItemId !== event.queue_item_id
-            ),
-            activeTurn:
-              shared.activeTurn?.queueItemId === event.queue_item_id
-                ? { ...shared.activeTurn, promptSummary: null }
-                : shared.activeTurn,
-          }
-          break
-        }
-        case "prompt_queue_item_failed": {
-          const event = action.event as Extract<
-            AcpEvent,
-            { type: "prompt_queue_item_failed" }
-          > & { seq: number }
-          const failedItem =
-            shared.queue.find(
-              (item) => item.queueItemId === event.queue_item_id
-            ) ??
-            (shared.activeTurn?.queueItemId === event.queue_item_id
-              ? shared.activeTurn.promptSummary
-              : null)
-          if (!failedItem) return state
-          const failedRow: SharedQueuedPrompt = {
-            ...failedItem,
-            state: "failed",
-            errorCode: event.error_code,
-            failureEventSeq: event.seq,
-          }
-          nextShared = {
-            ...shared,
-            queue: [
-              ...shared.queue.filter(
-                (item) => item.queueItemId !== event.queue_item_id
-              ),
-              failedRow,
-            ],
-            activeTurn:
-              shared.activeTurn?.queueItemId === event.queue_item_id
-                ? { ...shared.activeTurn, promptSummary: null }
-                : shared.activeTurn,
-          }
-          break
-        }
-        case "prompt_dispatch_started": {
-          const turn = action.event.turn
-          const promptSummary =
-            shared.queue.find(
-              (item) => item.queueItemId === turn.queue_item_id
-            ) ?? null
-          nextShared = {
-            ...shared,
-            queue: shared.queue.filter(
-              (item) => item.queueItemId !== turn.queue_item_id
-            ),
-            activeTurn: {
-              ...sharedTurnFromWire(turn),
-              promptSummary,
-            },
-          }
-          break
-        }
-        case "shared_turn_settled": {
-          if (shared.activeTurn?.turnId !== action.event.turn_id) return state
-          const settledQueueItemId = shared.activeTurn.queueItemId
-          const existingFailedRow = shared.queue.find(
-            (item) =>
-              item.queueItemId === settledQueueItemId && item.state === "failed"
-          )
-          const synthesizedFailedRow =
-            action.event.outcome === "failed" &&
-            !existingFailedRow &&
-            shared.activeTurn.promptSummary
-              ? {
-                  ...shared.activeTurn.promptSummary,
-                  state: "failed" as const,
-                  errorCode: "shared_turn_failed",
-                  failureEventSeq: action.event.seq,
-                }
-              : null
-          nextShared = {
-            ...shared,
-            queue:
-              action.event.outcome === "failed"
-                ? existingFailedRow
-                  ? shared.queue.map((item) =>
-                      item === existingFailedRow
-                        ? {
-                            ...item,
-                            failureEventSeq: Math.max(
-                              item.failureEventSeq ?? 0,
-                              action.event.seq
-                            ),
-                          }
-                        : item
-                    )
-                  : synthesizedFailedRow
-                    ? [
-                        ...shared.queue.filter(
-                          (item) => item.queueItemId !== settledQueueItemId
-                        ),
-                        synthesizedFailedRow,
-                      ]
-                    : shared.queue
-                : shared.queue.filter(
-                    (item) => item.queueItemId !== settledQueueItemId
-                  ),
-            activeTurn: null,
-          }
-          break
-        }
-        case "prompt_queue_depth_changed":
-          return state
-      }
-      if (nextShared === shared) return state
-      const next = writableConnections(state, mutateUnpublished)
-      next.set(action.contextKey, { ...current, sharedSession: nextShared })
-      return next
-    }
-
-    case "DISMISS_FAILED_SHARED_PROMPT": {
-      const current = state.get(action.contextKey)
-      const shared = current?.sharedSession
-      if (!current || !shared) return state
-      const queue = shared.queue.filter(
-        (item) =>
-          item.queueItemId !== action.queueItemId || item.state !== "failed"
-      )
-      if (queue.length === shared.queue.length) return state
-      const next = writableConnections(state, mutateUnpublished)
-      next.set(action.contextKey, {
-        ...current,
-        sharedSession: { ...shared, queue },
       })
       return next
     }
 
     case "DELEGATION_CHILD_ATTACH": {
-      // Idempotent merge: if an entry already exists for this key with the
-      // same connectionId (canonical viewer or prior attach), enrich
-      // delegation metadata without blowing away the live stream. If the
-      // connectionId differs we replace, since a new spawn won the race.
+      // Idempotent: if an entry already exists for this key with the
+      // same connectionId, leave it untouched so a duplicate
+      // delegation_started (e.g. replayed from snapshot hydration after
+      // a refresh) doesn't blow away the live stream that has already
+      // populated. If the connectionId differs we replace, since a new
+      // spawn won the race.
       const existing = state.get(action.contextKey)
       if (existing && existing.connectionId === action.connectionId) {
-        if (
-          existing.isDelegationChild &&
-          existing.parentConnectionId === action.parentConnectionId &&
-          existing.parentToolUseId === action.parentToolUseId
-        ) {
-          return state
-        }
-        const next = writableConnections(state, mutateUnpublished)
-        next.set(action.contextKey, {
-          ...existing,
-          isDelegationChild: true,
-          parentConnectionId: action.parentConnectionId,
-          parentToolUseId: action.parentToolUseId,
-        })
-        return next
+        return state
       }
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         connectionId: action.connectionId,
         contextKey: action.contextKey,
@@ -3162,20 +2276,16 @@ function reduceSingleAction(
           embedded_context: false,
         },
         supportsFork: false,
+        supportsRewind: false,
         selectorsReady: true,
         sessionId: null,
         modes: null,
         configOptions: null,
         availableCommands: null,
         usage: null,
-        requestUsage: EMPTY_REQUEST_USAGE,
-        requestEstimator: createRequestTokenEstimator(),
-        generationClockStartedAt: null,
         promptSuggestion: null,
         remoteControl: null,
         liveMessage: null,
-        acceptedCompletionMessageId: null,
-        acceptedCompletionRuntimeConversationIds: null,
         pendingPermission: null,
         pendingUserMessage: null,
         steeredMessageIds: EMPTY_STEERED_MESSAGE_IDS,
@@ -3187,10 +2297,8 @@ function reduceSingleAction(
         toolApprovals: EMPTY_TOOL_APPROVALS,
         asyncTasks: [],
         error: null,
-        attachError: null,
         errorLevel: "error",
         loadError: null,
-        loadErrorCode: null,
         loadErrorCommand: null,
         lastAppliedSeq: 0,
         isDelegationChild: true,
@@ -3201,21 +2309,11 @@ function reduceSingleAction(
         configStaleKind: null,
         configStaleDismissed: false,
         backgroundOutstanding: 0,
-        backgroundSettleSyncingSince: null,
         backgroundTasks: EMPTY_BACKGROUND_TASKS,
         delegatedChildren: EMPTY_DELEGATED_CHILDREN,
+        outOfTurnToolCalls: null,
         hasPrompted: false,
         cancelledTurn: null,
-        outOfTurnToolCalls: null,
-        delegationRoute: null,
-        conversationId: null,
-        delegationRouteOverride: null,
-        waitingForSubagents: null,
-        toolWatchdogProjections: {},
-        toolWatchdogMaxVersions: {},
-        lastToolWatchdogDiagnostic: null,
-        sharedSession: null,
-        snapshotTruncation: null,
       })
       return next
     }
@@ -3223,42 +2321,8 @@ function reduceSingleAction(
     case "DELEGATION_CHILD_DETACH": {
       const existing = state.get(action.contextKey)
       if (!existing || !existing.isDelegationChild) return state
-      const next = writableConnections(state, mutateUnpublished)
-      if (action.retainObserver) {
-        next.set(action.contextKey, {
-          ...existing,
-          isDelegationChild: false,
-          parentConnectionId: null,
-          parentToolUseId: null,
-        })
-        return next
-      }
+      const next = new Map(state)
       next.delete(action.contextKey)
-      return next
-    }
-
-    case "OBSERVER_METADATA_MERGED": {
-      const current = state.get(action.contextKey)
-      if (!current) return state
-      const nextConversationId =
-        action.conversationId != null
-          ? action.conversationId
-          : current.conversationId
-      const nextWorkingDir = current.workingDir ?? action.workingDir
-      if (
-        current.isViewer &&
-        current.conversationId === nextConversationId &&
-        current.workingDir === nextWorkingDir
-      ) {
-        return state
-      }
-      const next = writableConnections(state, mutateUnpublished)
-      next.set(action.contextKey, {
-        ...current,
-        isViewer: true,
-        conversationId: nextConversationId,
-        workingDir: nextWorkingDir,
-      })
       return next
     }
 
@@ -3287,6 +2351,12 @@ function reduceSingleAction(
         action.patch.selectorsReady || current.selectorsReady
       const mergedSupportsFork =
         action.patch.supportsFork || current.supportsFork
+      const mergedSupportsRewind =
+        action.patch.supportsRewind || current.supportsRewind
+      // Fill-null like `modes`: set once per connection, by an event a
+      // refresh may have missed.
+      const mergedUsageReportId =
+        current.usageReportId ?? action.patch.usageReportId ?? null
       const mergedModes = current.modes ?? action.patch.modes
       const mergedConfigOptions =
         current.configOptions ?? action.patch.configOptions
@@ -3294,38 +2364,6 @@ function reduceSingleAction(
         current.availableCommands ?? action.patch.availableCommands
       const mergedPromptCapabilities =
         action.patch.promptCapabilities ?? current.promptCapabilities
-      // Fill-null: recover conversation binding when connect started without a
-      // row (draft tab). Never clear an already-bound id with a null patch.
-      const mergedConversationId =
-        current.conversationId ?? action.patch.conversationId ?? null
-      // Shared queue/phase state is authoritative at an equal sequence (the
-      // snapshot can carry a projection not represented by a later event), but
-      // an older snapshot must never overwrite a newer live projection.
-      const mayMergeSharedSession =
-        action.patch.eventSeq >= current.lastAppliedSeq
-      const mergedSharedSession =
-        mayMergeSharedSession &&
-        current.sharedSession &&
-        action.patch.sharedSession &&
-        current.sharedSession.generation ===
-          action.patch.sharedSession.generation
-          ? {
-              ...current.sharedSession,
-              phase: action.patch.sharedSession.phase,
-              queue: mergeSharedQueueWithRetainedFailures(
-                current.sharedSession.queue,
-                action.patch.sharedSession.queue,
-                action.patch.eventSeq
-              ),
-              activeTurn: mergeSharedActiveTurnPromptSummary(
-                current.sharedSession.activeTurn,
-                action.patch.sharedSession.activeTurn
-              ),
-              leaseExpiresAt:
-                action.patch.sharedSession.leaseExpiresAt ??
-                current.sharedSession.leaseExpiresAt,
-            }
-          : current.sharedSession
       // Latched like `selectorsReady`: a turn that ran stays run, however old
       // the snapshot that reports it.
       const mergedHasPrompted = action.patch.hasPrompted || current.hasPrompted
@@ -3388,20 +2426,20 @@ function reduceSingleAction(
         if (
           mergedSelectorsReady === current.selectorsReady &&
           mergedSupportsFork === current.supportsFork &&
+          mergedSupportsRewind === current.supportsRewind &&
+          mergedUsageReportId === (current.usageReportId ?? null) &&
           mergedModes === current.modes &&
           mergedConfigOptions === current.configOptions &&
           mergedAvailableCommands === current.availableCommands &&
           mergedPromptCapabilities === current.promptCapabilities &&
-          mergedConversationId === current.conversationId &&
-          mergedSessionFailures === current.sessionFailures &&
-          mergedSharedSession === current.sharedSession &&
           mergedHasPrompted === current.hasPrompted &&
+          mergedSessionFailures === current.sessionFailures &&
           mergedToolApprovals === current.toolApprovals &&
           mergedAsyncTasks === current.asyncTasks
         ) {
           return state
         }
-        const next = writableConnections(state, mutateUnpublished)
+        const next = new Map(state)
         next.set(action.contextKey, {
           ...current,
           modes: mergedModes,
@@ -3410,33 +2448,24 @@ function reduceSingleAction(
           promptCapabilities: mergedPromptCapabilities,
           selectorsReady: mergedSelectorsReady,
           supportsFork: mergedSupportsFork,
-          conversationId: mergedConversationId,
-          sessionFailures: mergedSessionFailures,
-          sharedSession: mergedSharedSession,
+          supportsRewind: mergedSupportsRewind,
+          usageReportId: mergedUsageReportId,
           hasPrompted: mergedHasPrompted,
+          sessionFailures: mergedSessionFailures,
           toolApprovals: mergedToolApprovals,
           asyncTasks: mergedAsyncTasks,
         })
         return next
       }
 
-      const hydratedLiveMessage = retainInFlightLiveMessageIdentity(
-        current.liveMessage,
-        current.status,
-        sameSession
-          ? carryKimiMcpOAuth(current.liveMessage, action.patch.liveMessage)
-          : action.patch.liveMessage,
-        action.patch.status
-      )
+      const hydratedLiveMessage = sameSession
+        ? carryKimiMcpOAuth(current.liveMessage, action.patch.liveMessage)
+        : action.patch.liveMessage
       const hydratedPendingPermission = mergePendingPermissionWithLiveMessage(
         action.patch.pendingPermission,
         hydratedLiveMessage ?? current.liveMessage
       )
-      const hydratedRequestEstimator = replaceEstimatorFromHydration(
-        estimatorFor(current),
-        estimatorHydrationSeed(hydratedLiveMessage)
-      )
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...current,
         status: action.patch.status,
@@ -3445,9 +2474,6 @@ function reduceSingleAction(
         configOptions: action.patch.configOptions,
         availableCommands: action.patch.availableCommands,
         usage: action.patch.usage,
-        requestEstimator: hydratedRequestEstimator,
-        requestUsage: EMPTY_REQUEST_USAGE,
-        generationClockStartedAt: null,
         // Current state like `usage`; a stale snapshot never reaches here, so
         // it cannot bring back a prediction a later prompt already spent.
         promptSuggestion: action.patch.promptSuggestion,
@@ -3479,10 +2505,15 @@ function reduceSingleAction(
         pendingPermission: hydratedPendingPermission,
         pendingAskQuestion: action.patch.pendingAskQuestion,
         pendingPlanApproval: action.patch.pendingPlanApproval,
+        askDelegate: action.patch.askDelegate ?? null,
         pendingUserMessage: action.patch.pendingUserMessage,
         promptCapabilities: mergedPromptCapabilities,
         selectorsReady: mergedSelectorsReady,
+        // Current state like `status`: the backend's recorded composer pick.
+        composerModeId: action.patch.composerModeId,
         supportsFork: mergedSupportsFork,
+        supportsRewind: mergedSupportsRewind,
+        usageReportId: mergedUsageReportId,
         hasPrompted: mergedHasPrompted,
         // Staleness is a current-state field (like status): apply the snapshot's
         // value on the fresh path. `configStaleDismissed` is client-local and
@@ -3491,52 +2522,8 @@ function reduceSingleAction(
         configStaleKind: action.patch.configStaleKind,
         // Current-state field like `status`: a client attaching mid-episode
         // recovers the pending-background count the one-shot events won't
-        // replay for it (sweep exemption + chip).
+        // replay for it, so its teardown gates hold.
         backgroundOutstanding: action.patch.backgroundOutstanding,
-        // Authoritative route snapshot — never derived from live settings.
-        delegationRoute: action.patch.delegationRoute,
-        // Waiting projection is independent of status / turn_in_flight.
-        waitingForSubagents: action.patch.waitingForSubagents,
-        // Attach-replayable watchdog map (Task 8/9). Always replace with the
-        // authoritative snapshot map on a fresh hydrate path.
-        toolWatchdogProjections: action.patch.toolWatchdogProjections ?? {},
-        // Seed complete per-lease terminal floors from the snapshot field
-        // (multi-lease tombstones), then merge live map + last diagnostic so
-        // older servers without tool_watchdog_max_versions still work.
-        toolWatchdogMaxVersions: (() => {
-          const maxVersions: Record<string, number> = {
-            ...(action.patch.toolWatchdogMaxVersions ?? {}),
-          }
-          const map = action.patch.toolWatchdogProjections ?? {}
-          for (const [id, p] of Object.entries(map)) {
-            maxVersions[id] = Math.max(maxVersions[id] ?? 0, p.version)
-          }
-          const diag = action.patch.lastToolWatchdogDiagnostic
-          if (diag) {
-            maxVersions[diag.lease_id] = Math.max(
-              maxVersions[diag.lease_id] ?? 0,
-              diag.version
-            )
-          }
-          return maxVersions
-        })(),
-        // Prefer server-retained last diagnostic (survives timed_out). Fall
-        // back to the latest live projection by transition wall time — never
-        // by per-lease version alone (versions restart at 1 per lease).
-        lastToolWatchdogDiagnostic: (() => {
-          const retained = action.patch.lastToolWatchdogDiagnostic ?? null
-          const map = action.patch.toolWatchdogProjections ?? {}
-          let best: import("@/lib/types").ToolWatchdogProjection | null =
-            retained
-          for (const p of Object.values(map)) {
-            if (!best || isNewerDiagnosticProjection(p, best)) {
-              best = p
-            }
-          }
-          return best
-        })(),
-        // Fill-null conversation binding (draft tab → linked row).
-        conversationId: mergedConversationId,
         backgroundTasks: action.patch.backgroundTasks,
         // Current state too, and the only way a client that attaches while a
         // delegation runs learns of it: the running frame is one-shot.
@@ -3544,89 +2531,11 @@ function reduceSingleAction(
         sessionFailures: mergedSessionFailures,
         toolApprovals: mergedToolApprovals,
         asyncTasks: mergedAsyncTasks,
-        // Fresh snapshot only. The stale path above keeps a cleared in-memory
-        // error. Like `status`, this is state — never a notification.
+        // Current state, like `status`: the session's error as the backend
+        // holds it. Never a notification — that fired when it happened.
         error: action.patch.lastError,
         errorLevel: action.patch.lastErrorLevel,
-        attachError: null,
         lastAppliedSeq: action.patch.eventSeq,
-        sharedSession: mergedSharedSession,
-        snapshotTruncation: action.patch.snapshotTruncation ?? null,
-      })
-      effects?.push(() =>
-        publishRequestUsage(mergedConversationId, EMPTY_REQUEST_USAGE)
-      )
-      return next
-    }
-
-    case "CONTINUATION_WAITING_CHANGED": {
-      const conn = state.get(action.contextKey)
-      if (!conn) return state
-      if (conn.waitingForSubagents === action.waiting) return state
-      // Structural equality: avoid re-render when projection is identical.
-      if (
-        conn.waitingForSubagents &&
-        action.waiting &&
-        conn.waitingForSubagents.conversation_id ===
-          action.waiting.conversation_id &&
-        conn.waitingForSubagents.state === action.waiting.state &&
-        conn.waitingForSubagents.generation === action.waiting.generation &&
-        conn.waitingForSubagents.armed_at === action.waiting.armed_at &&
-        conn.waitingForSubagents.wake_at === action.waiting.wake_at
-      ) {
-        return state
-      }
-      if (conn.waitingForSubagents == null && action.waiting == null) {
-        return state
-      }
-      const next = writableConnections(state, mutateUnpublished)
-      next.set(action.contextKey, {
-        ...conn,
-        waitingForSubagents: action.waiting,
-      })
-      return next
-    }
-
-    case "TOOL_WATCHDOG_CHANGED": {
-      const conn = state.get(action.contextKey)
-      if (!conn) return state
-      const current = conn.toolWatchdogProjections ?? {}
-      const { map: nextMap, maxVersionByLease: nextMax } =
-        reduceToolWatchdogProjectionMap(
-          current,
-          action.projection,
-          conn.toolWatchdogMaxVersions ?? {}
-        )
-      // Retain the latest transition for session-details (by transition_at),
-      // including terminal timed_out/cleared that leave the live map.
-      const prevDiag = conn.lastToolWatchdogDiagnostic ?? null
-      const nextDiag =
-        !prevDiag || isNewerDiagnosticProjection(action.projection, prevDiag)
-          ? action.projection
-          : prevDiag
-      const next = writableConnections(state, mutateUnpublished)
-      next.set(action.contextKey, {
-        ...conn,
-        toolWatchdogProjections: nextMap,
-        toolWatchdogMaxVersions: nextMax,
-        lastToolWatchdogDiagnostic: nextDiag,
-      })
-      return next
-    }
-
-    case "DELEGATION_ROUTE_AVAILABILITY": {
-      const conn = state.get(action.contextKey)
-      if (!conn?.delegationRoute) return state
-      if (conn.delegationRoute.delegation_available === action.available) {
-        return state
-      }
-      const next = writableConnections(state, mutateUnpublished)
-      next.set(action.contextKey, {
-        ...conn,
-        delegationRoute: {
-          ...conn.delegationRoute,
-          delegation_available: action.available,
-        },
       })
       return next
     }
@@ -3636,7 +2545,7 @@ function reduceSingleAction(
       if (!current) return state
       // Idempotent: only advances if the new seq is strictly higher.
       if (action.seq <= current.lastAppliedSeq) return state
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...current,
         lastAppliedSeq: action.seq,
@@ -3645,7 +2554,7 @@ function reduceSingleAction(
     }
 
     case "CONNECTION_REMOVED": {
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.delete(action.contextKey)
       return next
     }
@@ -3658,7 +2567,7 @@ function reduceSingleAction(
       if (!conn) return state
       // Defensive: if toKey already has an entry, do not clobber it.
       if (state.has(action.toKey)) return state
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.delete(action.fromKey)
       next.set(action.toKey, { ...conn, contextKey: action.toKey })
       return next
@@ -3667,31 +2576,20 @@ function reduceSingleAction(
     case "STATUS_CHANGED": {
       const conn = state.get(action.contextKey)
       if (!conn) return state
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       const updated = { ...conn, status: action.status }
       if (action.status === "disconnected" || action.status === "error") {
         // Remote Control ran in the agent CLI, which is gone.
         updated.remoteControl = null
       }
       if (action.status === "prompting") {
-        updated.acceptedCompletionMessageId = null
-        updated.acceptedCompletionRuntimeConversationIds = null
         updated.hasPrompted = true
         updated.liveMessage = {
-          id:
-            action.eventSeq == null
-              ? randomUUID()
-              : `acp:${conn.connectionId}:${action.eventSeq}`,
+          id: randomUUID(),
           role: "assistant",
           content: [],
           startedAt: Date.now(),
         }
-        updated.requestEstimator = createRequestTokenEstimator()
-        updated.requestUsage = EMPTY_REQUEST_USAGE
-        updated.generationClockStartedAt = null
-        effects?.push(() =>
-          publishRequestUsage(conn.conversationId, EMPTY_REQUEST_USAGE)
-        )
         updated.pendingQuestion = null
         updated.claudeApiRetry = null
         updated.error = null
@@ -3713,9 +2611,6 @@ function reduceSingleAction(
         // whatever the user sent (the backend clears its copy the same way).
         updated.promptSuggestion = null
       } else if (conn.status === "prompting") {
-        updated.pendingUserMessage = null
-        updated.requestEstimator = discardEstimatedRequest(estimatorFor(conn))
-        updated.generationClockStartedAt = null
         // Prompt cycle ended: clear in-flight Claude API retry banner.
         updated.claudeApiRetry = null
         // AIR failures deliberately NOT settled here: leaving `prompting`
@@ -3746,71 +2641,18 @@ function reduceSingleAction(
       return next
     }
 
-    case "PENDING_USER_MESSAGE_CHANGED": {
-      const conn = state.get(action.contextKey)
-      if (!conn || conn.pendingUserMessage === action.message) return state
-      const next = writableConnections(state, mutateUnpublished)
-      next.set(action.contextKey, {
-        ...conn,
-        pendingUserMessage: action.message,
-      })
-      return next
-    }
-
-    case "TURN_COMPLETION_ACCEPTED": {
-      const conn = state.get(action.contextKey)
-      if (!conn || conn.liveMessage?.id !== action.messageId) return state
-      if (
-        conn.acceptedCompletionMessageId === action.messageId &&
-        conn.acceptedCompletionRuntimeConversationIds?.length ===
-          action.runtimeConversationIds.length &&
-        conn.acceptedCompletionRuntimeConversationIds.every(
-          (id, index) => id === action.runtimeConversationIds[index]
-        )
-      ) {
-        return state
-      }
-      const next = writableConnections(state, mutateUnpublished)
-      next.set(action.contextKey, {
-        ...conn,
-        acceptedCompletionMessageId: action.messageId,
-        acceptedCompletionRuntimeConversationIds: action.runtimeConversationIds,
-      })
-      return next
-    }
-
     case "SET_BACKGROUND_OUTSTANDING": {
       const conn = state.get(action.contextKey)
       if (!conn) return state
-      // Settle-syncing bridge: a settlement whose reply arrives OUT OF TURN
-      // (as a separate overlay turn) means that reply is being generated — arm
-      // the "syncing results" hint to fill the gap until it surfaces. The
-      // backend classifies this per settle via `wire_visible` (folded into
-      // `outOfTurnSettleCount` by the handler): under claude-agent-acp #870 the
-      // launching turn is held OPEN and the reply streams LIVE as its tail —
-      // already on screen, no gap to bridge — so those are excluded. Arming for
-      // a held settle would STRAND the hint: its reply never arrives as an
-      // overlay `turns` event, so nothing disarms it and it sits until the 30s
-      // cap. The first genuinely out-of-turn `turns` event disarms.
-      const syncingSince =
-        action.outOfTurnSettleCount > 0
-          ? Date.now()
-          : action.turnsCount > 0
-            ? null
-            : conn.backgroundSettleSyncingSince
       const sameTasks = sameBackgroundTasks(conn.backgroundTasks, action.tasks)
-      if (
-        conn.backgroundOutstanding === action.outstanding &&
-        conn.backgroundSettleSyncingSince === syncingSince &&
-        sameTasks
-      ) {
+      if (conn.backgroundOutstanding === action.outstanding && sameTasks) {
         return state
       }
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
         backgroundOutstanding: action.outstanding,
-        backgroundSettleSyncingSince: syncingSince,
+        // Kept by reference while unchanged, so the running list's memo holds.
         backgroundTasks: sameTasks ? conn.backgroundTasks : action.tasks,
       })
       return next
@@ -3821,7 +2663,7 @@ function reduceSingleAction(
       if (!conn) return state
       const running = conn.delegatedChildren.includes(action.childConnectionId)
       if (running === action.running) return state
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
         delegatedChildren: action.running
@@ -3839,32 +2681,8 @@ function reduceSingleAction(
       if (!conn) return state
       const updated = applyStreamingAction(conn, action)
       if (!updated) return state
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, updated)
-      return next
-    }
-
-    case "TURN_ATTEMPT_ROLLBACK": {
-      const conn = state.get(action.contextKey)
-      if (!conn || conn.status !== "prompting" || !conn.liveMessage) {
-        return state
-      }
-      const currentEstimator = estimatorFor(conn)
-      const requestEstimator = discardEstimatedRequest(currentEstimator)
-      const liveMessage = rollbackLiveMessageAttempt(conn.liveMessage)
-      if (
-        liveMessage === conn.liveMessage &&
-        requestEstimator === currentEstimator
-      ) {
-        return state
-      }
-      const next = writableConnections(state, mutateUnpublished)
-      next.set(action.contextKey, {
-        ...conn,
-        liveMessage,
-        requestEstimator,
-        generationClockStartedAt: null,
-      })
       return next
     }
 
@@ -3898,7 +2716,7 @@ function reduceSingleAction(
         if (!hasChange) continue
 
         if (!next) {
-          next = writableConnections(state, mutateUnpublished)
+          next = new Map(state)
         }
         next.set(contextKey, updatedConn)
       }
@@ -3915,19 +2733,14 @@ function reduceSingleAction(
       // the garbled-timeline bug), but its context is still recorded so a
       // background permission request can render command/diff details.
       if (conn.status !== "prompting") {
-        const info: ToolCallInfo = {
+        const info: PermissionToolContext = {
           tool_call_id: action.tool_call_id,
           title: action.title,
           kind: action.kind,
-          status: action.status,
-          content: action.content,
           raw_input: action.raw_input,
-          ...replaceLiveToolRawOutput(action.raw_output),
-          locations: action.locations,
           meta,
-          images: action.images ?? [],
         }
-        const next = writableConnections(state, mutateUnpublished)
+        const next = new Map(state)
         next.set(action.contextKey, {
           ...conn,
           outOfTurnToolCalls: recordOutOfTurnToolCall(
@@ -3943,18 +2756,6 @@ function reduceSingleAction(
         })
         return next
       }
-      const requestEstimator =
-        conn.agentType === "codex" &&
-        action.raw_input_is_model_authored === true &&
-        action.raw_input != null &&
-        action.raw_input.length > 0
-          ? observeEstimatedSnapshot(
-              estimatorFor(conn),
-              `tool:${action.tool_call_id}`,
-              action.raw_input,
-              estimatorObservation(conn, action.receivedAt)
-            )
-          : estimatorFor(conn)
       const prev = ensureLiveMessage(conn.liveMessage)
       const existingIndex = prev.content.findIndex(
         (b) =>
@@ -4016,7 +2817,7 @@ function reduceSingleAction(
       }
       const nextLiveMessage = { ...prev, content: newContent }
       const nextInfo = findLiveToolCallInfo(newContent, action.tool_call_id)
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
         liveMessage: nextLiveMessage,
@@ -4025,7 +2826,6 @@ function reduceSingleAction(
           nextInfo
         ),
         claudeApiRetry: null,
-        requestEstimator,
       })
       return next
     }
@@ -4042,31 +2842,14 @@ function reduceSingleAction(
       // flips back.
       if (conn.status !== "prompting") {
         const existing = conn.outOfTurnToolCalls?.get(action.tool_call_id)
-        const merged: ToolCallInfo = existing
-          ? {
-              ...existing,
-              title: action.title ?? existing.title,
-              status: action.status ?? existing.status,
-              content: action.content ?? existing.content,
-              raw_input: action.raw_input ?? existing.raw_input,
-              locations: action.locations ?? existing.locations,
-              meta: action.meta ?? existing.meta,
-              images: action.images !== null ? action.images : existing.images,
-            }
-          : {
-              tool_call_id: action.tool_call_id,
-              title: action.title ?? action.fallback_title,
-              kind: action.fallback_kind,
-              status: action.status ?? "pending",
-              content: action.content,
-              raw_input: action.raw_input,
-              raw_output_chunks: [],
-              raw_output_total_bytes: 0,
-              locations: action.locations,
-              meta: action.meta,
-              images: action.images ?? [],
-            }
-        const next = writableConnections(state, mutateUnpublished)
+        const merged: PermissionToolContext = {
+          tool_call_id: action.tool_call_id,
+          title: action.title ?? existing?.title ?? action.fallback_title,
+          kind: existing?.kind ?? action.fallback_kind,
+          raw_input: action.raw_input ?? existing?.raw_input ?? null,
+          meta: action.meta ?? existing?.meta ?? null,
+        }
+        const next = new Map(state)
         next.set(action.contextKey, {
           ...conn,
           outOfTurnToolCalls: recordOutOfTurnToolCall(
@@ -4081,18 +2864,6 @@ function reduceSingleAction(
         })
         return next
       }
-      const requestEstimator =
-        conn.agentType === "codex" &&
-        action.raw_input_is_model_authored === true &&
-        action.raw_input != null &&
-        action.raw_input.length > 0
-          ? observeEstimatedSnapshot(
-              estimatorFor(conn),
-              `tool:${action.tool_call_id}`,
-              action.raw_input,
-              estimatorObservation(conn, action.receivedAt)
-            )
-          : estimatorFor(conn)
       const prev = ensureLiveMessage(conn.liveMessage)
       const existingIndex = prev.content.findIndex(
         (b) =>
@@ -4139,7 +2910,7 @@ function reduceSingleAction(
 
       const nextLiveMessage = { ...prev, content: newContent }
       const nextInfo = findLiveToolCallInfo(newContent, action.tool_call_id)
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
         liveMessage: nextLiveMessage,
@@ -4148,7 +2919,6 @@ function reduceSingleAction(
           nextInfo
         ),
         claudeApiRetry: null,
-        requestEstimator,
       })
       return next
     }
@@ -4156,15 +2926,10 @@ function reduceSingleAction(
     case "BATCH_TOOL_CALL_UPDATES": {
       let current = state
       for (const sub of action.actions) {
-        current = reduceSingleAction(
-          current,
-          {
-            type: "TOOL_CALL_UPDATE",
-            ...sub,
-          },
-          mutateUnpublished,
-          effects
-        )
+        current = connectionsReducer(current, {
+          type: "TOOL_CALL_UPDATE",
+          ...sub,
+        })
       }
       return current
     }
@@ -4251,7 +3016,7 @@ function reduceSingleAction(
           }
         }
       }
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
         liveMessage: updatedLiveMessage,
@@ -4272,7 +3037,7 @@ function reduceSingleAction(
       const conn = state.get(action.contextKey)
       if (!conn?.pendingPermission) return state
       if (conn.pendingPermission.queued === action.depth) return state
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
         pendingPermission: {
@@ -4292,7 +3057,7 @@ function reduceSingleAction(
       ) {
         return state
       }
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
         pendingPermission: null,
@@ -4305,7 +3070,7 @@ function reduceSingleAction(
       if (!conn) return state
       const merged = mergeToolApprovals(conn.toolApprovals, [action.approval])
       if (merged === conn.toolApprovals) return state
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, { ...conn, toolApprovals: merged })
       return next
     }
@@ -4313,7 +3078,7 @@ function reduceSingleAction(
     case "SET_PENDING_QUESTION": {
       const conn = state.get(action.contextKey)
       if (!conn) return state
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
         pendingQuestion: action.pendingQuestion,
@@ -4324,7 +3089,7 @@ function reduceSingleAction(
     case "CLEAR_PENDING_QUESTION": {
       const conn = state.get(action.contextKey)
       if (!conn) return state
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
         pendingQuestion: null,
@@ -4335,7 +3100,7 @@ function reduceSingleAction(
     case "SET_ASK_QUESTION": {
       const conn = state.get(action.contextKey)
       if (!conn) return state
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
         pendingAskQuestion: action.pendingAskQuestion,
@@ -4352,7 +3117,7 @@ function reduceSingleAction(
       ) {
         return state
       }
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
         pendingAskQuestion: null,
@@ -4363,10 +3128,21 @@ function reduceSingleAction(
     case "SET_PLAN_APPROVAL": {
       const conn = state.get(action.contextKey)
       if (!conn) return state
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
         pendingPlanApproval: action.pendingPlanApproval,
+      })
+      return next
+    }
+
+    case "SET_ASK_DELEGATE": {
+      const conn = state.get(action.contextKey)
+      if (!conn) return state
+      const next = new Map(state)
+      next.set(action.contextKey, {
+        ...conn,
+        askDelegate: action.askDelegate,
       })
       return next
     }
@@ -4380,7 +3156,7 @@ function reduceSingleAction(
       ) {
         return state
       }
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
         pendingPlanApproval: null,
@@ -4391,7 +3167,7 @@ function reduceSingleAction(
     case "SESSION_STARTED": {
       const conn = state.get(action.contextKey)
       if (!conn) return state
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       // Mirrors the backend's `SessionStarted` arm: a CHANGED session id (a
       // fork) strands the AIR task rows, because their terminal frames are
       // published on the id this connection has left and never route here
@@ -4415,43 +3191,11 @@ function reduceSingleAction(
       return next
     }
 
-    case "CONVERSATION_LINKED": {
-      const conn = state.get(action.contextKey)
-      if (!conn) return state
-      if (conn.conversationId === action.conversationId) return state
-      const next = writableConnections(state, mutateUnpublished)
-      next.set(action.contextKey, {
-        ...conn,
-        conversationId: action.conversationId,
-      })
-      const previousConversationId = conn.conversationId
-      if (previousConversationId != null && previousConversationId !== 0) {
-        effects?.push(() =>
-          aliasRequestUsageIds(previousConversationId, action.conversationId)
-        )
-      }
-      const runtimeId = resolveRuntimeConversationIdForOwnership(
-        action.conversationId
-      )
-      if (runtimeId != null && runtimeId !== action.conversationId) {
-        effects?.push(() =>
-          aliasRequestUsageIds(runtimeId, action.conversationId)
-        )
-      }
-      effects?.push(() =>
-        publishRequestUsage(
-          action.conversationId,
-          conn.requestUsage ?? EMPTY_REQUEST_USAGE
-        )
-      )
-      return next
-    }
-
     case "SESSION_MODES": {
       const conn = state.get(action.contextKey)
       if (!conn) return state
       if (sameModes(conn.modes, action.modes)) return state
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
         modes: action.modes,
@@ -4462,12 +3206,17 @@ function reduceSingleAction(
     case "SESSION_CONFIG_OPTIONS": {
       const conn = state.get(action.contextKey)
       if (!conn) return state
-      if (sameConfigOptions(conn.configOptions, action.configOptions)) {
+      const modes = modesFollowingModeOption(conn.modes, action.configOptions)
+      if (
+        modes === conn.modes &&
+        sameConfigOptions(conn.configOptions, action.configOptions)
+      ) {
         return state
       }
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
+        modes,
         configOptions: action.configOptions,
       })
       return next
@@ -4487,7 +3236,7 @@ function reduceSingleAction(
       ) {
         return state
       }
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
         configStale: action.stale,
@@ -4500,7 +3249,7 @@ function reduceSingleAction(
     case "DISMISS_CONFIG_STALE": {
       const conn = state.get(action.contextKey)
       if (!conn || conn.configStaleDismissed) return state
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
         configStaleDismissed: true,
@@ -4511,7 +3260,7 @@ function reduceSingleAction(
     case "SELECTORS_READY": {
       const conn = state.get(action.contextKey)
       if (!conn || conn.selectorsReady) return state
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
         selectorsReady: true,
@@ -4530,7 +3279,7 @@ function reduceSingleAction(
       ) {
         return state
       }
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
         promptCapabilities: action.promptCapabilities,
@@ -4542,7 +3291,7 @@ function reduceSingleAction(
       const conn = state.get(action.contextKey)
       if (!conn) return state
       if (conn.supportsFork === action.supported) return state
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
         supportsFork: action.supported,
@@ -4550,17 +3299,56 @@ function reduceSingleAction(
       return next
     }
 
+    case "REWIND_SUPPORTED": {
+      const conn = state.get(action.contextKey)
+      if (!conn) return state
+      if (conn.supportsRewind === action.supported) return state
+      const next = new Map(state)
+      next.set(action.contextKey, {
+        ...conn,
+        supportsRewind: action.supported,
+      })
+      return next
+    }
+
+    case "COMPOSER_MODE_CHANGED": {
+      const conn = state.get(action.contextKey)
+      if (!conn) return state
+      if ((conn.composerModeId ?? null) === action.modeId) return state
+      const next = new Map(state)
+      next.set(action.contextKey, { ...conn, composerModeId: action.modeId })
+      return next
+    }
+
+    case "SELECTORS_LOCKED": {
+      const conn = state.get(action.contextKey)
+      if (!conn) return state
+      if ((conn.selectorsLocked ?? false) === action.locked) return state
+      const next = new Map(state)
+      next.set(action.contextKey, { ...conn, selectorsLocked: action.locked })
+      return next
+    }
+
     case "MODE_CHANGED": {
       const conn = state.get(action.contextKey)
       if (!conn?.modes) return state
-      if (conn.modes.current_mode_id === action.modeId) return state
-      const next = writableConnections(state, mutateUnpublished)
+      const configOptions = conn.configOptions
+        ? modeOptionsPointedAt(conn.configOptions, action.modeId)
+        : conn.configOptions
+      if (
+        conn.modes.current_mode_id === action.modeId &&
+        configOptions === conn.configOptions
+      ) {
+        return state
+      }
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
         modes: {
           ...conn.modes,
           current_mode_id: action.modeId,
         },
+        configOptions,
       })
       return next
     }
@@ -4580,7 +3368,7 @@ function reduceSingleAction(
       if (!kind) return state
       const updated = [...options]
       updated[idx] = { ...opt, kind }
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, { ...conn, configOptions: updated })
       return next
     }
@@ -4590,17 +3378,6 @@ function reduceSingleAction(
       if (!conn) return state
       // Same out-of-turn guard as TOOL_CALL / streaming deltas.
       if (conn.status !== "prompting") return state
-      const planText = action.entries.map((entry) => entry.content).join("\n")
-      const currentEstimator = estimatorFor(conn)
-      const requestEstimator =
-        conn.agentType === "codex"
-          ? observeEstimatedSnapshot(
-              currentEstimator,
-              "plan",
-              planText,
-              estimatorObservation(conn, action.receivedAt)
-            )
-          : currentEstimator
       const prev = ensureLiveMessage(conn.liveMessage)
       const nonPlanContent = prev.content.filter(
         (block) => block.type !== "plan"
@@ -4616,10 +3393,7 @@ function reduceSingleAction(
         currentPlan === undefined &&
         nonPlanContent.length === prev.content.length
       ) {
-        if (requestEstimator === currentEstimator) return state
-        const next = writableConnections(state, mutateUnpublished)
-        next.set(action.contextKey, { ...conn, requestEstimator })
-        return next
+        return state
       }
 
       const isAlreadyCanonicalPlan =
@@ -4628,12 +3402,7 @@ function reduceSingleAction(
         prev.content.length === nonPlanContent.length + 1 &&
         prev.content[prev.content.length - 1]?.type === "plan"
 
-      if (isAlreadyCanonicalPlan) {
-        if (requestEstimator === currentEstimator) return state
-        const next = writableConnections(state, mutateUnpublished)
-        next.set(action.contextKey, { ...conn, requestEstimator })
-        return next
-      }
+      if (isAlreadyCanonicalPlan) return state
 
       const newContent =
         action.entries.length === 0
@@ -4643,12 +3412,11 @@ function reduceSingleAction(
               { type: "plan" as const, entries: action.entries },
             ]
 
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
         liveMessage: { ...prev, content: newContent },
         claudeApiRetry: null,
-        requestEstimator,
       })
       return next
     }
@@ -4667,7 +3435,7 @@ function reduceSingleAction(
       // client, and one client is also the sender.
       if (conn.steeredMessageIds.includes(action.id)) return state
       const prev = ensureLiveMessage(conn.liveMessage)
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
         liveMessage: {
@@ -4697,6 +3465,12 @@ function reduceSingleAction(
       if (conn.status !== "prompting") return state
       const message = action.message.trim()
       if (!message) return state
+      // Idempotent, so a reducer run twice notes it once.
+      noteTurnFailure(
+        message,
+        action.limit === true,
+        action.failedAt ?? Date.now()
+      )
       const prev = ensureLiveMessage(conn.liveMessage)
       const current = prev.content.find((block) => block.type === "turn_error")
       // One account per turn. The agent's own words win over codeg's verdict
@@ -4711,13 +3485,19 @@ function reduceSingleAction(
           return state
         }
       }
-      const next = writableConnections(state, mutateUnpublished)
+      // The account already streamed as reply text (Antigravity tells a dead
+      // executor as an ordinary reply chunk, and only its trajectory says it
+      // ended the turn): the line takes those words' place, as on reload.
+      const content = action.echoedInReply
+        ? dropEchoedFailureText(prev.content, message)
+        : prev.content
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
         liveMessage: {
           ...prev,
           content: [
-            ...prev.content.filter((block) => block.type !== "turn_error"),
+            ...content.filter((block) => block.type !== "turn_error"),
             {
               type: "turn_error" as const,
               message,
@@ -4732,9 +3512,24 @@ function reduceSingleAction(
     case "CLAUDE_API_RETRY": {
       const conn = state.get(action.contextKey)
       if (!conn) return state
-      const next = writableConnections(state, mutateUnpublished)
+      // The failure the agent is about to be asked to continue past told
+      // itself as reply text (Antigravity): the continued run's reply must
+      // not follow it. Same cut as `TURN_FAILED`'s, and as the backend's.
+      let liveMessage = conn.liveMessage
+      if (action.echoedText && liveMessage) {
+        const content = dropEchoedFailureText(
+          liveMessage.content,
+          action.echoedText,
+          true
+        )
+        if (content !== liveMessage.content) {
+          liveMessage = { ...liveMessage, content }
+        }
+      }
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
+        liveMessage,
         claudeApiRetry: action.retry,
       })
       return next
@@ -4746,7 +3541,7 @@ function reduceSingleAction(
       const merged = upsertSessionFailure(conn.sessionFailures, action.record)
       // Stale/replayed upserts are rejected by reference — no re-render.
       if (merged === conn.sessionFailures) return state
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, { ...conn, sessionFailures: merged })
       return next
     }
@@ -4758,7 +3553,7 @@ function reduceSingleAction(
       // A delta for a task we never saw announced changes nothing — same
       // reference, no re-render.
       if (merged === conn.asyncTasks) return state
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, { ...conn, asyncTasks: merged })
       return next
     }
@@ -4769,7 +3564,7 @@ function reduceSingleAction(
       const settled = settleSessionFailures(conn.sessionFailures, action.scope)
       // Nothing needed settling — same reference, no re-render.
       if (settled === conn.sessionFailures) return state
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, { ...conn, sessionFailures: settled })
       return next
     }
@@ -4780,7 +3575,7 @@ function reduceSingleAction(
       const dismissed = dismissSessionFailures(conn.sessionFailures, action.ids)
       // Unknown ids / already resolved — same reference, no re-render.
       if (dismissed === conn.sessionFailures) return state
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, { ...conn, sessionFailures: dismissed })
       return next
     }
@@ -4788,7 +3583,7 @@ function reduceSingleAction(
     case "ERROR": {
       const conn = state.get(action.contextKey)
       if (!conn) return state
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
         claudeApiRetry: null,
@@ -4798,36 +3593,13 @@ function reduceSingleAction(
       return next
     }
 
-    case "ATTACH_ERROR": {
-      const conn = state.get(action.contextKey)
-      if (!conn) return state
-      const next = writableConnections(state, mutateUnpublished)
-      next.set(action.contextKey, {
-        ...conn,
-        attachError: { code: action.code, retryable: action.retryable },
-      })
-      return next
-    }
-
-    case "CLEAR_ATTACH_ERROR": {
-      const conn = state.get(action.contextKey)
-      if (!conn || conn.attachError == null) return state
-      const next = writableConnections(state, mutateUnpublished)
-      next.set(action.contextKey, {
-        ...conn,
-        attachError: null,
-      })
-      return next
-    }
-
     case "ACP_LOAD_ERROR": {
       const conn = state.get(action.contextKey)
       if (!conn) return state
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
         loadError: action.message,
-        loadErrorCode: action.code,
         loadErrorCommand: action.command ?? null,
       })
       return next
@@ -4835,18 +3607,12 @@ function reduceSingleAction(
 
     case "CLEAR_ACP_LOAD_ERROR": {
       const conn = state.get(action.contextKey)
-      if (
-        !conn ||
-        (conn.loadError === null &&
-          conn.loadErrorCode === null &&
-          conn.loadErrorCommand === null)
-      )
+      if (!conn || (conn.loadError === null && conn.loadErrorCommand === null))
         return state
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
         loadError: null,
-        loadErrorCode: null,
         loadErrorCommand: null,
       })
       return next
@@ -4857,7 +3623,7 @@ function reduceSingleAction(
       if (!conn) return state
       const commands = dedupeCommandsByName(action.commands)
       if (sameCommands(conn.availableCommands, commands)) return state
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
         availableCommands: commands,
@@ -4865,107 +3631,42 @@ function reduceSingleAction(
       return next
     }
 
-    case "GENERATION_CLOCK_START": {
-      const conn = state.get(action.contextKey)
-      if (!conn || conn.generationClockStartedAt != null) return state
-      const next = writableConnections(state, mutateUnpublished)
-      next.set(action.contextKey, {
-        ...conn,
-        generationClockStartedAt: action.at,
-      })
-      return next
-    }
-
-    case "REQUEST_USAGE": {
-      const conn = state.get(action.contextKey)
-      if (!conn) return state
-      const estimator = estimatorFor(conn)
-      if (
-        conn.agentType === "codex" &&
-        !hasUnsettledEstimatedRequest(estimator)
-      ) {
-        return state
-      }
-      const measuredStart =
-        conn.agentType === "codex"
-          ? estimator.startedAt
-          : conn.generationClockStartedAt
-      const measuredDuration =
-        measuredStart != null ? action.endedAt - measuredStart : 0
-      const sample = resolveRequestUsageSample(
-        { outputTokens: action.outputTokens, durationMs: action.durationMs },
-        measuredDuration
-      )
-      const currentRequestUsage = conn.requestUsage ?? EMPTY_REQUEST_USAGE
-      const requestUsage = accumulateRequestUsage(currentRequestUsage, sample)
-      const requestEstimator =
-        conn.agentType === "codex"
-          ? discardEstimatedRequest(estimator)
-          : estimator
-      const next = writableConnections(state, mutateUnpublished)
-      next.set(action.contextKey, {
-        ...conn,
-        requestUsage,
-        requestEstimator,
-        generationClockStartedAt: null,
-      })
-      if (requestUsage !== currentRequestUsage) {
-        effects?.push(() =>
-          publishRequestUsage(conn.conversationId, requestUsage)
-        )
-      }
-      return next
-    }
-
     case "USAGE_UPDATE": {
       const conn = state.get(action.contextKey)
       if (!conn) return state
-      const currentEstimator = estimatorFor(conn)
-      const settlement =
-        conn.agentType === "codex"
-          ? settleEstimatedRequest(currentEstimator, action.boundaryAt)
-          : { state: currentEstimator, sample: null }
-      const currentRequestUsage = conn.requestUsage ?? EMPTY_REQUEST_USAGE
-      const requestUsage = settlement.sample
-        ? accumulateRequestUsage(currentRequestUsage, settlement.sample)
-        : currentRequestUsage
-
-      let usage = conn.usage
-      if (
-        action.usage.size > 0 &&
-        !(action.usage.used === 0 && usage && usage.used > 0) &&
-        (usage?.used !== action.usage.used || usage?.size !== action.usage.size)
-      ) {
-        usage = action.usage
+      // Ignore usage updates that reset used to 0 when we already have
+      // valid data — these come from synthetic responses for local commands
+      // like /context and would overwrite the real context window usage.
+      if (action.usage.used === 0 && conn.usage && conn.usage.used > 0) {
+        return state
       }
-
       if (
-        settlement.state === currentEstimator &&
-        requestUsage === currentRequestUsage &&
-        usage === conn.usage
+        conn.usage?.used === action.usage.used &&
+        conn.usage?.size === action.usage.size
       ) {
         return state
       }
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
-        requestEstimator: settlement.state,
-        requestUsage,
-        usage,
+        usage: action.usage,
       })
-      if (requestUsage !== currentRequestUsage) {
-        effects?.push(() =>
-          publishRequestUsage(conn.conversationId, requestUsage)
-        )
-      }
       return next
     }
 
     case "PROMPT_SUGGESTION": {
       const conn = state.get(action.contextKey)
       if (!conn || conn.promptSuggestion === action.text) return state
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, { ...conn, promptSuggestion: action.text })
+      return next
+    }
+
+    case "USAGE_LIMITS_REPORT": {
+      const conn = state.get(action.contextKey)
+      if (!conn || conn.usageReportId === action.reportId) return state
+      const next = new Map(state)
+      next.set(action.contextKey, { ...conn, usageReportId: action.reportId })
       return next
     }
 
@@ -4978,11 +3679,12 @@ function reduceSingleAction(
         (before === null && after === null) ||
         (before !== null &&
           after !== null &&
-          before.session_url === after.session_url)
+          before.session_url === after.session_url &&
+          !before.at_startup === !after.at_startup)
       ) {
         return state
       }
-      const next = writableConnections(state, mutateUnpublished)
+      const next = new Map(state)
       next.set(action.contextKey, { ...conn, remoteControl: after })
       return next
     }
@@ -4990,2045 +3692,6 @@ function reduceSingleAction(
     default:
       return state
   }
-}
-
-function connectionsReducer(
-  state: ConnectionsMap,
-  action: Action,
-  effects?: ReducerEffect[]
-): ConnectionsMap {
-  if (action.type === "APPLY_EVENT_FRAME") {
-    const next = writableConnections(state, false)
-    let changed = false
-    for (const frame of action.frames) {
-      const beforeConn = next.get(frame.contextKey)
-      if (!beforeConn) continue
-      let reducedMap = next
-      for (const item of frame.actions) {
-        reducedMap = reduceSingleAction(reducedMap, item, true, effects)
-      }
-      if (reducedMap !== next) {
-        next.clear()
-        for (const [key, value] of reducedMap) next.set(key, value)
-      }
-      const reduced = next.get(frame.contextKey)
-      if (reduced && frame.highestSeq > reduced.lastAppliedSeq) {
-        next.set(frame.contextKey, {
-          ...reduced,
-          lastAppliedSeq: frame.highestSeq,
-        })
-      }
-      if (next.get(frame.contextKey) !== beforeConn) changed = true
-    }
-    return changed ? next : state
-  }
-  return reduceSingleAction(state, action, false, effects)
-}
-
-/** @internal — for frame-action parity tests. */
-export function __connectionsReducerForTests(
-  state: ConnectionsMap,
-  action: Action
-): ConnectionsMap {
-  return connectionsReducer(state, action)
-}
-
-/** @internal */
-export type __FrameActionForTests = FrameAction
-
-// --- prepareMappedEnvelope + frame helpers (inserted before provider) ---
-
-/**
- * Dual-path completion (design): status-edge / COMPLETE_TURN only promotes
- * live buffers. Accepted `turn_complete` with `termination_source ===
- * "user_stop"` is the **sole** starter for `RECORD_TURN_OUTCOME` +
- * `START_CANCEL_RECONCILE` (completion_seq = EventEnvelope.seq).
- *
- * Promotes only while the cancelled completion still owns the session.
- * A late envelope after a next prompt (cancelGeneration advanced past the
- * Stop snapshot — even if the next turn already completed and cleared
- * activeTurnToken) is rejected. When still current, promotes before outcome
- * attach so reverse envelope→status-edge order attaches to the cancelled
- * assistant.
- */
-interface UserStopTurnCompleteParams {
-  sessionId: string
-  connectionId: string
-  completionSeq: number
-  stopReason: string
-  terminationSource?: "user_stop" | null
-  providerTurnId?: string | null
-  snapshotConversationId?: number | null
-  runtimeConversationId?: number | null
-  runtimeConversationIds?: readonly number[]
-  finalLiveMessage?: LiveMessage | null
-}
-
-function resolveUserStopRuntimeConversationIds(
-  params: UserStopTurnCompleteParams
-): number[] {
-  const state = useConversationRuntimeStore.getState()
-  const conversationIds = new Set<number>()
-  const addCandidate = (conversationId: number | null | undefined) => {
-    if (conversationId == null) return
-    const runtimeId = resolveRuntimeConversationIdForOwnership(conversationId)
-    if (runtimeId == null) return
-    const runtime = state.byConversationId.get(runtimeId)
-    if (!runtime) return
-    if (runtime.externalId && runtime.externalId !== params.sessionId) return
-    conversationIds.add(runtimeId)
-  }
-
-  if (params.runtimeConversationIds) {
-    for (const conversationId of params.runtimeConversationIds) {
-      addCandidate(conversationId)
-    }
-    return [...conversationIds]
-  }
-
-  if (params.runtimeConversationId != null) {
-    addCandidate(params.runtimeConversationId)
-    return [...conversationIds]
-  }
-
-  for (const [conversationId, runtime] of state.byConversationId) {
-    if (runtime.externalId === params.sessionId) {
-      conversationIds.add(conversationId)
-    }
-  }
-  addCandidate(getConversationIdByExternalIdFromStore(params.sessionId))
-  addCandidate(params.snapshotConversationId)
-  addCandidate(
-    useAppWorkspaceStore
-      .getState()
-      .conversations.find((c) => c.external_id === params.sessionId)?.id
-  )
-  return [...conversationIds]
-}
-
-function persistedRuntimeConversationId(conversationId: number): number | null {
-  const runtime = useConversationRuntimeStore
-    .getState()
-    .byConversationId.get(conversationId)
-  if (!runtime) return null
-  const persistedId = runtime.dbConversationId ?? conversationId
-  return persistedId > 0 ? persistedId : null
-}
-
-function electUserStopCoordinatorOwner(
-  params: UserStopTurnCompleteParams,
-  conversationIds: readonly number[]
-): number | null {
-  const durable = conversationIds
-    .map((conversationId) => ({
-      conversationId,
-      persistedId: persistedRuntimeConversationId(conversationId),
-    }))
-    .filter(
-      (
-        candidate
-      ): candidate is { conversationId: number; persistedId: number } =>
-        candidate.persistedId != null
-    )
-  if (durable.length === 0) return null
-
-  const preferredRuntimeId =
-    params.snapshotConversationId != null
-      ? resolveRuntimeConversationIdForOwnership(params.snapshotConversationId)
-      : null
-  if (
-    preferredRuntimeId != null &&
-    durable.some((candidate) => candidate.conversationId === preferredRuntimeId)
-  ) {
-    return preferredRuntimeId
-  }
-
-  const connectionDurableId =
-    params.snapshotConversationId != null && params.snapshotConversationId > 0
-      ? params.snapshotConversationId
-      : null
-  const matchingConnection = durable
-    .filter((candidate) => candidate.persistedId === connectionDurableId)
-    .sort((a, b) => a.conversationId - b.conversationId)[0]
-  if (matchingConnection) return matchingConnection.conversationId
-
-  const durabilityRank = (candidate: (typeof durable)[number]) => {
-    if (
-      candidate.conversationId > 0 &&
-      candidate.conversationId === candidate.persistedId
-    ) {
-      return 0
-    }
-    return candidate.conversationId > 0 ? 1 : 2
-  }
-  durable.sort(
-    (a, b) =>
-      durabilityRank(a) - durabilityRank(b) ||
-      a.conversationId - b.conversationId
-  )
-  return durable[0]!.conversationId
-}
-
-function acceptUserStopTurnCompleteForRuntime(
-  params: UserStopTurnCompleteParams,
-  conversationId: number
-): "recorded" | "duplicate" | "skipped" | null {
-  // Ownership fence: Cancel snapshotted cancelGeneration (+ token). If a
-  // newer prompt (or other lifecycle bump) advanced generation, this envelope
-  // is stale — do not promote/attach/start under the newer transcript.
-  if (isStaleUserStopEnvelope(conversationId)) {
-    return null
-  }
-
-  const prePromote = useConversationRuntimeStore
-    .getState()
-    .byConversationId.get(conversationId)
-  if (!prePromote) return null
-
-  // Promote only while undrained cancel buffers remain (avoids COMPLETE_TURN
-  // "already-drained" warnings when status-edge already promoted).
-  const needsPromote =
-    prePromote.liveMessage != null || prePromote.optimisticTurns.length > 0
-  if (needsPromote) {
-    completeLiveTranscriptTurn(
-      conversationId,
-      params.finalLiveMessage ?? undefined
-    )
-  }
-
-  const providerTurnId =
-    typeof params.providerTurnId === "string" &&
-    params.providerTurnId.length > 0
-      ? params.providerTurnId
-      : null
-
-  const outcome: TurnOutcome = {
-    status: "interrupted",
-    stop_reason: "cancelled",
-    source: "user_stop",
-    provider_turn_id: providerTurnId,
-  }
-
-  const runtimeActions = useConversationRuntimeStore.getState().actions
-  const outcomeStatus = runtimeActions.recordTurnOutcome({
-    conversationId,
-    connectionId: params.connectionId,
-    completionSeq: params.completionSeq,
-    outcome,
-  })
-  return outcomeStatus
-}
-
-export function acceptUserStopTurnComplete(
-  params: UserStopTurnCompleteParams
-): void {
-  if (params.terminationSource !== "user_stop") return
-  const accepted: Array<{
-    conversationId: number
-    outcomeStatus: "recorded" | "duplicate" | "skipped"
-  }> = []
-  for (const conversationId of resolveUserStopRuntimeConversationIds(params)) {
-    const outcomeStatus = acceptUserStopTurnCompleteForRuntime(
-      params,
-      conversationId
-    )
-    if (outcomeStatus) accepted.push({ conversationId, outcomeStatus })
-  }
-  if (accepted.length === 0 || params.stopReason !== "cancelled") return
-
-  const providerTurnId =
-    typeof params.providerTurnId === "string" &&
-    params.providerTurnId.length > 0
-      ? params.providerTurnId
-      : null
-  const conversationIds = accepted.map((item) => item.conversationId)
-  const ownerConversationId = providerTurnId
-    ? electUserStopCoordinatorOwner(params, conversationIds)
-    : null
-  const noCoordinator =
-    ownerConversationId == null ||
-    isUserStopNoCoordinatorCompletion(params.connectionId, params.completionSeq)
-
-  if (noCoordinator) {
-    markUserStopNoCoordinatorCompletion(
-      params.connectionId,
-      params.completionSeq
-    )
-    for (const conversationId of conversationIds) {
-      enterOwnerPreserve(conversationId)
-    }
-    return
-  }
-
-  const followerConversationIds = conversationIds.filter(
-    (conversationId) => conversationId !== ownerConversationId
-  )
-  for (const conversationId of followerConversationIds) {
-    enterOwnerPreserve(conversationId)
-  }
-  if (!accepted.some((item) => item.outcomeStatus === "recorded")) return
-  if (!providerTurnId) return
-
-  useConversationRuntimeStore.getState().actions.startCancelReconcile({
-    conversationId: ownerConversationId,
-    connectionId: params.connectionId,
-    completionSeq: params.completionSeq,
-    providerTurnId,
-    activeTurnToken: getUserStopFenceToken(ownerConversationId) ?? null,
-    sessionId: params.sessionId,
-    followerConversationIds,
-  })
-}
-
-interface PreparedEnvelope {
-  actions: FrameAction[]
-  afterCommit: Array<() => void>
-}
-
-interface PrepareEnv {
-  t: (key: string, params?: Record<string, string | number>) => string
-  tChat: (key: string, params?: Record<string, string | number>) => string
-  vocabularyT: (key: string, params?: Record<string, string | number>) => string
-  folderName: string | undefined
-  pushAlert: (
-    kind: "error" | "warning",
-    title: string,
-    message: string,
-    actions?: AlertAction[],
-    evidence?: string
-  ) => void
-}
-
-function sharedPhaseFromWire(
-  phase: SharedSessionPhase
-): SharedSessionPhaseView {
-  switch (phase.phase) {
-    case "reserved":
-      return { phase: "reserved" }
-    case "bootstrapping":
-      return { phase: "bootstrapping" }
-    case "ready":
-      return { phase: "ready" }
-    case "failed":
-      return {
-        phase: "failed",
-        errorCode: phase.error_code,
-        cleanupComplete: phase.cleanup_complete,
-      }
-    case "closing":
-      return { phase: "closing" }
-  }
-}
-
-function sharedPhaseFromResponse(
-  response: AcpConnectOrAttachResponse
-): SharedSessionPhaseView {
-  if (response.phase === "failed") {
-    return {
-      phase: "failed",
-      errorCode: response.error?.code ?? "shared_session_failed",
-      cleanupComplete: response.error?.cleanupComplete ?? false,
-    }
-  }
-  return { phase: response.phase }
-}
-
-function isSharedInteractionConvergenceError(error: unknown): boolean {
-  const code = extractAppCommandError(error)?.code
-  return code === "interaction_already_resolved" || code === "stale_turn"
-}
-
-function sharedQueueItemFromWire(
-  item: import("@/lib/types").SharedQueuedPromptSummary
-): SharedQueuedPrompt {
-  return {
-    queueItemId: item.queue_item_id,
-    enqueueSeq: item.enqueue_seq,
-    clientMessageId: item.client_message_id,
-    visibleText: item.visible_text,
-    visibleTextTruncated: item.visible_text_truncated,
-    attachmentCount: item.attachment_count,
-    submittedAt: item.submitted_at,
-    state: item.state,
-  }
-}
-
-function mergeSharedQueueWithRetainedFailures(
-  current: SharedQueuedPrompt[],
-  incoming: SharedQueuedPrompt[],
-  incomingEventSeq: number
-): SharedQueuedPrompt[] {
-  const incomingIds = new Set(incoming.map((item) => item.queueItemId))
-  const retainedFailures = current.filter(
-    (item) =>
-      item.state === "failed" &&
-      !incomingIds.has(item.queueItemId) &&
-      item.failureEventSeq != null &&
-      item.failureEventSeq >= incomingEventSeq
-  )
-  return retainedFailures.length > 0
-    ? [...incoming, ...retainedFailures]
-    : incoming
-}
-
-function mergeSharedActiveTurnPromptSummary(
-  current: SharedActiveTurn | null,
-  incoming: SharedActiveTurn | null
-): SharedActiveTurn | null {
-  if (
-    !current ||
-    !incoming ||
-    current.turnId !== incoming.turnId ||
-    current.queueItemId !== incoming.queueItemId ||
-    current.promptSummary === undefined
-  ) {
-    return incoming
-  }
-  return { ...incoming, promptSummary: current.promptSummary }
-}
-
-function sharedTurnFromWire(
-  turn: import("@/lib/types").SharedActiveTurnProjection
-): SharedActiveTurn {
-  return {
-    turnId: turn.turn_id,
-    queueItemId: turn.queue_item_id,
-    enqueueSeq: turn.enqueue_seq,
-    clientMessageId: turn.client_message_id,
-    stopRequested: turn.stop_requested,
-  }
-}
-
-function prepareMappedEnvelope(
-  contextKey: string,
-  envelope: EventEnvelope,
-  snapshot: ConnectionState,
-  env: PrepareEnv
-): PreparedEnvelope {
-  const actions: FrameAction[] = []
-  const afterCommit: Array<() => void> = []
-  const e = envelope
-  // Sound and OS notifications are owned by the post-commit source gate.
-  // Replaying a frame a tick later must not depend on a stack mute.
-
-  switch (e.type) {
-    case "shared_session_phase_changed":
-    case "prompt_queued":
-    case "prompt_queue_item_cancelled":
-    case "prompt_dispatch_started":
-    case "prompt_queue_item_failed":
-    case "prompt_queue_depth_changed":
-    case "shared_turn_settled":
-      actions.push({ type: "SHARED_SESSION_EVENT", contextKey, event: e })
-      break
-    case "status_changed":
-      actions.push({
-        type: "STATUS_CHANGED",
-        contextKey,
-        status: e.status,
-        eventSeq: e.seq,
-      })
-      break
-    case "content_delta":
-      if (!e.parent_tool_use_id && snapshot.generationClockStartedAt == null) {
-        actions.push({
-          type: "GENERATION_CLOCK_START",
-          contextKey,
-          at: requiredReceivedAt(e),
-        })
-      }
-      actions.push({
-        type: "CONTENT_DELTA",
-        contextKey,
-        text: e.text,
-        parentToolUseId: e.parent_tool_use_id ?? undefined,
-        receivedAt: requiredReceivedAt(e),
-      })
-      if (hasSettleableRetryIncident(snapshot.sessionFailures)) {
-        actions.push({
-          type: "SETTLE_SESSION_FAILURES",
-          contextKey,
-          scope: "retry_incidents",
-        })
-      }
-      break
-    case "thinking":
-      if (!e.parent_tool_use_id && snapshot.generationClockStartedAt == null) {
-        actions.push({
-          type: "GENERATION_CLOCK_START",
-          contextKey,
-          at: requiredReceivedAt(e),
-        })
-      }
-      actions.push({
-        type: "THINKING",
-        contextKey,
-        text: e.text,
-        parentToolUseId: e.parent_tool_use_id ?? undefined,
-        receivedAt: requiredReceivedAt(e),
-      })
-      if (hasSettleableRetryIncident(snapshot.sessionFailures)) {
-        actions.push({
-          type: "SETTLE_SESSION_FAILURES",
-          contextKey,
-          scope: "retry_incidents",
-        })
-      }
-      break
-    case "turn_attempt_rollback":
-      actions.push({ type: "TURN_ATTEMPT_ROLLBACK", contextKey })
-      break
-    case "claude_sdk_message":
-      actions.push({
-        type: "CLAUDE_API_RETRY",
-        contextKey,
-        retry: parseClaudeApiRetryEvent(e),
-      })
-      break
-    case "tool_call":
-      if (snapshot.generationClockStartedAt == null) {
-        actions.push({
-          type: "GENERATION_CLOCK_START",
-          contextKey,
-          at: e.received_at ?? performance.now(),
-        })
-      }
-      actions.push({
-        type: "TOOL_CALL",
-        contextKey,
-        tool_call_id: e.tool_call_id,
-        title: e.title,
-        kind: e.kind,
-        status: e.status,
-        content: e.content,
-        raw_input: e.raw_input,
-        raw_input_is_model_authored: e.raw_input_is_model_authored,
-        raw_output: e.raw_output,
-        locations: e.locations ?? null,
-        meta: stripKimiMcpOAuth((e.meta as ToolCallMeta) ?? null),
-        images: e.images ?? null,
-        receivedAt: requiredReceivedAt(e),
-      })
-      // A new tool call is model output — the same recovery evidence as a
-      // content delta. Status-only `tool_call_update` is not.
-      if (hasSettleableRetryIncident(snapshot.sessionFailures)) {
-        actions.push({
-          type: "SETTLE_SESSION_FAILURES",
-          contextKey,
-          scope: "retry_incidents",
-        })
-      }
-      break
-    case "tool_call_update":
-      actions.push({
-        type: "TOOL_CALL_UPDATE",
-        contextKey,
-        tool_call_id: e.tool_call_id,
-        title: e.title,
-        fallback_title: env.t("toolFallbackTitle"),
-        fallback_kind: "tool",
-        status: e.status,
-        content: e.content,
-        raw_input: e.raw_input,
-        raw_input_is_model_authored: e.raw_input_is_model_authored,
-        raw_output: e.raw_output,
-        raw_output_append: e.raw_output_append,
-        locations: e.locations ?? null,
-        meta: stripKimiMcpOAuth((e.meta as ToolCallMeta) ?? null),
-        images: e.images ?? null,
-        receivedAt: requiredReceivedAt(e),
-      })
-      break
-    case "permission_resolved":
-      actions.push({
-        type: "PERMISSION_CLEARED",
-        contextKey,
-        requestId: e.request_id,
-      })
-      break
-    case "permission_queue_depth":
-      actions.push({
-        type: "PERMISSION_QUEUE_DEPTH",
-        contextKey,
-        depth: e.depth,
-      })
-      break
-    case "question_request":
-      actions.push({
-        type: "SET_ASK_QUESTION",
-        contextKey,
-        pendingAskQuestion: {
-          question_id: e.question_id,
-          questions: e.questions,
-          created_at: new Date().toISOString(),
-        },
-      })
-      break
-    case "question_resolved":
-      actions.push({
-        type: "CLEAR_ASK_QUESTION",
-        contextKey,
-        questionId: e.question_id,
-      })
-      break
-    case "plan_approval_request":
-      actions.push({
-        type: "SET_PLAN_APPROVAL",
-        contextKey,
-        pendingPlanApproval: {
-          approval_id: e.approval_id,
-          tool_call_id: e.tool_call_id,
-          plan_markdown: e.plan_markdown,
-          created_at: new Date().toISOString(),
-        },
-      })
-      break
-    case "plan_approval_resolved":
-      actions.push({
-        type: "CLEAR_PLAN_APPROVAL",
-        contextKey,
-        approvalId: e.approval_id,
-      })
-      break
-    case "background_activity": {
-      actions.push({
-        type: "SET_BACKGROUND_OUTSTANDING",
-        contextKey,
-        outstanding: e.outstanding,
-        outOfTurnSettleCount:
-          e.settled?.filter((settlement) => !settlement.wire_visible).length ??
-          0,
-        turnsCount: e.turns?.length ?? 0,
-        tasks:
-          e.outstanding_tasks && e.outstanding_tasks.length > 0
-            ? e.outstanding_tasks
-            : EMPTY_BACKGROUND_TASKS,
-      })
-      const sessionId = e.session_id
-      const turns = e.turns
-      const watermark = e.watermark
-      const settled = e.settled
-      const detailRefetch = e.detail_refetch === true
-      const transcriptReset = e.transcript_reset === true
-      afterCommit.push(() => {
-        const conversationId = getConversationIdByExternalIdFromStore(sessionId)
-        if ((turns && turns.length > 0) || transcriptReset) {
-          if (conversationId != null) {
-            const runtime = useConversationRuntimeStore.getState()
-            const overlayEvicted = runtime.actions.applyBackgroundActivity(
-              conversationId,
-              turns ?? [],
-              watermark,
-              transcriptReset
-            )
-            const session = useConversationRuntimeStore
-              .getState()
-              .byConversationId.get(conversationId)
-            const now = Date.now()
-            const lastAt = overlayFoldRefetchAt.get(conversationId) ?? 0
-            if (
-              session &&
-              session.backgroundTurns.length > OVERLAY_FOLD_THRESHOLD &&
-              !detailRefetch &&
-              (overlayEvicted ||
-                (!session.detailLoading &&
-                  now - lastAt > OVERLAY_FOLD_MIN_INTERVAL_MS))
-            ) {
-              overlayFoldRefetchAt.set(conversationId, now)
-              runtime.actions.refetchDetail(conversationId, {
-                preserveLive: true,
-              })
-            }
-          }
-        }
-        if (detailRefetch && conversationId != null) {
-          useConversationRuntimeStore
-            .getState()
-            .actions.refetchDetail(conversationId, {
-              preserveLive: true,
-            })
-        }
-        if (settled && settled.length > 0 && conversationId != null) {
-          const runtimeActions = useConversationRuntimeStore.getState().actions
-          for (const item of settled) {
-            if (!item.tool_use_id) continue
-            runtimeActions.resolveBackgroundTask(conversationId, {
-              toolUseId: item.tool_use_id,
-              taskId: item.task_id,
-              status: item.status,
-              summary: item.summary ?? null,
-              result: item.result ?? null,
-              interim: item.interim === true,
-            })
-          }
-        }
-      })
-      break
-    }
-    case "permission_request": {
-      actions.push({
-        type: "PERMISSION_REQUEST",
-        contextKey,
-        request_id: e.request_id,
-        tool_call: e.tool_call,
-        fallback_title: env.t("toolFallbackTitle"),
-        fallback_kind: "tool",
-        options: e.options,
-      })
-      break
-    }
-    case "session_started":
-      actions.push({
-        type: "SESSION_STARTED",
-        contextKey,
-        sessionId: e.session_id,
-      })
-      break
-    case "native_session_title":
-      // The backend applies the title to the conversation row and broadcasts
-      // `conversation://changed`; keep the streaming queue untouched.
-      break
-    case "conversation_linked": {
-      actions.push({
-        type: "CONVERSATION_LINKED",
-        contextKey,
-        conversationId: e.conversation_id,
-      })
-      const payload = {
-        contextKey,
-        connectionId: e.connection_id,
-        conversationId: e.conversation_id,
-        folderId: e.folder_id,
-      }
-      afterCommit.push(() => {
-        console.log("[acp-context] conversation_linked", payload)
-      })
-      break
-    }
-    case "session_modes": {
-      actions.push({
-        type: "SESSION_MODES",
-        contextKey,
-        modes: e.modes,
-      })
-      const agentType = snapshot.agentType
-      const modes = e.modes
-      afterCommit.push(() => {
-        const entry = selectorsCache.get(agentType) ?? {
-          modes: null,
-          configOptions: null,
-        }
-        entry.modes = modes
-        selectorsCache.set(agentType, entry)
-      })
-      break
-    }
-    case "session_config_options": {
-      const configOptions = filterSessionConfigOptions(e.config_options) ?? []
-      actions.push({
-        type: "SESSION_CONFIG_OPTIONS",
-        contextKey,
-        configOptions,
-      })
-      const agentType = snapshot.agentType
-      afterCommit.push(() => {
-        const entry = selectorsCache.get(agentType) ?? {
-          modes: null,
-          configOptions: null,
-        }
-        entry.configOptions = configOptions
-        selectorsCache.set(agentType, entry)
-        // Only place a model's display name and id are seen together.
-        rememberModelLabels(agentType, configOptions)
-      })
-      break
-    }
-    case "config_option_rejected":
-      // No store mutation. The verdict toast is an after-commit effect, gated
-      // on delivery source so a replay does not re-announce it.
-      break
-    case "session_config_stale":
-      actions.push({
-        type: "CONFIG_STALE_CHANGED",
-        contextKey,
-        stale: e.stale,
-        kind: e.kind,
-      })
-      break
-    case "delegation_availability_changed":
-      actions.push({
-        type: "DELEGATION_ROUTE_AVAILABILITY",
-        contextKey,
-        available: e.available,
-      })
-      break
-    case "continuation_waiting_changed":
-      actions.push({
-        type: "CONTINUATION_WAITING_CHANGED",
-        contextKey,
-        waiting: e.waiting,
-      })
-      break
-    case "tool_watchdog_changed": {
-      const projection = e.projection
-      actions.push({
-        type: "TOOL_WATCHDOG_CHANGED",
-        contextKey,
-        projection,
-      })
-      // OS notification is owned by the post-commit source gate.
-      break
-    }
-    case "selectors_ready": {
-      actions.push({ type: "SELECTORS_READY", contextKey })
-      const agentType = snapshot.agentType
-      const modes = snapshot.modes
-      const configOptions = snapshot.configOptions
-      afterCommit.push(() => {
-        if (!selectorsCache.has(agentType)) {
-          selectorsCache.set(agentType, { modes, configOptions })
-        }
-        // Replay path: options restored without a fresh session_config_options.
-        rememberModelLabels(agentType, configOptions)
-      })
-      break
-    }
-    case "prompt_capabilities":
-      actions.push({
-        type: "PROMPT_CAPABILITIES",
-        contextKey,
-        promptCapabilities: e.prompt_capabilities,
-      })
-      break
-    case "fork_supported":
-      actions.push({
-        type: "FORK_SUPPORTED",
-        contextKey,
-        supported: e.supported,
-      })
-      break
-    case "mode_changed":
-      actions.push({
-        type: "MODE_CHANGED",
-        contextKey,
-        modeId: e.mode_id,
-      })
-      break
-    case "plan_update":
-      actions.push({
-        type: "PLAN_UPDATE",
-        contextKey,
-        entries: e.entries,
-        receivedAt: requiredReceivedAt(e),
-      })
-      break
-    case "session_failure": {
-      // JetBrains AIR typed session failure upsert — merged monotonically
-      // by id+revision (stale/replayed records are dropped in the reducer).
-      const stored = snapshot.sessionFailures.find(
-        (failure) => failure.id === e.record.id
-      )
-      actions.push({
-        type: "SESSION_FAILURE",
-        contextKey,
-        record: e.record,
-      })
-      // A turn that failed closes on the adapter's own account of it — the
-      // record's title — as the failure line (see `TURN_FAILED`).
-      if (sessionFailureNotice(stored, e.record) === "terminal") {
-        const own = e.record.title.trim()
-        actions.push({
-          type: "TURN_FAILED",
-          contextKey,
-          message:
-            own ||
-            env.tChat(
-              `sessionFailure.${sessionFailureCategoryLabelKey(e.record.category)}`
-            ),
-          fromAgent: own.length > 0,
-        })
-      }
-      break
-    }
-    case "session_notice":
-      // Fire-and-forget. Nothing is stored; the toast is post-commit.
-      break
-    case "plugin_load_failures":
-      // Same as a notice: not replayed, not in the snapshot. The toast is
-      // post-commit and gated on delivery source.
-      break
-    case "async_task":
-      actions.push({
-        type: "ASYNC_TASK",
-        contextKey,
-        delta: e.delta,
-      })
-      break
-    case "turn_retrying":
-      actions.push({
-        type: "CLAUDE_API_RETRY",
-        contextKey,
-        retry: {
-          sessionId: snapshot.sessionId ?? "",
-          attempt: e.attempt ?? null,
-          maxRetries: e.max_retries ?? null,
-          error: e.message || null,
-          errorStatus: e.error_status ?? null,
-          retryDelayMs: e.retry_delay_ms ?? null,
-          reportsError: e.message.trim().length > 0,
-        },
-      })
-      break
-    case "turn_complete": {
-      // AIR retry warnings settle only at a CLEAN turn end, mirroring the
-      // backend's `apply_event`. A failed turn's terminal failure rides the
-      // prompt response and was emitted as a `session_failure` event just
-      // before this one, so settling here can no longer paint an unrecovered
-      // incident as recovered.
-      if (e.stop_reason === "end_turn") {
-        actions.push({
-          type: "SETTLE_SESSION_FAILURES",
-          contextKey,
-          scope: "warnings",
-        })
-      }
-      actions.push({ type: "PERMISSION_CLEARED", contextKey })
-      actions.push({
-        type: "STATUS_CHANGED",
-        contextKey,
-        status: "connected",
-        stopReason: e.stop_reason,
-      })
-      if (snapshot.liveMessage) {
-        const blocks = snapshot.liveMessage.content
-        for (let i = blocks.length - 1; i >= 0; i--) {
-          const block = blocks[i]
-          if (block.type !== "tool_call") continue
-          const normalized = inferLiveToolName({
-            title: block.info.title,
-            kind: block.info.kind,
-            rawInput: block.info.raw_input,
-            meta: block.info.meta,
-          })
-          if (normalized === "question") {
-            const questionText = extractQuestionText(block.info.raw_input)
-            if (questionText) {
-              actions.push({
-                type: "SET_PENDING_QUESTION",
-                contextKey,
-                pendingQuestion: {
-                  tool_call_id: block.info.tool_call_id,
-                  question: questionText,
-                },
-              })
-            }
-            break
-          }
-        }
-      }
-      break
-    }
-    case "error": {
-      const agentLabel = getAgentLabel(snapshot.agentType)
-      const { route, text } = presentBackendError(
-        env.t,
-        e.code,
-        e.message,
-        null,
-        agentLabel
-      )
-      // A verdict that the turn FAILED, or a prompt the agent rejected (no
-      // code: the message is the agent's own), closes the turn with the
-      // failure line (see `TURN_FAILED`); outside a turn the reducer ignores it.
-      if (isFailedTurnVerdict(e.code)) {
-        actions.push({
-          type: "TURN_FAILED",
-          contextKey,
-          message: text,
-          fromAgent: false,
-        })
-      } else if (!e.code) {
-        actions.push({
-          type: "TURN_FAILED",
-          contextKey,
-          message: rejectedPromptText(e.message),
-          fromAgent: true,
-        })
-      }
-      // Transcript cards already show this. Action verdicts are notifications
-      // only. Session errors become standing state — without evidence text.
-      if (route.kind === "session") {
-        actions.push({
-          type: "ERROR",
-          contextKey,
-          message: text,
-          level: route.level,
-        })
-      }
-      break
-    }
-    case "session_load_failed": {
-      const agentLabel = getAgentLabel(snapshot.agentType)
-      const recoveryCommand =
-        e.code === "session_archived" &&
-        snapshot.agentType === "codex" &&
-        SESSION_UUID.test(e.session_id)
-          ? `codex unarchive ${e.session_id}`
-          : null
-      const localizedMessage = (() => {
-        switch (e.code) {
-          case "resource_not_found":
-            return env.t("backendErrors.sessionLoadResourceNotFound", {
-              agent: agentLabel,
-            })
-          case "session_unavailable":
-            return env.t("backendErrors.sessionLoadUnavailable", {
-              agent: agentLabel,
-            })
-          case "session_busy":
-            return env.t("backendErrors.sessionLoadBusy", {
-              agent: agentLabel,
-            })
-          case "legacy_cli_session":
-            return env.t("backendErrors.sessionLoadLegacyCliSession", {
-              agent: agentLabel,
-            })
-          case "session_archived":
-            return recoveryCommand
-              ? env.t("backendErrors.sessionArchived", {
-                  agent: agentLabel,
-                  command: recoveryCommand,
-                })
-              : e.message
-          default:
-            return e.message
-        }
-      })()
-      actions.push({
-        type: "ACP_LOAD_ERROR",
-        contextKey,
-        message: localizedMessage,
-        code: e.code,
-        command: recoveryCommand,
-      })
-      break
-    }
-    case "available_commands":
-      actions.push({
-        type: "AVAILABLE_COMMANDS",
-        contextKey,
-        commands: e.commands,
-      })
-      break
-    case "usage_update":
-      actions.push({
-        type: "USAGE_UPDATE",
-        contextKey,
-        usage: { used: e.used, size: e.size },
-        boundaryAt: requiredReceivedAt(e),
-      })
-      break
-    case "request_usage": {
-      const endedAt = requiredReceivedAt(e)
-      actions.push({
-        type: "REQUEST_USAGE",
-        contextKey,
-        outputTokens: e.output_tokens,
-        durationMs: e.duration_ms && e.duration_ms > 0 ? e.duration_ms : null,
-        endedAt,
-      })
-      break
-    }
-    case "user_message":
-      actions.push({
-        type: "PENDING_USER_MESSAGE_CHANGED",
-        contextKey,
-        message: { messageId: e.message_id, blocks: e.blocks },
-      })
-      break
-    case "user_prompt_sent":
-    case "conversation_status_changed":
-    case "delegation_started":
-    case "delegation_completed":
-    case "delegation_observation_changed":
-    case "delegation_runtime_stats_changed":
-    case "delegation_attention_changed":
-    case "feedback_consumed":
-      // No store mutations; raw subscribers (e.g. DelegationProvider) still run.
-      // Do NOT add delegation_availability_changed here — it mutates route
-      // availability via DELEGATION_ROUTE_AVAILABILITY above.
-      break
-    case "feedback_submitted": {
-      // A note that is ALREADY `delivered` when it is submitted was pushed
-      // into the running turn over the native `_session/steering` channel
-      // (`FeedbackItem::new_delivered` is that path's only producer). The
-      // agent has the text as a user message, so the transcript shows it
-      // as one. A `pending` note is the cooperative pull channel — it is
-      // never a user message and stays on the notes strip.
-      if (e.item.status !== "delivered") break
-      actions.push({
-        type: "STEERING_MESSAGE",
-        contextKey,
-        id: e.item.id,
-        text: e.item.text,
-        createdAt: e.item.created_at,
-        // Present only when the draft carried attachments. Widened through
-        // the same mapping a `user_message` echo uses, so one message
-        // renders identically whichever of the two routes it arrives by.
-        blocks: e.item.blocks
-          ? buildUserTurnFromMessageBlocks(e.item.id, e.item.blocks).blocks
-          : null,
-      })
-      break
-    }
-    case "delegation_child_running":
-      actions.push({
-        type: "DELEGATION_RUNNING",
-        contextKey,
-        childConnectionId: e.child_connection_id,
-        running: e.running,
-      })
-      break
-    case "tool_approval":
-      actions.push({
-        type: "TOOL_APPROVAL",
-        contextKey,
-        approval: e.approval,
-      })
-      break
-    case "background_task_progress": {
-      const sessionId = e.session_id
-      const toolUseId = e.tool_use_id
-      const meta = e.meta
-      afterCommit.push(() => {
-        const conversationId = getConversationIdByExternalIdFromStore(sessionId)
-        if (conversationId == null) return
-        useConversationRuntimeStore
-          .getState()
-          .actions.applyBackgroundTaskProgress(conversationId, toolUseId, meta)
-      })
-      break
-    }
-    case "prompt_suggestion":
-      actions.push({
-        type: "PROMPT_SUGGESTION",
-        contextKey,
-        text: e.text?.trim() || null,
-      })
-      break
-    case "remote_control":
-      actions.push({
-        type: "REMOTE_CONTROL",
-        contextKey,
-        remoteControl: e.remote_control
-          ? { session_url: e.remote_control.session_url ?? null }
-          : null,
-      })
-      break
-    case "transcript_rolled_over":
-      // The backend re-points the conversation after Claude `/clear`.
-      // The sidebar converges from `conversation://changed`.
-      break
-    default: {
-      const unknown = envelope as EventEnvelope & { type: string }
-      console.warn("[acp-context] unknown ACP event type", {
-        type: unknown.type,
-      })
-      break
-    }
-  }
-
-  return { actions, afterCommit }
-}
-
-interface PreparedEventFrame {
-  connections: PreparedConnectionFrame[]
-  afterCommit: Array<() => void>
-  connectionSteps: Array<{
-    contextKey: string
-    previousConnection: ConnectionState
-    nextConnection: ConnectionState
-    connectionFrame: AcceptedConnectionFrame
-    liveMessageIsLive: boolean | undefined
-    checkpointRuntimeConversationIds: readonly number[] | undefined
-    completionRuntimeConversationIds: readonly number[] | undefined
-  }>
-  changedConnections: Array<{
-    contextKey: string
-    deliveryIds: readonly number[]
-    liveMessageIsLive: boolean | undefined
-  }>
-  renderChangedConnections: Array<{ contextKey: string }>
-}
-
-function resolveContextKeyForConnection(
-  connectionId: string,
-  fallbackKey: string,
-  reverseMap: Map<string, ReadonlySet<string>>,
-  connections: ConnectionsMap
-): string {
-  const fromReverse = reverseMap.get(connectionId)?.values().next().value
-  if (fromReverse) return fromReverse
-  for (const [key, conn] of connections) {
-    if (conn.connectionId === connectionId) return key
-  }
-  return fallbackKey
-}
-
-function onlyCursorChanged(
-  before: ConnectionState | undefined,
-  after: ConnectionState | undefined
-): boolean {
-  if (!before || !after) return false
-  if (before === after) return true
-  if (before.lastAppliedSeq === after.lastAppliedSeq) return false
-  return (
-    before.connectionId === after.connectionId &&
-    before.status === after.status &&
-    before.liveMessage === after.liveMessage &&
-    before.acceptedCompletionMessageId === after.acceptedCompletionMessageId &&
-    before.acceptedCompletionRuntimeConversationIds ===
-      after.acceptedCompletionRuntimeConversationIds &&
-    before.pendingPermission === after.pendingPermission &&
-    before.pendingQuestion === after.pendingQuestion &&
-    before.pendingAskQuestion === after.pendingAskQuestion &&
-    before.pendingUserMessage === after.pendingUserMessage &&
-    before.sessionId === after.sessionId &&
-    before.modes === after.modes &&
-    before.configOptions === after.configOptions &&
-    before.availableCommands === after.availableCommands &&
-    before.usage === after.usage &&
-    before.error === after.error &&
-    before.errorLevel === after.errorLevel &&
-    before.loadError === after.loadError &&
-    before.loadErrorCode === after.loadErrorCode &&
-    before.loadErrorCommand === after.loadErrorCommand &&
-    before.selectorsReady === after.selectorsReady &&
-    before.supportsFork === after.supportsFork &&
-    before.promptCapabilities === after.promptCapabilities &&
-    before.claudeApiRetry === after.claudeApiRetry &&
-    before.configStale === after.configStale &&
-    before.configStaleKind === after.configStaleKind &&
-    before.configStaleDismissed === after.configStaleDismissed &&
-    before.backgroundOutstanding === after.backgroundOutstanding &&
-    before.backgroundSettleSyncingSince ===
-      after.backgroundSettleSyncingSince &&
-    before.sharedSession === after.sharedSession &&
-    before.sessionFailures === after.sessionFailures &&
-    before.asyncTasks === after.asyncTasks &&
-    before.outOfTurnToolCalls === after.outOfTurnToolCalls &&
-    before.isViewer === after.isViewer &&
-    before.isDelegationChild === after.isDelegationChild &&
-    before.delegationRoute === after.delegationRoute &&
-    before.conversationId === after.conversationId &&
-    before.delegationRouteOverride === after.delegationRouteOverride &&
-    before.waitingForSubagents === after.waitingForSubagents &&
-    before.toolWatchdogProjections === after.toolWatchdogProjections &&
-    before.delegatedChildren === after.delegatedChildren &&
-    before.remoteControl === after.remoteControl &&
-    before.toolApprovals === after.toolApprovals &&
-    before.promptSuggestion === after.promptSuggestion &&
-    before.backgroundTasks === after.backgroundTasks
-  )
-}
-
-interface TurnCompleteAdmission {
-  accepted: boolean
-  runtimeConversationIds: number[]
-}
-
-function resolveKnownConnectionSessionId(
-  connection: ConnectionState
-): string | null {
-  if (connection.sessionId != null) return connection.sessionId
-  if (connection.conversationId == null) return null
-  return (
-    useAppWorkspaceStore
-      .getState()
-      .conversations.find((row) => row.id === connection.conversationId)
-      ?.external_id ?? null
-  )
-}
-
-function liveBlockCompatible(
-  left: LiveContentBlock,
-  right: LiveContentBlock
-): boolean {
-  if (left.type !== right.type) return false
-  switch (left.type) {
-    case "text":
-    case "thinking":
-      return (
-        right.type === left.type &&
-        (right.text.startsWith(left.text) || left.text.startsWith(right.text))
-      )
-    case "plan":
-      return true
-    case "tool_call":
-      return (
-        right.type === "tool_call" &&
-        left.info.tool_call_id === right.info.tool_call_id
-      )
-    case "steering":
-      return right.type === "steering" && left.id === right.id
-    case "turn_error":
-      return right.type === "turn_error"
-  }
-}
-
-/**
- * Frontend `STATUS_CHANGED(prompting)` mints `acp:{connectionId}:{seq}`.
- * Backend `ensure_live_message` mints `live-{uuid}`. A mid-turn snapshot
- * hydrate (sequence-gap recovery, reconnect, canvas re-entry) used to
- * replace the client id wholesale, so `runtime.liveMessage.id ===
- * snapshot.liveMessage.id` failed and `admitTurnComplete` dropped end_turn.
- * Treat a rebase of the same in-flight content as the same turn.
- */
-function liveMessageOwnsSameTurn(
-  runtimeLive: LiveMessage | null | undefined,
-  snapshotLive: LiveMessage
-): boolean {
-  if (runtimeLive == null) return false
-  if (runtimeLive.id === snapshotLive.id) return true
-  const [shorter, longer] =
-    runtimeLive.content.length <= snapshotLive.content.length
-      ? [runtimeLive, snapshotLive]
-      : [snapshotLive, runtimeLive]
-  for (let index = 0; index < shorter.content.length; index += 1) {
-    const left = shorter.content[index]
-    const right = longer.content[index]
-    if (left == null || right == null || !liveBlockCompatible(left, right)) {
-      return false
-    }
-  }
-  return true
-}
-
-function adoptLiveMessageIdentity(
-  identity: LiveMessage,
-  content: LiveMessage
-): LiveMessage {
-  if (identity.id === content.id && identity.startedAt === content.startedAt) {
-    return content
-  }
-  return {
-    ...content,
-    id: identity.id,
-    startedAt: identity.startedAt,
-  }
-}
-
-/** Keep the client-minted in-flight id when a snapshot brings backend `live-`. */
-function retainInFlightLiveMessageIdentity(
-  current: LiveMessage | null,
-  currentStatus: ConnectionState["status"],
-  incoming: LiveMessage | null,
-  incomingStatus: ConnectionState["status"]
-): LiveMessage | null {
-  if (
-    current == null ||
-    incoming == null ||
-    currentStatus !== "prompting" ||
-    incomingStatus !== "prompting" ||
-    current.id === incoming.id
-  ) {
-    return incoming
-  }
-  return adoptLiveMessageIdentity(current, incoming)
-}
-
-function connectionIsIdleWithoutLive(connection: ConnectionState): boolean {
-  return (
-    connection.liveMessage == null &&
-    connection.status !== "prompting" &&
-    connection.status !== "connecting"
-  )
-}
-
-function shouldSettleIdleLiveRuntimes(
-  previous: ConnectionState | undefined,
-  next: ConnectionState | undefined
-): next is ConnectionState {
-  if (!next || !connectionIsIdleWithoutLive(next)) return false
-  if (previous == null) return true
-  return previous.status === "prompting" || previous.status === "connecting"
-}
-
-function mappedRuntimeOwnsConnection(
-  runtime: {
-    externalId: string | null
-    conversationId: number
-    dbConversationId: number | null
-  },
-  connection: ConnectionState,
-  sessionId: string | null
-): boolean {
-  return (
-    (sessionId != null && runtime.externalId === sessionId) ||
-    (connection.conversationId != null &&
-      (runtime.conversationId === connection.conversationId ||
-        runtime.dbConversationId === connection.conversationId))
-  )
-}
-
-function settleIdleLiveRuntimes(connection: ConnectionState): void {
-  if (!connectionIsIdleWithoutLive(connection)) return
-  const sessionId = resolveKnownConnectionSessionId(connection)
-  for (const [
-    runtimeConversationId,
-    runtime,
-  ] of useConversationRuntimeStore.getState().byConversationId) {
-    if (runtime.liveMessage == null) continue
-    if (!mappedRuntimeOwnsConnection(runtime, connection, sessionId)) continue
-    completeLiveTranscriptTurn(runtimeConversationId, runtime.liveMessage)
-  }
-}
-
-/**
- * Runtimes that still hold an in-flight live bubble after a new ACP
- * connection hydrates. Cursor has no BackgroundActivity revision, so cold
- * reconnect must find these explicitly — Grok's snapshot revision gate
- * already covers the same leftover via refetchDetail.
- */
-function leftoverLiveRuntimeConversationIds(
-  connection: ConnectionState,
-  sessionId: string | null
-): number[] {
-  const ids: number[] = []
-  for (const [
-    runtimeConversationId,
-    runtime,
-  ] of useConversationRuntimeStore.getState().byConversationId) {
-    if (runtime.liveMessage == null) continue
-    if (!mappedRuntimeOwnsConnection(runtime, connection, sessionId)) continue
-    ids.push(runtimeConversationId)
-  }
-  return ids
-}
-
-function resolveBackgroundHydrateConversationId(
-  patch: SnapshotPatch
-): number | null {
-  return (
-    (patch.sessionId
-      ? getConversationIdByExternalIdFromStore(patch.sessionId)
-      : null) ?? patch.conversationId
-  )
-}
-
-function leftoverLiveRuntimeIdsForHydrate(
-  connection: ConnectionState | undefined,
-  patch: SnapshotPatch
-): number[] {
-  const sessionId = patch.sessionId ?? connection?.sessionId ?? null
-  const conversationId =
-    patch.conversationId ?? connection?.conversationId ?? null
-  if (connection == null && sessionId == null && conversationId == null) {
-    return []
-  }
-  const probe = {
-    conversationId,
-    sessionId,
-  } as ConnectionState
-  return leftoverLiveRuntimeConversationIds(probe, sessionId)
-}
-
-function admitTurnComplete(
-  snapshot: ConnectionState,
-  event: TurnCompleteEnvelope,
-  frameInitialLiveMessage: LiveMessage | null,
-  terminalDeliveryIsAuthoritative: boolean,
-  completedRuntimeSessions: ReadonlyMap<number, string>
-): TurnCompleteAdmission {
-  if (snapshot.status !== "prompting" || snapshot.liveMessage == null) {
-    return { accepted: false, runtimeConversationIds: [] }
-  }
-  if (snapshot.sessionId != null && snapshot.sessionId !== event.session_id) {
-    return { accepted: false, runtimeConversationIds: [] }
-  }
-
-  const projectedInFrame = snapshot.liveMessage !== frameInitialLiveMessage
-  const owners: number[] = []
-  let hasMappedRuntime = false
-  for (const [
-    runtimeConversationId,
-    runtime,
-  ] of useConversationRuntimeStore.getState().byConversationId) {
-    const mappedToConnection = mappedRuntimeOwnsConnection(
-      runtime,
-      snapshot,
-      event.session_id
-    )
-    // Content compatibility (including an empty prefix) can only rebase a
-    // known owner. Otherwise a sibling's completion can overwrite this turn.
-    if (
-      !mappedToConnection &&
-      runtime.liveMessage?.id !== snapshot.liveMessage.id
-    ) {
-      continue
-    }
-    const runtimeLiveMessage = completedRuntimeSessions.has(
-      runtimeConversationId
-    )
-      ? null
-      : runtime.liveMessage
-    const runtimeLiveMatches = liveMessageOwnsSameTurn(
-      runtimeLiveMessage,
-      snapshot.liveMessage
-    )
-    if (!mappedToConnection && !runtimeLiveMatches) {
-      continue
-    }
-    hasMappedRuntime = true
-    const sessionMatches =
-      runtime.externalId != null
-        ? runtime.externalId === event.session_id
-        : snapshot.sessionId === event.session_id
-    // Live-message identity owns this in-flight turn once the *connection*
-    // session is known (top guard already matched it). A draft/virtual
-    // runtime can keep a stale persisted `externalId` after a detail refetch
-    // / conversation://changed; requiring runtime.externalId === session_id
-    // dropped end_turn and left Prompting stuck.
-    //
-    // When connection.sessionId is still unset, do not let a live match
-    // override a concrete runtime.externalId mismatch — that is the
-    // wrong-session turn_complete case.
-    if (
-      runtimeLiveMatches ||
-      (completedRuntimeSessions.get(runtimeConversationId) ===
-        event.session_id &&
-        snapshot.sessionId === event.session_id)
-    ) {
-      if (
-        snapshot.sessionId == null &&
-        runtime.externalId != null &&
-        !sessionMatches
-      ) {
-        continue
-      }
-    } else if (!sessionMatches) {
-      continue
-    }
-    if (runtimeLiveMessage != null && !runtimeLiveMatches) {
-      continue
-    }
-    if (
-      !runtimeLiveMatches &&
-      !(
-        mappedToConnection &&
-        (projectedInFrame || terminalDeliveryIsAuthoritative)
-      )
-    ) {
-      continue
-    }
-    if (
-      event.termination_source === "user_stop" &&
-      isStaleUserStopEnvelope(runtimeConversationId)
-    ) {
-      continue
-    }
-    owners.push(runtimeConversationId)
-  }
-  const knownSessionId = resolveKnownConnectionSessionId(snapshot)
-  return {
-    accepted:
-      owners.length > 0 ||
-      (!hasMappedRuntime &&
-        (knownSessionId == null || knownSessionId === event.session_id)),
-    runtimeConversationIds: owners,
-  }
-}
-
-function admitSuspensionCheckpoint(snapshot: ConnectionState): number[] {
-  if (snapshot.status !== "prompting" || snapshot.liveMessage == null) {
-    return []
-  }
-
-  const knownSessionId = resolveKnownConnectionSessionId(snapshot)
-  const owners: number[] = []
-  for (const [
-    runtimeConversationId,
-    runtime,
-  ] of useConversationRuntimeStore.getState().byConversationId) {
-    const mappedToConnection = mappedRuntimeOwnsConnection(
-      runtime,
-      snapshot,
-      knownSessionId
-    )
-    if (
-      !mappedToConnection &&
-      runtime.liveMessage?.id !== snapshot.liveMessage.id
-    ) {
-      continue
-    }
-    const runtimeLiveMatches = liveMessageOwnsSameTurn(
-      runtime.liveMessage,
-      snapshot.liveMessage
-    )
-    if (!mappedToConnection && !runtimeLiveMatches) continue
-    // Same stale-externalId exception as admitTurnComplete: a draft/virtual
-    // runtime can keep a persisted id after conversation://changed while
-    // the live sink still owns this turn. Reconnect Connected must still
-    // checkpoint that owner or the composer stays Prompting.
-    if (
-      !runtimeLiveMatches &&
-      knownSessionId != null &&
-      runtime.externalId != null &&
-      runtime.externalId !== knownSessionId
-    ) {
-      continue
-    }
-    if (runtime.liveMessage != null && !runtimeLiveMatches) continue
-    owners.push(runtimeConversationId)
-  }
-
-  return owners
-}
-
-function liveStageAlreadyInRuntime(
-  runtime: {
-    localTurns: MessageTurn[]
-    detail: { turns: MessageTurn[] } | null
-  },
-  runtimeConversationId: number,
-  liveMessage: LiveMessage
-): boolean {
-  const liveTurnId = `live-${runtimeConversationId}-${liveMessage.id}`
-  const turns = runtime.detail
-    ? [...runtime.localTurns, ...runtime.detail.turns]
-    : runtime.localTurns
-  return turns.some((turn) => turn.id === liveTurnId)
-}
-
-function hasAuthoritativeTerminalDelivery(
-  frame: AcceptedConnectionFrame,
-  terminalSeq: number
-): boolean {
-  const source = frame.eventDeliverySourceBySeq?.get(terminalSeq)
-  if (source != null) {
-    return (
-      source === "desktop" || source === "live" || source === "resume_replay"
-    )
-  }
-  return frame.deliverySource === "desktop"
-}
-
-function prepareEventFrame(
-  frame: AcceptedEventFrame,
-  connections: ConnectionsMap,
-  reverseMap: Map<string, ReadonlySet<string>>,
-  env: PrepareEnv
-): PreparedEventFrame {
-  // Progressive draft so later envelopes in the same frame see prior effects.
-  let draft = new Map(connections)
-  const preparedConnections: PreparedConnectionFrame[] = []
-  const afterCommit: Array<() => void> = []
-  const connectionSteps: PreparedEventFrame["connectionSteps"] = []
-  const changedConnections: PreparedEventFrame["changedConnections"] = []
-  const renderChangedConnections: PreparedEventFrame["renderChangedConnections"] =
-    []
-
-  for (const connFrame of frame.connections) {
-    const contextKey = resolveContextKeyForConnection(
-      connFrame.connectionId,
-      connFrame.contextKey,
-      reverseMap,
-      draft
-    )
-    let snapshot = draft.get(contextKey)
-    if (!snapshot) continue
-
-    const before = connections.get(contextKey) ?? snapshot
-    const actions: FrameAction[] = []
-    let liveMessageIsLive: boolean | undefined
-    let stepBefore = before
-    let stepEvents: EventEnvelope[] = []
-    let stepRawFloor = before.lastAppliedSeq
-    let stepLiveMessageIsLive: boolean | undefined
-    let stepCheckpointRuntimeConversationIds: readonly number[] | undefined
-    let stepCompletionRuntimeConversationIds: readonly number[] | undefined
-    const completedRuntimeSessions = new Map<number, string>()
-    const pushConnectionStep = (
-      highestSeq: number,
-      nextSnapshot: ConnectionState
-    ) => {
-      const stepNext =
-        highestSeq > nextSnapshot.lastAppliedSeq
-          ? { ...nextSnapshot, lastAppliedSeq: highestSeq }
-          : nextSnapshot
-      connectionSteps.push({
-        contextKey,
-        previousConnection: stepBefore,
-        nextConnection: stepNext,
-        connectionFrame: {
-          ...connFrame,
-          applyEvents: stepEvents,
-          rawEvents: connFrame.rawEvents.filter(
-            (event) => event.seq > stepRawFloor && event.seq <= highestSeq
-          ),
-          highestSeq,
-        },
-        liveMessageIsLive:
-          stepCheckpointRuntimeConversationIds != null
-            ? true
-            : connFrame.deliverySource === "desktop"
-              ? stepLiveMessageIsLive
-              : undefined,
-        checkpointRuntimeConversationIds: stepCheckpointRuntimeConversationIds,
-        completionRuntimeConversationIds: stepCompletionRuntimeConversationIds,
-      })
-      stepBefore = stepNext
-      stepEvents = []
-      stepRawFloor = highestSeq
-      stepLiveMessageIsLive = undefined
-      stepCheckpointRuntimeConversationIds = undefined
-      stepCompletionRuntimeConversationIds = undefined
-    }
-
-    for (
-      let eventIndex = 0;
-      eventIndex < connFrame.applyEvents.length;
-      eventIndex += 1
-    ) {
-      const event = connFrame.applyEvents[eventIndex]!
-      const checkpointRuntimeConversationIds =
-        event.type === "status_changed" &&
-        event.status === "connected" &&
-        snapshot.status === "prompting" &&
-        snapshot.liveMessage != null
-          ? admitSuspensionCheckpoint(snapshot)
-          : []
-      if (checkpointRuntimeConversationIds.length > 0) {
-        stepCheckpointRuntimeConversationIds = checkpointRuntimeConversationIds
-        stepLiveMessageIsLive = true
-      }
-      if (event.type === "turn_complete") {
-        const admission = admitTurnComplete(
-          snapshot,
-          event,
-          before.liveMessage,
-          hasAuthoritativeTerminalDelivery(connFrame, event.seq),
-          completedRuntimeSessions
-        )
-        if (admission.accepted) {
-          stepCompletionRuntimeConversationIds =
-            admission.runtimeConversationIds
-          for (const runtimeId of admission.runtimeConversationIds) {
-            completedRuntimeSessions.set(runtimeId, event.session_id)
-          }
-        } else {
-          // Nothing to promote into the transcript. The status transition
-          // still has to land: a completion that arrives before `prompting`
-          // (or with an empty live message) is the agent going idle, and
-          // the sweep ignores `connecting` forever if this event is dropped.
-          // A completion for a different session must not end the live turn.
-          const sessionOk =
-            snapshot.sessionId == null ||
-            event.session_id == null ||
-            snapshot.sessionId === event.session_id
-          const endsIdleTurn =
-            sessionOk &&
-            (snapshot.status !== "prompting" || snapshot.liveMessage == null)
-          if (!endsIdleTurn) continue
-        }
-      }
-      stepEvents.push(event)
-      const previousLiveMessage = snapshot.liveMessage
-      const prepared = prepareMappedEnvelope(contextKey, event, snapshot, env)
-      actions.push(...prepared.actions)
-      afterCommit.push(...prepared.afterCommit)
-      for (const item of prepared.actions) {
-        draft = reduceSingleAction(draft, item, false)
-      }
-      const nextSnap = draft.get(contextKey)
-      if (nextSnap) {
-        if (nextSnap.liveMessage !== previousLiveMessage) {
-          liveMessageIsLive = nextSnap.status === "prompting"
-          stepLiveMessageIsLive = liveMessageIsLive
-        }
-        snapshot = nextSnap
-      }
-      if (
-        event.type === "turn_complete" ||
-        checkpointRuntimeConversationIds.length > 0
-      ) {
-        pushConnectionStep(event.seq, snapshot)
-      }
-    }
-
-    // Cursor advance (mirrors APPLY_EVENT_FRAME)
-    if (snapshot && connFrame.highestSeq > snapshot.lastAppliedSeq) {
-      const advanced: ConnectionState = {
-        ...snapshot,
-        lastAppliedSeq: connFrame.highestSeq,
-      }
-      draft.set(contextKey, advanced)
-      snapshot = advanced
-    }
-
-    if (stepEvents.length > 0) {
-      pushConnectionStep(connFrame.highestSeq, snapshot)
-    }
-
-    preparedConnections.push({
-      contextKey,
-      deliveryIds: connFrame.deliveryIds,
-      actions,
-      highestSeq: connFrame.highestSeq,
-    })
-
-    const after = draft.get(contextKey)
-    if (after && after !== before) {
-      changedConnections.push({
-        contextKey,
-        deliveryIds: connFrame.deliveryIds,
-        liveMessageIsLive:
-          connFrame.deliverySource === "desktop"
-            ? liveMessageIsLive
-            : undefined,
-      })
-      if (!onlyCursorChanged(before, after)) {
-        renderChangedConnections.push({ contextKey })
-      }
-    }
-  }
-
-  return {
-    connections: preparedConnections,
-    afterCommit,
-    connectionSteps,
-    changedConnections,
-    renderChangedConnections,
-  }
-}
-
-/** Test-only publication counter for outer connection-map swaps. */
-let publishedConnectionMapsCount = 0
-
-/** @internal */
-export function __getPublishedConnectionMapsCount(): number {
-  return publishedConnectionMapsCount
-}
-
-/** @internal */
-export function __resetPublishedConnectionMapsCount(): void {
-  if (process.env.NODE_ENV !== "test") return
-  publishedConnectionMapsCount = 0
-}
-
-const LEGACY_DISABLED_CAPABILITIES: DesktopDeliveryCapabilities = {
-  mode: "legacy",
-  flags: {
-    desktop_acp_event_batching: false,
-    incremental_live_transcript: false,
-    deferred_streaming_rich_content: false,
-  },
-  perf_replay_available: false,
-  failure_event: "acp://delivery-failed",
-}
-
-/** sessionStorage key — survives Provider remount / soft WebView reload. */
-const DESKTOP_DELIVERY_FAILED_STORAGE_KEY = "codeg.desktopAcpDeliveryFailed"
-
-/** Begin optimistic root activity for real ACP dispatches (prompt / root
- *  structured question). Excludes delegation children and unknown ids. */
-function beginRootConversationActivity(
-  connection: ConnectionState,
-  explicitConversationId?: number | null
-): { id: number; token: string } | null {
-  if (connection.isDelegationChild) return null
-  const id = explicitConversationId ?? connection.conversationId ?? null
-  if (id == null) return null
-  const token = useAppWorkspaceStore.getState().beginConversationActivity(id)
-  return token ? { id, token } : null
-}
-
-function rollbackRootConversationActivity(
-  activity: { id: number; token: string } | null
-) {
-  if (!activity) return
-  useAppWorkspaceStore
-    .getState()
-    .rollbackConversationActivity(activity.id, activity.token)
-}
-
-function readDesktopDeliveryFailed(): boolean {
-  if (typeof sessionStorage === "undefined") return false
-  try {
-    return sessionStorage.getItem(DESKTOP_DELIVERY_FAILED_STORAGE_KEY) === "1"
-  } catch {
-    return false
-  }
-}
-
-function writeDesktopDeliveryFailed(failed: boolean): void {
-  if (typeof sessionStorage === "undefined") return
-  try {
-    if (failed) {
-      sessionStorage.setItem(DESKTOP_DELIVERY_FAILED_STORAGE_KEY, "1")
-    } else {
-      sessionStorage.removeItem(DESKTOP_DELIVERY_FAILED_STORAGE_KEY)
-    }
-  } catch {
-    // Private mode / quota — in-memory ref still holds process-local state.
-  }
-}
-
-/** Join assistant text blocks from a live message for integrity hashing. */
-function extractLiveAssistantText(
-  liveMessage: LiveMessage | null | undefined
-): string {
-  if (!liveMessage) return ""
-  let text = ""
-  for (const block of liveMessage.content) {
-    if (block.type === "text") text += block.text
-  }
-  return text
-}
-
-/**
- * Project only events the canonical reducer would accept into the live
- * transcript. Walks applyEvents with the same prompting-window rules as
- * `applyStreamingAction` / turn_complete status flip — never whole-frame.
- */
-export function selectTranscriptApplyEvents(
-  events: readonly EventEnvelope[],
-  initialStatus: ConnectionState["status"]
-): EventEnvelope[] {
-  let status = initialStatus
-  const out: EventEnvelope[] = []
-  for (const event of events) {
-    if (event.type === "status_changed") {
-      out.push(event)
-      status = event.status
-      continue
-    }
-    if (event.type === "turn_complete") {
-      // Always project so the sink can mark completing; status leaves prompting
-      // after this event (matches prepareMappedEnvelope STATUS_CHANGED).
-      out.push(event)
-      status = "connected"
-      continue
-    }
-    // Content that the out-of-turn guard drops when not prompting.
-    if (
-      event.type === "content_delta" ||
-      event.type === "thinking" ||
-      event.type === "tool_call" ||
-      event.type === "tool_call_update" ||
-      event.type === "plan_update" ||
-      event.type === "turn_attempt_rollback" ||
-      event.type === "feedback_submitted"
-    ) {
-      if (status === "prompting") out.push(event)
-      continue
-    }
-    // Permissions / config / other wire events are not projected by the
-    // live-transcript projector path; skip.
-  }
-  return out
-}
-
-type TurnCompleteEnvelope = EventEnvelope &
-  Extract<AcpEvent, { type: "turn_complete" }>
-type UserMessageEnvelope = EventEnvelope &
-  Extract<AcpEvent, { type: "user_message" }>
-
-interface FinalFrameCompletion {
-  turnComplete: TurnCompleteEnvelope
-  userMessage: UserMessageEnvelope | null
-  expectedSharedUserMessageId: string | null
-}
-
-/**
- * Select a completion only while it still owns the frame-final live turn.
- * A later accepted prompt/user transition invalidates the earlier completion.
- */
-function selectFinalFrameCompletion(
-  events: readonly EventEnvelope[],
-  sharedSession: SharedConnectionState | null
-): FinalFrameCompletion | null {
-  let expectedSharedUserMessageId =
-    sharedSession?.activeTurn?.clientMessageId ?? null
-  let pendingUserMessage: UserMessageEnvelope | null = null
-  let selected: FinalFrameCompletion | null = null
-
-  for (const event of events) {
-    if (
-      event.type === "prompt_dispatch_started" &&
-      sharedSession &&
-      event.generation === sharedSession.generation
-    ) {
-      selected = null
-      expectedSharedUserMessageId = event.turn.client_message_id
-      continue
-    }
-    if (event.type === "user_message") {
-      selected = null
-      pendingUserMessage = event
-      continue
-    }
-    if (event.type === "status_changed" && event.status === "prompting") {
-      selected = null
-      continue
-    }
-    if (event.type === "turn_complete") {
-      selected = {
-        turnComplete: event,
-        userMessage: pendingUserMessage,
-        expectedSharedUserMessageId,
-      }
-      pendingUserMessage = null
-    }
-  }
-
-  return selected
-}
-
-function resolveCompletionRuntimeConversationId(
-  connection: ConnectionState,
-  sessionId: string
-): number | null {
-  const runtimeState = useConversationRuntimeStore.getState()
-  const runtimeConversationId =
-    runtimeState.conversationIdByExternalId.get(sessionId) ??
-    connection.conversationId ??
-    null
-  if (runtimeConversationId == null) return null
-
-  const runtime = runtimeState.byConversationId.get(runtimeConversationId)
-  if (!runtime) return null
-  if (connection.sessionId !== sessionId && runtime.externalId !== sessionId) {
-    return null
-  }
-  if (
-    connection.conversationId != null &&
-    runtime.conversationId !== connection.conversationId &&
-    runtime.dbConversationId !== connection.conversationId
-  ) {
-    return null
-  }
-  return runtimeConversationId
-}
-
-function connectionHasCompletionOwner(
-  connection: ConnectionState,
-  sessionId: string
-): boolean {
-  if (connection.sessionId == null) return true
-  if (connection.sessionId === sessionId) return true
-  if (!connection.liveMessage) return false
-  for (const runtime of useConversationRuntimeStore
-    .getState()
-    .byConversationId.values()) {
-    if (
-      runtime.liveMessage === connection.liveMessage &&
-      runtime.externalId === sessionId
-    ) {
-      return true
-    }
-  }
-  return false
 }
 
 // ── Ref-based store (replaces useReducer + Context) ──
@@ -7092,6 +3755,13 @@ interface InternalStore {
   activeKey: string | null
   keyListeners: Map<string, Set<() => void>>
   activeKeyListeners: Set<() => void>
+  /** Which persisted conversations are parked on the user right now, folded
+   *  from every connection this window holds (see `conversation-attention`).
+   *  Derived, never persisted: it is a property of live connections, not of the
+   *  conversation row. Kept here rather than recomputed per subscriber because
+   *  the sidebar asks about every row it draws. */
+  attention: AttentionIndex
+  attentionListeners: Set<() => void>
 }
 
 // ── Store API for consumers ──
@@ -7109,6 +3779,19 @@ export interface ConnectionStoreApi {
   getActiveKey(): string | null
   subscribeKey(key: string, cb: () => void): () => void
   subscribeActiveKey(cb: () => void): () => void
+  /**
+   * Which persisted conversations are parked on a decision the user has to make
+   * (see `conversation-attention`), for a surface that marks a whole list at
+   * once (the sidebar). Reference-stable between changes, so it is safe as a
+   * `useSyncExternalStore` snapshot; subscribe ONCE at the list level and pass
+   * each row the boolean it needs rather than subscribing per row.
+   *
+   * Only conversations this window holds a connection for are in it. A session
+   * started by an automation or `codeg-cli` in another process, never opened
+   * here, is unknown to this client and never marked.
+   */
+  getAttention(): AttentionIndex
+  subscribeAttention(cb: () => void): () => void
 }
 
 const ConnectionStoreContext = createContext<ConnectionStoreApi | null>(null)
@@ -7159,33 +3842,11 @@ export function useOptionalConnectionStore(): ConnectionStoreApi | null {
  * re-rendering on every streaming token — only the runtime-store subscriber (the
  * message list) re-renders. `isLive` is `status === "prompting"`, which the
  * runtime reducer uses to bypass its stale-reconnect-replay guard.
- * Return `false` when the canonical runtime rejects the message; transcript
- * publication/rebuild is then skipped so stale replay cannot resurrect a footer.
  */
 export type LiveMessageSink = (
   liveMessage: LiveMessage,
-  isLive: boolean,
-  /** Optional ACP delivery IDs for streaming-perf live-publication marks. */
-  deliveryIds?: readonly number[]
-) => boolean | void
-
-/**
- * Per-connection live sinks: canonical runtime mirror + optional UI transcript
- * projection. Frame commit calls `canonical` once, then `transcript.publish`
- * once with the accepted connection frame unless canonical returns `false`.
- * Registration and snapshot hydrate follow the same acknowledgement before
- * calling `transcript.rebuild` with the current canonical message.
- */
-export interface ConnectionLiveSinks {
-  /** Runtime session owned by these sinks; terminal projection is owner-gated. */
-  runtimeConversationId?: number
-  canonical(
-    liveMessage: LiveMessage,
-    isLive: boolean,
-    deliveryIds?: readonly number[]
-  ): boolean | void
-  transcript?: LiveTranscriptFrameSink
-}
+  isLive: boolean
+) => void
 
 export interface AcpActionsValue {
   connect(
@@ -7193,13 +3854,28 @@ export interface AcpActionsValue {
     agentType: AgentType,
     workingDir?: string,
     sessionId?: string,
-    conversationId?: number,
-    delegationRouteOverride?: DelegationRoutePolicy | null,
-    ownerOperationId?: string | null,
-    intent?: ConnectionIntent,
-    retryObserverDiscovery?: boolean
+    conversationId?: number
   ): Promise<void>
-  disconnect(contextKey: string, origin?: AcpDisconnectOrigin): Promise<boolean>
+  /**
+   * Release the connection for `contextKey`. The LOCAL entry always goes away
+   * — a stranded one would make the next `connect()` take its "already
+   * connected" fast path onto a session that may be dead.
+   *
+   * Resolves `true` when the backend teardown is confirmed (including a
+   * connection that was already gone), `false` when it failed for any other
+   * reason and the agent process may still be alive. Callers that report a
+   * restart to the user gate on it; fire-and-forget teardowns ignore it.
+   */
+  disconnect(contextKey: string, onlyIfIdle?: boolean): Promise<boolean>
+  /**
+   * Release a connection whose SURFACE went away on its own (a preview tab
+   * replaced by the next single-click in the sidebar) — never a user-intent
+   * teardown. Disconnects viewers and idle owners; a busy owner (prompting
+   * turn, or unresolved background tasks) is left running for the idle sweep,
+   * because `acpDisconnect` kills the agent CLI mid-turn and the agent records
+   * that as an interrupted request. Use `disconnect` when the user asked to
+   * stop.
+   */
   disconnectIfIdle(contextKey: string): Promise<void>
   disconnectAll(): Promise<void>
   sendPrompt(
@@ -7209,18 +3885,47 @@ export interface AcpActionsValue {
       folderId?: number | null
       conversationId?: number | null
       clientMessageId?: string | null
-      promptContext?: AcpPromptContext
+      rewind?: PromptRewindTarget | null
+      /** A held prompt (plan §7.3): the backend sends what it holds for this
+       *  handle; `blocks` are not sent. Never with `rewind`. */
+      promptHandle?: PromptHandle | null
+      /** Called right before the prompt goes to the backend (after the
+       *  selector changes it waits for): from then on a stop reaches its
+       *  admission. Not called when nothing is sent. */
+      onDispatch?: () => void
     }
-  ): Promise<PromptEnqueueResult | null>
+  ): Promise<boolean>
   setMode(contextKey: string, modeId: string): Promise<void>
+  /**
+   * Apply a config option pick. `saveAsDefault` also records it as the
+   * new-conversation default — only an explicit pick in a DRAFT does that
+   * (codeg#1179); a pick in an existing conversation is persisted on its row
+   * by the backend and never touches the default.
+   */
   setConfigOption(
     contextKey: string,
     configId: string,
-    valueId: string
+    valueId: string,
+    opts?: { saveAsDefault?: boolean }
   ): Promise<void>
+  /**
+   * Record the composer's pending mode pick for a persisted conversation
+   * (optimistic; rolled back when the backend refuses or vetoes it).
+   * `initial` = a draft's one-time hand-over at its first send. Resolves to
+   * whether the backend applied it.
+   */
+  setComposerMode(
+    contextKey: string,
+    modeId: string | null,
+    opts?: { initial?: boolean }
+  ): Promise<boolean>
+  /** Lock the selectors at `contextKey` for a draft's first send. Returns
+   *  the token `releaseFirstSend` needs. */
+  beginFirstSend(contextKey: string): number
+  /** Release a first-send lock. Idempotent and token-specific: a stale token
+   *  never unlocks a newer attempt. */
+  releaseFirstSend(contextKey: string, token: number): void
   cancel(contextKey: string): Promise<void>
-  cancelQueuedPrompt(contextKey: string, queueItemId: string): Promise<void>
-  dismissFailedSharedPrompt(contextKey: string, queueItemId: string): void
   respondPermission(
     contextKey: string,
     requestId: string,
@@ -7251,18 +3956,18 @@ export interface AcpActionsValue {
   touchActivity(contextKey: string): void
   registerOpenTabKeys(keys: Set<string>): void
   /**
-   * Register live sinks for this contextKey (canonical runtime mirror + optional
-   * transcript projection). Returns an unregister fn and immediately replays
-   * the current canonical message through the sinks.
-   */
-  registerLiveSinks(contextKey: string, sinks: ConnectionLiveSinks): () => void
-  /**
-   * Keep non-tab surfaces live. The source namespaces each registrar's key set;
-   * an empty set unregisters it.
+   * Same promise as `registerOpenTabKeys`, for surfaces that aren't tabs: while
+   * a key is registered, the idle sweep won't reclaim its connection and the
+   * backend keepalive keeps touching it. `source` namespaces the set so
+   * registrars don't overwrite each other; an empty set unregisters.
    */
   registerLiveSurfaceKeys(source: string, keys: Set<string>): void
   /**
-   * Backward-compatible canonical-only live sink registration.
+   * Register a sink that mirrors this contextKey's `liveMessage` into the
+   * conversation-runtime store from `dispatch` (outside React), replacing the
+   * panel's per-token mirror effect. Returns an unregister fn (idempotent —
+   * only removes the entry if it still points at this sink). See
+   * `LiveMessageSink`.
    */
   registerLiveMessageSink(contextKey: string, sink: LiveMessageSink): () => void
   /**
@@ -7338,12 +4043,6 @@ export interface AcpActionsValue {
    */
   reconnect(contextKey: string): Promise<boolean>
   /**
-   * Re-issue the attach subscription after a recoverable attach error
-   * (`snapshot_budget_exceeded` / `oversized_frame`). Does not disconnect
-   * the live agent.
-   */
-  retryAttach(contextKey: string): void
-  /**
    * The params `reconnect(contextKey)` would use, or `null` when it would be a
    * no-op. Lets the status popover name the agent and enable its button while
    * NO connection exists. Non-reactive by design — the values only change when
@@ -7380,13 +4079,6 @@ export interface AcpActionsValue {
     contextKey: string,
     handler: (action: SessionFailureAction) => void
   ): () => void
-}
-
-function disconnectLeaseWithOrigin(
-  lease: AcpDisconnectLease | null | undefined,
-  origin: AcpDisconnectOrigin
-): AcpDisconnectLease {
-  return { ...(lease ?? {}), origin }
 }
 
 const AcpActionsContext = createContext<AcpActionsValue | null>(null)
@@ -7487,8 +4179,6 @@ function noteTurnEndedUnseen(conn: ConnectionState): void {
 function getAffectedKey(action: Action): string | null {
   if (action.type === "REMOVE_ALL") return null // special: all keys
   if (action.type === "STREAM_BATCH") return null
-  if (action.type === "APPLY_EVENT_FRAME") return null
-  if (action.type === "BATCH_TOOL_CALL_UPDATES") return null
   if ("contextKey" in action) return action.contextKey
   return null
 }
@@ -7511,12 +4201,6 @@ function isAlertedError(error: unknown): error is AlertedError {
   return (error as { alerted?: unknown }).alerted === true
 }
 
-function isSharedSessionConfigConflict(error: unknown): boolean {
-  return (
-    extractAppCommandError(error)?.code === "shared_session_config_conflict"
-  )
-}
-
 /**
  * One account of a failed turn (see `notifyTurnFailure`): an AIR terminal
  * record — the adapter's own wording and recovery buttons — or codeg's
@@ -7533,9 +4217,18 @@ type TurnFailurePart =
   | {
       kind: "verdict"
       title: string
+      /** The agent's own account behind the verdict, as the second line. */
+      description?: string
       evidence?: string
       /** Buttons of the verdict's own, for a failure no typed record explains. */
       actions?: NotifyAction[]
+      /**
+       * The verdict restates the warning the agent raised during the turn
+       * (`turn_failed_empty_hook`, whose message is that warning's text):
+       * it takes over that notice's notification instead of raising a second
+       * one, when this text is the one the notice told.
+       */
+      explainedBy?: string
     }
 
 /** A connect failure's notification key: one per surface. */
@@ -7558,6 +4251,9 @@ interface TurnFailureState {
   }
   /** codeg's verdict; `paired` once a typed account carries it. */
   verdict?: { key: string; evidence?: string; paired: boolean }
+  /** The last warning or error notice of the turn: its notification's key and
+   *  its headline, for a verdict that restates it (see `explainedBy`). */
+  lastNotice?: { key: string; title: string }
 }
 
 // ── Provider ──
@@ -7569,33 +4265,22 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   const vocabularyT = useTranslations("AgentVocabulary")
   const tChat = useTranslations("Folder.chat")
   const tFailure = useTranslations("Folder.chat.sessionFailure")
+  // Read through a ref by `respondPermission`, so its identity (and the
+  // actions bundle's) does not follow the translator's.
+  const tExtensions = useTranslations("extensions.F0")
+  const tExtensionsRef = useRef(tExtensions)
+  useEffect(() => {
+    tExtensionsRef.current = tExtensions
+  })
   const { activeFolder: folder } = useActiveFolder()
   const folderNameRef = useRef(folder?.name)
   useEffect(() => {
     folderNameRef.current = folder?.name
   }, [folder?.name])
-  const { pushAlert } = useAlertContext()
-  const pushAlertRef = useRef(pushAlert)
-  useEffect(() => {
-    pushAlertRef.current = pushAlert
-  }, [pushAlert])
-  // Identity until `presentSnapshotPatch` is assigned later this render.
-  // Hydrate callbacks are stable and read the ref at call time.
-  const presentSnapshotPatchRef = useRef<
-    (contextKey: string, patch: SnapshotPatch) => SnapshotPatch
-  >((_contextKey, patch) => patch)
-  // Notice / OS / sound effects for one accepted frame. Assigned after the
-  // turn-failure callbacks exist; `commitEventFrame` only reads `.current`.
-  const applyAcceptedEventEffectsRef = useRef<
-    (
-      event: EventEnvelope,
-      byConnection: Map<string, AcceptedConnectionFrame>,
-      previous: ConnectionsMap,
-      next: ConnectionsMap,
-      shadows: Map<string, SessionFailureRecord[]>,
-      admittedTurnCompletes: ReadonlySet<string>
-    ) => void
-  >(() => {})
+  // Depth > 0 while REPLAYED envelopes are being applied (see `onReplay`):
+  // `handleMappedEvent` then treats them like echoes and skips the one-shot
+  // effects — toasts, sounds, OS notifications — while the store catches up.
+  const envelopeEffectsMutedRef = useRef(0)
   // contextKey → the conversation view's answer to a failure notification's
   // "retry" / "new session" (see `registerSessionFailureActions`).
   const sessionFailureActionsRef = useRef(
@@ -7606,75 +4291,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   const turnFailuresRef = useRef(new Map<string, TurnFailureState>())
   const turnFailureSerialRef = useRef(0)
 
-  // Desktop notification click → select/focus the affected conversation.
-  // Event name: `notification-navigate`
-  // Payload: { kind: "conversation", conversationId: number }
-  useEffect(() => {
-    if (!getTransport().isDesktop()) return
-    let dispose: (() => void) | null = null
-    let cancelled = false
-    void (async () => {
-      try {
-        const off = await getTransport().subscribe<{
-          kind?: string
-          conversationId?: number
-          conversation_id?: number
-        }>("notification-navigate", (payload) => {
-          const conversationId = Number(
-            payload?.conversationId ?? payload?.conversation_id
-          )
-          if (!Number.isFinite(conversationId) || conversationId <= 0) return
-          void (async () => {
-            try {
-              const { useTabStore } = await import("@/stores/tab-store")
-              const workspace = useAppWorkspaceStore.getState()
-              const conv = workspace.conversations.find(
-                (c) => c.id === conversationId
-              )
-              if (!conv) {
-                // Best-effort: focus detached window only when we lack local
-                // summary metadata for openTab.
-                const { focusConversationWindow } = await import("@/lib/api")
-                await focusConversationWindow(conversationId).catch(() => false)
-                return
-              }
-              if (!workspace.folders.some((f) => f.id === conv.folder_id)) {
-                await workspace
-                  .addFolderToWorkspaceById(conv.folder_id)
-                  .catch(() => {})
-              }
-              await useTabStore
-                .getState()
-                .openTab(
-                  conv.folder_id,
-                  conv.id,
-                  conv.agent_type,
-                  true,
-                  conv.title ?? undefined
-                )
-            } catch (err) {
-              console.warn(
-                "[acp-context] notification-navigate open failed:",
-                err
-              )
-            }
-          })()
-        })
-        if (cancelled) off()
-        else dispose = off
-      } catch (err) {
-        console.warn(
-          "[acp-context] notification-navigate subscription failed:",
-          err
-        )
-      }
-    })()
-    return () => {
-      cancelled = true
-      if (dispose) dispose()
-    }
-  }, [])
-
   // Notification sounds: browsers only open audio output from inside a user
   // gesture, so start watching for one now. The user's ordinary first click in
   // the workspace unlocks it, well before an agent event needs it — otherwise
@@ -7682,6 +4298,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   // it: that is a different window with its own audio context). No-op while
   // sounds are disabled.
   useEffect(() => primeNotificationSoundOutput(), [])
+
   // Ref-based store — mutations don't trigger React state updates
   const storeRef = useRef<InternalStore>({
     connections: new Map(),
@@ -7690,10 +4307,12 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     activeKey: null,
     keyListeners: new Map(),
     activeKeyListeners: new Set(),
+    attention: EMPTY_ATTENTION_INDEX,
+    attentionListeners: new Set(),
   })
 
-  // connectionId → contextKey reverse mapping. Used by the legacy global
-  // `acp://event` listener path. Attach-protocol connections (web mode)
+  // connectionId → the contextKeys whose events are routed from the legacy
+  // global `acp://event` listener. Attach-protocol connections (web mode)
   // bypass this entirely — their events are routed by the per-subscription
   // handlers registered in `attachSubscriptionsRef`.
   //
@@ -7737,15 +4356,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       const keys = reverseMapRef.current.get(connectionId)
       if (keys) keys.add(contextKey)
       else reverseMapRef.current.set(connectionId, new Set([contextKey]))
-      // The desktop ingestor commits to the first key. A row stored under
-      // the backend connection id (a delegation child, or a canonical
-      // viewer) has to stay first, or a later event is judged against
-      // another row's cursor and dropped.
-      if (contextKey !== connectionId) return
-      const current = reverseMapRef.current.get(connectionId)
-      if (!current || current.values().next().value === connectionId) return
-      const rest = [...current].filter((key) => key !== connectionId)
-      reverseMapRef.current.set(connectionId, new Set([connectionId, ...rest]))
     },
     []
   )
@@ -7774,17 +4384,19 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   const attachSubscriptionsRef = useRef(
     new Map<string, EventStreamSubscription>()
   )
-  type AttachRetryRecord = {
-    connectionId: string
-    sinceSeq: number | undefined
-    reconnectMode: "resume" | "cold"
-    shared: { generation: number; leaseId: string } | undefined
-    autoRetryUsed: boolean
-  }
-  const attachRetryRef = useRef(new Map<string, AttachRetryRecord>())
-  const retryAttachRef = useRef<(contextKey: string, isAuto: boolean) => void>(
-    () => {}
-  )
+
+  // contextKey → how many times an entry has been REKEYed OUT of it (orphan
+  // rescue moving a connection to its canonical key). `connect()` samples this
+  // across its awaits: when its entry is gone afterwards it has to know WHY,
+  // and the store's current shape can't say. "Rekeyed away" means another key
+  // owns the connection now and this call must stand down — continuing would
+  // reach its own orphan rescue and drag the connection back. "Simply gone"
+  // (the attach handler's `connection_gone`, a terminal event) means nobody
+  // holds it and this call must go on and build one. Inferring either from
+  // who currently references the id gets both wrong: two surfaces can legally
+  // share an id via backend dedup, and a rekey destination can itself be torn
+  // down before the sampler resumes.
+  const rekeyGenerationRef = useRef(new Map<string, number>())
 
   // Open tab keys — updated by child TabProvider via registerOpenTabKeys
   const openTabKeysRef = useRef(new Set<string>())
@@ -7820,11 +4432,14 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   // at all, so the request as issued would reconnect into a FRESH session and
   // silently abandon the conversation's history.
   const lastConnectParamsRef = useRef(new Map<string, ConnectRequest>())
+  // How many `connect()` calls each contextKey has seen. A notification whose
+  // action reopens a session captures it, so a late click can tell the
+  // request it was raised for from one the surface made since (another
+  // folder, another agent) — `lastConnectParamsRef` alone holds only the
+  // latest.
+  const connectAttemptsRef = useRef(new Map<string, number>())
   // Keys whose disconnect was requested while connect was still in flight
   const abandonedKeysRef = useRef(new Set<string>())
-  // Per-key rekey generation distinguishes a connection moved to another
-  // surface from one removed because its backend disappeared.
-  const rekeyGenerationRef = useRef(new Map<string, number>())
   // Resolvers waiting for an in-flight connect() on a key to settle. Only a
   // user-driven `reconnect` uses this: connect() parks a same-parameter request
   // in `pendingConnectRequestsRef` and its `finally` then DROPS it as a
@@ -7835,171 +4450,105 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   // "Retry").
   const reconnectRef = useRef<AcpActionsValue["reconnect"] | null>(null)
 
-  // Cancelable observer/handoff discovery delays (contextKey → cancel).
-  const observerDelayCancelsRef = useRef(new Map<string, () => void>())
-
-  // In-flight connect request per contextKey (for identical-vs-superseding races).
-  const inflightConnectRequestsRef = useRef(new Map<string, ConnectRequest>())
-
-  // One-shot handoff re-entry: after re-attach during own_or_observe, watch the
-  // broker canonical id for removal and re-invoke connect(own_or_observe).
-  type HandoffWatcher = {
-    brokerConnectionId: string
-    request: ConnectRequest
-  }
-  const handoffWatchersRef = useRef(new Map<string, HandoffWatcher>())
-  // Queued re-entry microtasks must be cancellable: close/relock between
-  // queueMicrotask and run must not start owner ACP (Task 5 r3 Important 1).
-  type HandoffReentryToken = { cancelled: boolean }
-  const handoffReentryTokensRef = useRef(new Map<string, HandoffReentryToken>())
-
-  const cancelObserverDelay = (contextKey: string) => {
-    const cancel = observerDelayCancelsRef.current.get(contextKey)
-    if (!cancel) return
-    cancel()
-  }
-
-  const cancelAllObserverDelays = () => {
-    for (const key of [...observerDelayCancelsRef.current.keys()]) {
-      cancelObserverDelay(key)
-    }
-  }
-
-  const cancelHandoffReentry = (contextKey: string) => {
-    const token = handoffReentryTokensRef.current.get(contextKey)
-    if (!token) return
-    token.cancelled = true
-    handoffReentryTokensRef.current.delete(contextKey)
-  }
-
-  const cancelAllHandoffReentries = () => {
-    for (const token of handoffReentryTokensRef.current.values()) {
-      token.cancelled = true
-    }
-    handoffReentryTokensRef.current.clear()
-  }
-
-  const clearAllHandoffWatchers = () => {
-    handoffWatchersRef.current.clear()
-    cancelAllHandoffReentries()
-  }
-
-  const waitObserverDelay = (key: string, delayMs: number) =>
-    new Promise<boolean>((resolve) => {
-      if (delayMs === 0) return resolve(true)
-      const timer = setTimeout(() => {
-        observerDelayCancelsRef.current.delete(key)
-        resolve(true)
-      }, delayMs)
-      observerDelayCancelsRef.current.set(key, () => {
-        clearTimeout(timer)
-        observerDelayCancelsRef.current.delete(key)
-        resolve(false)
-      })
-    })
-
-  const clearHandoffWatcher = (contextKey: string) => {
-    handoffWatchersRef.current.delete(contextKey)
-    // Fresh connect / disconnect / intent change also drops any already-queued
-    // re-entry microtask for this tab.
-    cancelHandoffReentry(contextKey)
-  }
-
   /**
-   * Queue a one-shot own_or_observe re-entry after broker removal. Cancelable
-   * via clearHandoffWatcher / disconnect / disconnectAll / intent supersession.
-   * Microtask re-checks abandonedKeys and still-wanted ownership before connect.
+   * Rebuild the `conversation → blocking prompt` index from every connection
+   * this window holds, and wake the whole-list subscribers only when the marks
+   * actually changed.
+   *
+   * Called from `dispatch` after each accepted action, so it covers every route
+   * a prompt appears or clears by — the live `question_request` /
+   * `permission_request` / `plan_approval_request` events, their resolutions, a
+   * turn end that clears them, and a snapshot hydrate that arrives while one is
+   * open (the only way a client attaching mid-turn learns of it).
+   *
+   * The conversation id comes off `lastConnectParamsRef`, NOT off an open tab:
+   * a connection outlives its tab (closing a tab whose agent is still busy
+   * keeps it running), and that background case is the whole point. The ref
+   * holds the id `connect()` was given plus the one a first send linked
+   * (`conversation_linked`), both remembered past the surface.
    */
-  const queueOwnOrObserveReentry = (
-    contextKey: string,
-    request: ConnectRequest
-  ) => {
-    cancelHandoffReentry(contextKey)
-    const token: HandoffReentryToken = { cancelled: false }
-    handoffReentryTokensRef.current.set(contextKey, token)
-    queueMicrotask(() => {
-      if (handoffReentryTokensRef.current.get(contextKey) === token) {
-        handoffReentryTokensRef.current.delete(contextKey)
+  const refreshAttention = useCallback(() => {
+    const store = storeRef.current
+    // Backend connection id → the store key it lives under, so a delegated
+    // child (keyed by its own connection id) can be walked up to the top-level
+    // connection whose conversation the user actually has to open. Several keys
+    // can share one connection id (a tab viewing a work task's connection and
+    // that task's transcript dialog, attached as a self-parented child), so a
+    // top-level entry wins over a child one: the walk must land on a row, not
+    // loop back into the viewer.
+    const keyByConnectionId = new Map<string, string>()
+    for (const [key, conn] of store.connections) {
+      const existing = keyByConnectionId.get(conn.connectionId)
+      if (
+        existing === undefined ||
+        (!conn.isDelegationChild &&
+          store.connections.get(existing)?.isDelegationChild)
+      ) {
+        keyByConnectionId.set(conn.connectionId, key)
       }
-      if (token.cancelled) return
-      if (abandonedKeysRef.current.has(contextKey)) return
-      // Still want ownership: a queued relock (observe_existing) or other
-      // non-own intent supersedes this re-entry.
-      const pending = pendingConnectRequestsRef.current.get(contextKey)
-      if (pending != null && pending.intent !== "own_or_observe") return
-      const inflight = inflightConnectRequestsRef.current.get(contextKey)
-      if (inflight != null && inflight.intent !== "own_or_observe") return
-      if (request.intent !== "own_or_observe") return
-      connectRef
-        .current?.(
-          contextKey,
-          request.agentType,
-          request.workingDir,
-          request.sessionId,
-          request.conversationId,
-          request.delegationRouteOverride,
-          request.ownerOperationId,
-          "own_or_observe",
-          request.retryObserverDiscovery
-        )
-        .catch(() => {})
-    })
-  }
-
-  const fireHandoffWatchersForRemoved = (connectionId: string) => {
-    const fired: Array<{ contextKey: string; request: ConnectRequest }> = []
-    for (const [contextKey, watcher] of handoffWatchersRef.current) {
-      if (watcher.brokerConnectionId !== connectionId) continue
-      handoffWatchersRef.current.delete(contextKey)
-      fired.push({ contextKey, request: watcher.request })
     }
-    for (const { contextKey, request } of fired) {
-      queueOwnOrObserveReentry(contextKey, request)
+    const candidates: AttentionCandidate[] = []
+    for (const [key, conn] of store.connections) {
+      // A connection known to be gone can no longer be answered. Leaving a turn
+      // clears the question and plan cards, but a permission survives the
+      // settle to `disconnected` (the liveness fallback dispatches the status
+      // alone), and marking it would point the user at a prompt that is dead.
+      if (conn.status === "disconnected" || conn.status === "error") continue
+      const prompts = blockingPrompts(conn)
+      let ownerKey: string | undefined = key
+      if (conn.isDelegationChild) {
+        // A sub-agent's prompt is answered from the PARENT conversation's
+        // delegation card (the live-runs chip already reads it as "awaiting
+        // you"), so it marks the parent's row. Skip the walk when the child
+        // waits on nobody — the common case on every dispatch.
+        if (!prompts) continue
+        // A self-parented child is a work-task transcript VIEWER, not a
+        // sub-agent: it answers to no parent row, and when a tab shares its
+        // connection the tab's own entry already carries the prompt. Its
+        // copy is also never settled by the liveness sweep, so routing it
+        // through the tab could revive a mark the tab's settle just dropped.
+        if (conn.parentConnectionId === conn.connectionId) continue
+        // Nested delegations chain child → child → root; the guard only stops
+        // a malformed cycle from spinning.
+        let cursor: ConnectionState = conn
+        const seen = new Set<string>()
+        while (cursor.isDelegationChild && ownerKey !== undefined) {
+          if (seen.has(ownerKey)) {
+            ownerKey = undefined
+            break
+          }
+          seen.add(ownerKey)
+          const parentKey: string | undefined = cursor.parentConnectionId
+            ? keyByConnectionId.get(cursor.parentConnectionId)
+            : undefined
+          const parent =
+            parentKey !== undefined
+              ? store.connections.get(parentKey)
+              : undefined
+          ownerKey = parent ? parentKey : undefined
+          if (parent) cursor = parent
+        }
+        // A child whose parent this window does not hold has no row to mark,
+        // and one whose root has gone has no live card to answer it from.
+        if (
+          ownerKey === undefined ||
+          cursor.status === "disconnected" ||
+          cursor.status === "error"
+        ) {
+          continue
+        }
+      }
+      candidates.push({
+        conversationId:
+          lastConnectParamsRef.current.get(ownerKey)?.conversationId,
+        prompts,
+      })
     }
-  }
-
-  /**
-   * Drop a store entry for a connection that is no longer usable locally.
-   * Does **not** fire handoff re-entry — use when death is unconfirmed
-   * (snapshot throw / discovery error) so we never claim ownership via
-   * acpConnect while the broker may still be live (Task 5 r5).
-   */
-  const removeDeadCanonicalOnly = (contextKey: string) => {
-    dispatch({ type: "CONNECTION_REMOVED", contextKey })
-  }
-
-  /**
-   * Confirmed-dead broker removal: drop the store entry and fire handoff
-   * re-entry so own_or_observe can retry. Only for verified-null snapshot
-   * or connection_gone — not snapshot throw paths (Task 5 r5).
-   * Intentional disconnect / idle teardown must not use this (they cancel
-   * watchers instead).
-   */
-  const removeDeadCanonicalAndFireHandoff = (
-    contextKey: string,
-    connectionId: string
-  ) => {
-    removeDeadCanonicalOnly(contextKey)
-    fireHandoffWatchersForRemoved(connectionId)
-  }
-
-  const scheduleOwnOrObserveOnBrokerRemoved = (
-    contextKey: string,
-    brokerConnectionId: string,
-    request: ConnectRequest
-  ) => {
-    // clearHandoffWatcher also cancels any prior queued re-entry for this key.
-    clearHandoffWatcher(contextKey)
-    // Immediate post-registration check: broker already vanished.
-    if (!storeRef.current.connections.get(brokerConnectionId)) {
-      queueOwnOrObserveReentry(contextKey, request)
-      return
-    }
-    handoffWatchersRef.current.set(contextKey, {
-      brokerConnectionId,
-      request,
-    })
-  }
+    const next = buildAttentionIndex(candidates)
+    if (sameAttentionIndex(store.attention, next)) return
+    store.attention = next
+    for (const cb of store.attentionListeners) cb()
+  }, [])
 
   /**
    * Fold backend-resolved identity into the remembered connect params.
@@ -8024,8 +4573,13 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       const remembered = lastConnectParamsRef.current.get(contextKey)
       if (!remembered) return
       lastConnectParamsRef.current.set(contextKey, { ...remembered, ...patch })
+      // A connection that was parked on a prompt before its conversation id was
+      // known (a brand-new conversation answers a question in its first turn)
+      // becomes markable exactly now — no `dispatch` follows this event, so
+      // nothing else would fold it in.
+      if (patch.conversationId != null) refreshAttention()
     },
-    []
+    [refreshAttention]
   )
 
   /**
@@ -8115,10 +4669,10 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     [t]
   )
 
-  // Per-contextKey live sinks (canonical runtime mirror + optional transcript).
-  // Fired synchronously from frame commit / dispatch when liveMessage changes.
-  // A ref → no re-renders.
-  const liveSinksRef = useRef(new Map<string, Set<ConnectionLiveSinks>>())
+  // Per-contextKey liveMessage sinks. Fired synchronously from `dispatch` when a
+  // connection's liveMessage reference changes, mirroring it into the runtime
+  // store outside React (see `LiveMessageSink`). A ref → no re-renders.
+  const liveMessageSinksRef = useRef(new Map<string, LiveMessageSink>())
 
   // Activity tracking (no re-renders)
   const lastActivityRef = useRef(new Map<string, number>())
@@ -8131,35 +4685,20 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     new Map<string, ReturnType<typeof setTimeout>>()
   )
   const pendingUnmappedEventsRef = useRef(new Map<string, EventEnvelope[]>())
-  /**
-   * Desktop/attach listener lifecycle.
-   * - idle/starting: connect() may wait
-   * - ready: only phase that resolves waiters
-   * - failed: rejects waiters (capability/subscribe/runtime)
-   * - cancelled: effect cleanup; rejects waiters so connect never hangs
-   */
-  type ListenerPhase = "idle" | "starting" | "ready" | "failed" | "cancelled"
-  const listenerPhaseRef = useRef<ListenerPhase>("idle")
-  const listenerInitErrorRef = useRef<Error | null>(null)
-  const listenerReadyWaitersRef = useRef<
-    Array<{ resolve: () => void; reject: (err: Error) => void }>
-  >([])
-  const eventIngestorRef = useRef<EventIngestor | null>(null)
-  const gapRecoveryTimersRef = useRef(
-    new Map<string, ReturnType<typeof setTimeout> | null>()
-  )
-  // Process + session durable: survives Provider remount / WebView soft reload
-  // until the app process is fully restarted (batcher is not rebuilt).
-  const desktopDeliveryFailedRef = useRef(readDesktopDeliveryFailed())
+  const listenerReadyRef = useRef(false)
+  const listenerReadyWaitersRef = useRef<Array<() => void>>([])
   // Set of refs (not callbacks) so unmount cleanup matches the original
   // registration even when caller-side handler identity changes per render.
-  // Populated by the `useAcpEvent` hook; read by the primary event path
-  // and the buffered-events replay loop.
-  const eventSubscribersRef = useRef<Set<EventSubscriberRef>>(new Set())
-
-  // Observer tabs are names only. Canonical ACP state, cursor, subscription and
-  // reverse routing stay under the backend connection id.
-  const observerAliasesRef = useRef(new Map<string, string>())
+  // Populated by the `useAcpEvent` hook; read by the primary `acp://event`
+  // listener and the buffered-events replay loop. The set is created once as
+  // part of the context value (`eventSubscriberApi`), so the provider can hand
+  // it out without reading the ref during render.
+  const [eventSubscriberApi] = useState<AcpEventSubscriberApi>(() => ({
+    subscribers: new Set(),
+  }))
+  const eventSubscribersRef = useRef<Set<EventSubscriberRef>>(
+    eventSubscriberApi.subscribers
+  )
 
   // ── Notify helpers ──
 
@@ -8170,42 +4709,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
-  const aliasKeysFor = useCallback((canonical: string): string[] => {
-    const aliases: string[] = []
-    for (const [alias, target] of observerAliasesRef.current) {
-      if (target === canonical) aliases.push(alias)
-    }
-    return aliases
-  }, [])
-
-  // When a canonical connection is terminal-removed (connection_gone, idle
-  // disconnect, etc.), drop every tab alias that still points at it. Leaving
-  // those aliases would make getConnection(tabId) resolve to the dead key
-  // and block owner reconnect under the tab id.
-  const clearAliasesPointingTo = useCallback(
-    (canonical: string) => {
-      for (const [alias, target] of [...observerAliasesRef.current]) {
-        if (target !== canonical) continue
-        observerAliasesRef.current.delete(alias)
-        liveSinksRef.current.delete(alias)
-        notifyKeyListeners(alias)
-      }
-    },
-    [notifyKeyListeners]
-  )
-
-  const canonicalKey = useCallback((key: string): string => {
-    return observerAliasesRef.current.get(key) ?? key
-  }, [])
-
-  const notifyConnectionKeys = useCallback(
-    (canonical: string) => {
-      notifyKeyListeners(canonical)
-      for (const alias of aliasKeysFor(canonical)) notifyKeyListeners(alias)
-    },
-    [aliasKeysFor, notifyKeyListeners]
-  )
-
   const notifyAllKeyListeners = useCallback(() => {
     for (const [, listeners] of storeRef.current.keyListeners) {
       for (const cb of listeners) cb()
@@ -8215,922 +4718,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   const notifyActiveKeyListeners = useCallback(() => {
     for (const cb of storeRef.current.activeKeyListeners) cb()
   }, [])
-
-  const notifyRawSubscribers = useCallback((envelope: EventEnvelope) => {
-    for (const ref of eventSubscribersRef.current) {
-      try {
-        ref.current(envelope)
-      } catch (err) {
-        console.error("[acp-context] subscriber threw:", err)
-      }
-    }
-  }, [])
-
-  const getPrepareEnv = useCallback((): PrepareEnv => {
-    return {
-      t: (key, params) =>
-        // next-intl keys are typed; prepare path uses dynamic keys.
-        (t as (k: string, p?: Record<string, string | number>) => string)(
-          key,
-          params
-        ),
-      tChat: (key, params) =>
-        (tChat as (k: string, p?: Record<string, string | number>) => string)(
-          key,
-          params
-        ),
-      vocabularyT: (key, params) =>
-        (
-          vocabularyT as (
-            k: string,
-            p?: Record<string, string | number>
-          ) => string
-        )(key, params),
-      folderName: folderNameRef.current,
-      pushAlert: (kind, title, message, actions, evidence) => {
-        pushAlertRef.current(kind, title, message, actions, evidence)
-      },
-    }
-  }, [t, tChat, vocabularyT])
-
-  const mirrorLiveMessageOnce = useCallback(
-    (
-      key: string,
-      sinks: ConnectionLiveSinks,
-      previousConnection: ConnectionState | undefined,
-      nextConnection: ConnectionState | undefined,
-      deliveryIds: readonly number[],
-      connectionFrame?: AcceptedConnectionFrame,
-      liveMessageIsLive?: boolean,
-      boundaryRuntimeConversationIds?: ReadonlySet<number>,
-      rejectedBoundaryRuntimeConversationIds?: Set<number>
-    ) => {
-      if (
-        boundaryRuntimeConversationIds &&
-        sinks.runtimeConversationId != null &&
-        !boundaryRuntimeConversationIds.has(sinks.runtimeConversationId)
-      ) {
-        return
-      }
-      const nextConn = nextConnection
-      if (!nextConn || nextConn.liveMessage == null) return
-      const traceLiveMessageId = nextConn.liveMessage.id
-      const traceMilestone = connectionFrame
-        ? turnTraceFrameMilestones(
-            previousConnection,
-            nextConn,
-            connectionFrame
-          )[0]
-        : undefined
-      const recordPublication = (
-        canonicalAccepted: boolean,
-        transcriptPublished: boolean
-      ) => {
-        if (!traceMilestone) return
-        const committedAt = performance.now()
-        const receivedAt = traceMilestone.event.received_at ?? committedAt
-        recordFrontendTurnTrace({
-          phase: "live_published",
-          contextKey: key,
-          connectionId: connectionFrame?.connectionId ?? nextConn.connectionId,
-          ...(sinks.runtimeConversationId != null
-            ? { conversationId: sinks.runtimeConversationId }
-            : {}),
-          ...(nextConn.pendingUserMessage?.messageId
-            ? { clientMessageId: nextConn.pendingUserMessage.messageId }
-            : {}),
-          liveMessageId: traceLiveMessageId,
-          eventSeq: traceMilestone.event.seq,
-          receivedAtMs: receivedAt,
-          elapsedMs: Math.max(0, committedAt - receivedAt),
-          sinkRegistered: true,
-          canonicalAccepted,
-          transcriptPublished,
-        })
-      }
-      const liveChanged =
-        nextConn.liveMessage !== previousConnection?.liveMessage
-      if (!liveChanged && !connectionFrame) return
-      const hasTurnComplete =
-        connectionFrame?.applyEvents.some(
-          (event) => event.type === "turn_complete"
-        ) ?? false
-      const hasTranscriptBoundary =
-        hasTurnComplete || boundaryRuntimeConversationIds !== undefined
-      let canonicalAccepted = true
-
-      // A terminal or checkpoint frame can leave the canonical object
-      // unchanged while transcript.publish still marks it completing.
-      // Re-acknowledge that object so an earlier stale-replay rejection
-      // cannot be bypassed by either turn_complete or a suspension
-      // checkpoint.
-      if (liveChanged || hasTranscriptBoundary) {
-        streamingPerfRecorder.setCurrentDeliveryIds(deliveryIds)
-        try {
-          canonicalAccepted =
-            sinks.canonical(
-              nextConn.liveMessage,
-              liveMessageIsLive ?? nextConn.status === "prompting",
-              deliveryIds
-            ) !== false
-          streamingPerfRecorder.flushQueuedLivePublication()
-        } finally {
-          streamingPerfRecorder.setCurrentDeliveryIds(null)
-        }
-      }
-
-      if (!canonicalAccepted && sinks.runtimeConversationId != null) {
-        rejectedBoundaryRuntimeConversationIds?.add(sinks.runtimeConversationId)
-      }
-      if (!sinks.transcript || !canonicalAccepted) {
-        recordPublication(canonicalAccepted, false)
-        return
-      }
-      let transcriptPublished = false
-      if (connectionFrame) {
-        // Per-event filter matching canonical out-of-turn transitions — not
-        // whole-frame before/after status (mixed turn_complete+delta frames).
-        const previousStatus = previousConnection?.status ?? nextConn.status
-        const transcriptEvents = connectionFrame.applyEvents.filter((event) => {
-          if (event.type !== "turn_complete") {
-            return true
-          }
-          if (!connectionHasCompletionOwner(nextConn, event.session_id)) {
-            return false
-          }
-          if (event.termination_source !== "user_stop") return true
-          const conversationId = resolveCompletionRuntimeConversationId(
-            nextConn,
-            event.session_id
-          )
-          return (
-            conversationId == null || !isStaleUserStopEnvelope(conversationId)
-          )
-        })
-        const projectedEvents = selectTranscriptApplyEvents(
-          transcriptEvents,
-          previousStatus
-        )
-        if (projectedEvents.length > 0 || liveChanged) {
-          sinks.transcript.publish(
-            projectedEvents.length === connectionFrame.applyEvents.length
-              ? connectionFrame
-              : { ...connectionFrame, applyEvents: projectedEvents },
-            nextConn.liveMessage
-          )
-          transcriptPublished = true
-        }
-      } else if (liveChanged) {
-        // Snapshot hydrate / non-frame dispatches: full rebuild at cursor.
-        sinks.transcript.rebuild(nextConn.liveMessage, nextConn.lastAppliedSeq)
-        transcriptPublished = true
-      }
-      recordPublication(canonicalAccepted, transcriptPublished)
-    },
-    []
-  )
-
-  const mirrorLiveMessageForCanonical = useCallback(
-    (
-      canonical: string,
-      previousConnection: ConnectionState | undefined,
-      nextConnection: ConnectionState | undefined,
-      deliveryIds: readonly number[],
-      connectionFrame?: AcceptedConnectionFrame,
-      liveMessageIsLive?: boolean,
-      boundaryRuntimeConversationIds?: ReadonlySet<number>,
-      rejectedBoundaryRuntimeConversationIds?: Set<number>
-    ) => {
-      for (const key of [canonical, ...aliasKeysFor(canonical)]) {
-        for (const sinks of liveSinksRef.current.get(key) ?? []) {
-          mirrorLiveMessageOnce(
-            key,
-            sinks,
-            previousConnection,
-            nextConnection,
-            deliveryIds,
-            connectionFrame,
-            liveMessageIsLive,
-            boundaryRuntimeConversationIds,
-            rejectedBoundaryRuntimeConversationIds
-          )
-        }
-      }
-    },
-    [aliasKeysFor, mirrorLiveMessageOnce]
-  )
-
-  const replayLiveMessageToSink = useCallback(
-    (key: string, sinks: ConnectionLiveSinks) => {
-      const stateKey = observerAliasesRef.current.get(key) ?? key
-      const runtimeConversationId = sinks.runtimeConversationId
-      let conn = storeRef.current.connections.get(stateKey)
-      if (conn == null && runtimeConversationId != null) {
-        let retainedMatch: ConnectionState | null = null
-        for (const candidate of storeRef.current.connections.values()) {
-          if (
-            candidate.liveMessage == null ||
-            candidate.acceptedCompletionMessageId !==
-              candidate.liveMessage.id ||
-            !(
-              candidate.acceptedCompletionRuntimeConversationIds ?? []
-            ).includes(runtimeConversationId)
-          ) {
-            continue
-          }
-          if (retainedMatch != null) {
-            retainedMatch = null
-            break
-          }
-          retainedMatch = candidate
-        }
-        conn = retainedMatch ?? undefined
-      }
-      if (conn?.liveMessage == null) {
-        if (conn) settleIdleLiveRuntimes(conn)
-        return
-      }
-
-      const isLive = conn.status === "prompting"
-      const runtime =
-        runtimeConversationId == null
-          ? null
-          : useConversationRuntimeStore
-              .getState()
-              .byConversationId.get(runtimeConversationId)
-      const runtimeOwnsAnotherMessage =
-        runtime?.liveMessage != null &&
-        !liveMessageOwnsSameTurn(runtime.liveMessage, conn.liveMessage)
-      const settledReplayAccepted =
-        conn.acceptedCompletionMessageId === conn.liveMessage.id &&
-        runtimeConversationId != null &&
-        (conn.acceptedCompletionRuntimeConversationIds ?? []).includes(
-          runtimeConversationId
-        )
-      const queuedOptimisticIds = new Set(
-        runtime?.queuedOptimisticTurnIds ?? []
-      )
-      const hasInFlightOptimistic =
-        runtime?.optimisticTurns.some(
-          (turn) => !queuedOptimisticIds.has(turn.id)
-        ) ?? false
-      const shouldAdoptSettledReplay =
-        settledReplayAccepted &&
-        runtime != null &&
-        runtime.detail == null &&
-        runtime.syncState !== "awaiting_persist" &&
-        !hasInFlightOptimistic
-      if (
-        runtimeOwnsAnotherMessage ||
-        (!isLive && runtimeConversationId != null && !shouldAdoptSettledReplay)
-      ) {
-        return
-      }
-
-      const accepted =
-        sinks.canonical(
-          conn.liveMessage,
-          isLive || shouldAdoptSettledReplay
-        ) !== false
-      if (!accepted) return
-      sinks.transcript?.rebuild(conn.liveMessage, conn.lastAppliedSeq)
-      if (shouldAdoptSettledReplay) {
-        completeLiveTranscriptTurn(runtimeConversationId, conn.liveMessage)
-      }
-    },
-    []
-  )
-
-  const replayCurrentLiveMessageToSink = useCallback(
-    (key: string) => {
-      for (const sinks of liveSinksRef.current.get(key) ?? []) {
-        replayLiveMessageToSink(key, sinks)
-      }
-    },
-    [replayLiveMessageToSink]
-  )
-
-  const commitEventFrame = useCallback(
-    (frame: AcceptedEventFrame): void => {
-      // A surface still fetching its snapshot is not routed yet. Events the
-      // firehose already handed to another surface of this connection have to
-      // be replayed onto it, or a permission raised in that window never
-      // arrives. Record them before the reducer applies the frame.
-      for (const connFrame of frame.connections) {
-        const hydrating = hydrationEchoesRef.current.get(connFrame.connectionId)
-        if (!hydrating || hydrating.size === 0) continue
-        for (const event of connFrame.rawEvents) {
-          for (const echoes of hydrating) echoes.push(event)
-        }
-      }
-      const prepared = prepareEventFrame(
-        frame,
-        storeRef.current.connections,
-        reverseMapRef.current,
-        getPrepareEnv()
-      )
-      const previous = storeRef.current.connections
-      const reducerEffects: ReducerEffect[] = []
-      const next = connectionsReducer(
-        previous,
-        {
-          type: "APPLY_EVENT_FRAME",
-          frames: prepared.connections,
-        },
-        reducerEffects
-      )
-      if (next !== previous) {
-        storeRef.current.connections = next
-        if (process.env.NODE_ENV === "test") {
-          publishedConnectionMapsCount += 1
-        }
-        for (const effect of reducerEffects) effect()
-        for (const connFrame of frame.connections) {
-          const folded = next.get(connFrame.contextKey)?.cancelledTurn
-          if (
-            !folded ||
-            folded === previous.get(connFrame.contextKey)?.cancelledTurn
-          ) {
-            continue
-          }
-          const closesTool = connFrame.rawEvents.some(
-            (event) =>
-              event.type === "tool_call_update" &&
-              toolStatusTerminal(event.status)
-          )
-          if (!closesTool) continue
-          const conn = next.get(connFrame.contextKey)
-          const conversationId = conn?.sessionId
-            ? getConversationIdByExternalIdFromStore(conn.sessionId)
-            : null
-          if (conversationId == null) continue
-          useConversationRuntimeStore
-            .getState()
-            .actions.applyCancelledTurnReports(conversationId, folded)
-        }
-        // Event frames are where a live `available_commands` lands: file a
-        // newly advertised list under the connection's OWN agent and cwd
-        // (see `rememberCommands` in `dispatch` for the non-frame path).
-        const filed = new Set<unknown>()
-        for (const { contextKey } of prepared.connections) {
-          const conn = next.get(contextKey)
-          const commands = conn?.availableCommands
-          if (!conn || !commands || filed.has(commands)) continue
-          if (commands === previous.get(contextKey)?.availableCommands) continue
-          filed.add(commands)
-          rememberAdvertisedCommands(conn.agentType, conn.workingDir, commands)
-        }
-      }
-      streamingPerfRecorder.markConnectionFrameCommitted(
-        frame.deliveryIds,
-        prepared.changedConnections.length,
-        next !== previous
-      )
-      if (streamingPerfRecorder.isActive()) {
-        // Only the fixture target connection — never all connections.
-        // Count seq-accepted rawEvents (pre-compaction); text hash is taken
-        // from final canonical liveMessage after quiet, not raw deltas here.
-        const targetId = streamingPerfRecorder.getTargetConnectionId()
-        let accepted = 0
-        let firstSeq = 0
-        let lastSeq = 0
-        for (const connFrame of frame.connections) {
-          if (targetId && connFrame.connectionId !== targetId) continue
-          accepted += connFrame.rawEvents.length
-          for (const event of connFrame.rawEvents) {
-            if (firstSeq === 0 || event.seq < firstSeq) firstSeq = event.seq
-            if (event.seq > lastSeq) lastSeq = event.seq
-          }
-        }
-        if (accepted > 0) {
-          streamingPerfRecorder.markFrontendEventsAccepted(accepted)
-          if (lastSeq > 0) {
-            streamingPerfRecorder.noteFrontendSeqRange(firstSeq, lastSeq)
-          }
-        }
-      }
-
-      const lastStepIndexByContext = new Map<string, number>()
-      for (let index = 0; index < prepared.connectionSteps.length; index += 1) {
-        lastStepIndexByContext.set(
-          prepared.connectionSteps[index]!.contextKey,
-          index
-        )
-      }
-      for (
-        let stepIndex = 0;
-        stepIndex < prepared.connectionSteps.length;
-        stepIndex += 1
-      ) {
-        const step = prepared.connectionSteps[stepIndex]!
-        const { contextKey, previousConnection, connectionFrame } = step
-        // prepareEventFrame previews reducer state to expose intermediate turn
-        // boundaries. Its final prompting transition has a preview UUID; use
-        // the already-published reducer object for the last step so runtime and
-        // connection state retain exact LiveMessage identity across frames.
-        const nextConnection =
-          lastStepIndexByContext.get(contextKey) === stepIndex
-            ? (next.get(contextKey) ?? step.nextConnection)
-            : step.nextConnection
-        const finalLiveMessage = nextConnection.liveMessage
-        const traceSinkKeys = [contextKey, ...aliasKeysFor(contextKey)]
-        const traceSink = traceSinkKeys
-          .flatMap((key) => [...(liveSinksRef.current.get(key) ?? [])])
-          .find((sinks) => sinks != null)
-        const traceCommittedAt = performance.now()
-        for (const milestone of turnTraceFrameMilestones(
-          previousConnection,
-          nextConnection,
-          connectionFrame
-        )) {
-          const receivedAt = milestone.event.received_at ?? traceCommittedAt
-          const conversationId =
-            traceSink?.runtimeConversationId ?? nextConnection.conversationId
-          const clientMessageId =
-            nextConnection.pendingUserMessage?.messageId ??
-            previousConnection.pendingUserMessage?.messageId
-          recordFrontendTurnTrace({
-            phase: milestone.phase,
-            contextKey,
-            connectionId: connectionFrame.connectionId,
-            ...(conversationId != null ? { conversationId } : {}),
-            ...(clientMessageId ? { clientMessageId } : {}),
-            ...(finalLiveMessage ? { liveMessageId: finalLiveMessage.id } : {}),
-            eventSeq: milestone.event.seq,
-            receivedAtMs: receivedAt,
-            elapsedMs: Math.max(0, traceCommittedAt - receivedAt),
-            sinkRegistered: traceSink != null,
-          })
-        }
-        const checkpointRuntimeConversationIds =
-          step.checkpointRuntimeConversationIds == null
-            ? undefined
-            : new Set(step.checkpointRuntimeConversationIds)
-        const hasCompletion = connectionFrame.applyEvents.some(
-          (event) => event.type === "turn_complete"
-        )
-        const rejectedBoundaryRuntimeConversationIds =
-          hasCompletion || checkpointRuntimeConversationIds != null
-            ? new Set<number>()
-            : undefined
-        const sharedSession =
-          previousConnection.sharedSession ?? nextConnection.sharedSession
-        let dispatchedMessageId: string | null = null
-        let checkpointUserMessage =
-          checkpointRuntimeConversationIds == null
-            ? null
-            : previousConnection.pendingUserMessage
-        if (sharedSession || checkpointRuntimeConversationIds) {
-          for (const event of connectionFrame.applyEvents) {
-            if (
-              checkpointRuntimeConversationIds &&
-              event.type === "user_message"
-            ) {
-              checkpointUserMessage = {
-                messageId: event.message_id,
-                blocks: event.blocks,
-              }
-            }
-            if (
-              sharedSession &&
-              event.type === "prompt_dispatch_started" &&
-              event.generation === sharedSession.generation
-            ) {
-              dispatchedMessageId = event.turn.client_message_id
-            }
-          }
-        }
-        if (dispatchedMessageId) {
-          for (const [
-            runtimeConversationId,
-            runtime,
-          ] of useConversationRuntimeStore.getState().byConversationId) {
-            const mappedToConnection =
-              (nextConnection.sessionId != null &&
-                runtime.externalId === nextConnection.sessionId) ||
-              (nextConnection.conversationId != null &&
-                (runtime.conversationId === nextConnection.conversationId ||
-                  runtime.dbConversationId === nextConnection.conversationId))
-            if (!mappedToConnection) continue
-            const queuedTurn = runtime.optimisticTurns.find(
-              (turn) =>
-                turn.id === dispatchedMessageId &&
-                runtime.queuedOptimisticTurnIds?.includes(turn.id)
-            )
-            if (!queuedTurn) continue
-            useConversationRuntimeStore
-              .getState()
-              .actions.appendOptimisticTurn(
-                runtimeConversationId,
-                queuedTurn,
-                queuedTurn.id
-              )
-          }
-        }
-        const completion = selectFinalFrameCompletion(
-          connectionFrame.applyEvents,
-          sharedSession
-        )
-        const admittedRuntimeConversationIds = new Set(
-          step.completionRuntimeConversationIds ?? []
-        )
-        const terminalDeliveryIsAuthoritative =
-          completion != null &&
-          hasAuthoritativeTerminalDelivery(
-            connectionFrame,
-            completion.turnComplete.seq
-          )
-        const completionMessageId =
-          completion?.userMessage?.message_id ??
-          completion?.expectedSharedUserMessageId ??
-          previousConnection.pendingUserMessage?.messageId ??
-          null
-        const completionRuntimeConversationIds =
-          completion == null
-            ? undefined
-            : new Set(
-                [...admittedRuntimeConversationIds].filter(
-                  (runtimeConversationId) => {
-                    if (terminalDeliveryIsAuthoritative) return true
-                    const runtime = useConversationRuntimeStore
-                      .getState()
-                      .byConversationId.get(runtimeConversationId)
-                    if (!runtime) return false
-                    if (
-                      finalLiveMessage != null &&
-                      liveMessageOwnsSameTurn(
-                        runtime.liveMessage,
-                        finalLiveMessage
-                      )
-                    ) {
-                      return true
-                    }
-                    if (
-                      completion.turnComplete.termination_source ===
-                        "user_stop" &&
-                      hasCurrentUserStopTurnOwnership(
-                        runtimeConversationId,
-                        completionMessageId
-                      )
-                    ) {
-                      return true
-                    }
-                    if (completionMessageId == null) return false
-                    const queuedIds = new Set(
-                      runtime.queuedOptimisticTurnIds ?? []
-                    )
-                    return runtime.optimisticTurns.some(
-                      (turn) =>
-                        turn.id === completionMessageId &&
-                        !queuedIds.has(turn.id)
-                    )
-                  }
-                )
-              )
-        const boundaryRuntimeConversationIds =
-          completionRuntimeConversationIds ?? checkpointRuntimeConversationIds
-        if (
-          completion?.userMessage &&
-          (!sharedSession ||
-            completion.userMessage.message_id ===
-              completion.expectedSharedUserMessageId)
-        ) {
-          const userTurn = buildUserTurnFromMessageBlocks(
-            completion.userMessage.message_id,
-            completion.userMessage.blocks
-          )
-          for (const runtimeConversationId of completionRuntimeConversationIds ??
-            []) {
-            const runtime = useConversationRuntimeStore
-              .getState()
-              .byConversationId.get(runtimeConversationId)
-            if (!runtime) continue
-            useConversationRuntimeStore
-              .getState()
-              .actions.appendViewerUserTurn(
-                runtimeConversationId,
-                userTurn,
-                completion.turnComplete.termination_source === "user_stop"
-                  ? { preserveCancelOwnership: true }
-                  : undefined
-              )
-          }
-        }
-
-        const sinkKeys = [contextKey, ...aliasKeysFor(contextKey)]
-        mirrorLiveMessageForCanonical(
-          contextKey,
-          previousConnection,
-          nextConnection,
-          connectionFrame.deliveryIds,
-          connectionFrame,
-          step.liveMessageIsLive,
-          boundaryRuntimeConversationIds,
-          rejectedBoundaryRuntimeConversationIds
-        )
-
-        if (checkpointRuntimeConversationIds && finalLiveMessage) {
-          const checkpointUserTurn =
-            checkpointUserMessage &&
-            (!sharedSession ||
-              checkpointUserMessage.messageId ===
-                (dispatchedMessageId ??
-                  sharedSession.activeTurn?.clientMessageId ??
-                  null))
-              ? buildUserTurnFromMessageBlocks(
-                  checkpointUserMessage.messageId,
-                  checkpointUserMessage.blocks
-                )
-              : null
-          const runtimeState = useConversationRuntimeStore.getState()
-          for (const runtimeConversationId of checkpointRuntimeConversationIds) {
-            if (
-              rejectedBoundaryRuntimeConversationIds?.has(runtimeConversationId)
-            ) {
-              continue
-            }
-            const runtime = runtimeState.byConversationId.get(
-              runtimeConversationId
-            )
-            if (!runtime) {
-              continue
-            }
-            if (
-              !liveMessageOwnsSameTurn(runtime.liveMessage, finalLiveMessage)
-            ) {
-              continue
-            }
-            const checkpointSource = runtime.liveMessage
-              ? adoptLiveMessageIdentity(runtime.liveMessage, finalLiveMessage)
-              : finalLiveMessage
-            if (
-              liveStageAlreadyInRuntime(
-                runtime,
-                runtimeConversationId,
-                checkpointSource
-              )
-            ) {
-              for (const key of sinkKeys) {
-                for (const sinks of liveSinksRef.current.get(key) ?? []) {
-                  if (sinks.runtimeConversationId === runtimeConversationId) {
-                    sinks.transcript?.clear(checkpointSource.id)
-                  }
-                }
-              }
-              useConversationRuntimeStore
-                .getState()
-                .actions.setLiveMessage(runtimeConversationId, null, true)
-              continue
-            }
-            if (checkpointUserTurn) {
-              runtimeState.actions.appendViewerUserTurn(
-                runtimeConversationId,
-                checkpointUserTurn
-              )
-            }
-            completeLiveTranscriptTurn(runtimeConversationId, checkpointSource)
-          }
-        }
-
-        if (!completion) continue
-        if (!finalLiveMessage) continue
-        const runtimeConversationIds = new Set(
-          [...(completionRuntimeConversationIds ?? [])].filter(
-            (conversationId) =>
-              !rejectedBoundaryRuntimeConversationIds?.has(conversationId)
-          )
-        )
-        const hasRegisteredLiveSink = sinkKeys.some((key) =>
-          liveSinksRef.current.has(key)
-        )
-        if (
-          terminalDeliveryIsAuthoritative &&
-          runtimeConversationIds.size === 0 &&
-          !hasRegisteredLiveSink
-        ) {
-          const fallbackId = resolveCompletionRuntimeConversationId(
-            nextConnection,
-            completion.turnComplete.session_id
-          )
-          if (fallbackId != null) runtimeConversationIds.add(fallbackId)
-        }
-
-        for (const runtimeConversationId of runtimeConversationIds) {
-          const hasSinkForRuntime = sinkKeys.some((key) => {
-            return [...(liveSinksRef.current.get(key) ?? [])].some(
-              (sinks) =>
-                sinks.runtimeConversationId == null ||
-                sinks.runtimeConversationId === runtimeConversationId
-            )
-          })
-          if (
-            hasSinkForRuntime ||
-            !completionRuntimeConversationIds?.has(runtimeConversationId)
-          ) {
-            continue
-          }
-          const runtime = useConversationRuntimeStore
-            .getState()
-            .byConversationId.get(runtimeConversationId)
-          if (!runtime || runtime.liveMessage != null) continue
-          useConversationRuntimeStore
-            .getState()
-            .actions.setLiveMessage(
-              runtimeConversationId,
-              finalLiveMessage,
-              step.liveMessageIsLive ?? nextConnection.status === "prompting",
-              connectionFrame.deliveryIds
-            )
-        }
-
-        if (completionMessageId) {
-          for (const runtimeConversationId of runtimeConversationIds) {
-            const runtime = useConversationRuntimeStore
-              .getState()
-              .byConversationId.get(runtimeConversationId)
-            if (!runtime) continue
-            const queuedIds = new Set(runtime.queuedOptimisticTurnIds ?? [])
-            for (const turn of runtime.optimisticTurns) {
-              if (turn.id === completionMessageId || queuedIds.has(turn.id)) {
-                continue
-              }
-              useConversationRuntimeStore
-                .getState()
-                .actions.appendOptimisticTurn(
-                  runtimeConversationId,
-                  turn,
-                  turn.id,
-                  { queuePending: true }
-                )
-            }
-          }
-        }
-
-        const completionOwnerRuntimeConversationIds = new Set<number>()
-        const runtimeState = useConversationRuntimeStore.getState()
-        for (const runtimeConversationId of runtimeConversationIds) {
-          const runtime = runtimeState.byConversationId.get(
-            runtimeConversationId
-          )
-          if (!runtime) continue
-          const queuedIds = new Set(runtime.queuedOptimisticTurnIds ?? [])
-          const hasInFlightOptimistic = runtime.optimisticTurns.some(
-            (turn) => !queuedIds.has(turn.id)
-          )
-          const ownsCompletedTurn = runtime.liveMessage
-            ? liveMessageOwnsSameTurn(runtime.liveMessage, finalLiveMessage)
-            : runtime.syncState === "awaiting_persist" || hasInFlightOptimistic
-          if (!ownsCompletedTurn) continue
-          completionOwnerRuntimeConversationIds.add(runtimeConversationId)
-        }
-        if (terminalDeliveryIsAuthoritative) {
-          const markerRuntimeConversationIds = new Set<number>()
-          for (const runtimeConversationId of completionOwnerRuntimeConversationIds) {
-            const runtime = runtimeState.byConversationId.get(
-              runtimeConversationId
-            )!
-            markerRuntimeConversationIds.add(runtimeConversationId)
-            const dbConversationId = runtime.dbConversationId
-            if (
-              dbConversationId != null &&
-              (dbConversationId === runtimeConversationId ||
-                !runtimeState.byConversationId.has(dbConversationId) ||
-                completionOwnerRuntimeConversationIds.has(dbConversationId))
-            ) {
-              markerRuntimeConversationIds.add(dbConversationId)
-            }
-          }
-          if (
-            markerRuntimeConversationIds.size === 0 &&
-            !hasRegisteredLiveSink &&
-            resolveKnownConnectionSessionId(nextConnection) ===
-              completion.turnComplete.session_id &&
-            nextConnection.conversationId != null &&
-            runtimeState.conversationIdByExternalId.get(
-              completion.turnComplete.session_id
-            ) == null
-          ) {
-            markerRuntimeConversationIds.add(nextConnection.conversationId)
-          }
-          if (markerRuntimeConversationIds.size > 0) {
-            reduceSingleAction(
-              next,
-              {
-                type: "TURN_COMPLETION_ACCEPTED",
-                contextKey,
-                messageId: finalLiveMessage.id,
-                runtimeConversationIds: [...markerRuntimeConversationIds].sort(
-                  (a, b) => a - b
-                ),
-              },
-              true
-            )
-          }
-        }
-
-        if (completion.turnComplete.termination_source === "user_stop") {
-          acceptUserStopTurnComplete({
-            sessionId: completion.turnComplete.session_id,
-            connectionId: completion.turnComplete.connection_id,
-            completionSeq: completion.turnComplete.seq,
-            stopReason: completion.turnComplete.stop_reason,
-            terminationSource: "user_stop",
-            providerTurnId: completion.turnComplete.provider_turn_id ?? null,
-            snapshotConversationId: nextConnection.conversationId ?? null,
-            runtimeConversationIds: [...completionOwnerRuntimeConversationIds],
-            finalLiveMessage,
-          })
-          for (const runtimeConversationId of completionOwnerRuntimeConversationIds) {
-            const runtime = useConversationRuntimeStore
-              .getState()
-              .byConversationId.get(runtimeConversationId)
-            if (runtime?.pendingCleanup) {
-              useConversationRuntimeStore
-                .getState()
-                .actions.removeConversation(runtimeConversationId)
-            }
-          }
-          continue
-        }
-
-        for (const runtimeConversationId of completionOwnerRuntimeConversationIds) {
-          const runtime = useConversationRuntimeStore
-            .getState()
-            .byConversationId.get(runtimeConversationId)
-          if (!runtime) continue
-
-          const completionSource = runtime.liveMessage
-            ? adoptLiveMessageIdentity(runtime.liveMessage, finalLiveMessage)
-            : finalLiveMessage
-          completeLiveTranscriptTurn(runtimeConversationId, completionSource)
-          const completedRuntime = useConversationRuntimeStore
-            .getState()
-            .byConversationId.get(runtimeConversationId)
-          if (completedRuntime?.pendingCleanup) {
-            useConversationRuntimeStore
-              .getState()
-              .actions.removeConversation(runtimeConversationId)
-          }
-        }
-      }
-      for (const effect of prepared.afterCommit) effect()
-      for (const step of prepared.connectionSteps) {
-        if (
-          shouldSettleIdleLiveRuntimes(
-            step.previousConnection,
-            step.nextConnection
-          )
-        ) {
-          settleIdleLiveRuntimes(step.nextConnection)
-        }
-      }
-      for (const connection of prepared.renderChangedConnections) {
-        notifyConnectionKeys(connection.contextKey)
-      }
-      const byConnection = new Map(
-        frame.connections.map((part) => [part.connectionId, part])
-      )
-      // Seq of a turn_complete `admitTurnComplete` accepted. A refusal never
-      // reaches the reducer, so it is absent here.
-      const admittedTurnCompletes = new Set<string>()
-      for (const step of prepared.connectionSteps) {
-        if (step.completionRuntimeConversationIds == null) continue
-        admittedTurnCompletes.add(
-          `${step.connectionFrame.connectionId}:${step.connectionFrame.highestSeq}`
-        )
-      }
-      const failureShadows = new Map<string, SessionFailureRecord[]>()
-      for (const event of frame.rawEventsInDeliveryOrder) {
-        notifyRawSubscribers(event)
-        applyAcceptedEventEffectsRef.current(
-          event,
-          byConnection,
-          previous,
-          next,
-          failureShadows,
-          admittedTurnCompletes
-        )
-      }
-      // Desktop path has no EventStream onDetached: broker exit arrives as
-      // status_changed(disconnected). Fire the same one-shot handoff re-entry
-      // used by attach-stream connection_gone (idempotent if both fire).
-      for (const event of frame.rawEventsInDeliveryOrder) {
-        if (
-          event.type === "status_changed" &&
-          event.status === "disconnected"
-        ) {
-          fireHandoffWatchersForRemoved(event.connection_id)
-        }
-      }
-    },
-    [
-      getPrepareEnv,
-      aliasKeysFor,
-      mirrorLiveMessageForCanonical,
-      notifyConnectionKeys,
-      notifyRawSubscribers,
-    ]
-  )
 
   /**
    * Publish (or retire) the in-flight-`connect()` marker for a key and wake its
@@ -9214,6 +4801,97 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     [t]
   )
 
+  /**
+   * The "Trust folder" of Cursor's trust refusal
+   * (`cursor_workspace_trust_required`): the user's explicit decision, and the
+   * only way codeg trusts a folder for Cursor — it writes the marker Cursor's
+   * own interactive prompt writes.
+   *
+   * Then the session is opened again, the way the connect failure's Retry does
+   * it, but only while the surface is still where the refusal left it: holding
+   * the refused connection, ended — or, once the backend has collected that
+   * connection (`connection_gone` removes the entry), still open with no
+   * connect made since the refused one. A surface that closed, or that has
+   * since moved on to another connection or request, must not be restarted
+   * by a late click.
+   * Otherwise the user is told to send their message again.
+   */
+  const trustCursorFolder = useCallback(
+    async ({
+      contextKey,
+      connectionId,
+      attempt,
+      refused,
+      refusalKey,
+      path,
+      agentLabel,
+    }: {
+      contextKey: string
+      /** The refused connection, when the surface held one. */
+      connectionId: string | undefined
+      /** The surface's `connect()` count when the refusal arrived. */
+      attempt: number | undefined
+      /**
+       * The refused connection's agent and folder. The count alone can be a
+       * newer request's — the surface may have switched agents while this one
+       * was still opening — so the request a reopen would make must also be
+       * for what was refused.
+       */
+      refused: { agentType: AgentType; workingDir: string | null } | undefined
+      /** The refusal's notification, taken down once the folder is trusted. */
+      refusalKey: string
+      path: string
+      agentLabel: string
+    }) => {
+      const key = `cursor-trust:${path}`
+      try {
+        await acpCursorTrustWorkspace(path)
+      } catch (err) {
+        notify({
+          level: "error",
+          key,
+          title: t("cursorTrust.failed", { path }),
+          description: err instanceof Error ? err.message : String(err),
+        })
+        return
+      }
+      dismissNotification(refusalKey)
+      // Whichever way the surface holds it, it must still be waiting on the
+      // refused request: nothing connecting, no connect since, and the
+      // request a reopen would make is for the refused agent and folder.
+      const remembered = lastConnectParamsRef.current.get(contextKey)
+      const sameRequest =
+        !connectingKeysRef.current.has(contextKey) &&
+        attempt !== undefined &&
+        connectAttemptsRef.current.get(contextKey) === attempt &&
+        refused !== undefined &&
+        remembered?.agentType === refused.agentType &&
+        (remembered.workingDir ?? null) === refused.workingDir
+      const conn = storeRef.current.connections.get(contextKey)
+      const reopen =
+        sameRequest &&
+        (conn
+          ? connectionId !== undefined &&
+            conn.connectionId === connectionId &&
+            (conn.status === "error" || conn.status === "disconnected")
+          : heldOpenKeys().has(contextKey))
+      notify({
+        level: "info",
+        key,
+        title: t("cursorTrust.trusted", { agent: agentLabel, path }),
+        description: reopen
+          ? t("cursorTrust.reconnecting", { agent: agentLabel })
+          : t("cursorTrust.sendAgain"),
+      })
+      if (reopen) {
+        void reconnectRef.current?.(contextKey).catch(() => {
+          // A failed reconnect publishes (and notifies) its own failure.
+        })
+      }
+    },
+    [heldOpenKeys, t]
+  )
+
   // ── Dispatch (replaces useReducer dispatch) ──
 
   /**
@@ -9241,13 +4919,18 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
 
   const dispatch = useCallback(
     (action: Action) => {
-      if (action.type === "APPLY_EVENT_FRAME") {
-        // Frame commits go through commitEventFrame (publish order).
+      const prev = storeRef.current.connections
+      const next = connectionsReducer(prev, action)
+      if (next === prev) return // no change
+
+      if (action.type === "EVENT_APPLIED") {
+        // Internal seq-dedup cursor only (`useConnection` already ignores
+        // `lastAppliedSeq`): it cannot delete keys, touch attention, or change
+        // any rendered snapshot. Skip the prev-key scan, the attention walk
+        // and the per-token subscriber fan-out.
+        storeRef.current.connections = next
         return
       }
-      const prev = storeRef.current.connections
-      const reducerEffects: ReducerEffect[] = []
-      const next = connectionsReducer(prev, action, reducerEffects)
 
       // "No entry, no queue." A removed key must not leave deltas armed behind
       // it: they land up to `STREAM_FLUSH_MAX_MS` later, and context keys are
@@ -9275,7 +4958,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       // deltas landed first call `flushStreamingQueue(key)` before removing —
       // `connect()`'s orphan rescue is the one that does, ahead of its rekey.
       if (
-        next !== prev &&
         action.type !== "STREAM_BATCH" &&
         action.type !== "BATCH_TOOL_CALL_UPDATES"
       ) {
@@ -9284,27 +4966,37 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         }
       }
 
-      if (next === prev) return // no change
-
       storeRef.current.connections = next
-      if (process.env.NODE_ENV === "test") {
-        publishedConnectionMapsCount += 1
-      }
-      for (const effect of reducerEffects) effect()
 
+      // Fold the new state into the attention index. A streaming batch moves
+      // no prompt (the deltas touch prose, not the cards), so the two hot paths
+      // skip the walk; every other accepted action may have added, moved or
+      // cleared one.
+      if (
+        action.type !== "STREAM_BATCH" &&
+        action.type !== "BATCH_TOOL_CALL_UPDATES"
+      ) {
+        refreshAttention()
+      }
+
+      // Mirror a changed liveMessage into the runtime store OUTSIDE React, so
+      // the keep-alive conversation panel no longer has to re-render per
+      // streaming token just to run a mirror effect. Fires only when the
+      // reference actually changed and a sink is registered for the key; writes
+      // non-null values (turn-end clearing is owned by COMPLETE_TURN, unmount by
+      // removeConversation). `isLive = status === "prompting"`.
+      //
+      // Ordering: mirror BEFORE notifying the connection's key listeners, so the
+      // runtime store is updated before React observes the connection change —
+      // the panel and the runtime-store-driven message list then re-render off a
+      // consistent snapshot (not relying on React batching to reconcile the two).
       const mirrorLiveMessage = (key: string) => {
-        const stateKey = observerAliasesRef.current.get(key) ?? key
-        const previousConnection = prev.get(stateKey)
-        const nextConnection = next.get(stateKey)
-        mirrorLiveMessageForCanonical(
-          stateKey,
-          previousConnection,
-          nextConnection,
-          []
-        )
-        if (shouldSettleIdleLiveRuntimes(previousConnection, nextConnection)) {
-          settleIdleLiveRuntimes(nextConnection)
-        }
+        const sink = liveMessageSinksRef.current.get(key)
+        if (!sink) return
+        const nextConn = next.get(key)
+        if (!nextConn || nextConn.liveMessage == null) return
+        if (nextConn.liveMessage === prev.get(key)?.liveMessage) return
+        sink(nextConn.liveMessage, nextConn.status === "prompting")
       }
 
       // A list the connection now advertises is also what its folder's
@@ -9361,32 +5053,21 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         const keys = new Set(action.actions.map((item) => item.contextKey))
         for (const key of keys) {
           mirrorLiveMessage(key)
-          notifyConnectionKeys(key)
+          notifyKeyListeners(key)
         }
       } else if (action.type === "BATCH_TOOL_CALL_UPDATES") {
         const keys = new Set(action.actions.map((item) => item.contextKey))
         for (const key of keys) {
           mirrorLiveMessage(key)
-          notifyConnectionKeys(key)
+          notifyKeyListeners(key)
           settleCancelledTurnCards(key, action.actions)
         }
       } else if (action.type === "REKEY_CONNECTION") {
-        // Move sink registration with the context key; projection IDs unchanged.
-        const sinks = liveSinksRef.current.get(action.fromKey)
-        if (sinks) {
-          liveSinksRef.current.delete(action.fromKey)
-          const destination = liveSinksRef.current.get(action.toKey)
-          liveSinksRef.current.set(
-            action.toKey,
-            new Set([...(destination ?? []), ...sinks])
-          )
-        }
-        replayCurrentLiveMessageToSink(action.toKey)
-        for (const alias of aliasKeysFor(action.toKey)) {
-          replayCurrentLiveMessageToSink(alias)
-        }
+        // The connection (with its in-flight liveMessage) moved to toKey; sync
+        // it BEFORE notifying so a close+reopen mid-turn doesn't drop the stream.
+        mirrorLiveMessage(action.toKey)
         notifyKeyListeners(action.fromKey)
-        notifyConnectionKeys(action.toKey)
+        notifyKeyListeners(action.toKey)
       } else {
         const key = getAffectedKey(action)
         if (key) {
@@ -9402,19 +5083,16 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
               noteTurnEndedUnseen(before)
           }
           mirrorLiveMessage(key)
-          notifyConnectionKeys(key)
+          notifyKeyListeners(key)
           rememberCommands(key)
         }
       }
     },
     [
       discardStreamingKey,
-      mirrorLiveMessageForCanonical,
-      replayCurrentLiveMessageToSink,
-      aliasKeysFor,
-      notifyConnectionKeys,
       notifyKeyListeners,
       notifyAllKeyListeners,
+      refreshAttention,
     ]
   )
 
@@ -9443,8 +5121,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   const storeApi = useMemo<ConnectionStoreApi>(() => {
     return {
       getConnection(key: string) {
-        const canonical = observerAliasesRef.current.get(key) ?? key
-        return storeRef.current.connections.get(canonical)
+        return storeRef.current.connections.get(key)
       },
       getConnectPending(key: string) {
         return storeRef.current.connectPending.get(key)
@@ -9474,39 +5151,26 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           storeRef.current.activeKeyListeners.delete(cb)
         }
       },
+      getAttention() {
+        return storeRef.current.attention
+      },
+      subscribeAttention(cb: () => void) {
+        const { attentionListeners } = storeRef.current
+        attentionListeners.add(cb)
+        return () => {
+          attentionListeners.delete(cb)
+        }
+      },
     }
   }, [])
 
   const touchActivity = useCallback((contextKey: string) => {
-    // Alias focus is a UI event, not an ACP keepalive/health event.
-    if (observerAliasesRef.current.has(contextKey)) return
     lastActivityRef.current.set(contextKey, Date.now())
   }, [])
 
   const registerOpenTabKeys = useCallback((keys: Set<string>) => {
     openTabKeysRef.current = keys
   }, [])
-
-  const registerLiveSinks = useCallback(
-    (contextKey: string, sinks: ConnectionLiveSinks) => {
-      const registration = { ...sinks }
-      let registrations = liveSinksRef.current.get(contextKey)
-      if (!registrations) {
-        registrations = new Set()
-        liveSinksRef.current.set(contextKey, registrations)
-      }
-      registrations.add(registration)
-      replayLiveMessageToSink(contextKey, registration)
-      return () => {
-        for (const [key, current] of liveSinksRef.current) {
-          if (current.delete(registration) && current.size === 0) {
-            liveSinksRef.current.delete(key)
-          }
-        }
-      }
-    },
-    [replayLiveMessageToSink]
-  )
 
   const registerLiveSurfaceKeys = useCallback(
     (source: string, keys: Set<string>) => {
@@ -9518,47 +5182,34 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
 
   const registerLiveMessageSink = useCallback(
     (contextKey: string, sink: LiveMessageSink) => {
-      return registerLiveSinks(contextKey, { canonical: sink })
+      liveMessageSinksRef.current.set(contextKey, sink)
+      // Replay the CURRENT liveMessage immediately, matching the removed mirror
+      // effect's setup write. A panel can mount/remount over a connection that
+      // already holds a non-null liveMessage — connection reuse, a viewer
+      // attaching mid-turn, or close+reopen mid-turn — and if the stream is
+      // paused (e.g. blocked on a permission/question) no further delta would
+      // arrive to trigger the sink. Without this replay the runtime store, and
+      // thus the message list, would stay blank/stale until the next change.
+      const conn = storeRef.current.connections.get(contextKey)
+      if (conn?.liveMessage != null) {
+        sink(conn.liveMessage, conn.status === "prompting")
+      }
+      return () => {
+        // Idempotent: only drop the entry if it still points at this sink (a
+        // remount may have already replaced it).
+        if (liveMessageSinksRef.current.get(contextKey) === sink) {
+          liveMessageSinksRef.current.delete(contextKey)
+        }
+      }
     },
-    [registerLiveSinks]
+    []
   )
 
   const clearAcpLoadError = useCallback(
     (contextKey: string) => {
-      dispatch({
-        type: "CLEAR_ACP_LOAD_ERROR",
-        contextKey: canonicalKey(contextKey),
-      })
+      dispatch({ type: "CLEAR_ACP_LOAD_ERROR", contextKey })
     },
-    [canonicalKey, dispatch]
-  )
-
-  const settleListenerWaiters = useCallback(
-    (outcome: "ready" | "failed" | "cancelled", error?: Error) => {
-      if (outcome === "ready") {
-        listenerPhaseRef.current = "ready"
-        listenerInitErrorRef.current = null
-      } else if (outcome === "failed") {
-        listenerPhaseRef.current = "failed"
-        listenerInitErrorRef.current =
-          error ?? new Error("Desktop ACP event listener failed")
-      } else {
-        listenerPhaseRef.current = "cancelled"
-        listenerInitErrorRef.current =
-          error ?? new Error("Desktop ACP event listener was cancelled")
-      }
-      const waiters = listenerReadyWaitersRef.current
-      listenerReadyWaitersRef.current = []
-      if (outcome === "ready") {
-        for (const w of waiters) w.resolve()
-      } else {
-        const err =
-          listenerInitErrorRef.current ??
-          new Error("Desktop ACP event listener unavailable")
-        for (const w of waiters) w.reject(err)
-      }
-    },
-    []
+    [dispatch]
   )
 
   /**
@@ -9657,6 +5308,30 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       }
     },
     [flushStreamingQueue]
+  )
+
+  /**
+   * Turn PROGRESS settles in-flight AIR retry incidents — codex's own
+   * `completeRetryIncidentOnTurnProgress`: a reconnect warning is published
+   * when the upstream drops, and the next byte of turn output is the proof it
+   * came back. Without this the only settle points are a clean `end_turn` and
+   * the next prompt, so a long turn that reconnected N times kept N permanent
+   * strips docked under the composer (issue #496).
+   *
+   * Called per chunk, so it reads the store and dispatches only when something
+   * would actually change; the common case is a `some()` over an empty array.
+   */
+  const settleRetryIncidentsOnProgress = useCallback(
+    (contextKey: string) => {
+      const conn = storeRef.current.connections.get(contextKey)
+      if (!conn || !hasActiveRetryIncident(conn.sessionFailures)) return
+      dispatch({
+        type: "SETTLE_SESSION_FAILURES",
+        contextKey,
+        scope: "retry_incidents",
+      })
+    },
+    [dispatch]
   )
 
   const registerSessionFailureActions = useCallback(
@@ -9767,13 +5442,21 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           })
           return
         }
-        const key = state.verdict?.key ?? newKey()
+        const notice = state.lastNotice
+        const key =
+          state.verdict?.key ??
+          (notice &&
+          part.explainedBy !== undefined &&
+          part.explainedBy.trimStart().startsWith(notice.title)
+            ? notice.key
+            : newKey())
         state.verdict = { key, evidence: part.evidence, paired: false }
         state.keys.add(key)
         notify({
           level: "error",
           key,
           title: part.title,
+          description: part.description,
           evidence: part.evidence,
           actions: part.actions,
         })
@@ -9825,6 +5508,21 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     []
   )
 
+  /** A warning or error notice told during the turn: remembered, so a verdict
+   *  that only restates it takes its notification over (see `explainedBy`). */
+  const noteTurnNotice = useCallback(
+    (connectionId: string, key: string, title: string) => {
+      const states = turnFailuresRef.current
+      let state = states.get(connectionId)
+      if (!state) {
+        state = { keys: new Set(), typedKeys: new Map() }
+        states.set(connectionId, state)
+      }
+      state.lastNotice = { key, title }
+    },
+    []
+  )
+
   /** The turn is over for good — a new prompt, or the connection released:
    *  its failure toasts come off the screen (the alert list keeps them), and
    *  their toast-only buttons go inert with them. */
@@ -9835,24 +5533,17 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     for (const key of state.keys) dismissNotification(key)
   }, [])
 
+  const resolveListenerReadyWaiters = useCallback(() => {
+    if (listenerReadyWaitersRef.current.length === 0) return
+    const waiters = listenerReadyWaitersRef.current
+    listenerReadyWaitersRef.current = []
+    for (const resolve of waiters) resolve()
+  }, [])
+
   const waitForListenerReady = useCallback(async () => {
-    const phase = listenerPhaseRef.current
-    if (phase === "ready") return
-    if (phase === "failed") {
-      throw (
-        listenerInitErrorRef.current ??
-        new Error("Desktop ACP event listener failed")
-      )
-    }
-    if (phase === "cancelled") {
-      throw (
-        listenerInitErrorRef.current ??
-        new Error("Desktop ACP event listener was cancelled")
-      )
-    }
-    // idle | starting — wait for settle (ready resolves; failed/cancelled reject)
-    await new Promise<void>((resolve, reject) => {
-      listenerReadyWaitersRef.current.push({ resolve, reject })
+    if (listenerReadyRef.current) return
+    await new Promise<void>((resolve) => {
+      listenerReadyWaitersRef.current.push(resolve)
     })
   }, [])
 
@@ -9965,37 +5656,51 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       locations: unknown
       meta: ToolCallMeta
       images: ToolCallImage[] | null
-      receivedAt: number
     }>
   >([])
   const toolCallUpdateRafId = useRef<number | null>(null)
+  // A hidden page runs no animation frames (a minimised or tray-hidden window,
+  // a background browser tab), so the frame alone would hold every update of a
+  // turn — and of the background work after it — until the window came back.
+  // The timer drains the batch anyway: the browser clamps it to about once a
+  // second while hidden, and a visible frame beats it.
+  const toolCallUpdateTimerId = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  )
 
-  const flushPendingToolCallUpdates = useCallback(() => {
-    if (pendingToolCallUpdates.current.length === 0) return
+  const cancelToolCallUpdateFlush = useCallback(() => {
     if (toolCallUpdateRafId.current !== null) {
       cancelAnimationFrame(toolCallUpdateRafId.current)
       toolCallUpdateRafId.current = null
     }
+    if (toolCallUpdateTimerId.current !== null) {
+      clearTimeout(toolCallUpdateTimerId.current)
+      toolCallUpdateTimerId.current = null
+    }
+  }, [])
+
+  const flushPendingToolCallUpdates = useCallback(() => {
+    if (pendingToolCallUpdates.current.length === 0) return
+    cancelToolCallUpdateFlush()
     const batch = pendingToolCallUpdates.current
     pendingToolCallUpdates.current = []
     dispatch({ type: "BATCH_TOOL_CALL_UPDATES", actions: batch })
-  }, [dispatch])
+  }, [cancelToolCallUpdateFlush, dispatch])
 
   const scheduleToolCallUpdateFlush = useCallback(() => {
     if (toolCallUpdateRafId.current !== null) return
-    toolCallUpdateRafId.current = requestAnimationFrame(() => {
-      toolCallUpdateRafId.current = null
+    const flush = () => {
+      cancelToolCallUpdateFlush()
       flushPendingToolCallUpdates()
-    })
-  }, [flushPendingToolCallUpdates])
-
-  useEffect(() => {
-    return () => {
-      if (toolCallUpdateRafId.current !== null) {
-        cancelAnimationFrame(toolCallUpdateRafId.current)
-      }
     }
-  }, [])
+    toolCallUpdateRafId.current = requestAnimationFrame(flush)
+    toolCallUpdateTimerId.current = setTimeout(
+      flush,
+      TOOL_CALL_UPDATE_FLUSH_FALLBACK_MS
+    )
+  }, [cancelToolCallUpdateFlush, flushPendingToolCallUpdates])
+
+  useEffect(() => cancelToolCallUpdateFlush, [cancelToolCallUpdateFlush])
 
   /**
    * Say so when the agent settled a config-option pick somewhere else.
@@ -10061,261 +5766,179 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     [t, vocabularyT]
   )
 
-  const seedDelegationsFromSnapshotRef = useRef<
+  // Localize a backend `error` by its stable `code`. Both the live event and a
+  // snapshot's `last_error` go through here, so a client that attached after
+  // the fact reads the same sentence one that watched it live did. Unknown
+  // codes fall back to the raw message so a useful trace is never swallowed.
+  const localizeBackendError = useCallback(
     (
-      connectionId: string,
-      activeDelegations: ActiveDelegationState[],
-      eventSeq: number
-    ) => void
-  >(() => {})
-
-  const handleSequenceGap = useCallback(
-    (gap: SequenceGap) => {
-      if (gapRecoveryTimersRef.current.has(gap.connectionId)) return
-      if (
-        streamingPerfRecorder.isActive() &&
-        streamingPerfRecorder.matchesTargetConnection(gap.connectionId)
-      ) {
-        streamingPerfRecorder.markFrontendSequenceGap()
+      code: string | null | undefined,
+      message: string,
+      agentLabel: string
+    ): string => {
+      switch (code) {
+        case "initialize_timeout":
+          return t("backendErrors.initializeTimeout", {
+            agent: agentLabel,
+          })
+        case "mcp_rejected_by_agent":
+          return t("backendErrors.mcpRejectedByAgent", {
+            agent: agentLabel,
+            message,
+          })
+        // The agent refused to OPEN a session for want of a credential.
+        // Deliberately drops the agent's own wording: cursor-agent's
+        // says to run `agent login`, which is not a command that exists
+        // (the binary is `cursor-agent`, and codeg's managed copy is not
+        // on PATH) — so echoing it sends the user somewhere they cannot
+        // go. The agent's settings panel is where the real command, and
+        // the API-key alternative, live. The raw refusal is not lost —
+        // it is still `message` — so an agent whose text turns out to
+        // be worth showing can be surfaced here without a backend change.
+        case "agent_auth_required":
+          return t("backendErrors.agentAuthRequired", {
+            agent: agentLabel,
+          })
+        case "agent_runtime_outdated":
+          return t("backendErrors.agentRuntimeOutdated", {
+            agent: agentLabel,
+          })
+        // Cursor refused to open a session in a folder it does not trust.
+        // The folder rides in the backend's message, after a fixed prefix.
+        case "cursor_workspace_trust_required":
+          return t("backendErrors.cursorWorkspaceTrustRequired", {
+            agent: agentLabel,
+            path: cursorUntrustedFolder(message) ?? message,
+          })
+        case "sdk_not_installed":
+          return t("blocked.sdkMissing", { agent: agentLabel })
+        case "platform_not_supported":
+          return t("blocked.unavailable", { agent: agentLabel })
+        case "process_exited":
+          return t("backendErrors.processExited", { agent: agentLabel })
+        case "spawn_failed":
+          return t("backendErrors.spawnFailed", {
+            agent: agentLabel,
+            message,
+          })
+        case "download_failed":
+          return t("backendErrors.downloadFailed", {
+            agent: agentLabel,
+            message,
+          })
+        case "turn_failed_refusal":
+          return t("backendErrors.turnFailedRefusal", {
+            agent: agentLabel,
+          })
+        case "turn_failed_max_tokens":
+          return t("backendErrors.turnFailedMaxTokens", {
+            agent: agentLabel,
+          })
+        case "turn_failed_max_turn_requests":
+          return t("backendErrors.turnFailedMaxTurnRequests", {
+            agent: agentLabel,
+          })
+        case "turn_failed_unknown":
+          return t("backendErrors.turnFailedUnknown", {
+            agent: agentLabel,
+          })
+        // The agent refused the prompt with ACP's `authRequired` instead
+        // of running it. The connection is deliberately kept alive, so
+        // this reads as "sign in and send it again", not as a crash. Its
+        // notification carries a Sign in button that opens agent settings
+        // (older claude/codex adapters also publish an `access` failure
+        // record with the same button; the two are told as one).
+        case "turn_failed_auth_required":
+          return t("backendErrors.turnFailedAuthRequired", {
+            agent: agentLabel,
+          })
+        case "turn_failed_empty":
+          return t("backendErrors.turnFailedEmpty", {
+            agent: agentLabel,
+          })
+        // The agent did emit something, but the backend couldn't parse
+        // it — points at an agent/protocol version mismatch rather than
+        // at the agent's configuration.
+        case "turn_failed_empty_protocol":
+          return t("backendErrors.turnFailedEmptyProtocol", {
+            agent: agentLabel,
+          })
+        // Only metadata (plan / mode / usage) arrived. Reported as an
+        // observation, NOT as "this turn was fine" — a real failure can
+        // follow a plan or usage update.
+        case "turn_failed_empty_metadata":
+          return t("backendErrors.turnFailedEmptyMetadata", {
+            agent: agentLabel,
+          })
+        // One of the user's hooks blocked or stopped the turn, as the agent
+        // said in a notice (codex's "UserPromptSubmit hook blocked the
+        // prompt", …). This line leaves the agent's words out — it also goes
+        // to the OS notification, which never carries agent output — and they
+        // ride as the notification's second line (`rawAsDetail`).
+        case "turn_failed_empty_hook":
+          return t("backendErrors.turnFailedEmptyHook", {
+            agent: agentLabel,
+          })
+        case "grok_model_switch_incompatible_agent":
+          return t("backendErrors.grokModelSwitchIncompatibleAgent", {
+            agent: agentLabel,
+          })
+        // Verdicts on a selector change or a goal action (toasts — see
+        // `routeAcpError`); the backend's own reason rides as the detail.
+        case "set_mode_failed":
+          return t("backendErrors.setModeFailed", { agent: agentLabel })
+        case "set_config_option_failed":
+          return t("backendErrors.setConfigOptionFailed", {
+            agent: agentLabel,
+          })
+        case "goal_control_failed":
+          return t("backendErrors.goalControlFailed", { agent: agentLabel })
+        case "image_dropped":
+          return t("backendErrors.imageDropped", { agent: agentLabel })
+        // `session/load` failed in a way codeg could not classify, so the
+        // backend started a NEW session to keep the conversation usable —
+        // without the context the agent had before.
+        case "session_load_fallback":
+          return t("backendErrors.sessionLoadFallback", { agent: agentLabel })
+        default:
+          return message
       }
-      const ingestor = eventIngestorRef.current
-      if (!ingestor) return
-      gapRecoveryTimersRef.current.set(gap.connectionId, null)
-      ingestor?.pauseConnection(gap.connectionId)
-      const recover = async () => {
-        if (eventIngestorRef.current !== ingestor) return
-        // After any await, orphan rescue may have rekeyed the store entry.
-        // Always re-resolve the live context key before hydrate/remove so we
-        // never clear the stale pre-await key while leaving the new canonical
-        // entry stranded.
-        const resolveGapContextKey = () =>
-          resolveContextKeyForConnection(
-            gap.connectionId,
-            gap.contextKey,
-            reverseMapRef.current,
-            storeRef.current.connections
-          )
-        // Only mutate/remove when the resolved entry is still the original
-        // connection A. If the tab now holds replacement B, leave it alone.
-        const entryStillOriginal = (contextKey: string) => {
-          const entry = storeRef.current.connections.get(contextKey)
-          return entry?.connectionId === gap.connectionId
-        }
-        const dropOriginalBookkeepingOnly = () => {
-          gapRecoveryTimersRef.current.delete(gap.connectionId)
-          reverseMapRef.current.delete(gap.connectionId)
-          pendingUnmappedEventsRef.current.delete(gap.connectionId)
-          clearAliasesPointingTo(gap.connectionId)
-          ingestor?.resumeConnection(gap.connectionId, Number.MAX_SAFE_INTEGER)
-        }
-        try {
-          const snapshot = await acpGetSessionSnapshot(gap.connectionId)
-          if (eventIngestorRef.current !== ingestor) return
-          const contextKey = resolveGapContextKey()
-          if (!entryStillOriginal(contextKey)) {
-            dropOriginalBookkeepingOnly()
-            return
-          }
-          if (!snapshot) {
-            gapRecoveryTimersRef.current.delete(gap.connectionId)
-            reverseMapRef.current.delete(gap.connectionId)
-            // Drop tab aliases that still target this dead canonical so a
-            // later owner/viewer reconnect under the tab id can resolve.
-            clearAliasesPointingTo(contextKey)
-            if (gap.connectionId !== contextKey) {
-              clearAliasesPointingTo(gap.connectionId)
-            }
-            removeDeadCanonicalAndFireHandoff(contextKey, gap.connectionId)
-            ingestor?.resumeConnection(
-              gap.connectionId,
-              Number.MAX_SAFE_INTEGER
-            )
-            return
-          }
-          flushStreamingQueue(contextKey)
-          const patch = presentSnapshotPatchRef.current(
-            contextKey,
-            denormalizeSnapshot(snapshot)
-          )
-          dispatch({ type: "HYDRATE_FROM_SNAPSHOT", contextKey, patch })
-          seedDelegationsFromSnapshotRef.current(
-            patch.connectionId,
-            patch.activeDelegations,
-            patch.eventSeq
-          )
-          const applied = storeRef.current.connections.get(contextKey)
-          const resumeSeq =
-            applied?.connectionId === gap.connectionId
-              ? applied.lastAppliedSeq
-              : patch.eventSeq
-          gapRecoveryTimersRef.current.delete(gap.connectionId)
-          ingestor?.resumeConnection(gap.connectionId, resumeSeq)
-        } catch (err) {
-          if (eventIngestorRef.current !== ingestor) return
-          console.warn(
-            "[acp-context] sequence gap recovery failed",
-            gap.connectionId,
-            err
-          )
-          const contextKey = resolveGapContextKey()
-          if (!entryStillOriginal(contextKey)) {
-            dropOriginalBookkeepingOnly()
-            return
-          }
-          gapRecoveryTimersRef.current.set(
-            gap.connectionId,
-            setTimeout(() => {
-              void recover()
-            }, 1000)
-          )
-        }
-      }
-      void recover()
     },
-    [clearAliasesPointingTo, dispatch, flushStreamingQueue]
+    [t]
   )
 
-  // While replay applies a gap, skip one-shot toasts, sounds, and attention.
-  const envelopeEffectsMutedRef = useRef(0)
-
-  const handleDesktopDeliveryFailure = useCallback(
-    (failure: DesktopDeliveryFailure) => {
-      // Terminal for this process: batcher is not rebuilt. Persist so Provider
-      // remount / soft WebView reload cannot pretend delivery is live again.
-      desktopDeliveryFailedRef.current = true
-      writeDesktopDeliveryFailed(true)
-      const failErr = new Error(
-        "Desktop ACP event delivery failed; restart the application"
-      )
-      settleListenerWaiters("failed", failErr)
-      const ingestor = eventIngestorRef.current
-      // Commit any contiguous pending work before tearing the ingestor down so
-      // a successfully emitted but unflushed batch is not silently discarded.
-      try {
-        ingestor?.flushNow()
-      } catch (err) {
-        console.warn(
-          "[acp-context] flush before delivery-failure dispose failed",
-          err
-        )
+  /**
+   * Route + localize one backend error (see `routeAcpError`):
+   *
+   * - `text` — the one localized line (the notification's title, and the
+   *   session's `error` for the connection-status popover);
+   * - `reason` — the raw backend message, for codes whose localized line leaves
+   *   it out: the notification's second line;
+   * - `evidence` — the backend's diagnostic evidence (agent stderr tail,
+   *   unparsed-update counts; already redacted and bounded there, and
+   *   whitespace-only collapses to nothing): machine output, so it is kept for
+   *   the alert list's disclosure and never put in a toast.
+   */
+  const presentBackendError = useCallback(
+    (
+      code: string | null | undefined,
+      message: string,
+      details: string | null | undefined,
+      agentLabel: string
+    ) => {
+      const route = routeAcpError(code)
+      const text = localizeBackendError(code, message, agentLabel)
+      const raw = message.trim()
+      return {
+        route,
+        text,
+        reason: route.rawAsDetail && raw && raw !== text ? raw : undefined,
+        evidence: details?.trim() || undefined,
       }
-      ingestor?.dispose()
-      eventIngestorRef.current = null
-
-      const failMessage = t("desktopDeliveryFailedRestart")
-      for (const range of failure.affected) {
-        const fallbackContextKey = reverseMapRef.current
-          .get(range.connection_id)
-          ?.values()
-          .next().value
-        if (!fallbackContextKey) continue
-        void (async () => {
-          // Orphan rescue may rekey during the snapshot await. Re-resolve the
-          // current store key before every hydrate/error/removal branch.
-          const resolveFailureContextKey = () =>
-            resolveContextKeyForConnection(
-              range.connection_id,
-              fallbackContextKey,
-              reverseMapRef.current,
-              storeRef.current.connections
-            )
-          // Only mutate/remove when the resolved entry is still the original
-          // connection A. If the tab now holds replacement B, leave it alone.
-          const entryStillOriginal = (contextKey: string) => {
-            const entry = storeRef.current.connections.get(contextKey)
-            return entry?.connectionId === range.connection_id
-          }
-          const dropOriginalBookkeepingOnly = () => {
-            reverseMapRef.current.delete(range.connection_id)
-            pendingUnmappedEventsRef.current.delete(range.connection_id)
-            clearAliasesPointingTo(range.connection_id)
-          }
-          try {
-            const snapshot = await acpGetSessionSnapshot(range.connection_id)
-            const contextKey = resolveFailureContextKey()
-            if (!entryStillOriginal(contextKey)) {
-              dropOriginalBookkeepingOnly()
-              return
-            }
-            if (!snapshot) {
-              reverseMapRef.current.delete(range.connection_id)
-              clearAliasesPointingTo(contextKey)
-              if (range.connection_id !== contextKey) {
-                clearAliasesPointingTo(range.connection_id)
-              }
-              removeDeadCanonicalAndFireHandoff(contextKey, range.connection_id)
-              return
-            }
-            const patch = presentSnapshotPatchRef.current(
-              contextKey,
-              denormalizeSnapshot(snapshot)
-            )
-            dispatch({ type: "HYDRATE_FROM_SNAPSHOT", contextKey, patch })
-            seedDelegationsFromSnapshotRef.current(
-              patch.connectionId,
-              patch.activeDelegations,
-              patch.eventSeq
-            )
-            // Snapshot is a best-effort final view — the producer may still
-            // advance SessionState after this; UI must not accept new prompts.
-            dispatch({
-              type: "ERROR",
-              contextKey,
-              message: failMessage,
-              level: "error",
-            })
-          } catch (err) {
-            console.warn(
-              "[acp-context] delivery-failure snapshot recovery failed",
-              range.connection_id,
-              err
-            )
-            const contextKey = resolveFailureContextKey()
-            if (!entryStillOriginal(contextKey)) {
-              dropOriginalBookkeepingOnly()
-              return
-            }
-            reverseMapRef.current.delete(range.connection_id)
-            clearAliasesPointingTo(contextKey)
-            if (range.connection_id !== contextKey) {
-              clearAliasesPointingTo(range.connection_id)
-            }
-            // Throw ≠ confirmed dead: clean up only; no handoff re-entry spawn.
-            removeDeadCanonicalOnly(contextKey)
-          }
-        })()
-      }
-
-      pushAlertRef.current("error", t("eventErrorTitle"), failMessage)
     },
-    [clearAliasesPointingTo, dispatch, settleListenerWaiters, t]
+    [localizeBackendError]
   )
 
-  // Mid-turn progress clears a recovered AIR retry incident. The prepare
-  // path does the same inline; this callback is the live event-handler path
-  // (`content_delta`, `thinking`, `tool_call`).
-  const settleRetryIncidentsOnProgress = useCallback(
-    (contextKey: string) => {
-      const conn = storeRef.current.connections.get(contextKey)
-      if (!conn || !hasSettleableRetryIncident(conn.sessionFailures)) return
-      dispatch({
-        type: "SETTLE_SESSION_FAILURES",
-        contextKey,
-        scope: "retry_incidents",
-      })
-    },
-    [dispatch]
-  )
-
-  // Push envelopes into the frame ingestor. Optional flush for connect-time
-  // buffered drains that must apply before the next tick.
-  //
-  // Streaming deltas (`content_delta` / `thinking`) do NOT go through the
-  // ingestor: attach `onEvent` calls this with `flush=true`, and an immediate
-  // `commitEventFrame` would apply the text in the same `act()` — defeating
-  // the per-connection flush window. Queue them here (upstream capability)
-  // while still advancing `lastAppliedSeq`, the generation clock, and the
-  // fork estimator / leftover-live side effects.
   const handleMappedEvent = useCallback(
     (
       contextKey: string,
@@ -10346,6 +5969,9 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       switch (e.type) {
         case "status_changed":
           flushStreamingQueue(contextKey)
+          // Updates still batched belong to the turn before this change — a
+          // late result of the last turn's tool must not open the next one.
+          flushPendingToolCallUpdates()
           if (e.status === "prompting") {
             // A new turn: the last one's failures are behind the user now,
             // and if this one fails, that is a new notification.
@@ -10363,7 +5989,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             // Wire `null` normalizes to `undefined` so the reducer's strict
             // attribution equality works on one representation.
             parentToolUseId: e.parent_tool_use_id ?? undefined,
-            receivedAt: e.received_at ?? Date.now(),
           })
           break
         case "thinking":
@@ -10373,7 +5998,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             contextKey,
             text: e.text,
             parentToolUseId: e.parent_tool_use_id ?? undefined,
-            receivedAt: e.received_at ?? Date.now(),
           })
           break
         case "claude_sdk_message":
@@ -10400,7 +6024,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             locations: e.locations ?? null,
             meta: stripKimiMcpOAuth((e.meta as ToolCallMeta) ?? null),
             images: e.images ?? null,
-            receivedAt: e.received_at ?? Date.now(),
           })
           break
         case "tool_call_update":
@@ -10419,23 +6042,13 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             locations: e.locations ?? null,
             meta: stripKimiMcpOAuth((e.meta as ToolCallMeta) ?? null),
             images: e.images ?? null,
-            receivedAt: e.received_at ?? Date.now(),
           })
           scheduleToolCallUpdateFlush()
           break
         case "feedback_submitted": {
-          // A note that is ALREADY `delivered` when it is submitted was pushed
-          // into the running turn over the native `_session/steering` channel
-          // (`FeedbackItem::new_delivered` is that path's only producer). The
-          // agent has the text as a user message, so the transcript shows it
-          // as one: it closes the assistant turn at this point in the stream
-          // and the reply to it starts a new turn.
-          //
-          // A `pending` note is the cooperative `check_user_feedback` pull
-          // channel — the agent has not read it, and when it does it arrives
-          // as a tool result, never a user message. Those stay in the notes
-          // list above the composer, which is where a reload leaves them too.
-          if (e.item.status !== "delivered") break
+          // Native inputs are user messages. Some adapters acknowledge them
+          // at turn end; a pull note is only ever displayed as a note.
+          if (e.item.status !== "delivered" && e.item.status !== "sent") break
           flushStreamingQueue(contextKey)
           dispatch({
             type: "STEERING_MESSAGE",
@@ -10501,12 +6114,14 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           })
           // A blocked agent is exactly what a notification is for — the sound
           // path had covered this one since it shipped. Body names the agent
-          // only: the question text is the agent's own prose.
+          // only: the question text is the agent's own prose. One the
+          // dispatching assistant answers for the owner waits until it is
+          // forwarded to them (`ask_forwarded`).
           {
             const nc = quiet
               ? null
               : storeRef.current.connections.get(contextKey)
-            if (nc) {
+            if (nc && !delegatesQuestion(nc.askDelegate, e.questions)) {
               void notifyDesktop(
                 "question_request",
                 sessionNotification(contextKey, {
@@ -10548,11 +6163,12 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           // asks under that event's switches rather than a row of its own,
           // and every plan approval reads the same whichever agent raised it.
           // Body names the agent only: the plan is the agent's own prose.
+          // Held back while the dispatching assistant answers it.
           {
             const nc = quiet
               ? null
               : storeRef.current.connections.get(contextKey)
-            if (nc) {
+            if (nc && !delegatesPlan(nc.askDelegate)) {
               void notifyDesktop(
                 "permission_request",
                 sessionNotification(contextKey, {
@@ -10564,6 +6180,20 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
               void requestWindowAttention("permission_request")
             }
           }
+          break
+        case "ask_delegate":
+          dispatch({
+            type: "SET_ASK_DELEGATE",
+            contextKey,
+            askDelegate: e.delegate ?? null,
+          })
+          break
+        case "ask_forwarded":
+          // A question or plan approval the dispatching assistant was
+          // answering is the owner's now. The assistant tells them itself
+          // (1.13): an urgent notification under its own name, routed by
+          // the backend (`personal-agent://notify`) — one here as well
+          // would be the same news twice. The card is already up.
           break
         case "plan_approval_resolved":
           // The approval was answered (this or another window) or canceled.
@@ -10584,10 +6214,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             type: "SET_BACKGROUND_OUTSTANDING",
             contextKey,
             outstanding: e.outstanding,
-            outOfTurnSettleCount:
-              e.settled?.filter((settlement) => !settlement.wire_visible)
-                .length ?? 0,
-            turnsCount: e.turns?.length ?? 0,
             tasks:
               e.outstanding_tasks && e.outstanding_tasks.length > 0
                 ? e.outstanding_tasks
@@ -10746,12 +6372,16 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             options: e.options,
             queued: e.queued,
           })
-          // Send OS notification when permission approval is needed
+          // Send OS notification when permission approval is needed — except
+          // a plan approval the dispatching assistant answers for the owner.
           {
             const nc = quiet
               ? null
               : storeRef.current.connections.get(contextKey)
-            if (nc) {
+            if (
+              nc &&
+              !delegatesPermission(nc.askDelegate, e.tool_call, e.options)
+            ) {
               const agentLabel = getAgentLabel(nc.agentType)
               // No redacted variant: the body is a fixed localized string
               // plus the agent's name, and names nothing of the user's. (The
@@ -10919,6 +6549,22 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             supported: e.supported,
           })
           break
+        case "usage_limits_report":
+          flushStreamingQueue(contextKey)
+          dispatch({
+            type: "USAGE_LIMITS_REPORT",
+            contextKey,
+            reportId: e.report_id,
+          })
+          break
+        case "rewind_supported":
+          flushStreamingQueue(contextKey)
+          dispatch({
+            type: "REWIND_SUPPORTED",
+            contextKey,
+            supported: e.supported,
+          })
+          break
         case "mode_changed":
           flushStreamingQueue(contextKey)
           dispatch({
@@ -10927,13 +6573,20 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             modeId: e.mode_id,
           })
           break
+        case "composer_mode_changed":
+          flushStreamingQueue(contextKey)
+          dispatch({
+            type: "COMPOSER_MODE_CHANGED",
+            contextKey,
+            modeId: e.mode_id ?? null,
+          })
+          break
         case "plan_update":
           flushStreamingQueue(contextKey)
           dispatch({
             type: "PLAN_UPDATE",
             contextKey,
             entries: e.entries,
-            receivedAt: e.received_at ?? Date.now(),
           })
           break
         case "session_failure": {
@@ -10969,6 +6622,10 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
                 own ||
                 tFailure(sessionFailureCategoryLabelKey(e.record.category)),
               fromAgent: own.length > 0,
+              echoedInReply:
+                own.length > 0 && e.record.echoed_in_reply === true,
+              limit: e.record.category === "limit",
+              failedAt: Date.now(),
             })
           }
           if (quiet || !failureConn) break
@@ -11045,6 +6702,16 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
               : notice.title,
             description: notice.description,
           })
+          // An empty turn this notice accounts for ends on a verdict that
+          // restates it (`turn_failed_empty_hook`); that one takes this
+          // notification over rather than telling it twice.
+          if (notice.level !== "info") {
+            noteTurnNotice(
+              nc?.connectionId ?? contextKey,
+              notice.id,
+              notice.title
+            )
+          }
           break
         }
         case "plugin_load_failures": {
@@ -11125,6 +6792,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
               retryDelayMs: e.retry_delay_ms ?? null,
               reportsError: e.message.trim().length > 0,
             },
+            echoedText: e.echoed_in_reply ? e.message : undefined,
           })
           break
         }
@@ -11191,18 +6859,24 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           // error is raised just before this event), and "finished
           // responding" right behind it was only ever kept off screen by the
           // notifier's 400ms global gap; a cancelled turn is one the user
-          // stopped, from this window. The one failure with no `error` event
-          // is the adapters' disguised `end_turn` carrying a typed terminal
-          // failure (landed just before this event) — that turn failed too.
+          // stopped, from this window. The failures with no `error` event
+          // are the ones a typed terminal failure record (landed just before
+          // this event) reports instead: the adapters' disguised `end_turn`,
+          // and a prompt rejection carrying the record (codex-acp 2.14's
+          // -32003 spend / usage limit, which ends `rejected`; a rejection
+          // without one raised its `error`).
           {
+            const rejected = e.stop_reason === "rejected"
             const nc =
-              quiet || e.stop_reason !== "end_turn"
+              quiet || (e.stop_reason !== "end_turn" && !rejected)
                 ? null
                 : storeRef.current.connections.get(contextKey)
             if (nc) {
               const agentLabel = getAgentLabel(nc.agentType)
               const failure = latestActiveTerminalFailure(nc.sessionFailures)
-              if (failure) {
+              if (rejected && !failure) {
+                // Notified by its own `error` event.
+              } else if (failure) {
                 void notifyDesktop(
                   "error",
                   sessionNotification(contextKey, {
@@ -11238,7 +6912,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             ? getAgentLabel(nc.agentType)
             : (e.agent_type as string)
           const { route, text, reason, evidence } = presentBackendError(
-            t as unknown as AcpTranslate,
             e.code,
             e.message,
             e.details,
@@ -11249,7 +6922,17 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           // code: the message is the agent's own), closes the turn with the
           // failure line (see `TURN_FAILED`). Store state, so even when
           // `quiet`; outside a turn the reducer ignores it.
-          if (isFailedTurnVerdict(e.code)) {
+          if (e.code === "turn_failed_empty_hook") {
+            // A hook stopped the turn before any reply, as the agent said:
+            // its words (the hook's reason included) close the turn, as a
+            // typed record's do.
+            dispatch({
+              type: "TURN_FAILED",
+              contextKey,
+              message: e.message,
+              fromAgent: true,
+            })
+          } else if (isFailedTurnVerdict(e.code)) {
             dispatch({
               type: "TURN_FAILED",
               contextKey,
@@ -11316,6 +6999,9 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             notifyTurnFailure(connKey, {
               kind: "verdict",
               title: text,
+              description: reason,
+              explainedBy:
+                e.code === "turn_failed_empty_hook" ? e.message : undefined,
               evidence,
               actions:
                 e.code === "turn_failed_auth_required" && signInAgentType
@@ -11339,16 +7025,52 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             break
           }
           const errorAgentType = nc?.agentType
+          // Cursor refused a folder it does not trust: the fix is trusting it,
+          // which only the user decides — the notification offers it, and says
+          // what trusting allows.
+          const untrustedFolder =
+            e.code === "cursor_workspace_trust_required"
+              ? cursorUntrustedFolder(e.message)
+              : null
+          // One per connection and code: the same refusal twice in a row, or
+          // a second surface on the connection, refreshes it instead.
+          const notificationKey = `acp-error:${connKey}:${e.code || e.message}`
+          const refusedAttempt = untrustedFolder
+            ? connectAttemptsRef.current.get(contextKey)
+            : undefined
           notify({
             level: route.level,
-            // One per connection and code: the same refusal twice in a row, or
-            // a second surface on the connection, refreshes it instead.
-            key: `acp-error:${connKey}:${e.code || e.message}`,
+            key: notificationKey,
             title: text,
-            description: reason,
+            description: untrustedFolder
+              ? t("backendErrors.cursorWorkspaceTrustRequiredDetail", {
+                  agent: agentLabel,
+                })
+              : reason,
             evidence,
-            actions:
-              route.opensAgentSettings && errorAgentType
+            actions: untrustedFolder
+              ? [
+                  {
+                    label: t("actions.trustFolder"),
+                    onClick: () => {
+                      void trustCursorFolder({
+                        contextKey,
+                        connectionId: nc?.connectionId,
+                        attempt: refusedAttempt,
+                        refused: nc
+                          ? {
+                              agentType: nc.agentType,
+                              workingDir: nc.workingDir,
+                            }
+                          : undefined,
+                        refusalKey: notificationKey,
+                        path: untrustedFolder,
+                        agentLabel,
+                      })
+                    },
+                  },
+                ]
+              : route.opensAgentSettings && errorAgentType
                 ? [
                     {
                       label: t("actions.openAgentsSettings"),
@@ -11459,7 +7181,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             type: "ACP_LOAD_ERROR",
             contextKey,
             message: localizedMessage,
-            code: e.code,
             command: recoveryCommand,
           })
           break
@@ -11481,7 +7202,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
               used: e.used,
               size: e.size,
             },
-            boundaryAt: e.received_at ?? Date.now(),
           })
           break
         case "prompt_suggestion":
@@ -11499,7 +7219,10 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             type: "REMOTE_CONTROL",
             contextKey,
             remoteControl: e.remote_control
-              ? { session_url: e.remote_control.session_url ?? null }
+              ? {
+                  session_url: e.remote_control.session_url ?? null,
+                  ...(e.remote_control.at_startup ? { at_startup: true } : {}),
+                }
               : null,
           })
           break
@@ -11510,10 +7233,12 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       enqueueStreamingAction,
       flushPendingToolCallUpdates,
       flushStreamingQueue,
+      noteTurnNotice,
       notifyTurnFailure,
       rememberResolvedIdentity,
       reportConfigOptionVerdict,
       scheduleToolCallUpdateFlush,
+      presentBackendError,
       retireTurnFailures,
       sessionFailureNotifyActions,
       sessionNotification,
@@ -11521,6 +7246,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       t,
       tChat,
       tFailure,
+      trustCursorFolder,
     ]
   )
 
@@ -11537,111 +7263,31 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   // dispatch — but the subscription should simply never churn in the first
   // place. See the mount-once regression test.
   const handleMappedEventRef = useRef(handleMappedEvent)
+  // Re-sync each render so the latest closure is used at fire time.
   useEffect(() => {
     handleMappedEventRef.current = handleMappedEvent
   })
 
-  const pushMappedEvents = useCallback(
-    (
-      contextKey: string,
-      events: readonly EventEnvelope[],
-      source: AcpEventDeliverySource,
-      flush = false
-    ) => {
-      if (events.length === 0) return
-      lastActivityRef.current.set(contextKey, Date.now())
-      const ingestor = eventIngestorRef.current
-      if (!ingestor) {
-        console.warn(
-          "[acp-context] event ingestor not ready; dropping mapped events",
-          { contextKey, count: events.length }
-        )
-        return
-      }
-
-      const isStreamingEnvelope = (
-        event: EventEnvelope
-      ): event is EventEnvelope & {
-        type: "content_delta" | "thinking"
-      } => event.type === "content_delta" || event.type === "thinking"
-      const streamingOnly = events.every(isStreamingEnvelope)
-
-      // A mixed replay (`user_message` + `content_delta` + `turn_complete`)
-      // must stay one EventIngestor frame so completion pairing survives.
-      // Desktop-sourced deltas (unmapped-buffer drain) also stay on the
-      // ingestor so transcript frames keep `deliverySource: "desktop"`.
-      // The flush window only holds live attach ticks (`emitAcpEvent`).
-      // Replay (and desktop) must enter the ingestor so provenance survives
-      // a deferred commit. Only live attach ticks use the flush window.
-      if (!streamingOnly || source !== "live") {
-        flushStreamingQueue(contextKey)
-        ingestor.pushMapped(contextKey, events, source)
-        if (flush && !holdIngestorFlushForTests) ingestor.flushNow()
-        return
-      }
-
-      for (const event of events) {
-        if (!isStreamingEnvelope(event)) continue
-        const stamped = prepareEventEnvelope(event)
-        const conn = storeRef.current.connections.get(contextKey)
-        if (
-          gapRecoveryTimersRef.current.has(stamped.connection_id) ||
-          (conn && stamped.seq > conn.lastAppliedSeq + 1)
-        ) {
-          ingestor.pushMapped(contextKey, [stamped], source)
-          if (flush && !holdIngestorFlushForTests) ingestor.flushNow()
-          continue
-        }
-        if (
-          !stamped.parent_tool_use_id &&
-          conn?.generationClockStartedAt == null
-        ) {
-          dispatch({
-            type: "GENERATION_CLOCK_START",
-            contextKey,
-            at: requiredReceivedAt(stamped),
-          })
-        }
-        if (conn && hasSettleableRetryIncident(conn.sessionFailures)) {
-          dispatch({
-            type: "SETTLE_SESSION_FAILURES",
-            contextKey,
-            scope: "retry_incidents",
-          })
-        }
-        enqueueStreamingAction({
-          type: stamped.type === "thinking" ? "THINKING" : "CONTENT_DELTA",
-          contextKey,
-          text: stamped.text,
-          parentToolUseId: stamped.parent_tool_use_id ?? undefined,
-          receivedAt: requiredReceivedAt(stamped),
-        })
-        dispatch({ type: "EVENT_APPLIED", contextKey, seq: stamped.seq })
-        playEventSound(stamped)
-        notifyRawSubscribers(stamped)
-      }
-    },
-    [
-      dispatch,
-      enqueueStreamingAction,
-      flushStreamingQueue,
-      notifyRawSubscribers,
-    ]
-  )
-
-  // Apply a single envelope through the ingestor (attach / buffered drain).
+  // Apply a single envelope to the store. Shared by the legacy global
+  // listener and the attach-protocol per-subscription handlers so dedup +
+  // dispatch ordering + JS subscriber fan-out stays identical between
+  // the two paths.
   const applyMappedEnvelope = useCallback(
-    (
-      contextKey: string,
-      envelope: EventEnvelope,
-      flush = true,
-      source: "desktop" | "live" = "desktop"
-    ) => {
+    (contextKey: string, envelope: EventEnvelope) => {
       const conn = storeRef.current.connections.get(contextKey)
       if (conn && envelope.seq <= conn.lastAppliedSeq) return
-      pushMappedEvents(contextKey, [envelope], source, flush)
+      lastActivityRef.current.set(contextKey, Date.now())
+      handleMappedEventRef.current(contextKey, envelope)
+      dispatch({ type: "EVENT_APPLIED", contextKey, seq: envelope.seq })
+      for (const ref of eventSubscribersRef.current) {
+        try {
+          ref.current(envelope)
+        } catch (err) {
+          console.error("[acp-context] subscriber threw:", err)
+        }
+      }
     },
-    [pushMappedEvents]
+    [dispatch]
   )
 
   /**
@@ -11724,410 +7370,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     },
     []
   )
-  seedDelegationsFromSnapshotRef.current = seedDelegationsFromSnapshot
-
-  const applyAcceptedEventEffects = useCallback(
-    (
-      event: EventEnvelope,
-      byConnection: Map<string, AcceptedConnectionFrame>,
-      previous: ConnectionsMap,
-      next: ConnectionsMap,
-      shadows: Map<string, SessionFailureRecord[]>,
-      admittedTurnCompletes: ReadonlySet<string>
-    ) => {
-      const source = byConnection
-        .get(event.connection_id)
-        ?.eventDeliverySourceBySeq?.get(event.seq)
-      // Missing provenance fails closed. Never treat it as desktop.
-      const mayNotify = source === "desktop" || source === "live"
-      const turnCompleteAdmitted =
-        event.type === "turn_complete" &&
-        admittedTurnCompletes.has(`${event.connection_id}:${event.seq}`)
-      const part = byConnection.get(event.connection_id)
-      const translate = t as unknown as AcpTranslate
-      const contextKey = resolveContextKeyForConnection(
-        event.connection_id,
-        part?.contextKey ?? event.connection_id,
-        reverseMapRef.current,
-        previous
-      )
-      const pre = previous.get(contextKey)
-      const resolvedKey = pre
-        ? contextKey
-        : resolveContextKeyForConnection(
-            event.connection_id,
-            part?.contextKey ?? event.connection_id,
-            reverseMapRef.current,
-            next
-          )
-      // Prefer the pre-frame connection. A connection created in this frame
-      // is only on the post-commit map.
-      const conn = pre ?? next.get(resolvedKey)
-      // The row `prepareEventFrame` updates. Two store rows can share one
-      // connectionId; the first of those is not this surface's watermark.
-      const shadowKey = pre ? contextKey : resolvedKey
-      const shadow = (): SessionFailureRecord[] => {
-        const existing = shadows.get(shadowKey)
-        if (existing) return existing
-        const seeded = pre?.sessionFailures.slice() ?? []
-        shadows.set(shadowKey, seeded)
-        return seeded
-      }
-      const replaceShadow = (table: SessionFailureRecord[]) => {
-        shadows.set(shadowKey, table)
-      }
-      const notifySession = (
-        kind: Parameters<typeof notifyDesktop>[0],
-        content: { body: string; redactedBody?: string }
-      ) => {
-        void notifyDesktop(kind, sessionNotification(shadowKey, content))
-        // Taskbar / Dock attention rides along with every desktop alert.
-        // Replay sources never reach here (`mayNotify` is live or desktop).
-        void requestWindowAttention(kind)
-      }
-
-      // One owner: live streaming deltas that bypass the ingestor play in
-      // `pushMappedEvents`. Everything accepted into this frame plays here.
-      // A refused turn_complete is not an accepted completion.
-      if (
-        mayNotify &&
-        (event.type !== "turn_complete" || turnCompleteAdmitted)
-      ) {
-        playEventSound(event)
-      }
-
-      switch (event.type) {
-        case "session_started":
-          rememberResolvedIdentity(shadowKey, { sessionId: event.session_id })
-          break
-        case "conversation_linked":
-          if (event.conversation_id > 0) {
-            rememberResolvedIdentity(shadowKey, {
-              conversationId: event.conversation_id,
-            })
-          }
-          break
-        case "status_changed":
-          if (event.status === "prompting") {
-            replaceShadow(settleSessionFailures(shadow(), "all"))
-            retireTurnFailures(conn?.connectionId ?? event.connection_id)
-          }
-          break
-        case "content_delta":
-        case "thinking":
-        case "tool_call":
-          replaceShadow(settleSessionFailures(shadow(), "retry_incidents"))
-          break
-        case "turn_complete": {
-          if (!turnCompleteAdmitted) break
-          if (event.stop_reason === "end_turn") {
-            replaceShadow(settleSessionFailures(shadow(), "warnings"))
-          }
-          if (!mayNotify || event.stop_reason !== "end_turn" || !conn) break
-          const agentLabel = getAgentLabel(conn.agentType)
-          const failure = latestActiveTerminalFailure(shadow())
-          if (failure) {
-            void notifySession("error", {
-              body: translate("notificationError", {
-                agent: agentLabel,
-                message: failure.title.trim() || tFailure("category.unknown"),
-              }),
-              redactedBody: translate("notificationErrorRedacted", {
-                agent: agentLabel,
-              }),
-            })
-          } else {
-            void notifySession("turn_complete", {
-              body: translate("notificationTurnComplete", {
-                agent: agentLabel,
-              }),
-            })
-          }
-          break
-        }
-        case "question_request":
-          if (mayNotify && conn) {
-            void notifySession("question_request", {
-              body: translate("notificationQuestion", {
-                agent: getAgentLabel(conn.agentType),
-              }),
-            })
-          }
-          break
-        case "plan_approval_request":
-          if (mayNotify && conn) {
-            void notifySession("permission_request", {
-              body: translate("notificationPlanApproval", {
-                agent: getAgentLabel(conn.agentType),
-              }),
-            })
-          }
-          break
-        case "permission_request":
-          if (mayNotify && conn) {
-            const agentLabel = getAgentLabel(conn.agentType)
-            void notifySession("permission_request", {
-              body: `${agentLabel}: ${tChat("permissionDialog.subtitle")}`,
-            })
-          }
-          break
-        case "background_activity":
-          if (mayNotify && conn && event.settled && event.settled.length > 0) {
-            const finished = event.settled.filter((item) => !item.interim)
-            if (finished.length === 0) break
-            const agentLabel = getAgentLabel(conn.agentType)
-            const count = finished.length
-            const many = tChat("backgroundTasks.notifySettledMany", {
-              agent: agentLabel,
-              count,
-            })
-            const single = finished[0]!
-            void notifySession("background_task", {
-              body:
-                count === 1
-                  ? `${agentLabel}: ${
-                      single.summary ??
-                      tChat("backgroundTasks.settledFallback", {
-                        status: single.status,
-                      })
-                    }`
-                  : many,
-              redactedBody:
-                count === 1
-                  ? tChat("backgroundTasks.notifySettledOne", {
-                      agent: agentLabel,
-                    })
-                  : many,
-            })
-          }
-          break
-        case "tool_watchdog_changed": {
-          const projection = event.projection
-          if (
-            mayNotify &&
-            conn &&
-            (projection.phase === "warning" || projection.phase === "grace") &&
-            getTransport().isDesktop()
-          ) {
-            const fn = folderNameRef.current
-            maybeNotifyToolWatchdog(
-              projection.lease_id,
-              projection.version,
-              fn ? `${fn} - DrawCode` : "DrawCode",
-              `${getAgentLabel(conn.agentType)}: a foreground tool appears stalled`,
-              conn.conversationId ?? null
-            )
-          }
-          break
-        }
-        case "session_failure": {
-          const table = shadow()
-          const stored = table.find((f) => f.id === event.record.id)
-          const noticeKind = sessionFailureNotice(stored, event.record)
-          replaceShadow(upsertSessionFailure(table, event.record))
-          if (!mayNotify || noticeKind == null || !conn) break
-          const headline = splitHeadline(
-            event.record.title,
-            event.record.details
-          )
-          const title = translate("noticeTitle", {
-            agent: getAgentLabel(conn.agentType),
-            title:
-              headline?.title ??
-              tFailure(sessionFailureCategoryLabelKey(event.record.category)),
-          })
-          const description = headline
-            ? headline.description
-            : event.record.details?.trim() || undefined
-          if (noticeKind === "advisory") {
-            notify({
-              level: "warning",
-              key: `acp-failure:${conn.connectionId}:${event.record.id}`,
-              title,
-              description,
-            })
-            break
-          }
-          notifyTurnFailure(conn.connectionId, {
-            kind: "typed",
-            recordId: event.record.id,
-            title,
-            description,
-            actions: conn.isViewer
-              ? []
-              : sessionFailureNotifyActions(
-                  conn.connectionId,
-                  conn.agentType,
-                  event.record
-                ),
-          })
-          break
-        }
-        case "session_notice": {
-          if (!mayNotify) break
-          const notice = presentSessionNotice(
-            conn?.connectionId ?? event.connection_id,
-            event.notice
-          )
-          if (!notice) break
-          notify({
-            level: notice.level,
-            key: notice.id,
-            title: conn
-              ? translate("noticeTitle", {
-                  agent: getAgentLabel(conn.agentType),
-                  title: notice.title,
-                })
-              : notice.title,
-            description: notice.description,
-          })
-          break
-        }
-        case "config_option_rejected": {
-          if (!mayNotify) break
-          const agentType = conn?.agentType
-          const option = localizeConfigOptionLabel(
-            agentType,
-            event.config_id,
-            event.option_name,
-            vocabularyT
-          )
-          const value = (id: string | undefined, fallback: string) =>
-            localizeConfigValueLabel(
-              agentType,
-              event.config_id,
-              id,
-              fallback,
-              vocabularyT
-            )
-          notify({
-            level: "warning",
-            key: `acp-config-adjusted:${conn?.connectionId ?? event.connection_id}:${event.config_id}`,
-            title: translate("configOptionAdjusted", {
-              agent: agentType ? getAgentLabel(agentType) : "",
-              option,
-              requested: value(event.requested_value, event.requested),
-              actual: value(event.actual_value, event.actual),
-            }),
-          })
-          break
-        }
-        case "error": {
-          const agentLabel = conn
-            ? getAgentLabel(conn.agentType)
-            : getAgentLabel(event.agent_type as AgentType)
-          const presented = presentBackendError(
-            translate,
-            event.code,
-            event.message,
-            event.details,
-            agentLabel
-          )
-          if (presented.route.kind === "transcript") break
-          if (mayNotify && conn && acpErrorNotifiesDesktop(presented.route)) {
-            void notifySession("error", {
-              body: translate("notificationError", {
-                agent: agentLabel,
-                message: presented.text,
-              }),
-              redactedBody: translate("notificationErrorRedacted", {
-                agent: agentLabel,
-              }),
-            })
-          }
-          if (!mayNotify) break
-          const connKey = conn?.connectionId ?? event.connection_id
-          if (isTurnFailureCode(event.code)) {
-            // A credential refusal gets its own Sign in button: newer adapters
-            // answer with ACP `authRequired` alone. A typed AIR record, when
-            // one still arrives, takes this notification over.
-            const signInAgentType = conn?.agentType
-            notifyTurnFailure(connKey, {
-              kind: "verdict",
-              title: presented.text,
-              evidence: presented.evidence,
-              actions:
-                event.code === "turn_failed_auth_required" && signInAgentType
-                  ? [
-                      {
-                        label: tFailure("action.login"),
-                        onClick: () => {
-                          openSettingsWindow("agents", {
-                            agentType: signInAgentType,
-                          }).catch((err) => {
-                            console.error(
-                              "[AcpConnections] open agent settings:",
-                              err
-                            )
-                          })
-                        },
-                      },
-                    ]
-                  : undefined,
-            })
-            break
-          }
-          const errorAgentType = conn?.agentType
-          notify({
-            level: presented.route.level,
-            key: `acp-error:${connKey}:${event.code || event.message}`,
-            title: presented.text,
-            description: presented.reason,
-            evidence: presented.evidence,
-            actions:
-              presented.route.opensAgentSettings && errorAgentType
-                ? [
-                    {
-                      label: translate("actions.openAgentsSettings"),
-                      onClick: () => {
-                        openSettingsWindow("agents", {
-                          agentType: errorAgentType,
-                        }).catch((err) => {
-                          console.error(
-                            "[AcpConnections] open agent settings:",
-                            err
-                          )
-                        })
-                      },
-                    },
-                  ]
-                : undefined,
-          })
-          break
-        }
-        case "plugin_load_failures": {
-          if (!mayNotify) break
-          const agentType: AgentType = conn?.agentType ?? "claude_code"
-          const failures = presentPluginLoadFailures(agentType, event.failures)
-          if (!failures) break
-          notify({
-            level: "warning",
-            key: failures.key,
-            title: translate("pluginLoadFailedTitle", {
-              agent: getAgentLabel(agentType),
-              count: failures.count,
-            }),
-            description: failures.description,
-          })
-          break
-        }
-        default:
-          break
-      }
-    },
-    [
-      notifyTurnFailure,
-      rememberResolvedIdentity,
-      retireTurnFailures,
-      sessionFailureNotifyActions,
-      sessionNotification,
-      t,
-      tChat,
-      tFailure,
-      vocabularyT,
-    ]
-  )
-  applyAcceptedEventEffectsRef.current = applyAcceptedEventEffects
 
   // Present a snapshot's `last_error` the way the live `error` event would
   // have been presented, before the patch hydrates the store.
@@ -12145,9 +7387,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   // `t`-dependent callback directly.
   const presentSnapshotPatch = useCallback(
     (contextKey: string, patch: SnapshotPatch): SnapshotPatch => {
-      // `null` is "no error". A patch that omits the field (test doubles, an
-      // older snapshot) is the same: there is nothing to localize.
-      if (typeof patch.lastError !== "string") return patch
+      if (patch.lastError === null) return patch
       const route = routeAcpError(patch.lastErrorCode)
       const conn = storeRef.current.connections.get(contextKey)
       if (route.kind !== "session") {
@@ -12161,9 +7401,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           lastErrorLevel: conn?.errorLevel ?? "error",
         }
       }
-      const translate = t as unknown as AcpTranslate
       const { text } = presentBackendError(
-        translate,
         patch.lastErrorCode,
         patch.lastError,
         null,
@@ -12171,9 +7409,12 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       )
       return { ...patch, lastError: text, lastErrorLevel: route.level }
     },
-    [t]
+    [presentBackendError]
   )
-  presentSnapshotPatchRef.current = presentSnapshotPatch
+  const presentSnapshotPatchRef = useRef(presentSnapshotPatch)
+  useEffect(() => {
+    presentSnapshotPatchRef.current = presentSnapshotPatch
+  }, [presentSnapshotPatch])
 
   // Open a Subscribe-with-Snapshot stream for `connectionId` and route its
   // frames into the store under `contextKey`. Returns the subscription
@@ -12187,120 +7428,18 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   //     consumer doesn't have to think about transient disconnects
   //   - connection_gone: terminal; clean up store entry and let the next
   //     user interaction surface the failure
-  const recoverAfterSnapshotHydrate = useCallback(
-    (
-      contextKey: string,
-      patch: SnapshotPatch,
-      options: {
-        isInitialColdHydrate: boolean
-        recoverBackgroundDetail: boolean
-        resetBackgroundTranscript: boolean
-        leftoverRuntimeIds: readonly number[]
-      }
-    ) => {
-      const applied = storeRef.current.connections.get(contextKey)
-      const leftoverIds = options.leftoverRuntimeIds
-      const shouldRecoverBackground =
-        options.recoverBackgroundDetail || options.resetBackgroundTranscript
-      const omittedToolCalls =
-        patch.snapshotOmittedToolCalls ??
-        patch.liveMessage?.snapshotOmittedToolCalls ??
-        0
-      const omittedLiveRefs =
-        patch.snapshotOmittedLiveToolRefs ??
-        patch.liveMessage?.snapshotOmittedLiveToolRefs ??
-        0
-      // A live message that survived hydrate is not a reason to skip disk
-      // when the snapshot itself says tool calls were left out.
-      const snapshotToolGap =
-        patch.liveMessage != null &&
-        (omittedToolCalls > 0 || omittedLiveRefs > 0)
-      const shouldRefetch =
-        shouldRecoverBackground ||
-        snapshotToolGap ||
-        (options.isInitialColdHydrate && leftoverIds.length > 0)
-      if (!shouldRefetch && leftoverIds.length === 0) return
-
-      const refetchIds = new Set<number>(
-        options.isInitialColdHydrate ? leftoverIds : []
-      )
-      if (shouldRecoverBackground || snapshotToolGap) {
-        const backgroundId = resolveBackgroundHydrateConversationId(patch)
-        if (backgroundId != null) refetchIds.add(backgroundId)
-      }
-
-      if (shouldRefetch && refetchIds.size > 0) {
-        const runtimeActions = useConversationRuntimeStore.getState().actions
-        if (options.resetBackgroundTranscript) {
-          for (const runtimeConversationId of refetchIds) {
-            runtimeActions.applyBackgroundActivity(
-              runtimeConversationId,
-              [],
-              0,
-              true
-            )
-          }
-        }
-        for (const runtimeConversationId of refetchIds) {
-          runtimeActions.refetchDetail(runtimeConversationId, {
-            preserveLive: true,
-          })
-        }
-      }
-
-      // Cursor session/load can land Prompting with no live turn after a
-      // completed end_turn. Flip to connected so PR #16/#17 leftover-live
-      // settle (and the composer) can run. Skip when the snapshot still
-      // carries an in-flight assistant — that is a real mid-turn reconnect.
-      if (
-        options.isInitialColdHydrate &&
-        leftoverIds.length > 0 &&
-        applied?.status === "prompting" &&
-        applied.liveMessage == null
-      ) {
-        dispatch({
-          type: "STATUS_CHANGED",
-          contextKey,
-          status: "connected",
-        })
-      }
-    },
-    [dispatch]
-  )
-
   const setupAttachSubscription = useCallback(
     (
       contextKey: string,
       connectionId: string,
-      sinceSeq: number | undefined,
-      reconnectMode: "resume" | "cold" = "resume",
-      shared?: { generation: number; leaseId: string }
+      sinceSeq: number | undefined
     ): EventStreamSubscription | null => {
       const stream = getEventStream()
       if (!stream) return null
 
-      // Reattaching an already-owned connection must retain its heartbeat
-      // binding even when the caller only knows the connection id.
-      const existing = storeRef.current.connections.get(contextKey)
-      if (
-        !shared &&
-        existing?.connectionId === connectionId &&
-        existing.sharedSession
-      ) {
-        shared = {
-          generation: existing.sharedSession.generation,
-          leaseId: existing.sharedSession.leaseId,
-        }
-      }
-
       let activeSub: EventStreamSubscription | null = null
-      let lastBackgroundDetailRevision = 0
-      let lastBackgroundTranscriptGeneration = 0
-      let hasAppliedSnapshot = false
       const handlers: AttachHandlers = {
         onSnapshot: (snapshot) => {
-          const record = attachRetryRef.current.get(contextKey)
-          if (record) record.autoRetryUsed = false
           // Land anything still coalescing BEFORE the snapshot replaces the
           // live message. This handler also runs on an attach-stream
           // RECONNECT, mid-turn, so deltas from before the drop can still be
@@ -12315,53 +7454,31 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           // — every path that reads or replaces `liveMessage` from outside
           // should see the same state it would have seen with no coalescing
           // at all.
+          //
+          // The other three snapshot consumers don't need this: they hydrate
+          // at attach time, before `bindConnectionRoute` gives the key a
+          // route, so no delta of theirs can be in flight yet — and a queue
+          // left by a PREVIOUS connection under a recycled key is discarded
+          // at `CONNECTION_REMOVED` (see `dispatch`), which is the right
+          // outcome there, not a flush.
           flushStreamingQueue(contextKey)
-          const rawPatch = denormalizeSnapshot(snapshot)
-          const patch = presentSnapshotPatchRef.current(contextKey, rawPatch)
-          const detailRevision = patch.backgroundDetailRevision ?? 0
-          const transcriptGeneration = patch.backgroundTranscriptGeneration ?? 0
-          const recoverBackgroundDetail =
-            detailRevision > lastBackgroundDetailRevision
-          const resetBackgroundTranscript =
-            transcriptGeneration > lastBackgroundTranscriptGeneration
-          lastBackgroundDetailRevision = Math.max(
-            lastBackgroundDetailRevision,
-            detailRevision
-          )
-          lastBackgroundTranscriptGeneration = Math.max(
-            lastBackgroundTranscriptGeneration,
-            transcriptGeneration
-          )
-          const isInitialColdHydrate =
-            !hasAppliedSnapshot &&
-            (reconnectMode === "cold" || sinceSeq === undefined)
-          hasAppliedSnapshot = true
-          const leftoverRuntimeIds = leftoverLiveRuntimeIdsForHydrate(
-            storeRef.current.connections.get(contextKey),
-            patch
+          const patch = presentSnapshotPatchRef.current(
+            contextKey,
+            denormalizeSnapshot(snapshot)
           )
           dispatch({ type: "HYDRATE_FROM_SNAPSHOT", contextKey, patch })
           lastActivityRef.current.set(contextKey, Date.now())
+          // Recover delegation bindings the snapshot carries but the transient
+          // events don't (the load-bearing fix for the web-only "running shows
+          // completed / no 查看会话" bug). Uses the snapshot's own connection_id
+          // as the parent id.
           seedDelegationsFromSnapshot(
             patch.connectionId,
             patch.activeDelegations,
             patch.eventSeq
           )
-          // Feed cursor back so a queued batch drops old events.
-          const applied = storeRef.current.connections.get(contextKey)
-          const resumeSeq =
-            applied?.connectionId === connectionId
-              ? applied.lastAppliedSeq
-              : patch.eventSeq
-          eventIngestorRef.current?.resumeConnection(connectionId, resumeSeq)
-          recoverAfterSnapshotHydrate(contextKey, patch, {
-            isInitialColdHydrate,
-            recoverBackgroundDetail,
-            resetBackgroundTranscript,
-            leftoverRuntimeIds,
-          })
         },
-        onReplay: (events, _highWaterSeq, resumedFromSeq) => {
+        onReplay: (events) => {
           // Catching up on a gap (reconnect / lagged detach) re-delivers events
           // that already happened. They belong in the UI, but replaying them
           // must not fire a burst of cues for turns that finished minutes ago.
@@ -12374,14 +7491,9 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             withEventSoundsSuppressed(() =>
               withDesktopNotificationsSuppressed(() =>
                 withWindowAttentionSuppressed(() => {
-                  pushMappedEvents(
-                    contextKey,
-                    events,
-                    resumedFromSeq == null
-                      ? "untrusted_replay"
-                      : "resume_replay",
-                    true
-                  )
+                  for (const envelope of events) {
+                    applyMappedEnvelope(contextKey, envelope)
+                  }
                 })
               )
             )
@@ -12390,144 +7502,50 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           }
         },
         onEvent: (envelope) => {
-          applyMappedEnvelope(contextKey, envelope, true, "live")
-        },
-        onAttachError: (code, retryable) => {
-          // Agent is still alive; only this attach frame failed. Keep
-          // canonical state and wait for a new WS ready or an explicit retry.
-          attachSubscriptionsRef.current.delete(contextKey)
-          dispatch({
-            type: "ATTACH_ERROR",
-            contextKey,
-            code,
-            retryable,
-          })
+          applyMappedEnvelope(contextKey, envelope)
         },
         onDetached: (reason) => {
           if (reason === "lagged" || reason === "server_shutdown") {
+            // Transient: re-attach with the latest cursor so we either
+            // replay the gap (small) or hydrate fresh (large). For
+            // server_shutdown the WS is closed, so the new attach frame
+            // queues until reconnect; for lagged the WS is still open.
             const conn = storeRef.current.connections.get(contextKey)
             const newSinceSeq = conn?.lastAppliedSeq
-            const cursorOption =
-              newSinceSeq !== undefined ? { sinceSeq: newSinceSeq } : {}
             const newSub = stream.attach(
               connectionId,
-              reconnectMode === "cold"
-                ? {
-                    ...cursorOption,
-                    reconnectMode: "cold",
-                    ...(shared ? { shared } : {}),
-                  }
-                : {
-                    ...cursorOption,
-                    ...(shared ? { shared } : {}),
-                  },
+              { sinceSeq: newSinceSeq },
               handlers
             )
             activeSub = newSub
             attachSubscriptionsRef.current.set(contextKey, newSub)
             return
           }
-          if (
-            shared &&
-            (reason === "lease_expired" ||
-              reason === "generation_stale" ||
-              reason === "session_replaced")
-          ) {
-            // New conversations connect with no sessionId. Capture the live
-            // SessionStarted / snapshot id before the store entry goes away
-            // so this auto-reconnect can session/load instead of session/new.
-            // Cursor advertises resume=false; a null id looks like a storm.
-            captureIdentityBeforeRemoval(contextKey)
-            const request = lastConnectParamsRef.current.get(contextKey)
-            const cursor =
-              storeRef.current.connections.get(contextKey)?.lastAppliedSeq
-            if (request && cursor != null) {
-              lastConnectParamsRef.current.set(contextKey, {
-                ...request,
-                sharedReconnect: {
-                  generation: shared.generation,
-                  sinceSeq: cursor,
-                },
-              })
-            }
-            const reconnect =
-              lastConnectParamsRef.current.get(contextKey) ?? request
-            attachSubscriptionsRef.current.delete(contextKey)
-            attachRetryRef.current.delete(contextKey)
-            acpReleaseLease(
-              connectionId,
-              shared.generation,
-              shared.leaseId
-            ).catch(() => {})
-            dispatch({ type: "CONNECTION_REMOVED", contextKey })
-            if (reconnect) {
-              queueMicrotask(() => {
-                connectRef
-                  .current?.(
-                    contextKey,
-                    reconnect.agentType,
-                    reconnect.workingDir,
-                    reconnect.sessionId,
-                    reconnect.conversationId,
-                    reconnect.delegationRouteOverride,
-                    reconnect.ownerOperationId,
-                    reconnect.intent,
-                    reconnect.retryObserverDiscovery
-                  )
-                  .catch(() => {})
-              })
-            }
-            return
-          }
-          // Terminal detach (connection_gone): remove canonical state and every
-          // tab alias that pointed at it so a later owner reconnect under the
-          // tab key can resolve/getConnection correctly.
+          // connection_gone: backend GC'd the connection. Mirror to UI
+          // so the user sees the conversation tab go away rather than
+          // staring at stale state forever.
           attachSubscriptionsRef.current.delete(contextKey)
-          attachRetryRef.current.delete(contextKey)
-          clearAliasesPointingTo(contextKey)
-          reverseMapRef.current.delete(connectionId)
-          pendingUnmappedEventsRef.current.delete(connectionId)
-          lastActivityRef.current.delete(contextKey)
-          // Still in a turn here: the turn ended without this client.
+          // Still in a turn here: the turn ended without this client — a
+          // connection that ends while attached reports its status first, so
+          // this is a re-attach that found nothing left (the idle sweep takes
+          // a connection nobody touches once its turn is over).
           const gone = storeRef.current.connections.get(contextKey)
           if (gone?.status === "prompting") noteTurnEndedUnseen(gone)
+          // The composer that survives this is exactly the one whose Reconnect
+          // button has to resume the session rather than start a new one.
           captureIdentityBeforeRemoval(contextKey)
-          removeDeadCanonicalAndFireHandoff(contextKey, connectionId)
+          dispatch({ type: "CONNECTION_REMOVED", contextKey })
         },
       }
 
-      // Only pass reconnectMode when cold so ordinary resume subscriptions keep
-      // the historical attach options shape (`{ sinceSeq }` only).
-      const cursorOption = sinceSeq !== undefined ? { sinceSeq } : {}
-      activeSub = stream.attach(
-        connectionId,
-        reconnectMode === "cold"
-          ? {
-              ...cursorOption,
-              reconnectMode: "cold",
-              ...(shared ? { shared } : {}),
-            }
-          : { ...cursorOption, ...(shared ? { shared } : {}) },
-        handlers
-      )
+      activeSub = stream.attach(connectionId, { sinceSeq }, handlers)
       attachSubscriptionsRef.current.set(contextKey, activeSub)
-      const prior = attachRetryRef.current.get(contextKey)
-      attachRetryRef.current.set(contextKey, {
-        connectionId,
-        sinceSeq,
-        reconnectMode,
-        shared,
-        autoRetryUsed: prior?.autoRetryUsed ?? false,
-      })
       return activeSub
     },
     [
       applyMappedEnvelope,
       captureIdentityBeforeRemoval,
-      clearAliasesPointingTo,
       dispatch,
-      pushMappedEvents,
-      recoverAfterSnapshotHydrate,
       flushStreamingQueue,
       seedDelegationsFromSnapshot,
     ]
@@ -12541,7 +7559,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   // `setupAttachSubscription`.
   const teardownAttachSubscription = useCallback((contextKey: string) => {
     const sub = attachSubscriptionsRef.current.get(contextKey)
-    attachRetryRef.current.delete(contextKey)
     if (!sub) return
     attachSubscriptionsRef.current.delete(contextKey)
     try {
@@ -12551,274 +7568,118 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
-  const retryAttachNow = useCallback(
-    (contextKey: string, isAuto = false) => {
-      const canonical = observerAliasesRef.current.get(contextKey) ?? contextKey
-      const record = attachRetryRef.current.get(canonical)
-      if (!record) return
-      const conn = storeRef.current.connections.get(canonical)
-      if (!conn?.attachError?.retryable) return
-      if (isAuto && record.autoRetryUsed) return
-      if (isAuto) record.autoRetryUsed = true
-      const errorCode = conn.attachError.code
-      const sinceSeq =
-        errorCode === "snapshot_budget_exceeded"
-          ? undefined
-          : conn.lastAppliedSeq > 0
-            ? conn.lastAppliedSeq
-            : record.sinceSeq
-      const reconnectMode =
-        errorCode === "snapshot_budget_exceeded" ? "cold" : record.reconnectMode
-      dispatch({ type: "CLEAR_ATTACH_ERROR", contextKey: canonical })
-      setupAttachSubscription(
-        canonical,
-        record.connectionId,
-        sinceSeq,
-        reconnectMode,
-        record.shared
-      )
-    },
-    [dispatch, setupAttachSubscription]
-  )
-  retryAttachRef.current = retryAttachNow
-
-  const retryAttach = useCallback(
-    (contextKey: string) => {
-      retryAttachNow(contextKey, false)
-    },
-    [retryAttachNow]
-  )
-
-  useEffect(() => {
-    const unsub = getTransport().onReconnect?.(() => {
-      for (const key of [...attachRetryRef.current.keys()]) {
-        retryAttachRef.current(key, true)
-      }
-    })
-    return () => {
-      unsub?.()
-    }
-  }, [])
-
-  // The desktop subscription is process-global for this provider mount. Keep
-  // callbacks current without rebuilding the async listener when translations
-  // or lifecycle closures change during a render.
-  const desktopListenerCallbacksRef = useRef({
-    commitEventFrame,
-    handleSequenceGap,
-    handleDesktopDeliveryFailure,
-    t,
-  })
-  useEffect(() => {
-    desktopListenerCallbacksRef.current = {
-      commitEventFrame,
-      handleSequenceGap,
-      handleDesktopDeliveryFailure,
-      t,
-    }
-  })
-
-  // One EventIngestor for desktop + attach. Desktop also subscribes via
-  // subscribeDesktopAcpEvents (never hot-switches after failure).
+  // Single global event listener
   useEffect(() => {
     let cancelled = false
-    let unsubDesktop: (() => void) | null = null
+    let unlisten: (() => void) | null = null
 
-    const buildIngestor = () =>
-      new EventIngestor({
-        resolveContextKey: (connectionId) =>
-          reverseMapRef.current.get(connectionId)?.values().next().value ??
-          null,
-        readCursor: (contextKey) =>
-          storeRef.current.connections.get(contextKey)?.lastAppliedSeq ?? 0,
-        commit: (frame) => {
-          desktopListenerCallbacksRef.current.commitEventFrame(frame)
-        },
-        onGap: (gap) => {
-          desktopListenerCallbacksRef.current.handleSequenceGap(gap)
-        },
-        onDuplicate: (info) => {
-          if (
-            streamingPerfRecorder.isActive() &&
-            streamingPerfRecorder.matchesTargetConnection(info.connectionId)
-          ) {
-            streamingPerfRecorder.markFrontendDuplicate()
-          }
-        },
-        onUnmapped: (event) => {
-          bufferUnmappedEvent(event)
-        },
-        scheduleFrame: (cb) => requestAnimationFrame(cb),
-        cancelFrame: (handle) => cancelAnimationFrame(handle),
-      })
-
-    const start = async () => {
-      listenerPhaseRef.current = "starting"
-      listenerInitErrorRef.current = null
-
-      // Re-read durable flag (Provider remount after soft reload).
-      if (readDesktopDeliveryFailed()) {
-        desktopDeliveryFailedRef.current = true
-      }
-
-      if (desktopDeliveryFailedRef.current) {
-        // Terminal failure: do not re-subscribe (no hot-switch / no legacy).
-        settleListenerWaiters(
-          "failed",
-          new Error("Desktop ACP delivery previously failed; restart the app")
-        )
-        return
-      }
-
-      const hasAttachStream = getEventStream() !== null
-
-      if (hasAttachStream) {
-        // Web / remote: no Tauri capability command; explicit legacy snapshot.
-        try {
-          initializeStreamingPerformanceConfig(LEGACY_DISABLED_CAPABILITIES)
-        } catch {
-          // Already initialized in this process (HMR / remount).
-        }
-        if (cancelled) {
-          settleListenerWaiters("cancelled")
-          return
-        }
-        const ingestor = buildIngestor()
-        eventIngestorRef.current = ingestor
-        settleListenerWaiters("ready")
-        return
-      }
-
-      // Desktop firehose path.
-      // Never invent a delivery mode: if capability query fails we fail closed
-      // rather than assume legacy while the backend may be emitting batches.
-      let capabilities: DesktopDeliveryCapabilities | null = null
-      if (getTransport().isDesktop()) {
-        const maxAttempts = 3
-        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-          try {
-            capabilities = await acpGetDesktopDeliveryCapabilities()
-            break
-          } catch (err) {
-            console.warn(
-              `[acp-context] desktop delivery capabilities failed (attempt ${attempt}/${maxAttempts})`,
-              err
-            )
-            if (attempt < maxAttempts) {
-              await new Promise((r) => setTimeout(r, 50 * attempt))
-            }
-          }
-        }
-        if (!capabilities) {
-          console.error(
-            "[acp-context] desktop delivery capabilities unavailable; listener failed"
-          )
-          const err = new Error(
-            "Could not negotiate desktop event delivery. Restart the app."
-          )
-          pushAlertRef.current(
-            "error",
-            desktopListenerCallbacksRef.current.t("eventErrorTitle"),
-            desktopListenerCallbacksRef.current.t(
-              "desktopDeliveryNegotiateFailed"
-            )
-          )
-          if (!cancelled) settleListenerWaiters("failed", err)
-          return
-        }
-      } else {
-        capabilities = LEGACY_DISABLED_CAPABILITIES
-      }
-      if (cancelled) {
-        settleListenerWaiters("cancelled")
-        return
-      }
-      try {
-        capabilities = initializeStreamingPerformanceConfig(capabilities)
-      } catch {
-        // Already initialized with the same snapshot.
-        capabilities =
-          getStreamingPerformanceConfig() ?? LEGACY_DISABLED_CAPABILITIES
-      }
-      if (cancelled) {
-        settleListenerWaiters("cancelled")
-        return
-      }
-
-      const ingestor = buildIngestor()
-      eventIngestorRef.current = ingestor
-
-      try {
-        unsubDesktop = await subscribeDesktopAcpEvents(capabilities, {
-          onBatch: (batch: DesktopAcpEventBatch) => {
-            if (streamingPerfRecorder.isActive()) {
-              streamingPerfRecorder.markBatchReceived(
-                batch.batch_id,
-                batch.events.length
-              )
-            }
-            for (const event of batch.events) {
-              const keys = reverseMapRef.current.get(event.connection_id)
-              if (keys) {
-                for (const key of keys)
-                  lastActivityRef.current.set(key, Date.now())
-              }
-            }
-            eventIngestorRef.current?.pushBatch(batch)
-          },
-          onFailure: (failure) => {
-            desktopListenerCallbacksRef.current.handleDesktopDeliveryFailure(
-              failure
-            )
-          },
-        })
-      } catch (err) {
-        console.error("[acp-context] desktop ACP subscribe failed", err)
-        eventIngestorRef.current?.dispose()
-        eventIngestorRef.current = null
-        pushAlertRef.current(
-          "error",
-          desktopListenerCallbacksRef.current.t("eventErrorTitle"),
-          desktopListenerCallbacksRef.current.t(
-            "desktopDeliverySubscribeFailed"
-          )
-        )
-        if (!cancelled) {
-          settleListenerWaiters(
-            "failed",
-            err instanceof Error
-              ? err
-              : new Error("Failed to subscribe to desktop ACP events")
-          )
-        }
-        return
-      }
-
-      if (cancelled) {
-        unsubDesktop?.()
-        ingestor.dispose()
-        eventIngestorRef.current = null
-        settleListenerWaiters("cancelled")
-        return
-      }
-      settleListenerWaiters("ready")
+    // Web / remote-desktop transports: the backend no longer fans ACP
+    // events through the WS firehose (Phase 5 dropped the `acp://event`
+    // channel; per-connection attach streams are the sole delivery path).
+    // Skip the legacy listener entirely — keeping it would register a
+    // dead WebSocket subscription and waste a slot on every reconnect.
+    // `waitForListenerReady` becomes an immediate no-op since the path
+    // it was guarding (Tauri's app.emit handshake) doesn't exist here.
+    if (getEventStream() !== null) {
+      listenerReadyRef.current = true
+      resolveListenerReadyWaiters()
+      return
     }
 
-    void start()
+    listenerReadyRef.current = false
+
+    subscribe<EventEnvelope>("acp://event", (envelope) => {
+      // Tauri webview path: the desktop frontend receives ACP events here
+      // via `app.emit("acp://event", ...)`. Web / remote-desktop transports
+      // skipped this useEffect above and route ACP events solely via the
+      // per-connection attach streams.
+      const routes = reverseMapRef.current.get(envelope.connection_id)
+      if (!routes || routes.size === 0) {
+        bufferUnmappedEvent(envelope)
+        return
+      }
+      // Routed elsewhere while a surface of this connection is still
+      // hydrating: keep it for that one too (`hydrationEchoesRef`).
+      const hydrating = hydrationEchoesRef.current.get(envelope.connection_id)
+      if (hydrating) {
+        for (const echoes of hydrating) echoes.push(envelope)
+      }
+
+      // Deliver to EVERY surface routing this connection (see
+      // `reverseMapRef`). Iterated over a copy: a handler may bind or release
+      // a route re-entrantly, and mutating the live Set mid-iteration would
+      // skip or double-deliver. Each surface keeps its own `lastAppliedSeq`,
+      // so they dedup independently.
+      let deliveredToAny = false
+      for (const contextKey of Array.from(routes)) {
+        // Seq dedup: skip envelopes already accounted for by a snapshot or a
+        // prior delivery. snapshot.event_seq sets the lower bound; subsequent
+        // envelopes with seq <= lastAppliedSeq are no-op duplicates.
+        const conn = storeRef.current.connections.get(contextKey)
+        if (conn && envelope.seq <= conn.lastAppliedSeq) {
+          continue
+        }
+        // Touch activity on every incoming event
+        lastActivityRef.current.set(contextKey, Date.now())
+        // `deliveredToAny` doubles as "some surface already ran this
+        // envelope's user-facing effects", so the sound / OS notification /
+        // alert fire once no matter how many surfaces are watching.
+        handleMappedEventRef.current(contextKey, envelope, deliveredToAny)
+        deliveredToAny = true
+
+        // Advance lastAppliedSeq after the event's effects have dispatched.
+        // EVENT_APPLIED is idempotent (only advances if higher).
+        dispatch({
+          type: "EVENT_APPLIED",
+          contextKey,
+          seq: envelope.seq,
+        })
+      }
+
+      // Fan out to JS-level subscribers (e.g. ConversationDetailPanel's
+      // background turn_complete handler). Runs AFTER the reducer dispatches
+      // and AFTER seq dedup, so subscribers see a consistent, deduped stream.
+      // Unmapped events return early above and never reach here. Fired ONCE
+      // per envelope no matter how many surfaces routed it — these subscribers
+      // are keyed by connection, not by contextKey, and double-delivery would
+      // e.g. re-register a delegation binding. One bad subscriber must not kill
+      // the others — wrap each call in try/catch.
+      if (!deliveredToAny) return
+      for (const ref of eventSubscribersRef.current) {
+        try {
+          ref.current(envelope)
+        } catch (err) {
+          console.error("[acp-context] subscriber threw:", err)
+        }
+      }
+    })
+      .then((fn) => {
+        if (cancelled) {
+          fn()
+        } else {
+          unlisten = fn
+          listenerReadyRef.current = true
+          resolveListenerReadyWaiters()
+        }
+      })
+      .catch(() => {
+        listenerReadyRef.current = true
+        resolveListenerReadyWaiters()
+      })
 
     return () => {
       cancelled = true
-      // Reject waiters — never resolve when the listener is already torn down.
-      if (listenerPhaseRef.current !== "ready") {
-        settleListenerWaiters("cancelled")
-      } else {
-        listenerPhaseRef.current = "cancelled"
-      }
-      unsubDesktop?.()
-      eventIngestorRef.current?.dispose()
-      eventIngestorRef.current = null
+      listenerReadyRef.current = false
+      resolveListenerReadyWaiters()
+      unlisten?.()
     }
-  }, [bufferUnmappedEvent, settleListenerWaiters])
+    // Every dep here is stable for the component's life — each is either a
+    // `useCallback(..., [])` or, in `dispatch`'s case, a `useCallback` whose
+    // own deps are all `useCallback(..., [])` — so the subscription is
+    // registered once per mount and torn down only on unmount. The event
+    // handler deliberately isn't a dep; it's reached through
+    // `handleMappedEventRef` so a changing closure can't churn the listener.
+  }, [bufferUnmappedEvent, dispatch, resolveListenerReadyWaiters])
 
   // Drop every armed window on unmount. Its own effect, because the listener
   // effect above returns early on web / remote-desktop transports — before it
@@ -12828,38 +7689,48 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   // under a test runner it outlives the test that armed it.
   useEffect(() => discardStreamingQueues, [discardStreamingQueues])
 
-  useEffect(() => {
-    const timers = gapRecoveryTimersRef.current
-    return () => {
-      for (const timer of timers.values()) {
-        if (timer != null) clearTimeout(timer)
-      }
-      timers.clear()
-    }
-  }, [])
-
+  /**
+   * Ask the backend whether it still holds a live connection under this id.
+   * `acp_touch_connection` answers `false` for BOTH "unknown id" and "already
+   * terminal", which is exactly the question. A transport failure is
+   * inconclusive, so it counts as alive — a flaky IPC must never settle a
+   * healthy streaming session.
+   */
   const isConnectionLiveOnBackend = useCallback(
     async (connectionId: string): Promise<boolean> => {
       try {
         return await acpTouchConnection(connectionId)
       } catch {
-        // A transport failure is inconclusive and must not settle a live session.
         return true
       }
     },
     []
   )
 
+  /**
+   * Settle a ConnectionState whose backend connection is gone but whose
+   * terminal event never arrived.
+   *
+   * Without this the entry is IMMORTAL: `prompting` / `connecting` are skipped
+   * by the idle sweep and (previously) by the keepalive touch, `connect()` and
+   * `handleFocus` only act on `disconnected`/`error`, and `cancel()` swallows
+   * the backend's "connection not found" — so the tab shows "responding" with a
+   * dead Stop button until the app restarts. Flipping to `disconnected` (rather
+   * than dropping the entry) keeps the agent/session identity around, so the
+   * composer's Reconnect and the next `connect()` resume this session instead
+   * of starting a new one.
+   *
+   * No-op unless the entry still points at THIS connection, so a settle racing
+   * a re-spawn can't knock out the replacement.
+   */
   const markConnectionGone = useCallback(
     (contextKey: string, connectionId: string): boolean => {
       const conn = storeRef.current.connections.get(contextKey)
       if (!conn || conn.connectionId !== connectionId) return false
       if (conn.status === "disconnected" || conn.status === "error")
         return false
+      releaseConnectionRoute(connectionId, contextKey)
       teardownAttachSubscription(contextKey)
-      if (reverseMapRef.current.get(connectionId)?.has(contextKey)) {
-        releaseConnectionRoute(connectionId, contextKey)
-      }
       pendingUnmappedEventsRef.current.delete(connectionId)
       // Land what is still coalescing while the turn is still `prompting`.
       // The status change below is dispatched directly rather than through the
@@ -12873,7 +7744,12 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       dispatch({ type: "STATUS_CHANGED", contextKey, status: "disconnected" })
       return true
     },
-    [dispatch, flushStreamingQueue, teardownAttachSubscription]
+    [
+      dispatch,
+      flushStreamingQueue,
+      releaseConnectionRoute,
+      teardownAttachSubscription,
+    ]
   )
 
   // ── Backend keepalive + liveness reconciliation timer ──
@@ -12883,470 +7759,57 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   // backing visible tabs whenever the user was just reading without
   // sending — forcing them to re-spawn the agent on next message.
   // Touching only bumps last_activity_at; it does not emit any event.
+  //
+  // The touch doubles as a liveness probe, and every non-terminal state is
+  // probed — not just `connected`. A `prompting` entry whose terminal event
+  // went missing is otherwise unreachable: no sweep re-checks it and
+  // `connect()` treats it as already connected, so the tab sits on
+  // "responding" with a dead Stop button. `false` means the backend has no
+  // live connection under that id, which is exactly the condition to settle.
   useEffect(() => {
+    const pending = new Map<string, Set<string>>()
+    let disposed = false
     const timer = setInterval(() => {
       const currentActiveKey = storeRef.current.activeKey
       const currentOpenTabKeys = heldOpenKeys()
       const seen = new Set<string>()
       const toTouch: { contextKey: string; connectionId: string }[] = []
       const consider = (contextKey: string) => {
-        const canonical = canonicalKey(contextKey)
-        if (seen.has(canonical)) return
-        seen.add(canonical)
-        const conn = storeRef.current.connections.get(canonical)
+        if (seen.has(contextKey)) return
+        seen.add(contextKey)
+        const conn = storeRef.current.connections.get(contextKey)
         if (!conn) return
         if (conn.status === "disconnected" || conn.status === "error") return
+        // Broker-owned children come and go on the parent's schedule and are
+        // released by `detachDelegationChild`; settling one here would fight
+        // that lifecycle.
         if (conn.isDelegationChild) return
-        // Broker-owned roots fence legacy `touch()` so it cannot bump idle
-        // activity. A false result is that fence, not proof the ACP child
-        // exited. Marking the owner gone detaches the shared subscription
-        // and `syncSharedHeartbeat` stops, so the 90s client lease expires
-        // while the process stays up — including after a turn returns to
-        // `connected`. Shared liveness is the lease ping plus WS detach.
-        if (conn.sharedSession) return
-        toTouch.push({ contextKey: canonical, connectionId: conn.connectionId })
+        toTouch.push({ contextKey, connectionId: conn.connectionId })
       }
       if (currentActiveKey) consider(currentActiveKey)
       for (const contextKey of currentOpenTabKeys) consider(contextKey)
       for (const { contextKey, connectionId } of toTouch) {
-        void isConnectionLiveOnBackend(connectionId).then((live) => {
-          if (!live) markConnectionGone(contextKey, connectionId)
-        })
+        // A slow IPC must not leave another unresolved probe on every tick.
+        const contexts = pending.get(connectionId) ?? new Set<string>()
+        if (contexts.has(contextKey)) continue
+        contexts.add(contextKey)
+        pending.set(connectionId, contexts)
+        void isConnectionLiveOnBackend(connectionId)
+          .then((live) => {
+            if (!disposed && !live) markConnectionGone(contextKey, connectionId)
+          })
+          .finally(() => {
+            contexts.delete(contextKey)
+            if (contexts.size === 0) pending.delete(connectionId)
+          })
       }
     }, CONNECTION_KEEPALIVE_INTERVAL_MS)
 
-    return () => clearInterval(timer)
-  }, [
-    canonicalKey,
-    heldOpenKeys,
-    isConnectionLiveOnBackend,
-    markConnectionGone,
-  ])
-
-  // Pop-out: register release / claim / reclaim so orchestration and detached
-  // bootstrap can transfer ownership without acpDisconnect. Cleared on unmount.
-  // Released owner snapshots are kept per (conversationId, operationId) so
-  // abort/compensation can reclaim as owner without a second acpConnect.
-  const releasedForReclaimRef = useRef(
-    new Map<
-      string,
-      Array<{
-        contextKey: string
-        connectionId: string
-        agentType: AgentType
-        workingDir: string | null
-        conversationId: number
-        ownershipGeneration: number | null
-        ownerOperationId: string | null
-        ownerWindowLabel: string | null
-      }>
-    >()
-  )
-
-  useEffect(() => {
-    const releaseKey = (conversationId: number, operationId: string) =>
-      `${conversationId}:${operationId}`
-
-    registerPopoutAcpBridge({
-      releaseConnectionWithoutDisconnect: (conversationId, operationId) => {
-        const store = storeRef.current
-        const snapshot: Array<{
-          contextKey: string
-          connectionId: string
-          agentType: AgentType
-          workingDir: string | null
-          conversationId: number
-          ownershipGeneration: number | null
-          ownerOperationId: string | null
-          ownerWindowLabel: string | null
-        }> = []
-        for (const [contextKey, conn] of store.connections) {
-          if (conn.conversationId !== conversationId) continue
-          if (conn.isDelegationChild || conn.isViewer) continue
-          snapshot.push({
-            contextKey,
-            connectionId: conn.connectionId,
-            agentType: conn.agentType,
-            workingDir: conn.workingDir,
-            conversationId,
-            ownershipGeneration: conn.ownershipGeneration ?? null,
-            ownerOperationId: conn.ownerOperationId ?? operationId,
-            ownerWindowLabel: conn.ownerWindowLabel ?? "main",
-          })
-          // Viewer-style teardown: drop local tracking only.
-          teardownAttachSubscription(contextKey)
-          reverseMapRef.current.delete(conn.connectionId)
-          pendingUnmappedEventsRef.current.delete(conn.connectionId)
-          lastActivityRef.current.delete(contextKey)
-          clearAliasesPointingTo(contextKey)
-          if (conn.connectionId !== contextKey) {
-            clearAliasesPointingTo(conn.connectionId)
-          }
-          dispatch({ type: "CONNECTION_REMOVED", contextKey })
-        }
-        if (snapshot.length > 0) {
-          releasedForReclaimRef.current.set(
-            releaseKey(conversationId, operationId),
-            snapshot
-          )
-        }
-      },
-      releaseWebOwnerAttach: async (conversationId) => {
-        if (conversationId <= 0) return
-        const abandon: string[] = []
-        const inflight = inflightConnectRequestsRef.current
-        for (const [contextKey, request] of inflight) {
-          if (request.conversationId === conversationId) {
-            abandon.push(contextKey)
-          }
-        }
-        const pending = pendingConnectRequestsRef.current
-        for (const [contextKey, request] of pending) {
-          if (request.conversationId === conversationId) {
-            abandon.push(contextKey)
-          }
-        }
-        for (const contextKey of abandon) {
-          abandonedKeysRef.current.add(contextKey)
-          pending.delete(contextKey)
-        }
-        const releases: Promise<void>[] = []
-        const entries = [...storeRef.current.connections]
-        for (const [contextKey, conn] of entries) {
-          if (conn.conversationId !== conversationId) continue
-          if (conn.isDelegationChild) continue
-          const shared = conn.sharedSession
-          teardownAttachSubscription(contextKey)
-          reverseMapRef.current.delete(conn.connectionId)
-          pendingUnmappedEventsRef.current.delete(conn.connectionId)
-          lastActivityRef.current.delete(contextKey)
-          clearAliasesPointingTo(contextKey)
-          if (conn.connectionId !== contextKey) {
-            clearAliasesPointingTo(conn.connectionId)
-          }
-          // Lease only. Terminating or acpDisconnect would kill the agent
-          // the pop-out is about to own.
-          if (shared && !conn.isViewer) {
-            releases.push(
-              acpReleaseLease(
-                conn.connectionId,
-                shared.generation,
-                shared.leaseId
-              ).catch(() => {})
-            )
-          }
-          dispatch({ type: "CONNECTION_REMOVED", contextKey })
-        }
-        await Promise.all(releases)
-      },
-      hasReleasedForReclaim: (conversationId, operationId) => {
-        const snap = releasedForReclaimRef.current.get(
-          releaseKey(conversationId, operationId)
-        )
-        return Array.isArray(snap) && snap.length > 0
-      },
-      reclaimAfterAbort: async (conversationId, operationId, lease) => {
-        const key = releaseKey(conversationId, operationId)
-        const snapshot = releasedForReclaimRef.current.get(key)
-        releasedForReclaimRef.current.delete(key)
-
-        // Prefer an explicit post-reverse lease (operationId + new generation
-        // stamped by reverse rebind) over the pre-transfer release snapshot.
-        const adoptFromLease = (fallback: {
-          ownershipGeneration: number | null
-          ownerOperationId: string | null
-          ownerWindowLabel: string | null
-        }) => ({
-          ownershipGeneration:
-            lease?.ownershipGeneration !== undefined
-              ? lease.ownershipGeneration
-              : fallback.ownershipGeneration,
-          ownerOperationId:
-            lease?.ownershipGeneration !== undefined
-              ? operationId
-              : (fallback.ownerOperationId ?? operationId),
-          ownerWindowLabel:
-            lease?.ownerWindowLabel !== undefined &&
-            lease.ownerWindowLabel !== null
-              ? lease.ownerWindowLabel
-              : (fallback.ownerWindowLabel ?? "main"),
-        })
-
-        if (!snapshot?.length) {
-          // Pre-ready abort: main never released. Refresh lease in place on
-          // existing owner entries — never invent CONNECTION_CREATED.
-          let refreshed = 0
-          if (
-            lease?.ownershipGeneration != null &&
-            Number.isFinite(lease.ownershipGeneration)
-          ) {
-            for (const [contextKey, conn] of storeRef.current.connections) {
-              if (conn.conversationId !== conversationId) continue
-              if (conn.isDelegationChild || conn.isViewer) continue
-              dispatch({
-                type: "OWNERSHIP_LEASE_UPDATED",
-                contextKey,
-                ...adoptFromLease({
-                  ownershipGeneration: conn.ownershipGeneration ?? null,
-                  ownerOperationId: conn.ownerOperationId ?? null,
-                  ownerWindowLabel: conn.ownerWindowLabel ?? null,
-                }),
-              })
-              refreshed += 1
-            }
-          }
-          // Map empty + no releasedForReclaim snapshot: cannot adopt a reverse
-          // lease. Fail so compensate keeps the transfer fence (do not report
-          // success with zero UI owners).
-          if (
-            refreshed === 0 &&
-            lease?.ownershipGeneration != null &&
-            Number.isFinite(lease.ownershipGeneration)
-          ) {
-            throw new Error(
-              "reclaim_failed: no main owner entry or releasedForReclaim snapshot"
-            )
-          }
-          return
-        }
-
-        for (const entry of snapshot) {
-          const {
-            contextKey,
-            connectionId,
-            agentType,
-            workingDir,
-            ownershipGeneration,
-            ownerOperationId,
-            ownerWindowLabel,
-          } = entry
-          const existing = storeRef.current.connections.get(contextKey)
-          if (
-            existing &&
-            existing.connectionId === connectionId &&
-            !existing.isViewer
-          ) {
-            // Already owning this connection — refresh lease, keep live.
-            dispatch({
-              type: "OWNERSHIP_LEASE_UPDATED",
-              contextKey,
-              ...adoptFromLease({
-                ownershipGeneration: ownershipGeneration ?? null,
-                ownerOperationId: ownerOperationId ?? null,
-                ownerWindowLabel: ownerWindowLabel ?? null,
-              }),
-            })
-            continue
-          }
-          if (existing) {
-            teardownAttachSubscription(contextKey)
-            reverseMapRef.current.delete(existing.connectionId)
-            pendingUnmappedEventsRef.current.delete(existing.connectionId)
-            lastActivityRef.current.delete(contextKey)
-            clearAliasesPointingTo(contextKey)
-            if (existing.connectionId !== contextKey) {
-              clearAliasesPointingTo(existing.connectionId)
-            }
-            dispatch({ type: "CONNECTION_REMOVED", contextKey })
-          }
-          // Prove the backend connection is still live BEFORE publishing a
-          // local owner. Ok(None)/failure → ConnectionGone (no dead owner).
-          let snapshotPayload: Awaited<
-            ReturnType<typeof acpGetSessionSnapshot>
-          > = null
-          try {
-            snapshotPayload = await acpGetSessionSnapshot(connectionId)
-          } catch (e) {
-            console.warn(
-              "[acp-context] reclaimAfterAbort snapshot failed for",
-              connectionId,
-              e
-            )
-            throw new Error("connection_gone")
-          }
-          if (!snapshotPayload) {
-            throw new Error("connection_gone")
-          }
-
-          // Re-attach as owner for the still-live backend connection.
-          // Without the reverse-lease override, a second failed handoff would
-          // restore a stale operationId and later disconnect_if_owner no-ops.
-          const adoptedLease = adoptFromLease({
-            ownershipGeneration: ownershipGeneration ?? null,
-            ownerOperationId: ownerOperationId ?? null,
-            ownerWindowLabel: ownerWindowLabel ?? null,
-          })
-          dispatch({
-            type: "CONNECTION_CREATED",
-            contextKey,
-            connectionId,
-            agentType,
-            workingDir: workingDir ?? null,
-            isViewer: false,
-            conversationId,
-            ...adoptedLease,
-          })
-          lastActivityRef.current.set(contextKey, Date.now())
-
-          const stream = getEventStream()
-          if (stream) {
-            setupAttachSubscription(contextKey, connectionId, undefined)
-            bindConnectionRoute(connectionId, contextKey)
-            continue
-          }
-
-          const patch = presentSnapshotPatchRef.current(
-            contextKey,
-            denormalizeSnapshot(snapshotPayload)
-          )
-          if (
-            storeRef.current.connections.get(contextKey)?.connectionId !==
-            connectionId
-          ) {
-            continue
-          }
-          dispatch({ type: "HYDRATE_FROM_SNAPSHOT", contextKey, patch })
-          seedDelegationsFromSnapshot(
-            patch.connectionId,
-            patch.activeDelegations,
-            patch.eventSeq
-          )
-          bindConnectionRoute(connectionId, contextKey)
-          for (const env of consumeBufferedEvents(connectionId)) {
-            applyMappedEnvelope(contextKey, env)
-          }
-          flushStreamingQueue(contextKey)
-        }
-      },
-      claimConnectionOwnership: async (args) => {
-        // Cold: no live connection to claim — surface will connect later.
-        if (!args.connectionId) {
-          return {}
-        }
-        // Live takeover: attach as OWNER UI (not permanent viewer) under the
-        // detached context key. Rebind is performed by the page before claim
-        // (or generation is returned after). Must not spawn a second agent.
-        const {
-          connectionId,
-          contextKey,
-          agentType,
-          workingDir,
-          conversationId,
-          operationId,
-          ownershipGeneration,
-          ownerWindowLabel,
-        } = args
-        const lease = {
-          ownershipGeneration: ownershipGeneration ?? null,
-          ownerOperationId: operationId,
-          ownerWindowLabel:
-            ownerWindowLabel ?? `conversation-${conversationId}`,
-        }
-        const existing = storeRef.current.connections.get(contextKey)
-        if (
-          existing &&
-          existing.connectionId === connectionId &&
-          !existing.isViewer
-        ) {
-          // Already claimed as owner under this key — keep live state.
-          return {
-            connectionId,
-            ownershipGeneration:
-              ownershipGeneration ?? existing.ownershipGeneration ?? undefined,
-          }
-        }
-        // Drop any stale entry at this key first (viewer-style only).
-        if (existing) {
-          teardownAttachSubscription(contextKey)
-          reverseMapRef.current.delete(existing.connectionId)
-          pendingUnmappedEventsRef.current.delete(existing.connectionId)
-          lastActivityRef.current.delete(contextKey)
-          clearAliasesPointingTo(contextKey)
-          if (existing.connectionId !== contextKey) {
-            clearAliasesPointingTo(existing.connectionId)
-          }
-          dispatch({ type: "CONNECTION_REMOVED", contextKey })
-        }
-        dispatch({
-          type: "CONNECTION_CREATED",
-          contextKey,
-          connectionId,
-          agentType,
-          workingDir: workingDir ?? null,
-          isViewer: false,
-          conversationId,
-          ...lease,
-        })
-        lastActivityRef.current.set(contextKey, Date.now())
-
-        const stream = getEventStream()
-        if (stream) {
-          setupAttachSubscription(contextKey, connectionId, undefined)
-          return {
-            connectionId,
-            ownershipGeneration: ownershipGeneration ?? undefined,
-          }
-        }
-
-        // Desktop firehose: snapshot + reverse-map (same as viewer path, but
-        // owner so unmount disconnect uses incarnation CAS / can acpDisconnect).
-        let patch: import("@/lib/snapshot-denormalize").SnapshotPatch | null =
-          null
-        try {
-          const snapshot = await acpGetSessionSnapshot(connectionId)
-          if (snapshot) {
-            patch = presentSnapshotPatchRef.current(
-              contextKey,
-              denormalizeSnapshot(snapshot)
-            )
-          }
-        } catch (e) {
-          console.warn(
-            "[acp-context] claim ownership snapshot failed for",
-            connectionId,
-            e
-          )
-        }
-        if (
-          storeRef.current.connections.get(contextKey)?.connectionId !==
-          connectionId
-        ) {
-          return {
-            connectionId,
-            ownershipGeneration: ownershipGeneration ?? undefined,
-          }
-        }
-        if (patch) {
-          dispatch({ type: "HYDRATE_FROM_SNAPSHOT", contextKey, patch })
-          seedDelegationsFromSnapshot(
-            patch.connectionId,
-            patch.activeDelegations,
-            patch.eventSeq
-          )
-        }
-        bindConnectionRoute(connectionId, contextKey)
-        for (const env of consumeBufferedEvents(connectionId)) {
-          applyMappedEnvelope(contextKey, env)
-        }
-        flushStreamingQueue(contextKey)
-        return {
-          connectionId,
-          ownershipGeneration: ownershipGeneration ?? undefined,
-        }
-      },
-    })
     return () => {
-      registerPopoutAcpBridge(null)
+      disposed = true
+      clearInterval(timer)
     }
-  }, [
-    applyMappedEnvelope,
-    clearAliasesPointingTo,
-    consumeBufferedEvents,
-    dispatch,
-    seedDelegationsFromSnapshot,
-    setupAttachSubscription,
-    teardownAttachSubscription,
-  ])
+  }, [heldOpenKeys, isConnectionLiveOnBackend, markConnectionGone])
 
   // ── Idle sweep timer ──
   // Complements the backend keepalive: this sweep targets connections
@@ -13382,17 +7845,12 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         // would kill another client's agent. The viewer is torn down when its
         // tab unmounts (disconnect's isViewer branch detaches it).
         if (conn.isViewer) continue
-        // Pop-out transfer: main released ownership without disconnect;
-        // reaping here would kill the session the detached window just claimed.
-        if (
-          conn.conversationId != null &&
-          (isTransferringOut(conn.conversationId) ||
-            isFrontendDisconnectSuppressed(conn.conversationId))
-        ) {
-          continue
-        }
-        // Work a disconnect would destroy — background tasks, AIR tasks,
-        // Remote Control, or a running delegation (`isConnectionBusy`).
+        // Work a disconnect would destroy — launched-but-unresolved background
+        // work on either the watcher's count or the AIR task table, or Remote
+        // Control (see `isConnectionBusy`). The same gate the unmount and
+        // preview releases use, so the busy owner a closed tab left behind
+        // becomes reclaimable here once its work settles: the watcher's
+        // `outstanding: 0` or the task's terminal frame re-arms this sweep.
         if (isConnectionBusy(conn)) continue
         const lastActive = lastActivityRef.current.get(contextKey) ?? 0
         if (now - lastActive > CONNECTION_IDLE_TIMEOUT_MS) {
@@ -13404,48 +7862,40 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       }
 
       for (const { contextKey, connectionId } of toDisconnect) {
-        const leaseConn = storeRef.current.connections.get(contextKey)
-        if (leaseConn?.sharedSession) {
-          acpReleaseLease(
-            connectionId,
-            leaseConn.sharedSession.generation,
-            leaseConn.sharedSession.leaseId
-          ).catch(() => {})
-        } else {
-          acpDisconnect(
-            connectionId,
-            disconnectLeaseWithOrigin(
-              leaseConn ? leaseArgsForDisconnect(leaseConn) : null,
-              "idle_timeout"
+        void acpDisconnect(connectionId, true)
+          .catch((error: unknown) => isConnectionGoneError(error))
+          .then((released) => {
+            if (
+              released === false ||
+              storeRef.current.connections.get(contextKey)?.connectionId !==
+                connectionId
             )
-          ).catch(() => {})
-        }
-        reverseMapRef.current.delete(connectionId)
-        teardownAttachSubscription(contextKey)
-        lastActivityRef.current.delete(contextKey)
-        pendingUnmappedEventsRef.current.delete(connectionId)
-        clearAliasesPointingTo(contextKey)
-        if (connectionId !== contextKey) {
-          clearAliasesPointingTo(connectionId)
-        }
-        // Reclaimed for idleness, not closed: the tab is still open and its
-        // Reconnect button must resume this session, not start a new one.
-        captureIdentityBeforeRemoval(contextKey)
-        dispatch({ type: "CONNECTION_REMOVED", contextKey })
+              return
+            releaseConnectionRoute(connectionId, contextKey)
+            teardownAttachSubscription(contextKey)
+            lastActivityRef.current.delete(contextKey)
+            pendingUnmappedEventsRef.current.delete(connectionId)
+            // Reclaimed for idleness, not closed: the tab is still open and its
+            // Reconnect button must resume this session, not start a new one.
+            captureIdentityBeforeRemoval(contextKey)
+            dispatch({ type: "CONNECTION_REMOVED", contextKey })
+          })
+          .catch(() => {})
       }
     }, IDLE_SWEEP_INTERVAL_MS)
 
     return () => clearInterval(timer)
   }, [
     captureIdentityBeforeRemoval,
-    clearAliasesPointingTo,
     dispatch,
     heldOpenKeys,
+    releaseConnectionRoute,
     teardownAttachSubscription,
   ])
 
   // Disconnect every idle owned connection on unmount
   useEffect(() => {
+    const reverseMap = reverseMapRef.current
     const attachSubs = attachSubscriptionsRef.current
     const hydrationOwners = hydrationEchoOwnersRef.current
     const pendingConnectRequests = pendingConnectRequestsRef.current
@@ -13462,7 +7912,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       for (const owner of Array.from(hydrationOwners.values())) {
         owner.cancel()
       }
-      const reverseMap = reverseMapRef.current
       // A connection can be routed by several surfaces (see `reverseMapRef`);
       // tear it down at most once, only if at least one of them OWNS it, and
       // not while any owner still has work in flight.
@@ -13470,33 +7919,26 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         let owned = false
         let busy = false
         for (const contextKey of contextKeys) {
+          // Delegation-child entries are not real user-facing
+          // connections — the broker owns their backend lifecycle and
+          // will tear them down when the parent's delegation resolves.
+          // Calling acpDisconnect on them here would race the broker's
+          // own one-shot teardown and emit a benign-but-noisy "unknown
+          // connection" error from the backend.
           const conn = store.connections.get(contextKey)
           if (conn?.isDelegationChild) continue
+          // Viewers attach to a connection another client owns — never
+          // acpDisconnect it on our unmount. The attach-sub detach loop below
+          // releases our read-only subscription cleanly.
           if (conn?.isViewer) continue
-          if (
-            conn?.conversationId != null &&
-            (isTransferringOut(conn.conversationId) ||
-              isFrontendDisconnectSuppressed(conn.conversationId))
-          ) {
-            continue
-          }
-          if (conn?.sharedSession) {
-            acpReleaseLease(
-              conn.connectionId,
-              conn.sharedSession.generation,
-              conn.sharedSession.leaseId
-            ).catch(() => {})
-            continue
-          }
           owned = true
+          // Nobody asked to stop anything: the tree is going away under a live
+          // page (the i18n boot gate swaps it out while a new locale loads).
+          // A busy owner is left to the backend sweep, which spares it until
+          // its work settles — the same rule as a closed tab.
           if (conn && isConnectionBusy(conn)) busy = true
         }
-        if (owned && !busy) {
-          acpDisconnect(
-            connectionId,
-            disconnectLeaseWithOrigin(null, "provider_unmount")
-          ).catch(() => {})
-        }
+        if (owned && !busy) acpDisconnect(connectionId, true).catch(() => {})
       }
       for (const [, sub] of attachSubs) {
         try {
@@ -13562,105 +8004,32 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   // the discovered `event_seq` as a cursor could yield only a post-cursor
   // replay and miss all earlier live state. Reconnects re-attach with the
   // running `lastAppliedSeq` (see `setupAttachSubscription.onDetached`).
-  // Returns false only when desktop snapshot lookup confirms the backend
-  // connection is gone, allowing the caller to fall through and spawn.
-  const releaseObserverAlias = useCallback(
-    (alias: string): string | null => {
-      const canonical = observerAliasesRef.current.get(alias)
-      if (!canonical) return null
-      observerAliasesRef.current.delete(alias)
-      liveSinksRef.current.delete(alias)
-      notifyKeyListeners(alias)
-
-      const hasOtherAlias = aliasKeysFor(canonical).length > 0
-      const conn = storeRef.current.connections.get(canonical)
-      if (!hasOtherAlias && conn?.isViewer && !conn.isDelegationChild) {
-        teardownAttachSubscription(canonical)
-        reverseMapRef.current.delete(conn.connectionId)
-        pendingUnmappedEventsRef.current.delete(conn.connectionId)
-        lastActivityRef.current.delete(canonical)
-        dispatch({ type: "CONNECTION_REMOVED", contextKey: canonical })
-      }
-      return canonical
-    },
-    [aliasKeysFor, dispatch, notifyKeyListeners, teardownAttachSubscription]
-  )
-
-  const bindObserverAlias = useCallback(
-    (
-      alias: string,
-      connectionId: string,
-      agentType: AgentType,
-      workingDir: string | null,
-      conversationId: number | null
-    ) => {
-      const previous = observerAliasesRef.current.get(alias)
-      if (previous && previous !== connectionId) releaseObserverAlias(alias)
-      observerAliasesRef.current.set(alias, connectionId)
-
-      const existing = storeRef.current.connections.get(connectionId)
-      if (existing) {
-        dispatch({
-          type: "OBSERVER_METADATA_MERGED",
-          contextKey: connectionId,
-          conversationId,
-          workingDir,
-        })
-      } else {
-        dispatch({
-          type: "CONNECTION_CREATED",
-          contextKey: connectionId,
-          connectionId,
-          agentType,
-          workingDir,
-          isViewer: true,
-          conversationId,
-        })
-      }
-      notifyKeyListeners(alias)
-    },
-    [dispatch, notifyKeyListeners, releaseObserverAlias]
-  )
-
+  //
+  // Returns `false` when the connection turned out to be already gone, so the
+  // caller can fall through and spawn/own one instead of leaving a viewer
+  // attached to nothing.
   const connectAsViewer = useCallback(
     async (
       contextKey: string,
       connectionId: string,
       agentType: AgentType,
-      workingDir: string | null,
-      conversationId: number | null,
-      reconnectMode: "resume" | "cold" = "resume"
+      workingDir: string | null
     ): Promise<boolean> => {
-      bindObserverAlias(
+      dispatch({
+        type: "CONNECTION_CREATED",
         contextKey,
         connectionId,
         agentType,
         workingDir,
-        conversationId
-      )
-      lastActivityRef.current.set(connectionId, Date.now())
+        isViewer: true,
+      })
+      lastActivityRef.current.set(contextKey, Date.now())
 
       const stream = getEventStream()
       if (stream) {
         // Web / remote: the per-connection WS attach delivers snapshot +
-        // replay + live events atomically over the same socket. One
-        // subscription per backend connectionId. Cold observers replace any
-        // prior resume subscription (e.g. parent DELEGATION_CHILD_ATTACH)
-        // so reconnect always requests a full snapshot.
-        if (
-          reconnectMode === "cold" &&
-          attachSubscriptionsRef.current.has(connectionId)
-        ) {
-          teardownAttachSubscription(connectionId)
-        }
-        if (!attachSubscriptionsRef.current.has(connectionId)) {
-          setupAttachSubscription(
-            connectionId,
-            connectionId,
-            undefined,
-            reconnectMode
-          )
-        }
+        // replay + live events atomically over the same socket.
+        setupAttachSubscription(contextKey, connectionId, undefined)
         return true
       }
 
@@ -13673,22 +8042,17 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       const backlog = beginHydrationEchoes(contextKey, connectionId)
       let patch: import("@/lib/snapshot-denormalize").SnapshotPatch | null =
         null
+      // `null` (as opposed to a thrown error) is the backend saying it holds no
+      // state under this id — i.e. the connection is definitively gone, not
+      // merely unreachable.
       let connectionGone = false
       try {
         const snapshot = await Promise.race([
           acpGetSessionSnapshot(connectionId),
           backlog.cancelledSnapshot,
         ])
-        // A closed tab or an unmounted provider cancels the wait. Do not
-        // denormalize a snapshot nobody is still watching.
-        if (
-          backlog.cancelled ||
-          observerAliasesRef.current.get(contextKey) !== connectionId
-        ) {
-          backlog.stop()
-          return true
-        }
-        if (snapshot) patch = denormalizeSnapshot(snapshot)
+        if (snapshot && !backlog.cancelled)
+          patch = denormalizeSnapshot(snapshot)
         else connectionGone = true
       } catch (e) {
         console.warn(
@@ -13704,62 +8068,50 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       // holds THIS viewer connection BEFORE applying the snapshot, seeding
       // delegations, or installing firehose routing — otherwise we'd hydrate /
       // seed child streams / route for a viewer no one is watching anymore.
-      if (observerAliasesRef.current.get(contextKey) !== connectionId) {
+      if (
+        storeRef.current.connections.get(contextKey)?.connectionId !==
+        connectionId
+      ) {
         return true
       }
       if (connectionGone) {
-        releaseObserverAlias(contextKey)
+        // The owner tore the connection down between discovery and this
+        // snapshot. That window is small but routinely hit: a work-task run
+        // disconnects within milliseconds of `TurnComplete`. Attaching anyway
+        // would strand the tab on `connecting` FOREVER — no event can arrive on
+        // a dead id, the idle sweep skips viewers, and `connect()` refuses to
+        // retry any entry that isn't `disconnected`/`error`. Drop the stillborn
+        // viewer and tell the caller to spawn/own instead.
+        releaseConnectionRoute(connectionId, contextKey)
         pendingUnmappedEventsRef.current.delete(connectionId)
-        lastActivityRef.current.delete(connectionId)
+        lastActivityRef.current.delete(contextKey)
+        dispatch({ type: "CONNECTION_REMOVED", contextKey })
         return false
       }
       if (patch) {
-        const hydrated = presentSnapshotPatchRef.current(connectionId, patch)
-        const leftoverRuntimeIds = leftoverLiveRuntimeIdsForHydrate(
-          storeRef.current.connections.get(connectionId),
-          hydrated
-        )
         dispatch({
           type: "HYDRATE_FROM_SNAPSHOT",
-          contextKey: connectionId,
-          patch: hydrated,
+          contextKey,
+          patch: presentSnapshotPatchRef.current(contextKey, patch),
         })
         seedDelegationsFromSnapshot(
           patch.connectionId,
           patch.activeDelegations,
           patch.eventSeq
         )
-        recoverAfterSnapshotHydrate(connectionId, patch, {
-          isInitialColdHydrate: true,
-          recoverBackgroundDetail: (patch.backgroundDetailRevision ?? 0) > 0,
-          resetBackgroundTranscript:
-            (patch.backgroundTranscriptGeneration ?? 0) > 0,
-          leftoverRuntimeIds,
-        })
       }
-      // Viewer state lives under the backend connection id. The desktop
-      // ingestor commits to the first reverse-map key, so the canonical id
-      // has to be registered before this tab's alias.
-      bindConnectionRoute(connectionId, connectionId)
-      if (contextKey !== connectionId) {
-        bindConnectionRoute(connectionId, contextKey)
-      }
+      bindConnectionRoute(connectionId, contextKey)
       applyHydrationBacklog(contextKey, connectionId, backlog.echoes)
-      flushStreamingQueue(connectionId)
       return true
     },
     [
       applyHydrationBacklog,
-      applyMappedEnvelope,
       beginHydrationEchoes,
       bindConnectionRoute,
-      bindObserverAlias,
       dispatch,
-      recoverAfterSnapshotHydrate,
-      releaseObserverAlias,
+      releaseConnectionRoute,
       seedDelegationsFromSnapshot,
       setupAttachSubscription,
-      teardownAttachSubscription,
     ]
   )
 
@@ -13769,59 +8121,28 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       agentType: AgentType,
       workingDir?: string,
       sessionId?: string,
-      conversationId?: number,
-      delegationRouteOverride?: DelegationRoutePolicy | null,
-      ownerOperationId?: string | null,
-      intent: ConnectionIntent = "own_or_observe",
-      retryObserverDiscovery = false
+      conversationId?: number
     ) => {
-      const remembered = lastConnectParamsRef.current.get(contextKey)
-      const launchIdentityChanged =
-        remembered != null &&
-        (remembered.agentType !== agentType ||
-          (remembered.workingDir ?? null) !== (workingDir ?? null))
       const request: ConnectRequest = {
         agentType,
         workingDir,
-        sessionId:
-          sessionId ??
-          (launchIdentityChanged ? undefined : remembered?.sessionId),
-        conversationId:
-          conversationId ??
-          (launchIdentityChanged ? undefined : remembered?.conversationId),
-        delegationRouteOverride,
-        ownerOperationId: ownerOperationId ?? null,
-        intent,
-        retryObserverDiscovery,
-        sharedRequestId: launchIdentityChanged
-          ? newSharedRequestId()
-          : (remembered?.sharedRequestId ?? newSharedRequestId()),
-        retryFailedGeneration: launchIdentityChanged
-          ? undefined
-          : remembered?.retryFailedGeneration,
-        sharedReconnect: launchIdentityChanged
-          ? undefined
-          : remembered?.sharedReconnect,
+        sessionId,
+        conversationId,
       }
       // Remember BEFORE the in-flight early return and before the preflight can
       // throw: a connect that never produced a store entry is precisely when
       // `reconnect()` has nothing else to go on.
       lastConnectParamsRef.current.set(contextKey, request)
+      connectAttemptsRef.current.set(
+        contextKey,
+        (connectAttemptsRef.current.get(contextKey) ?? 0) + 1
+      )
       if (connectingKeysRef.current.has(contextKey)) {
         // Parked: the call in flight runs this next, unless a newer request
         // replaces it first. The surface is waiting on THIS request from now
         // on, so it is what the pending marker names — a draft that switched
         // agents mid-connect shows the agent picked last, not the one it left.
         pendingConnectRequestsRef.current.set(contextKey, request)
-        // Only cancel in-flight observer/handoff delays when the queued request
-        // supersedes the current attempt. An identical reconnect must not abort
-        // mid-settle or the tab can strand with neither observer nor owner.
-        const inflight = inflightConnectRequestsRef.current.get(contextKey)
-        if (!inflight || !sameConnectRequest(inflight, request)) {
-          cancelObserverDelay(contextKey)
-          // Intent/param change also drops any already-queued re-entry microtask.
-          cancelHandoffReentry(contextKey)
-        }
         setConnectPending(contextKey, {
           agentType,
           workingDir: workingDir ?? null,
@@ -13830,79 +8151,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         return
       }
       connectingKeysRef.current.add(contextKey)
-      inflightConnectRequestsRef.current.set(contextKey, request)
-      // A fresh connect supersedes any prior handoff re-entry watcher / queued
-      // re-entry microtask for this tab — the current attempt owns scheduling.
-      clearHandoffWatcher(contextKey)
-
-      const isConnectAbandonedOrSuperseded = (
-        key: string,
-        activeRequest: ConnectRequest
-      ): boolean => {
-        if (abandonedKeysRef.current.has(key)) return true
-        const queued = pendingConnectRequestsRef.current.get(key)
-        return queued != null && !sameConnectRequest(queued, activeRequest)
-      }
-
-      const reattachHandoffObserver = async (
-        handoffKey: string,
-        brokerConnectionId: string,
-        handoffAgentType: AgentType,
-        handoffWorkingDir: string | null,
-        handoffConversationId: number,
-        handoffRequest: ConnectRequest
-      ): Promise<void> => {
-        // Re-check after any prior await (discovery failure path) so disconnect
-        // / intent supersession cannot reattach a dead or replaced request.
-        if (isConnectAbandonedOrSuperseded(handoffKey, handoffRequest)) return
-        await connectAsViewer(
-          handoffKey,
-          brokerConnectionId,
-          handoffAgentType,
-          handoffWorkingDir,
-          handoffConversationId,
-          "resume"
-        )
-        if (isConnectAbandonedOrSuperseded(handoffKey, handoffRequest)) return
-        scheduleOwnOrObserveOnBrokerRemoved(
-          handoffKey,
-          brokerConnectionId,
-          handoffRequest
-        )
-      }
-
-      /**
-       * After handoff discovery confirms the broker is gone (`null`), drop any
-       * leftover connectionId-keyed entry that `releaseObserverAlias` retained
-       * because `isDelegationChild` was still set (e.g. 2s post-detach grace).
-       * Without this, orphan rescue re-binds the dead broker as a viewer and
-       * the terminal child never proceeds to owner `acpConnect`.
-       */
-      const dropReleasedHandoffBrokerEntry = (
-        brokerConnectionId: string
-      ): void => {
-        const conn = storeRef.current.connections.get(brokerConnectionId)
-        if (!conn) return
-        // Only non-owning leftovers; never tear down a true local owner.
-        if (!conn.isViewer && !conn.isDelegationChild) return
-        // Other tabs may still observe the same canonical connection.
-        if (aliasKeysFor(brokerConnectionId).length > 0) return
-        teardownAttachSubscription(brokerConnectionId)
-        reverseMapRef.current.delete(conn.connectionId)
-        pendingUnmappedEventsRef.current.delete(conn.connectionId)
-        lastActivityRef.current.delete(brokerConnectionId)
-        if (conn.connectionId !== brokerConnectionId) {
-          lastActivityRef.current.delete(conn.connectionId)
-        }
-        clearAliasesPointingTo(brokerConnectionId)
-        if (conn.connectionId !== brokerConnectionId) {
-          clearAliasesPointingTo(conn.connectionId)
-        }
-        dispatch({
-          type: "CONNECTION_REMOVED",
-          contextKey: brokerConnectionId,
-        })
-      }
       // Reactive twin of `connectingKeysRef` (a plain ref nothing can observe).
       // Published BEFORE the first await so the establishment leg — which for a
       // historical session is the whole multi-second resume — reads as
@@ -13931,325 +8179,11 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         notifyConnectError(contextKey, info)
       }
 
+      // Declared outside the try so the catch below can still tell whether this
+      // agent is an ACP adapter when picking its "not installed" wording.
       let configuredAgent: AcpAgentStatus | null = null
+
       try {
-        // Web and remote-desktop roots are broker-owned. A non-null event
-        // stream is the transport capability boundary; pure Tauri continues
-        // through the legacy owner/viewer path below.
-        if (
-          intent === "own_or_observe" &&
-          getEventStream() !== null &&
-          (!getTransport().isDesktop() || isRemoteDesktopMode())
-        ) {
-          const nextWorkingDir = workingDir ?? null
-          const existing = storeRef.current.connections.get(contextKey)
-          if (
-            existing &&
-            existing.sharedSession &&
-            existing.agentType === agentType &&
-            existing.workingDir === nextWorkingDir &&
-            existing.status !== "disconnected" &&
-            existing.status !== "error"
-          ) {
-            // The store can still hold a lease after the WS subscription was
-            // dropped (attach error, missed reattach). Put that binding back
-            // on the socket explicitly — do not wait for a later caller that
-            // only copies `sharedSession` when the argument was omitted.
-            const binding = {
-              generation: existing.sharedSession.generation,
-              leaseId: existing.sharedSession.leaseId,
-            }
-            const retry = attachRetryRef.current.get(contextKey)
-            const hasLiveSharedAttach =
-              attachSubscriptionsRef.current.has(contextKey) &&
-              retry?.shared?.generation === binding.generation &&
-              retry?.shared?.leaseId === binding.leaseId
-            if (!hasLiveSharedAttach) {
-              const sinceSeq =
-                existing.lastAppliedSeq > 0
-                  ? existing.lastAppliedSeq
-                  : undefined
-              dispatch({ type: "CLEAR_ATTACH_ERROR", contextKey })
-              teardownAttachSubscription(contextKey)
-              setupAttachSubscription(
-                contextKey,
-                existing.connectionId,
-                sinceSeq,
-                "resume",
-                binding
-              )
-            }
-            return
-          }
-          if (existing) {
-            teardownAttachSubscription(contextKey)
-            if (existing.sharedSession) {
-              acpReleaseLease(
-                existing.connectionId,
-                existing.sharedSession.generation,
-                existing.sharedSession.leaseId
-              ).catch(() => {})
-            }
-            dispatch({ type: "CONNECTION_REMOVED", contextKey })
-          }
-          const prefs = getSavedPrefsForConnect(agentType)
-          const attachWith = (connectRequest: ConnectRequest) => {
-            const identity = getSharedClientIdentity(
-              connectRequest.sharedRequestId
-            )
-            return acpConnectOrAttach({
-              conversationId: conversationId ?? null,
-              agentType,
-              workingDir: nextWorkingDir,
-              externalSessionId: sessionId ?? null,
-              delegationRouteOverride: delegationRouteOverride ?? null,
-              preferredModeId: prefs.modeId,
-              preferredConfigValues: prefs.configValues,
-              deviceId: identity.deviceId,
-              clientInstanceId: identity.clientInstanceId,
-              requestId: connectRequest.sharedRequestId ?? newSharedRequestId(),
-              retryFailedGeneration:
-                connectRequest.retryFailedGeneration ?? null,
-            })
-          }
-          let activeRequest = request
-          let response
-          try {
-            response = await attachWith(activeRequest)
-          } catch (error) {
-            if (!isSharedSessionConfigConflict(error)) throw error
-            activeRequest = {
-              ...activeRequest,
-              sharedRequestId: newSharedRequestId(),
-            }
-            lastConnectParamsRef.current.set(contextKey, activeRequest)
-            response = await attachWith(activeRequest)
-          }
-          if (isConnectAbandonedOrSuperseded(contextKey, activeRequest)) {
-            acpReleaseLease(
-              response.connectionId,
-              response.generation,
-              response.leaseId
-            ).catch(() => {})
-            return
-          }
-          lastActivityRef.current.set(contextKey, Date.now())
-          dispatch({
-            type: "CONNECTION_CREATED",
-            contextKey,
-            connectionId: response.connectionId,
-            agentType,
-            workingDir: nextWorkingDir,
-            conversationId: conversationId ?? null,
-            delegationRouteOverride: delegationRouteOverride ?? null,
-            isViewer: false,
-            sharedSession: {
-              generation: response.generation,
-              leaseId: response.leaseId,
-              leaseExpiresAt: response.leaseExpiresAt,
-              connectRequestId:
-                activeRequest.sharedRequestId ?? newSharedRequestId(),
-              phase: sharedPhaseFromResponse(response),
-              queue: [],
-              activeTurn: null,
-            },
-          })
-          const sameGeneration =
-            response.generation === activeRequest.sharedReconnect?.generation
-          const attachSinceSeq = sameGeneration
-            ? activeRequest.sharedReconnect?.sinceSeq
-            : undefined
-          // Fresh broker lease, passed in explicitly. After lease_expired the
-          // store entry is already gone, so this must not depend on copying
-          // `sharedSession` back out of memory.
-          setupAttachSubscription(
-            contextKey,
-            response.connectionId,
-            attachSinceSeq,
-            sameGeneration ? "resume" : "cold",
-            { generation: response.generation, leaseId: response.leaseId }
-          )
-          bindConnectionRoute(response.connectionId, contextKey)
-          if (
-            activeRequest.retryFailedGeneration != null ||
-            activeRequest.sharedReconnect != null
-          ) {
-            lastConnectParamsRef.current.set(contextKey, {
-              ...activeRequest,
-              retryFailedGeneration: undefined,
-              sharedReconnect: undefined,
-            })
-          }
-          return
-        }
-
-        // ── observe_existing: bounded discovery only; never preflight/spawn ──
-        if (intent === "observe_existing") {
-          const direct = storeRef.current.connections.get(contextKey)
-          if (direct && !observerAliasesRef.current.has(contextKey)) {
-            // Re-locking a locally owned connection changes access, not ownership.
-            return
-          }
-          if (conversationId == null || conversationId <= 0) return
-
-          const delays = retryObserverDiscovery
-            ? OBSERVER_DISCOVERY_DELAYS_MS
-            : OBSERVER_DISCOVERY_DELAYS_MS.slice(0, 1)
-          for (const delay of delays) {
-            if (!(await waitObserverDelay(contextKey, delay))) return
-            if (abandonedKeysRef.current.has(contextKey)) return
-            const queued = pendingConnectRequestsRef.current.get(contextKey)
-            if (queued && !sameConnectRequest(queued, request)) return
-
-            let discovered: ConversationConnectionInfo | null = null
-            try {
-              discovered = await acpFindConnectionForConversation(
-                conversationId,
-                sessionId,
-                agentType
-              )
-            } catch (error) {
-              console.warn("[acp-context] observer discovery failed", error)
-              // Classify: transport/timeout/5xx → retryable (continue).
-              // Auth, not-found permanent, malformed, explicit unrecoverable → stop.
-              // Never fall through to acpConnect from this branch.
-              if (!isRetryableObserverDiscoveryError(error)) {
-                return
-              }
-              continue
-            }
-            if (isConnectAbandonedOrSuperseded(contextKey, request)) return
-            // null = not found yet (retryable when more delays remain).
-            if (discovered == null) continue
-            // Malformed payload: fail closed (never attach on garbage identity).
-            if (!isValidConversationConnectionInfo(discovered)) {
-              console.warn(
-                "[acp-context] observer discovery returned malformed payload",
-                discovered
-              )
-              return
-            }
-            await connectAsViewer(
-              contextKey,
-              discovered.connection_id,
-              agentType,
-              workingDir ?? null,
-              conversationId,
-              "cold"
-            )
-            return
-          }
-          return
-        }
-
-        // ── own_or_observe: release alias, wait for broker settle, then spawn ──
-        const releasedObserverId =
-          observerAliasesRef.current.get(contextKey) ?? null
-        if (releasedObserverId) releaseObserverAlias(contextKey)
-        // When handoff confirms broker null, never orphan-rescue reattach this
-        // tab to that known-dead broker — even if another observer alias keeps
-        // the store entry alive (dropReleasedHandoffBrokerEntry early-returns).
-        let skipOrphanReattachTo: string | null = null
-
-        if (
-          releasedObserverId &&
-          conversationId != null &&
-          conversationId > 0
-        ) {
-          let oldStillAlive = true
-          for (const delay of OBSERVER_DISCOVERY_DELAYS_MS) {
-            if (!(await waitObserverDelay(contextKey, delay))) return
-            if (abandonedKeysRef.current.has(contextKey)) return
-            const queuedBeforeLookup =
-              pendingConnectRequestsRef.current.get(contextKey)
-            if (
-              queuedBeforeLookup &&
-              !sameConnectRequest(queuedBeforeLookup, request)
-            ) {
-              return
-            }
-            let found: ConversationConnectionInfo | null = null
-            try {
-              found = await acpFindConnectionForConversation(
-                conversationId,
-                sessionId,
-                agentType
-              )
-            } catch (error) {
-              // Same classification as observe_existing: do NOT treat errors as
-              // confirmed disappearance (that would spawn a second ACP while the
-              // broker may still be alive).
-              console.warn("[acp-context] handoff discovery failed", error)
-              if (!isRetryableObserverDiscoveryError(error)) {
-                // reattachHandoffObserver re-checks abandoned/supersession.
-                await reattachHandoffObserver(
-                  contextKey,
-                  releasedObserverId,
-                  agentType,
-                  workingDir ?? null,
-                  conversationId,
-                  request
-                )
-                return
-              }
-              continue
-            }
-            if (isConnectAbandonedOrSuperseded(contextKey, request)) return
-            if (found == null) {
-              oldStillAlive = false
-              break
-            }
-            // Malformed discovery: fail closed — reattach observer, never spawn.
-            if (!isValidConversationConnectionInfo(found)) {
-              console.warn(
-                "[acp-context] handoff discovery returned malformed payload",
-                found
-              )
-              await reattachHandoffObserver(
-                contextKey,
-                releasedObserverId,
-                agentType,
-                workingDir ?? null,
-                conversationId,
-                request
-              )
-              return
-            }
-            if (found.connection_id !== releasedObserverId) {
-              // Different live owner appeared: attach to it, still register
-              // watcher so a subsequent disappearance retries own_or_observe.
-              await reattachHandoffObserver(
-                contextKey,
-                found.connection_id,
-                agentType,
-                workingDir ?? null,
-                conversationId,
-                request
-              )
-              return
-            }
-          }
-          if (oldStillAlive) {
-            await reattachHandoffObserver(
-              contextKey,
-              releasedObserverId,
-              agentType,
-              workingDir ?? null,
-              conversationId,
-              request
-            )
-            return
-          }
-          // Confirmed-null: broker ACP is gone. Clear any stale
-          // isDelegationChild/viewer entry retained through grace so the
-          // own_or_observe path can spawn instead of orphan-rescue reattach.
-          // When another tab still aliases the same id, drop is a no-op — mark
-          // skipOrphanReattachTo so orphan rescue / post-null discovery cannot
-          // re-bind this releasing tab to the dead broker without a watcher.
-          dropReleasedHandoffBrokerEntry(releasedObserverId)
-          skipOrphanReattachTo = releasedObserverId
-        }
-
         // Preflight: read agent status and block if the SDK / binary is
         // not installed. The session page must never trigger a download
         // or install — if the agent is not ready, prompt the user to
@@ -14300,23 +8234,48 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         }
 
         const nextWorkingDir = workingDir ?? null
-        let existingKey = canonicalKey(contextKey)
-        let existing = storeRef.current.connections.get(existingKey)
+        let existing = storeRef.current.connections.get(contextKey)
+        // Stale-state gate. The fast path below trusts any non-terminal status
+        // as "already connected", which is what makes a routing-less
+        // `prompting` / `connecting` entry unrecoverable — the tab keeps saying
+        // "responding" and re-opening it changes nothing, because this very
+        // return fires. Those two states are also the only ones no sweep ever
+        // re-checks, so verify them against the backend before trusting them.
+        // `connected` is deliberately not probed: the keepalive already touches
+        // it every cycle and settles it when it goes away.
         if (
           existing &&
           (existing.status === "prompting" || existing.status === "connecting")
         ) {
           const staleId = existing.connectionId
-          const sharedOwner = existing.sharedSession != null
           const rekeysBefore = rekeyGenerationRef.current.get(contextKey) ?? 0
-          // Same fence as the keepalive loop: a shared owner must not lose
-          // its attach subscription because legacy touch returned false.
-          if (!sharedOwner && !(await isConnectionLiveOnBackend(staleId))) {
-            markConnectionGone(existingKey, staleId)
+          if (!(await isConnectionLiveOnBackend(staleId))) {
+            markConnectionGone(contextKey, staleId)
           }
-          existingKey = canonicalKey(contextKey)
-          existing = storeRef.current.connections.get(existingKey)
-          if (abandonedKeysRef.current.has(contextKey)) return
+          // Re-read: the probe awaited, and `markConnectionGone` (or a live
+          // event, or a concurrent disconnect) may have moved this entry.
+          existing = storeRef.current.connections.get(contextKey)
+          if (abandonedKeysRef.current.has(contextKey)) {
+            return
+          }
+          // The entry we were probing LEFT this key while we awaited
+          // (`markConnectionGone` keeps it — it only flips the status — and the
+          // sweeps skip the two states we probe, so something else moved it).
+          // Two very different reasons:
+          //   * another key's orphan rescue REKEYED it, and the entry is now
+          //     over there. Continuing would reach this call's own orphan
+          //     rescue and drag the connection straight back to a surface that
+          //     just gave it up. Bail.
+          //   * the connection is simply gone — the web attach handler drops
+          //     the entry on `connection_gone`. Nothing to protect, and bailing
+          //     would leave the tab with no connection and no retry (the
+          //     auto-connect effect doesn't re-fire on status changes). Carry
+          //     on and build one.
+          // Which one happened is HISTORY, not state: `rekeyGenerationRef`
+          // records it, because two surfaces can legally share a connection id
+          // (backend dedup) and a rekey destination can itself be torn down
+          // before we get here — so who currently references the id answers
+          // neither question.
           if (
             !existing &&
             (rekeyGenerationRef.current.get(contextKey) ?? 0) !== rekeysBefore
@@ -14339,15 +8298,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             existing.status !== "disconnected" &&
             existing.status !== "error"
           ) {
-            // Ensure tab alias still points at the live canonical entry
-            // (e.g. remount with the same viewer params).
-            if (
-              existing.isViewer &&
-              observerAliasesRef.current.get(contextKey) !==
-                existing.connectionId
-            ) {
-              observerAliasesRef.current.set(contextKey, existing.connectionId)
-            }
             return
           }
           if (
@@ -14357,33 +8307,21 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             // A viewer doesn't own the backend connection — detach only, never
             // acpDisconnect (that would kill the owner's agent). Owners are
             // disconnected normally before re-spawning under new params.
-            // Pop-out / detached suppress: also detach-only (keep agent alive).
-            if (observerAliasesRef.current.has(contextKey)) {
-              releaseObserverAlias(contextKey)
-            } else if (!existing.isViewer) {
-              const suppressBare =
-                existing.conversationId != null &&
-                (isTransferringOut(existing.conversationId) ||
-                  isFrontendDisconnectSuppressed(existing.conversationId))
-              if (!suppressBare) {
-                await acpDisconnect(
-                  existing.connectionId,
-                  disconnectLeaseWithOrigin(
-                    leaseArgsForDisconnect(existing),
-                    "connection_superseded"
-                  )
-                ).catch(() => {})
-              }
-              reverseMapRef.current.delete(existing.connectionId)
-              teardownAttachSubscription(existingKey)
-              lastActivityRef.current.delete(existingKey)
-              pendingUnmappedEventsRef.current.delete(existing.connectionId)
-            } else {
-              reverseMapRef.current.delete(existing.connectionId)
-              teardownAttachSubscription(existingKey)
-              lastActivityRef.current.delete(existingKey)
-              pendingUnmappedEventsRef.current.delete(existing.connectionId)
+            if (!existing.isViewer) {
+              await acpDisconnect(existing.connectionId).catch(() => {})
             }
+            releaseConnectionRoute(existing.connectionId, contextKey)
+            teardownAttachSubscription(contextKey)
+            lastActivityRef.current.delete(contextKey)
+            pendingUnmappedEventsRef.current.delete(existing.connectionId)
+            // Routing is gone, so this entry can no longer be settled by an
+            // event. Retire it now rather than counting on the `acpConnect`
+            // below to overwrite it: a spawn that throws (agent removed
+            // mid-session), is abandoned, or is superseded returns early and
+            // would otherwise leave a routing-less non-terminal entry — the
+            // same immortal "responding" state this gate exists to prevent.
+            captureIdentityBeforeRemoval(contextKey)
+            dispatch({ type: "CONNECTION_REMOVED", contextKey })
           }
         }
 
@@ -14396,11 +8334,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         // {agent}-{convId}"), and the orphaned connection holds the
         // in-flight live state (live_message, pending_permission, etc.)
         // that we want to preserve across the remount.
-        //
-        // Invariant: live ACP state for a backend connectionId must remain
-        // addressable by that connectionId. Never rekey viewer / delegation /
-        // connectionId-keyed rows onto a tab key — alias the tab instead so
-        // a later connectAsViewer reuses the same state + subscription.
         if (!existing && sessionId) {
           let orphanKey: string | null = null
           let orphanConn: ConnectionState | null = null
@@ -14419,76 +8352,48 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             }
           }
           if (orphanKey && orphanConn) {
-            const staysOnConnectionId =
-              orphanConn.isViewer ||
-              orphanConn.isDelegationChild ||
-              orphanKey === orphanConn.connectionId
-            // Confirmed-null handoff: skip rebind to the known-dead broker when
-            // another observer alias kept the store entry alive. Fall through
-            // to owner spawn instead of attach-without-watcher.
-            const skipDeadHandoffBroker =
-              skipOrphanReattachTo != null &&
-              orphanConn.connectionId === skipOrphanReattachTo
-            if (staysOnConnectionId && !skipDeadHandoffBroker) {
-              await connectAsViewer(
-                contextKey,
-                orphanConn.connectionId,
-                agentType,
-                nextWorkingDir,
-                conversationId ?? null
-              )
-              return
+            // Land the orphan's coalesced deltas while it still HAS an entry:
+            // the reducer drops a `STREAM_BATCH` for a key with no connection,
+            // so anything still in its window would be lost text. Up to
+            // STREAM_FLUSH_MAX_MS of a live reply, and this runs mid-turn.
+            flushStreamingQueue(orphanKey)
+            // The entry MOVES (REKEY_CONNECTION below deletes `orphanKey`), so
+            // its route has to move with it — a stale orphan-key route would
+            // deliver this connection's events to a contextKey with no entry.
+            bindConnectionRoute(orphanConn.connectionId, contextKey)
+            releaseConnectionRoute(orphanConn.connectionId, orphanKey)
+            // Record that `orphanKey` lost its entry to a rekey, for any
+            // connect() of that key currently parked on an await.
+            rekeyGenerationRef.current.set(
+              orphanKey,
+              (rekeyGenerationRef.current.get(orphanKey) ?? 0) + 1
+            )
+            const lastActivity = lastActivityRef.current.get(orphanKey)
+            lastActivityRef.current.delete(orphanKey)
+            lastActivityRef.current.set(contextKey, lastActivity ?? Date.now())
+            if (storeRef.current.activeKey === orphanKey) {
+              setActiveKey(contextKey)
             }
-            if (!staysOnConnectionId) {
-              // Land the orphan's coalesced deltas while it still HAS an entry:
-              // the reducer drops a `STREAM_BATCH` for a key with no connection.
-              flushStreamingQueue(orphanKey)
-              bindConnectionRoute(orphanConn.connectionId, contextKey)
-              // The ingestor commits to the first reverse-map key. Leave the
-              // orphan key in the set and a frame already queued resolves to
-              // a row that this rekey is about to delete.
-              releaseConnectionRoute(orphanConn.connectionId, orphanKey)
-              const lastActivity = lastActivityRef.current.get(orphanKey)
-              lastActivityRef.current.delete(orphanKey)
-              lastActivityRef.current.set(
-                contextKey,
-                lastActivity ?? Date.now()
-              )
-              if (storeRef.current.activeKey === orphanKey) {
-                setActiveKey(contextKey)
-              }
-              // Migrate any active attach subscription from the orphan key to
-              // the new key. The handlers' contextKey was captured by closure
-              // at attach time, so a simple Map rename would leave events
-              // dispatching to the (now-removed) orphan key. Detach + re-attach
-              // with the current cursor is correct: the attach response is
-              // either a (possibly empty) replay or a fresh snapshot, both
-              // converge on the same state.
-              const orphanCursor = orphanConn.lastAppliedSeq
-              teardownAttachSubscription(orphanKey)
-              // Rekey removes the old store key. Clear any tab aliases that
-              // still pointed at the pre-rekey owner key.
-              clearAliasesPointingTo(orphanKey)
-              if (orphanConn.connectionId !== orphanKey) {
-                clearAliasesPointingTo(orphanConn.connectionId)
-              }
-              rekeyGenerationRef.current.set(
-                orphanKey,
-                (rekeyGenerationRef.current.get(orphanKey) ?? 0) + 1
-              )
-              dispatch({
-                type: "REKEY_CONNECTION",
-                fromKey: orphanKey,
-                toKey: contextKey,
-              })
-              setupAttachSubscription(
-                contextKey,
-                orphanConn.connectionId,
-                orphanCursor
-              )
-              return
-            }
-            // staysOnConnectionId && skipDeadHandoffBroker: fall through.
+            // Migrate any active attach subscription from the orphan key to
+            // the new key. The handlers' contextKey was captured by closure
+            // at attach time, so a simple Map rename would leave events
+            // dispatching to the (now-removed) orphan key. Detach + re-attach
+            // with the current cursor is correct: the attach response is
+            // either a (possibly empty) replay or a fresh snapshot, both
+            // converge on the same state.
+            const orphanCursor = orphanConn.lastAppliedSeq
+            teardownAttachSubscription(orphanKey)
+            dispatch({
+              type: "REKEY_CONNECTION",
+              fromKey: orphanKey,
+              toKey: contextKey,
+            })
+            setupAttachSubscription(
+              contextKey,
+              orphanConn.connectionId,
+              orphanCursor
+            )
+            return
           }
         }
 
@@ -14535,29 +8440,29 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           ) {
             return
           }
-          if (discovered != null) {
-            // Malformed discovery payload: fail closed and fall through to spawn.
-            if (!isValidConversationConnectionInfo(discovered)) {
-              console.warn(
-                "[acp-context] connection discovery returned malformed payload",
-                discovered
-              )
-            } else if (
-              skipOrphanReattachTo == null ||
-              discovered.connection_id !== skipOrphanReattachTo
-            ) {
-              const localOwnerKey = localOwnerKeyOf(discovered.connection_id)
-              if (localOwnerKey !== contextKey) {
-                const attached = await connectAsViewer(
-                  contextKey,
-                  discovered.connection_id,
-                  agentType,
-                  nextWorkingDir,
-                  conversationId ?? null
-                )
-                if (attached) return
-              }
-            }
+          // Attach as a viewer unless WE are the owner. The question is
+          // deliberately "owned by this contextKey", not "owned locally at
+          // all": the guard exists to stop a surface demoting ITSELF to a
+          // viewer of its own connection on a re-render (nobody would
+          // `acpDisconnect` it, leaking the agent process). A DIFFERENT local
+          // surface — a canvas detail card for a conversation already open in
+          // a workspace tab — must take the viewer path for the same reason a
+          // second browser client does: falling through to `acpConnect` would
+          // spawn a second agent CLI on the same session.
+          const localOwnerKey = discovered
+            ? localOwnerKeyOf(discovered.connection_id)
+            : null
+          if (discovered && localOwnerKey !== contextKey) {
+            const attached = await connectAsViewer(
+              contextKey,
+              discovered.connection_id,
+              agentType,
+              nextWorkingDir
+            )
+            // Attached (or superseded) — done. Otherwise the connection died
+            // between discovery and the attach, so fall through and spawn one
+            // rather than leaving a viewer bound to a dead id.
+            if (attached) return
           }
         }
 
@@ -14567,9 +8472,15 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         // need this gate, but the wait is a fast no-op once the initial
         // subscribe resolves.
         await waitForListenerReady()
-        // Ship the user's saved selector preferences (mode + per-config
-        // values, persisted per agentType in localStorage) up to the backend
-        // at connect time. The backend applies them on the freshly-attached
+        // Ship the new-conversation default (mode + per-config values,
+        // persisted per agentType in localStorage) up to the backend at
+        // connect time, with the conversation's id when it is an existing one:
+        // the backend then replays that conversation's OWN stored selection
+        // instead, and uses the default only for a draft or (once) a legacy
+        // conversation that never recorded one (codeg#1179).
+        //
+        // Previously: ship the user's saved selector preferences up to the
+        // backend at connect time. The backend applies them on the freshly-attached
         // session before emitting `session_modes` / `session_config_options`,
         // so by the time the frontend sees those events (or a snapshot frame
         // on the Subscribe-with-Snapshot attach), `current_mode_id` and
@@ -14579,89 +8490,38 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         // regressed when the snapshot path replaced the event path on tab
         // re-open (the snapshot frame doesn't carry a `session_modes` event,
         // so the apply-on-event hook never fired).
-        const savedPrefs = getSavedPrefsForConnect(agentType)
-        const coldOwnerOperationId =
-          ownerOperationId && ownerOperationId.trim() !== ""
-            ? ownerOperationId.trim()
-            : null
-        const coldOwnerWindowLabel =
-          coldOwnerOperationId && conversationId != null
-            ? `conversation-${conversationId}`
-            : null
-        const coldLease = coldOwnerOperationId
-          ? {
-              expectedOperationId: coldOwnerOperationId,
-              expectedOwnerWindow: coldOwnerWindowLabel,
-              expectedOwnershipGeneration: 0 as number | null,
-            }
-          : null
-        let connectionId: string
-        try {
-          connectionId = await acpConnect(
-            agentType,
-            workingDir,
-            sessionId,
-            savedPrefs.modeId,
-            savedPrefs.configValues,
-            conversationId,
-            delegationRouteOverride,
-            coldOwnerOperationId
-          )
-        } catch (spawnErr) {
-          // Session route conflict: another live connection already owns this
-          // conversation under a different route. Attach as viewer/current —
-          // keep its snapshot route; never disconnect except explicit reapply.
-          const appErr = extractAppCommandError(spawnErr)
-          if (
-            appErr?.code === "session_route_conflict" &&
-            typeof appErr.detail === "string" &&
-            appErr.detail.length > 0
-          ) {
-            await connectAsViewer(
-              contextKey,
-              appErr.detail,
-              agentType,
-              nextWorkingDir,
-              conversationId ?? null
-            )
-            return
-          }
-          throw spawnErr
-        }
+        // With any one-off selection this surface was opened with (the ask
+        // composer's pick, `setConnectSelection`) laid over the default.
+        const savedPrefs = getSavedPrefsForConnect(agentType, contextKey)
+        const connectionId = await acpConnect(
+          agentType,
+          workingDir,
+          sessionId,
+          savedPrefs.modeId,
+          savedPrefs.configValues,
+          conversationId != null && conversationId > 0 ? conversationId : null
+        )
 
-        // If disconnect was requested while connect was in flight,
-        // tear down immediately instead of registering the connection.
-        // Detached suppress / transfer fence: never bare-acpDisconnect.
-        const suppressBareSpawn =
-          conversationId != null &&
-          (isTransferringOut(conversationId) ||
-            isFrontendDisconnectSuppressed(conversationId))
+        // If disconnect was requested while connect was in flight, tear down
+        // immediately instead of registering the connection — but tear down
+        // ONLY what this connect actually created. The backend dedups by
+        // (agent, cwd, session), so `acpConnect` may have handed back a
+        // connection this client already holds under another contextKey (a
+        // session still running in / behind another tab). Killing that one
+        // would end a turn nobody asked to stop; it stays reachable at its own
+        // key and is reclaimed by the sweeps.
+        // Peek, don't consume: the `finally` clears the flag, and it has to
+        // still see it to know this call established nothing (see there).
         if (abandonedKeysRef.current.has(contextKey)) {
-          // The backend dedups by (agent, cwd, session), so `acpConnect` may
-          // have handed back a connection this client already holds under
-          // another contextKey. Killing that one would end a turn nobody
-          // asked to stop.
-          if (
-            !suppressBareSpawn &&
-            !isConnectionReferencedLocally(connectionId)
-          ) {
-            acpDisconnect(
-              connectionId,
-              disconnectLeaseWithOrigin(coldLease, "abandoned_connect")
-            ).catch(() => {})
+          if (!isConnectionReferencedLocally(connectionId)) {
+            acpDisconnect(connectionId).catch(() => {})
           }
           return
         }
         const pendingRequest = pendingConnectRequestsRef.current.get(contextKey)
         if (pendingRequest && !sameConnectRequest(pendingRequest, request)) {
-          if (
-            !suppressBareSpawn &&
-            !isConnectionReferencedLocally(connectionId)
-          ) {
-            acpDisconnect(
-              connectionId,
-              disconnectLeaseWithOrigin(coldLease, "abandoned_connect")
-            ).catch(() => {})
+          if (!isConnectionReferencedLocally(connectionId)) {
+            acpDisconnect(connectionId).catch(() => {})
           }
           return
         }
@@ -14673,11 +8533,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           connectionId,
           agentType,
           workingDir: nextWorkingDir,
-          conversationId: conversationId ?? null,
-          delegationRouteOverride: delegationRouteOverride ?? null,
-          ownerOperationId: coldOwnerOperationId,
-          ownerWindowLabel: coldOwnerWindowLabel,
-          ownershipGeneration: coldOwnerOperationId != null ? 0 : null,
         })
 
         // Subscribe-with-Snapshot path. When the active transport supports
@@ -14692,9 +8547,8 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           undefined
         )
         if (attachSub) {
-          // The attach stream delivers events, but provider teardown walks
-          // the route table to release a shared lease or disconnect an owner.
-          bindConnectionRoute(connectionId, contextKey)
+          // Done — the EventStream handles snapshot, replay, live events,
+          // and reconnect entirely in-band over the same WS.
         } else {
           // Legacy path (Tauri desktop, RemoteDesktop): same flow as
           // before Phase 3. Awaits snapshot HTTP first, then registers
@@ -14715,20 +8569,20 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
               e
             )
           }
-
-          const current = storeRef.current.connections.get(contextKey)
+          // Teardown race, same guard `connectAsViewer` applies: the tab may
+          // have been disconnected (entry removed) or replaced while the
+          // snapshot was in flight. Hydrating or routing past that point would
+          // install a route for a contextKey with no entry — a bare route that
+          // nothing releases and that makes every later liveness/ownership
+          // question about this connection answer from a surface that is gone.
           if (
-            current?.connectionId !== connectionId ||
-            abandonedKeysRef.current.has(contextKey)
+            storeRef.current.connections.get(contextKey)?.connectionId !==
+            connectionId
           ) {
             return
           }
 
           if (snapshotPatch) {
-            const leftoverRuntimeIds = leftoverLiveRuntimeIdsForHydrate(
-              storeRef.current.connections.get(contextKey),
-              snapshotPatch
-            )
             dispatch({
               type: "HYDRATE_FROM_SNAPSHOT",
               contextKey,
@@ -14743,14 +8597,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
               snapshotPatch.activeDelegations,
               snapshotPatch.eventSeq
             )
-            recoverAfterSnapshotHydrate(contextKey, snapshotPatch, {
-              isInitialColdHydrate: true,
-              recoverBackgroundDetail:
-                (snapshotPatch.backgroundDetailRevision ?? 0) > 0,
-              resetBackgroundTranscript:
-                (snapshotPatch.backgroundTranscriptGeneration ?? 0) > 0,
-              leftoverRuntimeIds,
-            })
           }
 
           bindConnectionRoute(connectionId, contextKey)
@@ -14760,7 +8606,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             for (const event of buffered) {
               applyMappedEnvelope(contextKey, event)
             }
-            flushStreamingQueue(contextKey)
           }
         }
       } catch (err) {
@@ -14768,18 +8613,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         const superseded =
           pendingRequest != null && !sameConnectRequest(pendingRequest, request)
         if (!superseded && !isAlertedError(err)) {
-          // Prefer structured AppCommandError payloads (shell preflight
-          // i18n_key) while keeping the legacy SdkNotInstalled string
-          // path. Only shell AcpError variants serialize as objects;
-          // all other ACP errors remain bare strings.
-          const appError = extractAppCommandError(err)
-          const message = toLocalizedErrorMessage(
-            err,
-            t as unknown as (
-              key: string,
-              params?: Record<string, string | number>
-            ) => string
-          )
+          const message = normalizeErrorMessage(err)
           const agentLabel = getAgentLabel(agentType)
           // Backend safety net: if the agent turned out to be not
           // installed (e.g. the binary was removed between preflight
@@ -14787,20 +8621,23 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           // "Open Agent Settings" action. Title is localized via the
           // same i18n key the preflight path uses.
           //
-          // INVARIANT: `AcpError::SdkNotInstalled` still serializes as a
-          // bare string whose payload contains "is not installed". Shell
-          // failures serialize as AppCommandError objects with a stable
-          // `code` / `i18n_key` instead.
-          const sdkMissing =
-            appError?.code === "sdk_not_installed" ||
-            message.includes("is not installed")
-          if (sdkMissing) {
+          // INVARIANT: `AcpError::SdkNotInstalled` renders its payload
+          // unchanged, and both producers
+          // (`src-tauri/src/commands/acp.rs::verify_agent_installed`
+          // and `src-tauri/src/acp/connection.rs::build_agent` Binary
+          // branch) format the message with the literal English
+          // substring "is not installed". Do NOT translate those two
+          // format strings — this branch matches on them as a stable
+          // identifier, since `AcpError::Serialize` flattens to a bare
+          // message string and does not expose the error `code` for
+          // synchronous Tauri command rejections.
+          if (message.includes("is not installed")) {
             publishConnectError({
               agentType,
               title: configuredAgent?.is_acp_adapter
                 ? t("blocked.adapterMissing", { agent: agentLabel })
                 : t("blocked.sdkMissing", { agent: agentLabel }),
-              detail: t("agentsSetupHint"),
+              detail: null,
               opensAgentSettings: true,
             })
           } else {
@@ -14816,9 +8653,10 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           throw err
         }
       } finally {
+        // Read before the clear below: the abandon branches leave the flag set
+        // so this is the one place that consumes it.
         const wasAbandoned = abandonedKeysRef.current.has(contextKey)
         connectingKeysRef.current.delete(contextKey)
-        inflightConnectRequestsRef.current.delete(contextKey)
         setConnectPending(contextKey, null)
         abandonedKeysRef.current.delete(contextKey)
         const settledWaiters = connectSettledWaitersRef.current.get(contextKey)
@@ -14829,6 +8667,13 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         const pendingRequest = pendingConnectRequestsRef.current.get(contextKey)
         if (pendingRequest) {
           pendingConnectRequestsRef.current.delete(contextKey)
+          // A same-parameter pending request is normally a duplicate of the
+          // connection THIS call just established, so it is dropped. An
+          // ABANDONED call established nothing, though — `disconnect()` cancels
+          // it precisely so it won't — and the queued request is then the only
+          // one left to run. Dropping it there is how `reapplyConfig` (and a
+          // fast close/reopen of the same key) ended up with no connection at
+          // all while still reporting success.
           if (wasAbandoned || !sameConnectRequest(pendingRequest, request)) {
             queueMicrotask(() => {
               connectRef
@@ -14837,11 +8682,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
                   pendingRequest.agentType,
                   pendingRequest.workingDir,
                   pendingRequest.sessionId,
-                  pendingRequest.conversationId,
-                  pendingRequest.delegationRouteOverride,
-                  pendingRequest.ownerOperationId,
-                  pendingRequest.intent,
-                  pendingRequest.retryObserverDiscovery
+                  pendingRequest.conversationId
                 )
                 .catch(() => {})
             })
@@ -14850,10 +8691,8 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       }
     },
     [
-      aliasKeysFor,
       applyMappedEnvelope,
-      canonicalKey,
-      clearAliasesPointingTo,
+      bindConnectionRoute,
       captureIdentityBeforeRemoval,
       connectAsViewer,
       consumeBufferedEvents,
@@ -14863,9 +8702,8 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       isConnectionReferencedLocally,
       localOwnerKeyOf,
       markConnectionGone,
-      recoverAfterSnapshotHydrate,
-      releaseObserverAlias,
       notifyConnectError,
+      releaseConnectionRoute,
       resolveConnectBlockState,
       seedDelegationsFromSnapshot,
       setActiveKey,
@@ -14877,39 +8715,26 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       waitForListenerReady,
     ]
   )
-  connectRef.current = connect
 
   const disconnect = useCallback(
-    async (
-      contextKey: string,
-      origin: AcpDisconnectOrigin = "explicit_user"
-    ) => {
+    async (contextKey: string, onlyIfIdle = false): Promise<boolean> => {
       pendingConnectRequestsRef.current.delete(contextKey)
-      // A snapshot fetch still in flight must settle the connect() promise
-      // when this surface goes away. Otherwise the caller waits on native
-      // IPC that nobody will watch.
-      cancelHydrationEchoes(contextKey)
-      // Cancel in-flight observer discovery delays and handoff re-entry.
-      cancelObserverDelay(contextKey)
-      clearHandoffWatcher(contextKey)
-      // The last attempt's failure no longer describes this surface.
+      // Whatever the surface does next — close, switch agent, reconnect — the
+      // last attempt's failure no longer describes it.
       setConnectError(contextKey, null)
-      // Always mark abandoned when connect is in flight for this key — even if
-      // we only release an observer alias below. Mid-lookup discovery can still
-      // complete after the delay is cancelled; without abandonedKeys the
-      // post-lookup path would re-bind the broker after the tab closed.
+      // An in-flight connect() must abandon its result whether or not it has
+      // already put an entry in the store. It awaits several times after that
+      // point (liveness probe, discovery, acpConnect), and each of those
+      // resumption points re-checks `abandonedKeys` — so marking only the
+      // no-entry case let a mid-flight connect resurrect a surface the caller
+      // had just closed: re-attaching a viewer, or spawning an agent for a tab
+      // that is gone.
       if (connectingKeysRef.current.has(contextKey)) {
         abandonedKeysRef.current.add(contextKey)
       }
-      if (observerAliasesRef.current.has(contextKey)) {
-        releaseObserverAlias(contextKey)
-        return false
-      }
       const conn = storeRef.current.connections.get(contextKey)
       if (!conn) {
-        // connect() is still in flight with no store entry yet — abandoned
-        // already set above when connectingKeys has the key.
-        return false
+        return true
       }
       // The connection's failure toasts are over once it is torn down (the
       // owner letting go kills the agent) or no surface is left on it — not
@@ -14928,29 +8753,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       // been known to the entry (cold attach hydrates it from the snapshot,
       // never from a replayed `session_started`).
       captureIdentityBeforeRemoval(contextKey)
-      if (conn.sharedSession) {
-        teardownAttachSubscription(contextKey)
-        reverseMapRef.current.delete(conn.connectionId)
-        pendingUnmappedEventsRef.current.delete(conn.connectionId)
-        lastActivityRef.current.delete(contextKey)
-        clearAliasesPointingTo(contextKey)
-        if (conn.connectionId !== contextKey) {
-          clearAliasesPointingTo(conn.connectionId)
-        }
-        await acpReleaseLease(
-          conn.connectionId,
-          conn.sharedSession.generation,
-          conn.sharedSession.leaseId
-        ).catch(() => {})
-        if (origin === "explicit_user") {
-          await acpTerminateSharedSession(
-            conn.connectionId,
-            conn.sharedSession.generation
-          )
-        }
-        dispatch({ type: "CONNECTION_REMOVED", contextKey })
-        return true
-      }
       if (conn.isViewer) {
         // Viewer teardown: drop our read-only attachment WITHOUT
         // `acpDisconnect` — the backend connection belongs to another client,
@@ -14958,141 +8760,90 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         // detachDelegationChild. The owner's own disconnect / the idle sweep
         // governs the connection's real lifetime.
         teardownAttachSubscription(contextKey)
-        reverseMapRef.current.delete(conn.connectionId)
+        releaseConnectionRoute(conn.connectionId, contextKey)
         pendingUnmappedEventsRef.current.delete(conn.connectionId)
         lastActivityRef.current.delete(contextKey)
-        // Drop any tab aliases that pointed at this canonical entry.
-        clearAliasesPointingTo(contextKey)
-        dispatch({ type: "CONNECTION_REMOVED", contextKey })
-        return true
-      }
-      // Pop-out transfer / detached suppress: release local UI ownership without
-      // killing the agent (transfer fence or pre-commit-ack suppress).
-      if (
-        conn.conversationId != null &&
-        (isTransferringOut(conn.conversationId) ||
-          isFrontendDisconnectSuppressed(conn.conversationId))
-      ) {
-        // Fenced source-tab teardown (e.g. user closes main tab while reverse
-        // is still pending): snapshot into releasedForReclaim so late Reversed
-        // can full-reclaim a main owner. Without this, reclaim only updates
-        // in-place and returns success with zero owners → agent orphan.
-        if (
-          isTransferringOut(conn.conversationId) &&
-          !conn.isDelegationChild &&
-          !conn.isViewer
-        ) {
-          const fence = getTransferFence(conn.conversationId)
-          if (fence) {
-            const reclaimKey = `${conn.conversationId}:${fence.operationId}`
-            const prev = releasedForReclaimRef.current.get(reclaimKey) ?? []
-            if (!prev.some((e) => e.contextKey === contextKey)) {
-              prev.push({
-                contextKey,
-                connectionId: conn.connectionId,
-                agentType: conn.agentType,
-                workingDir: conn.workingDir,
-                conversationId: conn.conversationId,
-                ownershipGeneration: conn.ownershipGeneration ?? null,
-                ownerOperationId: conn.ownerOperationId ?? fence.operationId,
-                ownerWindowLabel: conn.ownerWindowLabel ?? "main",
-              })
-              releasedForReclaimRef.current.set(reclaimKey, prev)
-            }
-            markMainReleased(conn.conversationId, fence.operationId)
-          }
-        }
-        teardownAttachSubscription(contextKey)
-        reverseMapRef.current.delete(conn.connectionId)
-        pendingUnmappedEventsRef.current.delete(conn.connectionId)
-        lastActivityRef.current.delete(contextKey)
-        clearAliasesPointingTo(contextKey)
-        if (conn.connectionId !== contextKey) {
-          clearAliasesPointingTo(conn.connectionId)
-        }
         dispatch({ type: "CONNECTION_REMOVED", contextKey })
         return true
       }
       // A failed backend teardown must not strand the local entry: propagating
       // would leak the attach subscription and leave an entry that makes the
-      // next `connect()` take its "already connected" fast path. Release
-      // locally either way, and report whether the backend is actually gone.
+      // next `connect()` take its "already connected" fast path, which is
+      // exactly the dead session a user-driven `reconnect` has to rebuild. So
+      // the local release below is unconditional — the same policy the idle
+      // sweep and connect()'s own re-spawn teardown already apply.
+      //
+      // The OUTCOME still has to be honest, though. "Already gone" is a real
+      // teardown (another window reaped it, the agent died, the backend
+      // restarted); anything else may have left the agent process running, and
+      // a caller that announces "restarted" on one of those would be wrong —
+      // the follow-up connect can re-attach to the process it believed it had
+      // replaced. Report which happened and let the caller decide.
       let tornDown = true
-      try {
-        await acpDisconnect(
-          conn.connectionId,
-          disconnectLeaseWithOrigin(leaseArgsForDisconnect(conn), origin)
-        )
-      } catch (error: unknown) {
-        if (!isConnectionGoneError(error)) {
-          console.warn(
-            "[Acp] backend teardown failed, releasing locally:",
-            error
-          )
-          tornDown = false
-        }
-      }
-      reverseMapRef.current.delete(conn.connectionId)
+      const released = await (
+        onlyIfIdle
+          ? acpDisconnect(conn.connectionId, true)
+          : acpDisconnect(conn.connectionId)
+      ).catch((error: unknown) => {
+        if (isConnectionGoneError(error)) return
+        console.warn("[Acp] backend teardown failed, releasing locally:", error)
+        tornDown = false
+      })
+      if (released === false) return false
+      releaseConnectionRoute(conn.connectionId, contextKey)
       teardownAttachSubscription(contextKey)
       lastActivityRef.current.delete(contextKey)
       pendingUnmappedEventsRef.current.delete(conn.connectionId)
-      // Owner teardown under the canonical key may still have tab aliases
-      // from a prior observer bind that re-bound ownership; clear them.
-      clearAliasesPointingTo(contextKey)
-      // Also clear aliases that pointed at the backend connectionId when the
-      // owner was stored under a different context key.
-      if (conn.connectionId !== contextKey) {
-        clearAliasesPointingTo(conn.connectionId)
-      }
       dispatch({ type: "CONNECTION_REMOVED", contextKey })
       return tornDown
     },
     [
-      cancelHydrationEchoes,
-      clearAliasesPointingTo,
+      captureIdentityBeforeRemoval,
       dispatch,
-      releaseObserverAlias,
+      releaseConnectionRoute,
       retireTurnFailures,
       setConnectError,
       teardownAttachSubscription,
     ]
   )
 
+  // Lifecycle release for a surface that vanished on its own — currently the
+  // preview tab replaced by the next single-click in the sidebar. `disconnect`
+  // stays unconditional because its other callers express user INTENT (agent
+  // switch, restart-to-apply, an explicit close); this one must not destroy
+  // work nobody asked to stop. Same policy as the unmount cleanup
+  // (`shouldDisconnectOnUnmount`): a busy owner keeps running and the idle
+  // sweep reclaims it once its turn / background work settles — it is no
+  // longer in `openTabKeys`, so nothing else keeps it alive.
+  const disconnectIfIdle = useCallback(
+    async (contextKey: string) => {
+      const conn = storeRef.current.connections.get(contextKey)
+      // Owners only: a viewer's disconnect just detaches (it never
+      // acpDisconnects), and leaving one attached would leak its subscription
+      // — the idle sweep skips viewers.
+      if (conn && !conn.isViewer && isConnectionBusy(conn)) return
+      await disconnect(contextKey, true)
+    },
+    [disconnect]
+  )
+
   const reapplyConfig = useCallback(
     async (contextKey: string): Promise<boolean> => {
       const conn = storeRef.current.connections.get(contextKey)
-      // Viewers / delegation children don't own the process, and shared roots
-      // need a coordinated broker recreate transition rather than reattach.
-      // The banner hides restart for all three, but guard here too so callers
-      // cannot report a false "applied" confirmation for a no-op.
-      if (
-        !conn ||
-        conn.isViewer ||
-        conn.isDelegationChild ||
-        conn.sharedSession
-      )
-        return false
+      // Viewers / delegation children don't own the backend process — restarting
+      // would kill another client's (or the broker's) agent. The banner hides
+      // its restart button for them, but guard here too. Return false so the
+      // caller doesn't show a false "applied" confirmation on this no-op.
+      if (!conn || conn.isViewer || conn.isDelegationChild) return false
       // Capture identity BEFORE teardown. `sessionId` is what makes the new
       // process resume this conversation (session/load) rather than start fresh.
-      // conversationId + route override are also reused so reconnect keeps the
-      // same route plan inputs the user last chose.
-      const {
-        agentType,
-        workingDir,
-        sessionId,
-        conversationId: boundConversationId,
-        delegationRouteOverride: boundRouteOverride,
-        ownerOperationId: boundOwnerOperationId,
-      } = conn
-      const tornDown = await disconnect(contextKey, "config_reapply")
+      const { agentType, workingDir, sessionId } = conn
+      const tornDown = await disconnect(contextKey)
       await connect(
         contextKey,
         agentType,
         workingDir ?? undefined,
-        sessionId ?? undefined,
-        boundConversationId ?? undefined,
-        boundRouteOverride ?? undefined,
-        boundOwnerOperationId
+        sessionId ?? undefined
       )
       // Reconnect regardless — the user is left with a working connection
       // either way — but an unconfirmed teardown means the old process may
@@ -15110,7 +8861,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   // (conversationId, and everything at all once the entry is gone).
   const resolveReconnectRequest = useCallback(
     (contextKey: string): ConnectRequest | null => {
-      const conn = storeRef.current.connections.get(canonicalKey(contextKey))
+      const conn = storeRef.current.connections.get(contextKey)
       // Broker-owned: its lifetime is the parent's delegation_started /
       // _completed pair, and disconnecting would kill a child the user never
       // spawned. Bail before falling back to any remembered params.
@@ -15122,17 +8873,10 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         agentType,
         workingDir: conn?.workingDir ?? remembered?.workingDir ?? undefined,
         sessionId: conn?.sessionId ?? remembered?.sessionId ?? undefined,
-        conversationId: conn?.conversationId ?? remembered?.conversationId,
-        delegationRouteOverride: remembered?.delegationRouteOverride,
-        ownerOperationId: remembered?.ownerOperationId,
-        sharedRequestId: remembered?.sharedRequestId,
-        retryFailedGeneration: remembered?.retryFailedGeneration,
-        sharedReconnect: remembered?.sharedReconnect,
-        intent: remembered?.intent ?? "own_or_observe",
-        retryObserverDiscovery: remembered?.retryObserverDiscovery ?? false,
+        conversationId: remembered?.conversationId,
       }
     },
-    [canonicalKey]
+    []
   )
 
   const getReconnectInfo = useCallback(
@@ -15206,18 +8950,8 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       }
       // Resolved AFTER the wait: the connect we just waited on may have minted
       // the sessionId that makes this a resume rather than a fresh session.
-      let request = resolveReconnectRequest(contextKey)
+      const request = resolveReconnectRequest(contextKey)
       if (!request) return false
-      const shared = storeRef.current.connections.get(contextKey)?.sharedSession
-      if (shared?.phase.phase === "failed") {
-        if (!shared.phase.cleanupComplete) return false
-        request = {
-          ...request,
-          sharedRequestId: newSharedRequestId(),
-          retryFailedGeneration: shared.generation,
-        }
-        lastConnectParamsRef.current.set(contextKey, request)
-      }
       // Tear down first even though connect() would: its "same params, still
       // alive → no-op" fast path would otherwise swallow the whole thing, and
       // this button exists precisely to rebuild a connection whose params did
@@ -15227,15 +8961,8 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       // An unconfirmed teardown is deliberately NOT fatal here: the local entry
       // is released either way, and refusing to reconnect would strand the user
       // on the dead connection this button exists to replace.
-      // Viewers live under the backend connectionId with the tab as an
-      // alias, so `connections.has(tabKey)` is false. Still detach first:
-      // otherwise `connect()` treats the leftover alias as a broker handoff
-      // and waits out the discovery delay ladder for the owner to die.
-      if (
-        storeRef.current.connections.has(contextKey) ||
-        observerAliasesRef.current.has(contextKey)
-      ) {
-        await disconnect(contextKey, "connection_superseded")
+      if (storeRef.current.connections.has(contextKey)) {
+        await disconnect(contextKey)
       }
       await connect(
         contextKey,
@@ -15249,7 +8976,13 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     [connect, disconnect, resolveReconnectRequest, waitForConnectSettled]
   )
 
-  reconnectRef.current = reconnect
+  // Synced in a layout effect rather than during render. Every reader runs
+  // after the commit: `connectRef` from a connect() `finally` (async, so past
+  // any awaiting), `reconnectRef` from a toast's Retry click.
+  useLayoutEffect(() => {
+    connectRef.current = connect
+    reconnectRef.current = reconnect
+  })
 
   const dismissConfigStale = useCallback(
     (contextKey: string) => {
@@ -15260,63 +8993,29 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
 
   const dismissSessionFailuresAction = useCallback(
     (contextKey: string, ids: string[]) => {
-      dispatch({
-        type: "DISMISS_SESSION_FAILURES",
-        contextKey: canonicalKey(contextKey),
-        ids,
-      })
+      dispatch({ type: "DISMISS_SESSION_FAILURES", contextKey, ids })
     },
-    [canonicalKey, dispatch]
+    [dispatch]
   )
 
   const disconnectAll = useCallback(async () => {
     const promises: Promise<void>[] = []
     cancelAllHydrationEchoes()
     pendingConnectRequestsRef.current.clear()
-    // Abort any in-flight observer/handoff settle so disconnectAll cannot leave
-    // delayed reconnects firing after the store is cleared.
-    cancelAllObserverDelays()
-    clearAllHandoffWatchers()
-    inflightConnectRequestsRef.current.clear()
-    for (const contextKey of connectingKeysRef.current) {
-      abandonedKeysRef.current.add(contextKey)
-    }
     for (const [contextKey, conn] of storeRef.current.connections) {
       // Viewers attach to a connection another client owns — detach our
       // read-only subscription but never acpDisconnect (that would kill the
-      // owner's agent). Owners are torn down normally unless pop-out suppress
-      // / transfer fence is active (detached keepalive). Delegation children
-      // also attach without owning the process — detach only.
-      if (conn.sharedSession) {
-        promises.push(
-          acpReleaseLease(
-            conn.connectionId,
-            conn.sharedSession.generation,
-            conn.sharedSession.leaseId
-          ).catch(() => {})
-        )
-      } else if (!conn.isViewer && !conn.isDelegationChild) {
-        const suppressBare =
-          conn.conversationId != null &&
-          (isTransferringOut(conn.conversationId) ||
-            isFrontendDisconnectSuppressed(conn.conversationId))
-        if (!suppressBare) {
-          promises.push(
-            acpDisconnect(
-              conn.connectionId,
-              disconnectLeaseWithOrigin(
-                leaseArgsForDisconnect(conn),
-                "disconnect_all"
-              )
-            ).catch(() => {})
-          )
-        }
+      // owner's agent). Owners are torn down normally.
+      if (!conn.isViewer) {
+        promises.push(acpDisconnect(conn.connectionId).catch(() => {}))
       }
-      reverseMapRef.current.delete(conn.connectionId)
       teardownAttachSubscription(contextKey)
       pendingUnmappedEventsRef.current.delete(conn.connectionId)
     }
-    observerAliasesRef.current.clear()
+    // Every entry is about to be dropped (REMOVE_ALL below), so drop every
+    // route with them — including any held by a surface whose entry this loop
+    // didn't visit.
+    reverseMapRef.current.clear()
     lastActivityRef.current.clear()
     // Same reuse hazard as the caches below, on a clock: a delta queued just
     // before this would otherwise dispatch up to STREAM_FLUSH_MAX_MS later,
@@ -15347,6 +9046,35 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     teardownAttachSubscription,
   ])
 
+  // The newest setter still in flight per contextKey and selector. A
+  // setter's IPC returns once its command is enqueued on the connection, and
+  // the prompt goes through the same queue — so a prompt issued after the
+  // newest pick of every selector was enqueued runs with what the composer
+  // showed (codeg#1179). Only the NEWEST per selector is waited for: waiting
+  // for a superseded one too would hold the prompt until that stale request
+  // landed. Setters are issued at once, as before; the row records whatever
+  // the session ends up running with.
+  const inflightSettersRef = useRef(
+    new Map<string, Map<string, Promise<unknown>>>()
+  )
+  const trackSetter = useCallback(
+    <T,>(contextKey: string, selector: string, p: Promise<T>): Promise<T> => {
+      let bySelector = inflightSettersRef.current.get(contextKey)
+      if (!bySelector) {
+        bySelector = new Map()
+        inflightSettersRef.current.set(contextKey, bySelector)
+      }
+      const tracked = Promise.resolve(p).finally(() => {
+        const cur = inflightSettersRef.current.get(contextKey)
+        if (cur?.get(selector) === tracked) cur.delete(selector)
+        if (cur && cur.size === 0) inflightSettersRef.current.delete(contextKey)
+      })
+      bySelector.set(selector, tracked)
+      return tracked
+    },
+    []
+  )
+
   const sendPrompt = useCallback(
     async (
       contextKey: string,
@@ -15355,281 +9083,205 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         folderId?: number | null
         conversationId?: number | null
         clientMessageId?: string | null
-        promptContext?: AcpPromptContext
+        rewind?: PromptRewindTarget | null
+        promptHandle?: PromptHandle | null
+        onDispatch?: () => void
       }
     ) => {
-      if (desktopDeliveryFailedRef.current || readDesktopDeliveryFailed()) {
-        throw new Error(
-          "Desktop ACP delivery failed; restart the application before sending"
-        )
+      // Cut-off taken synchronously: only the setters already in flight.
+      const pendingSetters = [
+        ...(inflightSettersRef.current.get(contextKey)?.values() ?? []),
+      ]
+      if (pendingSetters.length > 0) {
+        await Promise.allSettled(pendingSetters)
       }
-      if (
-        getTransport().isDesktop() &&
-        getEventStream() === null &&
-        listenerPhaseRef.current !== "ready"
-      ) {
-        throw new Error(
-          "Desktop ACP event listener is not ready; cannot send prompt"
-        )
-      }
-      const key = canonicalKey(contextKey)
-      const conn = storeRef.current.connections.get(key)
+      const conn = storeRef.current.connections.get(contextKey)
+      // Resolves whether the prompt went out: `false` when there is no
+      // connection to send it on (a reconnect removed it meanwhile).
       if (!conn) {
-        throw Object.assign(new Error(`connection not found: ${contextKey}`), {
-          code: CONNECTION_NOT_FOUND_CODE,
-        })
+        // An edited message must know it did not go out: its caller would
+        // otherwise cut the view for a rewind that never happened.
+        if (opts?.rewind) throw new Error("The connection is gone; try again")
+        return false
       }
-      lastActivityRef.current.set(key, Date.now())
-      const promptContext = opts?.promptContext ?? {
-        visibleText: null,
-        locale: null,
-      }
-      // Begin optimistic sidebar activity only once a real connection exists
-      // and immediately before the ACP wire call. Explicit prompt conversationId
-      // wins over the connection-bound id; rollback the exact token on reject.
-      const activity = beginRootConversationActivity(conn, opts?.conversationId)
+      lastActivityRef.current.set(contextKey, Date.now())
       try {
-        const shared = conn.sharedSession
-        const identity = shared
-          ? getSharedClientIdentity(shared.connectRequestId)
-          : null
-        const result = shared
-          ? await acpPrompt(
-              conn.connectionId,
-              blocks,
-              opts?.folderId ?? null,
-              opts?.conversationId ?? null,
-              opts?.clientMessageId ?? null,
-              promptContext,
-              {
-                generation: shared.generation,
-                leaseId: shared.leaseId,
-                clientInstanceId: identity!.clientInstanceId,
-                // Prompt admission has an idempotency domain separate from
-                // connect-or-attach. The optimistic message id is stable for
-                // a retry of one logical prompt, while a new message gets a
-                // distinct request id.
-                clientRequestId: opts?.clientMessageId ?? newSharedRequestId(),
-              }
-            )
-          : await acpPrompt(
-              conn.connectionId,
-              blocks,
-              opts?.folderId ?? null,
-              opts?.conversationId ?? null,
-              opts?.clientMessageId ?? null,
-              promptContext
-            )
-        return result
+        // `acpPrompt`'s contract (rejections included), plus the held prompt
+        // a rerouted send carries (`heldPromptOf`) and a handle to send.
+        const send = promptSendArgs(blocks, opts)
+        opts?.onDispatch?.()
+        admittedOrThrow(
+          await acpPromptOutcome(conn.connectionId, send.blocks, send.options)
+        )
       } catch (e) {
-        rollbackRootConversationActivity(activity)
+        // Same reasoning as `cancel`: the backend disowning this id proves the
+        // local state is stale. Settle it (the caller still gets the error and
+        // surfaces its toast / rolls back its optimistic turn) so the composer
+        // doesn't keep sending into a connection that no longer exists.
+        if (isConnectionGoneError(e)) {
+          markConnectionGone(contextKey, conn.connectionId)
+        }
         throw e
       }
+      return true
     },
-    [canonicalKey]
+    [markConnectionGone]
   )
 
+  // Never writes the new-conversation default: this mostly runs as a send's
+  // catch-up for the composer's mode, and the default is the draft
+  // surfaces' to write at pick time (codeg#1179).
   const setMode = useCallback(
     async (contextKey: string, modeId: string) => {
-      const key = canonicalKey(contextKey)
-      const conn = storeRef.current.connections.get(key)
+      const conn = storeRef.current.connections.get(contextKey)
       if (!conn) return
-      // Persist user's mode selection to localStorage
-      const modes =
-        conn.modes ?? selectorsCache.get(conn.agentType)?.modes ?? null
-      if (modes) {
-        saveModePreference(conn.agentType, {
-          ...modes,
-          current_mode_id: modeId,
-        })
-      }
-      lastActivityRef.current.set(key, Date.now())
-      const shared = conn.sharedSession
-      if (shared) {
-        await acpSetMode(conn.connectionId, modeId, {
-          generation: shared.generation,
-          leaseId: shared.leaseId,
-        })
-      } else {
-        await acpSetMode(conn.connectionId, modeId)
-      }
+      lastActivityRef.current.set(contextKey, Date.now())
+      await trackSetter(
+        contextKey,
+        "mode",
+        acpSetMode(conn.connectionId, modeId)
+      )
     },
-    [canonicalKey]
+    [trackSetter]
   )
 
   const setConfigOption = useCallback(
-    async (contextKey: string, configId: string, valueId: string) => {
-      // Host-hidden options (e.g. Codex fast-mode) must not be toggled or
-      // persisted even if an older agent package still advertises them.
-      if (isHiddenSessionConfigOptionId(configId)) return
-      const key = canonicalKey(contextKey)
-      const conn = storeRef.current.connections.get(key)
+    async (
+      contextKey: string,
+      configId: string,
+      valueId: string,
+      opts?: { saveAsDefault?: boolean }
+    ) => {
+      const conn = storeRef.current.connections.get(contextKey)
       if (!conn) return
       dispatch({
         type: "CONFIG_OPTION_CHANGED",
-        contextKey: key,
+        contextKey,
         configId,
         valueId,
       })
-      // Persist user selection to localStorage so the next `acp_connect`
-      // can ship it back to the backend as a preferred config value.
-      saveConfigPreference(conn.agentType, configId, valueId)
-      lastActivityRef.current.set(key, Date.now())
-      const shared = conn.sharedSession
-      if (shared) {
-        await acpSetConfigOption(conn.connectionId, configId, valueId, {
-          generation: shared.generation,
-          leaseId: shared.leaseId,
-        })
-      } else {
-        await acpSetConfigOption(conn.connectionId, configId, valueId)
+      // Only an explicit pick in a draft becomes the new-conversation
+      // default; an existing conversation's pick is stored on its own row by
+      // the backend.
+      if (opts?.saveAsDefault) {
+        saveConfigPreference(conn.agentType, configId, valueId)
       }
+      lastActivityRef.current.set(contextKey, Date.now())
+      await trackSetter(
+        contextKey,
+        `config:${configId}`,
+        acpSetConfigOption(conn.connectionId, configId, valueId)
+      )
     },
-    [canonicalKey, dispatch]
+    [dispatch, trackSetter]
   )
 
-  const convergeSharedMutation = useCallback(
-    (contextKey: string, conn: ConnectionState, error: unknown): boolean => {
-      const shared = conn.sharedSession
-      if (!shared || !isSharedInteractionConvergenceError(error)) return false
-      const current = storeRef.current.connections.get(contextKey)
-      if (
-        current?.connectionId !== conn.connectionId ||
-        current.sharedSession?.generation !== shared.generation
-      ) {
-        return true
+  const setComposerMode = useCallback(
+    async (
+      contextKey: string,
+      modeId: string | null,
+      opts?: { initial?: boolean }
+    ): Promise<boolean> => {
+      const conn = storeRef.current.connections.get(contextKey)
+      if (!conn) return false
+      const previous = conn.composerModeId ?? null
+      dispatch({ type: "COMPOSER_MODE_CHANGED", contextKey, modeId })
+      lastActivityRef.current.set(contextKey, Date.now())
+      const rollback = () => {
+        const cur = storeRef.current.connections.get(contextKey)
+        if (
+          cur?.connectionId === conn.connectionId &&
+          (cur.composerModeId ?? null) === modeId
+        ) {
+          dispatch({
+            type: "COMPOSER_MODE_CHANGED",
+            contextKey,
+            modeId: previous,
+          })
+        }
       }
-      teardownAttachSubscription(contextKey)
-      setupAttachSubscription(
-        contextKey,
-        conn.connectionId,
-        undefined,
-        "cold",
-        { generation: shared.generation, leaseId: shared.leaseId }
-      )
-      return true
+      try {
+        const applied = await acpSetComposerMode(
+          conn.connectionId,
+          modeId,
+          opts?.initial ?? false
+        )
+        if (!applied) rollback()
+        return applied
+      } catch (e) {
+        rollback()
+        throw e
+      }
     },
-    [setupAttachSubscription, teardownAttachSubscription]
+    [dispatch]
+  )
+
+  // First-send locks by contextKey (survives a canvas card replacement).
+  const firstSendTokenRef = useRef(new Map<string, number>())
+  const firstSendSeqRef = useRef(0)
+  const beginFirstSend = useCallback(
+    (contextKey: string) => {
+      firstSendSeqRef.current += 1
+      const token = firstSendSeqRef.current
+      firstSendTokenRef.current.set(contextKey, token)
+      dispatch({ type: "SELECTORS_LOCKED", contextKey, locked: true })
+      return token
+    },
+    [dispatch]
+  )
+  const releaseFirstSend = useCallback(
+    (contextKey: string, token: number) => {
+      if (firstSendTokenRef.current.get(contextKey) !== token) return
+      firstSendTokenRef.current.delete(contextKey)
+      dispatch({ type: "SELECTORS_LOCKED", contextKey, locked: false })
+    },
+    [dispatch]
   )
 
   const cancel = useCallback(
     async (contextKey: string) => {
-      const key = canonicalKey(contextKey)
-      const conn = storeRef.current.connections.get(key)
+      const conn = storeRef.current.connections.get(contextKey)
       if (!conn) return
-      // Snapshot cancelled-turn ownership before turn_complete may arrive late.
-      // Every open alias needs its own fence; the external-id index is
-      // intentionally one-to-one and therefore cannot represent them all.
-      const runtimeConversationIds = new Set<number>()
-      for (const [
-        runtimeConversationId,
-        runtime,
-      ] of useConversationRuntimeStore.getState().byConversationId) {
-        if (
-          (conn.sessionId != null && runtime.externalId === conn.sessionId) ||
-          (conn.liveMessage != null && runtime.liveMessage === conn.liveMessage)
-        ) {
-          runtimeConversationIds.add(runtimeConversationId)
-        }
-      }
-      if (conn.sessionId) {
-        const indexed = getConversationIdByExternalIdFromStore(conn.sessionId)
-        if (indexed != null) runtimeConversationIds.add(indexed)
-      }
-      if (conn.conversationId != null) {
-        runtimeConversationIds.add(conn.conversationId)
-      }
-      for (const runtimeConversationId of runtimeConversationIds) {
-        noteUserStopTurnOwnership(runtimeConversationId)
-      }
-      const shared = conn.sharedSession
-      if (shared) {
-        const turnId = shared.activeTurn?.turnId
-        if (!turnId) return
-        try {
-          await acpCancel(conn.connectionId, {
-            generation: shared.generation,
-            leaseId: shared.leaseId,
-            turnId,
-          })
-        } catch (error) {
-          if (!convergeSharedMutation(key, conn, error)) throw error
-        }
-        return
-      }
       try {
         await acpCancel(conn.connectionId)
-      } catch (error) {
-        if (isConnectionGoneError(error)) {
-          markConnectionGone(key, conn.connectionId)
+      } catch (e) {
+        // Pressing Stop on a connection the backend no longer has is the
+        // clearest evidence that this entry's terminal event went missing —
+        // and, before this, the point where the bug became visible: the
+        // rejection was logged to the console and the button just did nothing,
+        // forever. Settle the state instead so the UI leaves "responding" and
+        // offers a reconnect.
+        if (isConnectionGoneError(e)) {
+          markConnectionGone(contextKey, conn.connectionId)
           return
         }
-        throw error
+        throw e
       }
     },
-    [canonicalKey, convergeSharedMutation, markConnectionGone]
-  )
-
-  const cancelQueuedPrompt = useCallback(
-    async (contextKey: string, queueItemId: string) => {
-      const key = canonicalKey(contextKey)
-      const conn = storeRef.current.connections.get(key)
-      const shared = conn?.sharedSession
-      if (!conn || !shared) return
-      try {
-        await acpCancelQueuedPrompt(conn.connectionId, queueItemId, {
-          generation: shared.generation,
-          leaseId: shared.leaseId,
-        })
-      } catch (error) {
-        if (!convergeSharedMutation(key, conn, error)) throw error
-      }
-    },
-    [canonicalKey, convergeSharedMutation]
-  )
-
-  const dismissFailedSharedPrompt = useCallback(
-    (contextKey: string, queueItemId: string) => {
-      dispatch({
-        type: "DISMISS_FAILED_SHARED_PROMPT",
-        contextKey: canonicalKey(contextKey),
-        queueItemId,
-      })
-    },
-    [canonicalKey, dispatch]
+    [markConnectionGone]
   )
 
   const goalControl = useCallback(
     async (contextKey: string, action: "pause" | "clear") => {
-      const key = canonicalKey(contextKey)
-      const conn = storeRef.current.connections.get(key)
+      const conn = storeRef.current.connections.get(contextKey)
       if (!conn) return
       // Fire-and-forget: there is no in-flight card UI to settle (unlike
       // answerQuestion). The resulting goal snapshot arrives as a normal
       // session_info_update, and a wire failure is surfaced by the backend's
       // recoverable Error event — so log here and don't rethrow.
       try {
-        lastActivityRef.current.set(key, Date.now())
-        const shared = conn.sharedSession
-        if (shared) {
-          await acpGoalControl(conn.connectionId, action, {
-            generation: shared.generation,
-            leaseId: shared.leaseId,
-          })
-        } else {
-          await acpGoalControl(conn.connectionId, action)
-        }
+        lastActivityRef.current.set(contextKey, Date.now())
+        await acpGoalControl(conn.connectionId, action)
       } catch (e) {
         console.error("[AcpConnections] goalControl failed:", e)
       }
     },
-    [canonicalKey]
+    []
   )
 
   const respondPermission = useCallback(
     async (contextKey: string, requestId: string, optionId: string) => {
-      const key = canonicalKey(contextKey)
-      const conn = storeRef.current.connections.get(key)
+      const conn = storeRef.current.connections.get(contextKey)
       if (!conn) {
         console.error(
           "[AcpConnections] respondPermission: no connection for",
@@ -15638,30 +9290,32 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         return
       }
       try {
-        lastActivityRef.current.set(key, Date.now())
-        const shared = conn.sharedSession
-        if (shared) {
-          await acpRespondPermission(conn.connectionId, requestId, optionId, {
-            generation: shared.generation,
-            leaseId: shared.leaseId,
-          })
-        } else {
-          await acpRespondPermission(conn.connectionId, requestId, optionId)
-        }
-        dispatch({ type: "PERMISSION_CLEARED", contextKey: key, requestId })
+        lastActivityRef.current.set(contextKey, Date.now())
+        // Resolves when the card may go: the answer took effect, or the
+        // request is already gone (answered elsewhere, withdrawn, ended).
+        await acpRespondPermission(conn.connectionId, requestId, optionId)
+        dispatch({ type: "PERMISSION_CLEARED", contextKey, requestId })
       } catch (e) {
-        if (convergeSharedMutation(key, conn, e)) return
         console.error("[AcpConnections] respondPermission failed:", e)
+        if (e instanceof PermissionAnswerRefusedError) {
+          // The request is still open: the card stays, and the user learns
+          // why the answer did not take.
+          notify({
+            level: "warning",
+            key: `permission-refused:${contextKey}:${requestId}`,
+            title: tExtensionsRef.current("permission.answerRefused"),
+            description: e.reason,
+          })
+        }
         throw e
       }
     },
-    [canonicalKey, convergeSharedMutation, dispatch]
+    [dispatch]
   )
 
   const answerQuestion = useCallback(
     async (contextKey: string, questionId: string, answer: QuestionAnswer) => {
-      const key = canonicalKey(contextKey)
-      const conn = storeRef.current.connections.get(key)
+      const conn = storeRef.current.connections.get(contextKey)
       if (!conn) {
         // Throw, don't silently return: AskQuestionCard awaits this and holds a
         // disabled in-flight state (spinner) until it resolves, only re-enabling
@@ -15671,31 +9325,18 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           `[AcpConnections] answerQuestion: no connection for ${contextKey}`
         )
       }
-      // Root structured answers promote sidebar activity; delegation children
-      // stay excluded (no conversation id / isDelegationChild guard).
-      const activity = beginRootConversationActivity(conn)
       try {
-        lastActivityRef.current.set(key, Date.now())
-        const shared = conn.sharedSession
-        if (shared) {
-          await acpAnswerQuestion(conn.connectionId, questionId, answer, {
-            generation: shared.generation,
-            leaseId: shared.leaseId,
-          })
-        } else {
-          await acpAnswerQuestion(conn.connectionId, questionId, answer)
-        }
+        lastActivityRef.current.set(contextKey, Date.now())
+        await acpAnswerQuestion(conn.connectionId, questionId, answer)
         // Optimistically clear; the backend also broadcasts question_resolved
         // (idempotent on the matched id).
-        dispatch({ type: "CLEAR_ASK_QUESTION", contextKey: key, questionId })
+        dispatch({ type: "CLEAR_ASK_QUESTION", contextKey, questionId })
       } catch (e) {
-        if (convergeSharedMutation(key, conn, e)) return
-        rollbackRootConversationActivity(activity)
         console.error("[AcpConnections] answerQuestion failed:", e)
         throw e
       }
     },
-    [canonicalKey, convergeSharedMutation, dispatch]
+    [dispatch]
   )
 
   const answerPlanApproval = useCallback(
@@ -15715,25 +9356,16 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       }
       try {
         lastActivityRef.current.set(contextKey, Date.now())
-        const shared = conn.sharedSession
-        if (shared) {
-          await acpAnswerPlanApproval(conn.connectionId, approvalId, answer, {
-            generation: shared.generation,
-            leaseId: shared.leaseId,
-          })
-        } else {
-          await acpAnswerPlanApproval(conn.connectionId, approvalId, answer)
-        }
+        await acpAnswerPlanApproval(conn.connectionId, approvalId, answer)
         // Optimistically clear; the backend also broadcasts
         // plan_approval_resolved (idempotent on the matched id).
         dispatch({ type: "CLEAR_PLAN_APPROVAL", contextKey, approvalId })
       } catch (e) {
-        if (convergeSharedMutation(contextKey, conn, e)) return
         console.error("[AcpConnections] answerPlanApproval failed:", e)
         throw e
       }
     },
-    [convergeSharedMutation, dispatch]
+    [dispatch]
   )
 
   const attachDelegationChild = useCallback(
@@ -15755,12 +9387,10 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       if (
         existing &&
         existing.isDelegationChild &&
-        existing.connectionId === connectionId &&
-        existing.parentConnectionId === parentConnectionId &&
-        existing.parentToolUseId === parentToolUseId
+        existing.connectionId === connectionId
       ) {
-        // Already attached with the same metadata; just refresh activity so
-        // the idle sweep doesn't trip on a duplicate delegation_started.
+        // Already attached; just refresh activity so the idle sweep
+        // doesn't trip on a duplicate delegation_started event.
         lastActivityRef.current.set(connectionId, Date.now())
         return
       }
@@ -15776,24 +9406,25 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
 
       const stream = getEventStream()
       if (stream) {
-        // One attach subscription per backend connectionId. A viewer
-        // discovery that already opened the stream is reused when a later
-        // delegation_started event enriches the same canonical entry.
-        if (!attachSubscriptionsRef.current.has(connectionId)) {
-          setupAttachSubscription(connectionId, connectionId, undefined)
-        }
+        // Web / remote transport: open a per-connection attach so the
+        // child's snapshot + replay + live events flow through the
+        // standard handlers. This is independent of any user-driven
+        // tab attach because contextKey == connectionId for children.
+        setupAttachSubscription(connectionId, connectionId, undefined)
         return
       }
 
       // Tauri desktop: the global acp://event listener routes by
       // reverseMap. Register the identity mapping and drain any
       // envelopes that arrived between the child's spawn and now.
+      // ADDS a route rather than replacing one: the work-task transcript viewer
+      // attaches the task's OWN connection through here, and a conversation tab
+      // may be watching that same connection.
       const route = () => {
         bindConnectionRoute(connectionId, connectionId)
         for (const env of consumeBufferedEvents(connectionId)) {
           applyMappedEnvelope(connectionId, env)
         }
-        flushStreamingQueue(connectionId)
       }
       if (!hydrate) {
         route()
@@ -15870,42 +9501,17 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     (connectionId: string) => {
       const existing = storeRef.current.connections.get(connectionId)
       if (!existing || !existing.isDelegationChild) return
-      const retainObserver = aliasKeysFor(connectionId).length > 0
-      if (retainObserver) {
-        // Open tab aliases still need the canonical attach; only clear
-        // delegation parent fields in place.
-        dispatch({
-          type: "DELEGATION_CHILD_DETACH",
-          contextKey: connectionId,
-          retainObserver: true,
-        })
-        return
-      }
       teardownAttachSubscription(connectionId)
-      reverseMapRef.current.delete(connectionId)
+      // Release only THIS surface's route (contextKey === connectionId for a
+      // child). Deleting the whole entry used to cut off a conversation tab
+      // watching the same connection — closing the work-task transcript dialog
+      // silently blinded the tab, which then sat on `prompting` forever.
+      releaseConnectionRoute(connectionId, connectionId)
       pendingUnmappedEventsRef.current.delete(connectionId)
       lastActivityRef.current.delete(connectionId)
       dispatch({ type: "DELEGATION_CHILD_DETACH", contextKey: connectionId })
     },
-    [aliasKeysFor, dispatch, teardownAttachSubscription]
-  )
-
-  const disconnectIfIdle = useCallback(
-    async (contextKey: string) => {
-      const conn = storeRef.current.connections.get(contextKey)
-      if (
-        conn &&
-        !conn.isViewer &&
-        !conn.sharedSession &&
-        isConnectionBusy(conn)
-      )
-        return
-      await disconnect(
-        contextKey,
-        conn?.sharedSession ? "idle_timeout" : "explicit_user"
-      )
-    },
-    [disconnect]
+    [dispatch, releaseConnectionRoute, teardownAttachSubscription]
   )
 
   const actions = useMemo<AcpActionsValue>(
@@ -15917,9 +9523,10 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       sendPrompt,
       setMode,
       setConfigOption,
+      setComposerMode,
+      beginFirstSend,
+      releaseFirstSend,
       cancel,
-      cancelQueuedPrompt,
-      dismissFailedSharedPrompt,
       goalControl,
       respondPermission,
       answerQuestion,
@@ -15928,7 +9535,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       releaseActiveKey,
       touchActivity,
       registerOpenTabKeys,
-      registerLiveSinks,
       registerLiveSurfaceKeys,
       registerLiveMessageSink,
       clearAcpLoadError,
@@ -15936,13 +9542,15 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       detachDelegationChild,
       reapplyConfig,
       reconnect,
-      retryAttach,
       getReconnectInfo,
       dismissConfigStale,
       dismissSessionFailures: dismissSessionFailuresAction,
       registerSessionFailureActions,
     }),
     [
+      setComposerMode,
+      beginFirstSend,
+      releaseFirstSend,
       connect,
       disconnect,
       disconnectIfIdle,
@@ -15951,8 +9559,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       setMode,
       setConfigOption,
       cancel,
-      cancelQueuedPrompt,
-      dismissFailedSharedPrompt,
       goalControl,
       respondPermission,
       answerQuestion,
@@ -15961,7 +9567,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       releaseActiveKey,
       touchActivity,
       registerOpenTabKeys,
-      registerLiveSinks,
       registerLiveSurfaceKeys,
       registerLiveMessageSink,
       clearAcpLoadError,
@@ -15969,253 +9574,12 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       detachDelegationChild,
       reapplyConfig,
       reconnect,
-      retryAttach,
       getReconnectInfo,
       dismissConfigStale,
       dismissSessionFailuresAction,
       registerSessionFailureActions,
     ]
   )
-
-  const eventSubscriberApi = useMemo<AcpEventSubscriberApi>(
-    () => ({ subscribers: eventSubscribersRef.current }),
-    []
-  )
-
-  // Install `window.__codegStreamingPerf` only when the test-utils replay
-  // command is available. Removed on provider unmount; never persists content.
-  useEffect(() => {
-    let cancelled = false
-
-    const waitTwoRafs = () =>
-      new Promise<void>((resolve) => {
-        requestAnimationFrame(() => {
-          requestAnimationFrame(() => resolve())
-        })
-      })
-
-    const buildEnvironment = async (): Promise<
-      StreamingPerfReport["environment"]
-    > => {
-      let hardwareAcceleration: "enabled" | "disabled" | "unknown" = "unknown"
-      try {
-        const settings = await getSystemRenderingSettings()
-        hardwareAcceleration = settings.disable_hardware_acceleration
-          ? "disabled"
-          : "enabled"
-      } catch {
-        hardwareAcceleration = "unknown"
-      }
-      const userAgent =
-        typeof navigator !== "undefined" ? navigator.userAgent : "unknown"
-      const caps = getStreamingPerformanceConfig()
-      const deliveryMode: "legacy" | "batched" =
-        caps?.mode === "batched" ? "batched" : "legacy"
-      const flags = caps?.flags ?? legacyStreamingPerformanceFlags()
-      return {
-        platform:
-          typeof navigator !== "undefined" ? navigator.platform : "unknown",
-        userAgent,
-        webviewVersion: extractWebviewVersion(userAgent),
-        buildMode:
-          process.env.NODE_ENV === "production" ? "production" : "development",
-        hardwareAcceleration,
-        deliveryMode,
-        flags: {
-          desktop_acp_event_batching: flags.desktop_acp_event_batching,
-          incremental_live_transcript: flags.incremental_live_transcript,
-          deferred_streaming_rich_content:
-            flags.deferred_streaming_rich_content,
-        },
-      }
-    }
-
-    const isReplayCommandMissing = (error: unknown): boolean => {
-      const msg = error instanceof Error ? error.message : String(error)
-      // Domain errors from the registered command (e.g. empty connectionId →
-      // "connection not found") must NOT be treated as a missing command; the
-      // probe intentionally uses an empty id so a domain error means "present".
-      if (/connection not found/i.test(msg)) {
-        return false
-      }
-      return /not found|unknown command|does not exist|not available|no such command|Command.*not found/i.test(
-        msg
-      )
-    }
-
-    const installHarness = () => {
-      if (cancelled || typeof window === "undefined") return
-
-      window.__codegStreamingPerf = {
-        debugState() {
-          return {
-            activeKey: storeRef.current.activeKey,
-            connections: Array.from(storeRef.current.connections.entries()).map(
-              ([key, value]) => ({
-                key,
-                connectionId: value.connectionId,
-                status: value.status,
-                agentType: value.agentType,
-              })
-            ),
-          }
-        },
-        async ensureConnected(options?: {
-          agentType?: string
-          workingDir?: string
-          conversationId?: number
-          contextKey?: string
-        }) {
-          const agentType = (options?.agentType ??
-            "grok") as import("@/lib/types").AgentType
-          const workingDir = options?.workingDir ?? "D:\\MyCodeBuddy"
-          const contextKey =
-            options?.contextKey ??
-            `perf-${agentType}-${options?.conversationId ?? "chat"}`
-          const existing = storeRef.current.connections.get(contextKey)
-          if (
-            existing?.connectionId &&
-            existing.status !== "error" &&
-            existing.status !== "disconnected"
-          ) {
-            setActiveKey(contextKey)
-            return {
-              contextKey,
-              connectionId: existing.connectionId,
-              status: existing.status,
-            }
-          }
-          await connect(
-            contextKey,
-            agentType,
-            workingDir,
-            undefined,
-            options?.conversationId
-          )
-          setActiveKey(contextKey)
-          const conn = storeRef.current.connections.get(contextKey)
-          if (!conn?.connectionId) {
-            throw new Error(
-              `streaming perf: ensureConnected failed for ${contextKey}`
-            )
-          }
-          return {
-            contextKey,
-            connectionId: conn.connectionId,
-            status: conn.status,
-          }
-        },
-        async run(options) {
-          const rateProfile = options.rateProfile as PerfRateProfile
-          const seed = options.seed ?? 0xc0de
-          const activeKey = storeRef.current.activeKey
-          if (!activeKey) {
-            throw new Error(
-              "streaming perf: no active connection (setActiveKey first)"
-            )
-          }
-          const conn = storeRef.current.connections.get(activeKey)
-          if (!conn?.connectionId) {
-            throw new Error(
-              "streaming perf: active connection has no connectionId"
-            )
-          }
-
-          const metricsBefore = await acpGetEventMetrics()
-          const environment = await buildEnvironment()
-
-          streamingPerfRecorder.start({
-            seed,
-            rateProfile,
-            expectedEvents: GROK_RICH_V1_EXPECTED_EVENTS,
-            expectedTextSha256: GROK_RICH_V1_EXPECTED_TEXT_SHA256,
-            targetConnectionId: conn.connectionId,
-          })
-          streamingPerfRecorder.setEnvironment(environment)
-
-          try {
-            const result = await acpReplayStreamingPerfFixture(
-              conn.connectionId,
-              {
-                fixture_id: "grok_rich_v1",
-                seed,
-                rate_profile: rateProfile,
-              }
-            )
-
-            await streamingPerfRecorder.waitForQuiet()
-            await waitTwoRafs()
-
-            const metricsAfter = await acpGetEventMetrics()
-            // Frontend-committed counts for the target connection only.
-            // Text digest from final canonical liveMessage (not raw deltas).
-            const appliedEvents =
-              streamingPerfRecorder.getFrontendAcceptedEvents()
-            const finalConn = storeRef.current.connections.get(activeKey)
-            const finalText = extractLiveAssistantText(finalConn?.liveMessage)
-            streamingPerfRecorder.setFrontendText(finalText)
-            const finalTextSha256 =
-              await streamingPerfRecorder.computeFrontendTextSha256()
-            const integrityOk =
-              appliedEvents === GROK_RICH_V1_EXPECTED_EVENTS &&
-              finalTextSha256 === GROK_RICH_V1_EXPECTED_TEXT_SHA256 &&
-              result.event_count === GROK_RICH_V1_EXPECTED_EVENTS
-
-            streamingPerfRecorder.setDeliverySnapshot(metricsAfter)
-            streamingPerfRecorder.setIntegrity({
-              expectedEvents: GROK_RICH_V1_EXPECTED_EVENTS,
-              appliedEvents,
-              firstSeq: appliedEvents > 0 ? 1 : 0,
-              lastSeq: result.final_event_seq,
-              // gap/duplicate come from recorder marks during the run
-              finalTextSha256,
-              ok: integrityOk,
-            })
-
-            // Silence unused metricsBefore (kept for delivery delta diagnostics).
-            void metricsBefore
-
-            const report = streamingPerfRecorder.buildReport({
-              delivery: metricsAfter,
-              environment,
-            })
-
-            if (options.download) {
-              downloadStreamingPerfReport(report)
-            }
-            return report
-          } finally {
-            streamingPerfRecorder.stop()
-          }
-        },
-      }
-    }
-
-    void (async () => {
-      try {
-        // Probe: empty connectionId. If the command is registered we get a
-        // domain error; if it is absent we get a missing-command error.
-        await acpReplayStreamingPerfFixture("", {
-          fixture_id: "grok_rich_v1",
-          seed: 0,
-          rate_profile: "eps_100",
-        })
-        if (!cancelled) installHarness()
-      } catch (error) {
-        if (cancelled) return
-        if (!isReplayCommandMissing(error)) {
-          installHarness()
-        }
-      }
-    })()
-
-    return () => {
-      cancelled = true
-      if (typeof window !== "undefined") {
-        delete window.__codegStreamingPerf
-      }
-    }
-  }, [])
 
   return (
     <AcpActionsContext.Provider value={actions}>

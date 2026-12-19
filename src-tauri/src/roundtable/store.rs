@@ -927,7 +927,7 @@ impl RoundtableStore {
     pub(crate) async fn list_unreaped_launches(&self) -> RtResult<Vec<LaunchIntent>> {
         let rows = self
             .conn
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
                 "SELECT incarnation, db_identity, boot_epoch, owner_label, image_digest, plan_hash,
                         reaped, spawned, runtime_id, spawned_boot_epoch, spawned_image_digest,
@@ -969,7 +969,7 @@ impl RoundtableStore {
     pub(crate) async fn load_bindings(&self) -> RtResult<Vec<StoredBinding>> {
         let rows = self
             .conn
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
                 "SELECT agent_type, external_id, room_id, binding_id, incarnation, reserved_root, running
                  FROM rt_internal_bindings
@@ -1076,7 +1076,7 @@ async fn ensure_ready(conn: &DatabaseConnection) -> RtResult<()> {
 
 async fn table_names(conn: &impl ConnectionTrait) -> RtResult<Vec<String>> {
     let rows = conn
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB 'rt_*'".to_owned(),
         ))
@@ -1092,7 +1092,7 @@ async fn table_names(conn: &impl ConnectionTrait) -> RtResult<Vec<String>> {
 
 async fn required_intent(conn: &impl ConnectionTrait, incarnation: &str) -> RtResult<LaunchIntent> {
     let row = conn
-        .query_one(Statement::from_sql_and_values(
+        .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
             "SELECT incarnation, db_identity, boot_epoch, owner_label, image_digest, plan_hash,
                     reaped, spawned, runtime_id, spawned_boot_epoch, spawned_image_digest,
@@ -1214,7 +1214,7 @@ pub(crate) async fn exec(
     sql: &str,
     values: Vec<Value>,
 ) -> RtResult<u64> {
-    conn.execute(Statement::from_sql_and_values(
+    conn.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
         sql,
         values,
@@ -1257,7 +1257,7 @@ pub(crate) async fn optional_row(
     sql: &str,
     values: Vec<Value>,
 ) -> RtResult<Option<QueryResult>> {
-    conn.query_one(Statement::from_sql_and_values(
+    conn.query_one_raw(Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
         sql,
         values,
@@ -1271,7 +1271,7 @@ pub(crate) async fn rows(
     sql: &str,
     values: Vec<Value>,
 ) -> RtResult<Vec<QueryResult>> {
-    conn.query_all(Statement::from_sql_and_values(
+    conn.query_all_raw(Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
         sql,
         values,

@@ -18,10 +18,7 @@ import type { DelegationCardStatus } from "@/lib/delegation-card"
 type DelegationStatusValue =
   | "starting"
   | "running"
-  | "active"
   | "waiting"
-  | "waiting_input"
-  | "stalled"
   | "ok"
   | "err"
   | "checked"
@@ -29,15 +26,25 @@ type DelegationStatusValue =
 function StatusIcon({ status }: { status: DelegationStatusValue }) {
   switch (status) {
     case "starting":
-      return <CircleDashed className="animate-spin text-muted-foreground" />
+      return (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none inline-flex size-3 shrink-0 animate-spin text-muted-foreground"
+        >
+          <CircleDashed className="size-full" />
+        </span>
+      )
     case "waiting":
-    case "waiting_input":
       return <ShieldAlert className="text-tone-warning" />
-    case "active":
     case "running":
-      return <Loader2 className="animate-spin" />
-    case "stalled":
-      return <Clock className="text-tone-warning" />
+      return (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none inline-flex size-3 shrink-0 animate-spin"
+        >
+          <Loader2 className="size-full" />
+        </span>
+      )
     case "checked":
       // A poll returned "still running" — a settled snapshot, not live work.
       // Neutral, non-spinning, so a superseded check stops spinning.
@@ -58,7 +65,6 @@ function StatusText({
 }) {
   const t = useTranslations("Folder.chat.delegation.status")
   if (status === "err") return <ErrorLabel code={errorCode} />
-  if (status === "waiting_input") return <>{t("waitingInput")}</>
   return <>{t(status)}</>
 }
 
@@ -87,11 +93,8 @@ export function delegationStepStatus(status: DelegationCardStatus): StepStatus {
   switch (status) {
     case "starting":
     case "running":
-    case "active":
-    case "stalled":
       return "running"
     case "waiting":
-    case "waiting_input":
       return "awaiting"
     case "ok":
       return "succeeded"
@@ -182,20 +185,6 @@ export function ErrorLabel({ code }: { code?: string }) {
       return <>{t("child_unknown")}</>
     case "unknown":
       return <>{t("unknown")}</>
-    case "delegation_correlation_missing":
-      return <>{t("delegation_correlation_missing")}</>
-    case "delegation_correlation_timeout":
-      return <>{t("delegation_correlation_timeout")}</>
-    case "delegation_correlation_ambiguous":
-      return <>{t("delegation_correlation_ambiguous")}</>
-    case "delegation_correlation_conflict":
-      return <>{t("delegation_correlation_conflict")}</>
-    case "provisional_admission_rejected":
-      return <>{t("provisional_admission_rejected")}</>
-    case "provisional_terminalization_failed":
-      return <>{t("provisional_terminalization_failed")}</>
-    case "provisional_cleanup_failed":
-      return <>{t("provisional_cleanup_failed")}</>
     case "assistant_not_found":
       return <>{t("assistant_not_found")}</>
     case "assistants_unsupported":

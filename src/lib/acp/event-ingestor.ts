@@ -35,6 +35,7 @@ interface PendingItem {
 }
 
 interface ConnectionDrainState {
+  connectionId: string
   contextKey: string
   deliverySource: "desktop" | "mapped" | "mixed"
   provisional: number
@@ -224,9 +225,15 @@ export class EventIngestor {
         continue
       }
 
-      let state = byConnection.get(connectionId)
+      // Two surfaces can share one backend connection (a tab and its
+      // transcript viewer). Each surface applies the seq against its own
+      // cursor; a second delivery of the same seq is a duplicate only for
+      // the surface that already applied it.
+      const surfaceKey = `${connectionId}\0${contextKey}`
+      let state = byConnection.get(surfaceKey)
       if (!state) {
         state = {
+          connectionId,
           contextKey,
           deliverySource: item.deliverySource,
           provisional: this.initialCursor(connectionId, contextKey),
@@ -235,7 +242,7 @@ export class EventIngestor {
           deliveryIds: [],
           deliveryIdSet: new Set(),
         }
-        byConnection.set(connectionId, state)
+        byConnection.set(surfaceKey, state)
       }
 
       if (event.seq <= state.provisional) {
@@ -281,11 +288,11 @@ export class EventIngestor {
     this.pending = retained
 
     const connections: AcceptedConnectionFrame[] = []
-    for (const [connectionId, state] of byConnection) {
+    for (const state of byConnection.values()) {
       if (state.accepted.length === 0) continue
       connections.push({
         contextKey: state.contextKey,
-        connectionId,
+        connectionId: state.connectionId,
         deliverySource: state.deliverySource,
         eventDeliverySourceBySeq: new Map(
           state.acceptedItems.map((item) => [

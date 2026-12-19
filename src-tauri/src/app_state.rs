@@ -2,22 +2,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::acp::delegation::broker::DelegationBroker;
-use crate::acp::delegation::continuation::coordinator::DelegationContinuationCoordinator;
-use crate::acp::delegation::continuation::store::{ContinuationStore, DbContinuationStore};
-use crate::acp::delegation::event_emitter::CompletionOutboxDispatcher;
-use crate::acp::delegation::lease::CompanionLeaseRegistry;
 use crate::acp::delegation::listener::TokenRegistry;
-use crate::acp::delegation::metrics::DelegationMetrics;
 use crate::acp::manager::ConnectionManager;
 use crate::acp::InternalEventBus;
-use crate::auto_title::{AutoTitleCoordinator, InternalAgentSessionRegistry};
 use crate::chat_channel::manager::ChatChannelManager;
-use crate::commands::conversation_experience::ConversationExperienceMutationGate;
-use crate::commands::delegation::DelegationRuntimeSettings;
 use crate::db::AppDatabase;
-use crate::document_translate::DocumentTranslationService;
 use crate::pet_state_mapper::PetStateHandle;
-use crate::reference_search::ReferenceSearchRegistry;
 use crate::terminal::manager::TerminalManager;
 use crate::web::event_bridge::{EventEmitter, WebEventBroadcaster};
 use crate::web::WebServerState;
@@ -35,20 +25,12 @@ pub struct AppState {
     pub acp_event_bus: Arc<InternalEventBus>,
     pub emitter: EventEmitter,
     pub data_dir: PathBuf,
-    /// Shared registry of internal-only agent sessions (auto-title runs, etc.).
-    /// One instance is cloned into Tauri managed state and embedded Axum state.
-    pub internal_sessions: Arc<InternalAgentSessionRegistry>,
-    /// Durable automatic-title worker. Shared by lifecycle, Tauri commands, and Axum.
-    pub auto_title_coordinator: Arc<AutoTitleCoordinator>,
-    /// Process-wide on-demand document translation (capacity 1). Shared by
-    /// Tauri commands and Axum so both transports share the same admission.
-    pub document_translation: Arc<DocumentTranslationService>,
-    /// Process-local mutation gate for conversation-experience settings.
-    pub conversation_experience_gate: Arc<ConversationExperienceMutationGate>,
-    /// Process-wide guarded pull-job registry for incremental reference search.
-    /// Desktop/server construct one factory+registry; embedded Axum clones the
-    /// same managed instance so both transports share limit epochs.
-    pub reference_search_registry: Arc<ReferenceSearchRegistry>,
+    pub internal_sessions: Arc<crate::auto_title::InternalAgentSessionRegistry>,
+    pub auto_title_coordinator: Arc<crate::auto_title::AutoTitleCoordinator>,
+    pub document_translation: Arc<crate::document_translate::DocumentTranslationService>,
+    pub conversation_experience_gate:
+        Arc<crate::commands::conversation_experience::ConversationExperienceMutationGate>,
+    pub reference_search_registry: Arc<crate::reference_search::ReferenceSearchRegistry>,
     pub web_server_state: WebServerState,
     pub chat_channel_manager: ChatChannelManager,
     pub workspace_transfer: Arc<WorkspaceTransferManager>,
@@ -61,25 +43,17 @@ pub struct AppState {
     /// requests here. v1 uses the default `DelegationConfig`; settings UI
     /// hot-swaps via `delegation_broker.set_config`.
     pub delegation_broker: Arc<DelegationBroker>,
-    pub continuation_coordinator: Arc<DelegationContinuationCoordinator>,
-    /// Process-local delegation reliability metrics (route/accepted/terminal/
-    /// wait/cancel). Shared with broker, supervisor, listener, and route launch.
-    pub delegation_metrics: Arc<DelegationMetrics>,
-    /// Durable completion events are dispatched after commit and replayed on
-    /// startup/periodic scans. Shared by Tauri and Axum mutation surfaces.
-    pub completion_outbox_dispatcher: Arc<CompletionOutboxDispatcher>,
-    /// Live route_policy / stalled_after_seconds / enabled snapshot shared by
-    /// route resolution and the soft-watchdog supervisor. Updated only after
-    /// a successful settings transaction (or one clamped load at startup).
-    pub delegation_runtime_settings: DelegationRuntimeSettings,
+    pub continuation_coordinator:
+        Arc<crate::acp::delegation::continuation::coordinator::DelegationContinuationCoordinator>,
+    pub delegation_metrics: Arc<crate::acp::delegation::metrics::DelegationMetrics>,
+    pub completion_outbox_dispatcher:
+        Arc<crate::acp::delegation::event_emitter::CompletionOutboxDispatcher>,
+    pub delegation_runtime_settings: crate::commands::delegation::DelegationRuntimeSettings,
+    pub delegation_leases: Arc<crate::acp::delegation::lease::CompanionLeaseRegistry>,
     /// Per-launch ephemeral tokens identifying parent ACP connections.
     /// Registered when `load_mcp_servers_for_agent` injects the
     /// `codeg-mcp` MCP entry, revoked on parent teardown.
     pub delegation_tokens: Arc<TokenRegistry>,
-    /// Authenticated companion ready-lease registry. Shared with the
-    /// listener and MCP injection so Codeg routes wait for ready before
-    /// emitting Connected.
-    pub delegation_leases: Arc<CompanionLeaseRegistry>,
     /// Absolute path of the UDS / named pipe the companion connects to.
     /// PID-scoped so multiple codeg processes on the same host don't fight.
     pub delegation_socket_path: PathBuf,
@@ -135,15 +109,21 @@ pub struct AppState {
     /// The upgrade UI subscribes to it and re-syncs from a snapshot on mount,
     /// so download progress survives settings-page navigation and reloads.
     pub update_state: crate::update::AppUpdateStateHandle,
-    /// One roundtable coordinator slot. Desktop and the embedded web server
-    /// clone this handle; neither constructs a second service.
     pub roundtable: Arc<crate::roundtable::RoundtableSlot>,
     /// Headless `codeg-cli` runs. Built in both runtimes at startup; its
     /// routes are served under `/api` and on the loopback listener.
-    pub cli_runs: Arc<crate::cli_run::CliRunService>,
+    pub cli_runs: Arc<crate::cli_run::service::CliRunService>,
     /// The loopback listener and discovery file the CLIs of this machine
     /// come in by, and the setting that turns them on and off.
-    pub cli_access: Arc<crate::cli_run::CliAccess>,
+    pub cli_access: Arc<crate::cli_run::listener::CliAccess>,
+    /// "Experimental: Extensions", live: read from the database once at
+    /// startup, moved by `set_experimental_feature`. The extension host
+    /// keeps a clone of the same switch.
+    pub extensions_switch: crate::commands::experimental::ExtensionsSwitch,
+    /// The extension system of this process (`crate::extensions`): built at
+    /// startup with `extensions_switch`, dormant while it is off. On the
+    /// desktop the same host is also `manage`d as `Arc<ExtensionHost>`.
+    pub extensions: Arc<crate::extensions::ExtensionHost>,
 }
 
 pub fn default_system_op_lock() -> Arc<tokio::sync::Mutex<()>> {
@@ -166,25 +146,6 @@ pub fn default_chat_channel_manager() -> ChatChannelManager {
     ChatChannelManager::new()
 }
 
-/// Named result of [`build_delegation_stack`]. Keeps the shared desktop/
-/// server/test bootstrap surface readable without a 9-element tuple.
-pub struct DelegationStack {
-    pub broker: Arc<DelegationBroker>,
-    pub tokens: Arc<TokenRegistry>,
-    pub leases: Arc<CompanionLeaseRegistry>,
-    pub socket_path: PathBuf,
-    pub feedback: crate::acp::feedback::FeedbackRuntimeConfig,
-    pub ask: crate::acp::question::QuestionRuntimeConfig,
-    pub sessions: crate::acp::session_info::SessionInfoRuntimeConfig,
-    pub authoring: crate::acp::chat_authoring::ChatAuthoringRuntimeConfig,
-    pub runtime_settings: DelegationRuntimeSettings,
-    pub metrics: Arc<DelegationMetrics>,
-    pub continuation_store: Arc<dyn ContinuationStore>,
-    pub continuation_coordinator: Arc<DelegationContinuationCoordinator>,
-    pub browser: crate::acp::browser_tools::BrowserToolsRuntimeConfig,
-    pub computer: crate::acp::computer_tools::ComputerToolsRuntimeConfig,
-}
-
 /// Build the delegation broker + token registry + per-process UDS socket
 /// path. Shared between codeg-server bootstrap and the Tauri `setup` block
 /// so both modes apply identical depth limit + timeout defaults.
@@ -196,9 +157,18 @@ pub fn build_delegation_stack(
     connection_manager: &ConnectionManager,
     db_conn: sea_orm::DatabaseConnection,
     data_dir: PathBuf,
-) -> DelegationStack {
+) -> (
+    Arc<DelegationBroker>,
+    Arc<TokenRegistry>,
+    PathBuf,
+    crate::acp::feedback::FeedbackRuntimeConfig,
+    crate::acp::question::QuestionRuntimeConfig,
+    crate::acp::session_info::SessionInfoRuntimeConfig,
+    crate::acp::chat_authoring::ChatAuthoringRuntimeConfig,
+    crate::acp::browser_tools::BrowserToolsRuntimeConfig,
+    crate::acp::computer_tools::ComputerToolsRuntimeConfig,
+) {
     use crate::acp::connection::DelegationInjection;
-    use crate::acp::delegation::attention::{DbDelegationAttentionStore, DelegationAttentionStore};
     use crate::acp::delegation::broker::{
         ChildStatusLookup, ConversationDepthLookup, DbChildStatusLookup, DbDepthLookup,
     };
@@ -211,47 +181,28 @@ pub fn build_delegation_stack(
     };
     use crate::acp::delegation::meta_writer::{ConnectionManagerMetaWriter, DelegationMetaWriter};
     use crate::acp::delegation::spawner::ConnectionSpawner;
-    use crate::acp::delegation::store::{DbDelegationTaskStore, DelegationTaskStore};
     use crate::acp::manager::ConnectionManagerSpawner;
 
     let cm_arc = Arc::new(connection_manager.clone_ref());
-    let recovery_authorizations = Arc::new(
-        crate::acp::recovery_authorization::RecoveryAuthorizationService::new(db_conn.clone()),
-    );
-    connection_manager.install_recovery_authorization_service(recovery_authorizations.clone());
-    recovery_authorizations.start_maintenance();
     let db_arc = Arc::new(AppDatabase {
         conn: db_conn.clone(),
     });
-    let continuation_store =
-        Arc::new(DbContinuationStore::new(db_conn.clone())) as Arc<dyn ContinuationStore>;
-    connection_manager.install_continuation_store(continuation_store.clone());
-    // Create the shared runtime handle before the spawner so child launches
-    // always resolve against the live watch snapshot (never a second DB load).
-    let runtime_settings = DelegationRuntimeSettings::default();
+    let assistants_dir = data_dir.clone();
     let spawner = Arc::new(ConnectionManagerSpawner {
         manager: cm_arc.clone(),
         db: db_arc.clone(),
         data_dir: Arc::new(data_dir),
-        runtime: runtime_settings.clone(),
     }) as Arc<dyn ConnectionSpawner>;
     let depth_lookup =
         Arc::new(DbDepthLookup { db: db_arc.clone() }) as Arc<dyn ConversationDepthLookup>;
-    let run_store = Arc::new(crate::acp::delegation::run_store::RunStore::new(
-        db_arc.clone(),
-    ));
-    // Share the same RunStore with the task store so settle CAS and parent-end
-    // durable sweeps observe one process-local instance.
-    let task_store = Arc::new(DbDelegationTaskStore::from_run_store(run_store.clone()))
-        as Arc<dyn DelegationTaskStore>;
-    let attention_store = Arc::new(DbDelegationAttentionStore::new(db_arc.clone()))
-        as Arc<dyn DelegationAttentionStore>;
     let agent_availability =
         Arc::new(crate::acp::connection::DbAgentAvailabilityLookup { db: db_arc.clone() })
             as Arc<dyn crate::acp::connection::AgentAvailabilityLookup>;
-    let assistants =
-        Arc::new(crate::acp::delegation::assistants::DbAssistantLookup { db: db_arc.clone() })
-            as Arc<dyn crate::acp::delegation::assistants::AssistantLookup>;
+    let assistants = Arc::new(crate::personal_agent::assistant_lookup::DbAssistantLookup {
+        db: db_arc.clone(),
+        data_dir: assistants_dir,
+    }) as Arc<dyn crate::acp::delegation::assistants::AssistantLookup>;
+    let attention_db = db_arc.clone();
     let status_lookup = Arc::new(DbChildStatusLookup { db: db_arc }) as Arc<dyn ChildStatusLookup>;
     let meta_writer = Arc::new(ConnectionManagerMetaWriter {
         manager: cm_arc.clone(),
@@ -259,34 +210,16 @@ pub fn build_delegation_stack(
     let live_reply_lookup = Arc::new(ConnectionManagerLiveReplyLookup {
         manager: cm_arc.clone(),
     }) as Arc<dyn ChildLiveReplyLookup>;
-    let event_emitter = Arc::new(ConnectionManagerEventEmitter {
-        manager: cm_arc.clone(),
-    }) as Arc<dyn DelegationEventEmitter>;
-    let delegation_metrics = Arc::new(DelegationMetrics::default());
+    let event_emitter = Arc::new(ConnectionManagerEventEmitter { manager: cm_arc })
+        as Arc<dyn DelegationEventEmitter>;
     let broker = Arc::new(
         DelegationBroker::with_writers(spawner, depth_lookup, meta_writer, event_emitter)
-            .with_task_store(task_store)
-            .with_run_store(run_store)
-            .with_attention_store(attention_store)
             .with_status_lookup(status_lookup)
             .with_live_reply_lookup(live_reply_lookup)
-            .with_metrics(delegation_metrics.clone())
-            .with_assistants(assistants),
+            .with_assistants(assistants)
+            .with_attention_db(attention_db),
     );
-    let continuation_port = Arc::new(
-        crate::acp::delegation::continuation::coordinator::ManagerContinuationPort::new(cm_arc),
-    );
-    let continuation_coordinator = Arc::new(DelegationContinuationCoordinator::new(
-        continuation_store.clone(),
-        broker.clone(),
-        delegation_metrics.clone(),
-        continuation_port,
-        Arc::new(crate::acp::delegation::continuation::coordinator::SystemContinuationClock::new()),
-    ));
-    let tokens = Arc::new(TokenRegistry::with_continuation_coordinator(
-        continuation_coordinator.clone(),
-    ));
-    let leases = Arc::new(CompanionLeaseRegistry::default());
+    let tokens = Arc::new(TokenRegistry::default());
     let socket_path = default_socket_path(&std::env::temp_dir());
     let feedback = crate::acp::feedback::FeedbackRuntimeConfig::new();
     let ask = crate::acp::question::QuestionRuntimeConfig::new();
@@ -295,23 +228,11 @@ pub fn build_delegation_stack(
     let browser = crate::acp::browser_tools::BrowserToolsRuntimeConfig::new();
     let computer = crate::acp::computer_tools::ComputerToolsRuntimeConfig::new();
 
-    // Soft-supervisor wake channel: tx side is shared via SupervisorWake on
-    // injection + broker; rx is taken once at desktop/server startup after
-    // reconcile (see spawn_delegation_supervisor).
-    let (wake_tx, wake_rx) = tokio::sync::mpsc::channel(64);
-    let supervisor_wake = crate::acp::delegation::supervisor::SupervisorWake::new(wake_tx);
-    broker.set_supervisor_wake(supervisor_wake.clone());
-
     // Install the injection on the manager so spawn_agent picks it up
     // without an extra parameter at every call site.
     connection_manager.install_delegation(DelegationInjection {
         broker: broker.clone(),
-        continuation_coordinator: Arc::downgrade(&continuation_coordinator),
-        parent_connection_exit_causes: Arc::new(
-            crate::acp::connection::ParentConnectionExitCauses::default(),
-        ),
         tokens: tokens.clone(),
-        leases: leases.clone(),
         socket_path: socket_path.clone(),
         agent_availability,
         feedback: feedback.clone(),
@@ -325,8 +246,6 @@ pub fn build_delegation_stack(
         questions: Arc::new(crate::acp::manager::ConnectionManagerQuestionLookup {
             manager: Arc::new(connection_manager.clone_ref()),
         }) as Arc<dyn crate::acp::question::SessionQuestionAccess>,
-        supervisor_wake,
-        metrics: delegation_metrics.clone(),
         // Grok `exit_plan_mode` bridge — always wired (native plan mode, no
         // feature flag), same backing manager as the question lookup.
         plan_approvals: Arc::new(crate::acp::manager::ConnectionManagerPlanApprovalLookup {
@@ -334,157 +253,17 @@ pub fn build_delegation_stack(
         }) as Arc<dyn crate::acp::plan_approval::SessionPlanApprovalAccess>,
     });
 
-    // Park the wake receiver on the broker until startup takes it.
-    broker.park_supervisor_wake_rx(wake_rx);
-
-    DelegationStack {
+    (
         broker,
         tokens,
-        leases,
         socket_path,
         feedback,
         ask,
         sessions,
         authoring,
-        runtime_settings,
-        metrics: delegation_metrics,
-        continuation_store,
-        continuation_coordinator,
         browser,
         computer,
-    }
-}
-
-/// Production tool-execution watchdog supervisor loop.
-///
-/// Uses a coalescing wake ([`ConnectionManager::wake_tool_watchdog`]) plus a
-/// bounded periodic scan. Deadlines are derived from recorded timestamps, not
-/// scan count, so wake/scan jitter cannot accumulate. Settings must already be
-/// loaded/clamped onto the shared registry before this is spawned.
-pub fn spawn_tool_watchdog_supervisor(connection_manager: crate::acp::manager::ConnectionManager) {
-    use crate::acp::tool_watchdog::{WatchdogInstant, CANCEL_CONVERGENCE_SECS};
-    use std::time::Duration;
-
-    /// Bounded periodic scan cadence. Wake may run earlier; timestamps decide
-    /// deadlines either way.
-    const SCAN_INTERVAL: Duration = Duration::from_secs(1);
-
-    let wake = connection_manager.tool_watchdog_wake.clone();
-    let run = async move {
-        let convergence = Duration::from_secs(CANCEL_CONVERGENCE_SECS);
-        let mut interval = tokio::time::interval(SCAN_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Skip the immediate first tick burst so startup work settles.
-        interval.tick().await;
-        loop {
-            tokio::select! {
-                _ = interval.tick() => {}
-                // Coalescing: multiple notify_one between scans collapse to one.
-                _ = wake.notified() => {}
-            }
-            let report = connection_manager
-                .scan_and_execute_cancellations(WatchdogInstant::now(), convergence)
-                .await;
-            if report.escalations_spawned > 0 || !report.warnings.is_empty() {
-                tracing::info!(
-                    escalations = report.escalations_spawned,
-                    warnings = report.warnings.len(),
-                    "[tool_watchdog] scan advanced warnings / spawned cancellations"
-                );
-            }
-        }
-    };
-    #[cfg(feature = "tauri-runtime")]
-    tauri::async_runtime::spawn(run);
-    #[cfg(not(feature = "tauri-runtime"))]
-    tokio::spawn(run);
-    tracing::info!("[tool_watchdog] production cancel supervisor started");
-}
-
-/// Spawn the soft supervisor after Task 8 reconcile and with/before the
-/// delegation listener. Observe-only: no cancel/settle/route capability.
-pub fn spawn_delegation_supervisor(
-    broker: Arc<crate::acp::delegation::broker::DelegationBroker>,
-    connection_manager: crate::acp::manager::ConnectionManager,
-    runtime: &DelegationRuntimeSettings,
-) {
-    use crate::acp::delegation::broker::{BrokerObservationSink, BrokerObservationSource};
-    use crate::acp::delegation::supervisor::{DelegationSupervisor, SystemClock};
-
-    let Some(wake_rx) = broker.take_supervisor_wake_rx() else {
-        tracing::warn!("[delegation] supervisor wake rx already taken; skipping soft supervisor");
-        return;
-    };
-
-    let threshold_rx = {
-        let (tx, rx) = tokio::sync::watch::channel(runtime.snapshot().stalled_after_seconds);
-        let mut settings_rx = runtime.subscribe();
-        let bridge = async move {
-            loop {
-                if settings_rx.changed().await.is_err() {
-                    break;
-                }
-                let secs = settings_rx.borrow().stalled_after_seconds;
-                if tx.send(secs).is_err() {
-                    break;
-                }
-            }
-        };
-        #[cfg(feature = "tauri-runtime")]
-        tauri::async_runtime::spawn(bridge);
-        #[cfg(not(feature = "tauri-runtime"))]
-        tokio::spawn(bridge);
-        rx
-    };
-
-    let source = Arc::new(BrokerObservationSource {
-        broker: broker.clone(),
-        manager: Arc::new(connection_manager.clone_ref()),
-    });
-    let sink = Arc::new(BrokerObservationSink {
-        broker: broker.clone(),
-    });
-    let supervisor = DelegationSupervisor::with_metrics(
-        source,
-        sink,
-        Arc::new(SystemClock),
-        threshold_rx,
-        wake_rx,
-        broker.metrics(),
-    );
-    let run = async move {
-        supervisor.run().await;
-        tracing::info!("[delegation] soft supervisor exited");
-    };
-    #[cfg(feature = "tauri-runtime")]
-    tauri::async_runtime::spawn(run);
-    #[cfg(not(feature = "tauri-runtime"))]
-    tokio::spawn(run);
-}
-
-pub fn spawn_completion_outbox_dispatcher(dispatcher: Arc<CompletionOutboxDispatcher>) {
-    let run = async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            match dispatcher.dispatch_pending().await {
-                Ok(delivered) if delivered > 0 => tracing::info!(
-                    delivered,
-                    "[delegation] completion outbox dispatch complete"
-                ),
-                Ok(_) => {}
-                Err(error) => tracing::warn!(
-                    error = %error,
-                    "[delegation] completion outbox dispatch will retry"
-                ),
-            }
-        }
-    };
-    #[cfg(feature = "tauri-runtime")]
-    tauri::async_runtime::spawn(run);
-    #[cfg(not(feature = "tauri-runtime"))]
-    tokio::spawn(run);
+    )
 }
 
 impl AppState {
@@ -494,28 +273,29 @@ impl AppState {
     ///
     /// `data_dir` is a temp directory; handlers that touch it must use
     /// `tempfile::tempdir()` and pass the resulting path in.
-    ///
-    /// Uses an inert title runner that panics if invoked. Prefer
-    /// [`Self::new_for_test_with_title_runner`] for deterministic Task 9
-    /// integration coverage.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn new_for_test(db: crate::db::AppDatabase, data_dir: PathBuf) -> Self {
-        // Ordinary tests never construct a production manager driver.
-        Self::new_for_test_with_title_runner(
-            db,
-            data_dir,
-            Arc::new(crate::auto_title::coordinator::InertTitleAgentRunner),
-        )
+        Self::build_for_test(db, data_dir, None)
     }
 
-    /// Test constructor that injects a deterministic [`crate::auto_title::TitleAgentRunner`].
-    /// Shares the same process-local [`ConversationExperienceMutationGate`] wiring
-    /// as desktop/server/embedded constructors (one gate per AppState).
+    /// Test constructor that injects a deterministic title runner.
+    /// Shares the same conversation-experience mutation gate as the other
+    /// `AppState` constructors, so settings updates and title cancellation
+    /// serialize on one lock.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn new_for_test_with_title_runner(
         db: crate::db::AppDatabase,
         data_dir: PathBuf,
         runner: Arc<dyn crate::auto_title::TitleAgentRunner>,
+    ) -> Self {
+        Self::build_for_test(db, data_dir, Some(runner))
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    fn build_for_test(
+        db: crate::db::AppDatabase,
+        data_dir: PathBuf,
+        title_runner: Option<Arc<dyn crate::auto_title::TitleAgentRunner>>,
     ) -> Self {
         use crate::acp::{EventBusMetrics, InternalEventBus};
         use crate::web::event_bridge::WebEventBroadcaster;
@@ -524,50 +304,26 @@ impl AppState {
         let metrics = Arc::new(EventBusMetrics::default());
         let acp_event_bus = Arc::new(InternalEventBus::new(metrics));
         let emitter = EventEmitter::web_only(broadcaster.clone(), acp_event_bus.clone());
+
         let connection_manager = default_connection_manager();
-        let stack = build_delegation_stack(&connection_manager, db.conn.clone(), data_dir.clone());
-        let completion_outbox_dispatcher = Arc::new(
-            CompletionOutboxDispatcher::new(
-                Arc::new(AppDatabase {
-                    conn: db.conn.clone(),
-                }),
+        let terminal_manager = default_terminal_manager();
+        let chat_channel_manager = default_chat_channel_manager();
+        // Off, as in a database nobody turned it on in; a test turns it on
+        // with `state.extensions_switch.set(true)` (the host follows it).
+        let extensions_switch = crate::commands::experimental::ExtensionsSwitch::default();
+        let extensions = crate::extensions::ExtensionHost::new(
+            crate::extensions::HostServices::new(
+                &db,
                 emitter.clone(),
-            )
-            .with_metrics(stack.metrics.clone()),
+                acp_event_bus.clone(),
+                &connection_manager,
+                &chat_channel_manager,
+                &terminal_manager,
+                data_dir.clone(),
+            ),
+            extensions_switch.clone(),
         );
-        // Freshly migrated fixture DB: empty registry is correct and keeps
-        // this constructor synchronous for existing integration tests.
-        let internal_sessions =
-            InternalAgentSessionRegistry::new_empty_for_test(db.conn.clone(), &data_dir)
-                .expect("empty internal session registry for tests");
-        let title_db = Arc::new(crate::db::AppDatabase {
-            conn: db.conn.clone(),
-        });
-        let conversation_experience_gate = Arc::new(ConversationExperienceMutationGate::default());
-        // Never start the production notification worker from test constructors.
-        // Share the same gate Arc that settings cores use.
-        let auto_title_coordinator = AutoTitleCoordinator::new_with_gate(
-            title_db,
-            runner,
-            Arc::clone(&conversation_experience_gate),
-            EventEmitter::Noop,
-        );
-        let document_translation = {
-            let translate_db = Arc::new(crate::db::AppDatabase {
-                conn: db.conn.clone(),
-            });
-            crate::document_translate::DocumentTranslationService::new_inert(translate_db)
-        };
-        // Synchronous test constructor installs the production factory at the
-        // default limit. Async fixtures that need another value call
-        // `set_limit` before wrapping the state in Arc / sharing it.
-        let reference_search_registry = crate::reference_search::ReferenceSearchRegistry::new(
-            crate::commands::conversation_experience::DEFAULT_REFERENCE_SEARCH_LIMIT,
-            Arc::new(crate::reference_search::ProductionReferenceSourceFactory {
-                db: db.conn.clone(),
-            }),
-        );
-        let cli_runs = crate::cli_run::CliRunService::new(
+        let cli_runs = crate::cli_run::service::CliRunService::new(
             &db,
             &connection_manager,
             emitter.clone(),
@@ -575,11 +331,91 @@ impl AppState {
             data_dir.clone(),
             crate::cli_run::wire::RuntimeKind::Server,
         );
-        let cli_access = crate::cli_run::CliAccess::new(cli_runs.clone(), data_dir.clone());
+        let cli_access =
+            crate::cli_run::listener::CliAccess::new(cli_runs.clone(), data_dir.clone());
+        let (
+            delegation_broker,
+            delegation_tokens,
+            delegation_socket_path,
+            feedback_config,
+            question_config,
+            session_info_config,
+            chat_authoring_config,
+            browser_tools_config,
+            computer_tools_config,
+        ) = build_delegation_stack(&connection_manager, db.conn.clone(), data_dir.clone());
+        let internal_sessions =
+            crate::auto_title::InternalAgentSessionRegistry::empty(db.conn.clone(), &data_dir)
+                .expect("test internal sessions");
+        let conversation_experience_gate = Arc::new(
+            crate::commands::conversation_experience::ConversationExperienceMutationGate::default(),
+        );
+        let auto_title_coordinator = match title_runner {
+            Some(runner) => crate::auto_title::AutoTitleCoordinator::new_with_gate(
+                Arc::new(crate::db::AppDatabase {
+                    conn: db.conn.clone(),
+                }),
+                runner,
+                conversation_experience_gate.clone(),
+                EventEmitter::Noop,
+            ),
+            None => crate::auto_title::build_production_coordinator(
+                Arc::new(crate::db::AppDatabase {
+                    conn: db.conn.clone(),
+                }),
+                connection_manager.clone_ref(),
+                chat_channel_manager.clone_ref(),
+                emitter.clone(),
+                conversation_experience_gate.clone(),
+            ),
+        };
+        let document_translation =
+            crate::document_translate::build_production_document_translation_service(
+                Arc::new(crate::db::AppDatabase {
+                    conn: db.conn.clone(),
+                }),
+                connection_manager.clone_ref(),
+                internal_sessions.clone(),
+                data_dir.clone(),
+            );
+        let reference_search_registry = crate::reference_search::ReferenceSearchRegistry::new(
+            crate::commands::conversation_experience::DEFAULT_REFERENCE_SEARCH_LIMIT,
+            Arc::new(crate::reference_search::ProductionReferenceSourceFactory {
+                db: db.conn.clone(),
+            }),
+        );
+        let delegation_metrics =
+            Arc::new(crate::acp::delegation::metrics::DelegationMetrics::default());
+        let continuation_coordinator =
+            crate::acp::delegation::continuation::coordinator::production_coordinator(
+                Arc::new(
+                    crate::acp::delegation::continuation::store::DbContinuationStore::new(
+                        db.conn.clone(),
+                    ),
+                ),
+                delegation_broker.clone(),
+                delegation_metrics.clone(),
+                Arc::new(connection_manager.clone_ref()),
+            );
+        let delegation_runtime_settings =
+            crate::commands::delegation::DelegationRuntimeSettings::default();
+        let delegation_leases =
+            Arc::new(crate::acp::delegation::lease::CompanionLeaseRegistry::new());
+        let completion_outbox_dispatcher = Arc::new(
+            crate::acp::delegation::event_emitter::CompletionOutboxDispatcher::new(
+                Arc::new(crate::db::AppDatabase {
+                    conn: db.conn.clone(),
+                }),
+                emitter.clone(),
+            )
+            .with_metrics(delegation_metrics.clone()),
+        );
+        let roundtable = Arc::new(crate::roundtable::RoundtableSlot::new());
+
         Self {
             db,
             connection_manager,
-            terminal_manager: default_terminal_manager(),
+            terminal_manager,
             event_broadcaster: broadcaster,
             acp_event_bus,
             emitter,
@@ -590,33 +426,35 @@ impl AppState {
             conversation_experience_gate,
             reference_search_registry,
             web_server_state: crate::web::WebServerState::new(),
-            chat_channel_manager: default_chat_channel_manager(),
+            chat_channel_manager,
             workspace_transfer: Arc::new(
                 crate::workspace_transfer::WorkspaceTransferManager::new_for_tests(
                     std::time::Duration::from_secs(60),
                 ),
             ),
             pet_state: crate::pet_state_mapper::new_pet_state_handle(),
-            delegation_broker: stack.broker,
-            continuation_coordinator: stack.continuation_coordinator,
-            delegation_metrics: stack.metrics,
+            delegation_broker,
+            continuation_coordinator,
+            delegation_metrics,
             completion_outbox_dispatcher,
-            delegation_runtime_settings: stack.runtime_settings,
-            delegation_tokens: stack.tokens,
-            delegation_leases: stack.leases,
-            delegation_socket_path: stack.socket_path,
-            feedback_config: stack.feedback,
-            question_config: stack.ask,
-            session_info_config: stack.sessions,
-            chat_authoring_config: stack.authoring,
-            browser_tools_config: stack.browser,
-            computer_tools_config: stack.computer,
+            delegation_runtime_settings,
+            delegation_leases,
+            delegation_tokens,
+            delegation_socket_path,
+            feedback_config,
+            question_config,
+            session_info_config,
+            chat_authoring_config,
+            browser_tools_config,
+            computer_tools_config,
             computer_service: std::sync::OnceLock::new(),
             system_op_lock: default_system_op_lock(),
             update_state: default_update_state(),
-            roundtable: Arc::new(crate::roundtable::RoundtableSlot::new()),
+            roundtable,
             cli_runs,
             cli_access,
+            extensions_switch,
+            extensions,
         }
     }
 }

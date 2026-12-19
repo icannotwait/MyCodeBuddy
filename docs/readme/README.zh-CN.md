@@ -48,6 +48,25 @@
 <tr>
 <td width="50%" valign="middle">
 
+### 个人助手
+
+有自己人设与记忆的助手。可单独聊天，也能在任意会话里 `@` 它；它会分派工作，一路跟到 PR。
+
+[文档 →](https://docs.codeg.app/zh/guide/assistants) · [偏好设置 →](https://docs.codeg.app/zh/guide/assistant-preferences)
+
+</td>
+<td width="50%" valign="middle">
+
+- **分派工作**并检查结果
+- **盯住 PR**，转达评审意见
+- **替你回答**智能体的提问
+- **早报**让你随时了解进展
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="middle">
+
 ### 一个界面，容纳所有智能体
 
 内置二十个智能体，其它兼容 ACP 的智能体也能从公开注册表或它的 distribution JSON 加入。Codeg 与每一个智能体都用 Agent Client Protocol 对话，所以它们拿到的是同一套丰富的对话界面——工具卡片、实时 diff、计划与权限确认——而不是一个得眯着眼看的终端。
@@ -203,6 +222,28 @@ git diff | codeg-cli -a codex \
 
 </td>
 </tr>
+<tr>
+<td width="50%" valign="middle">
+
+### 扩展
+
+为 Codeg 添加面板、命令、主题和钩子，或给智能体提供新工具。可从扩展中心、npm 或 GitHub 安装。
+
+[文档 →](https://docs.codeg.app/zh/guide/extensions) · [编写扩展 →](https://docs.codeg.app/zh/reference/extensions/) · [让智能体来写 →](https://docs.codeg.app/zh/reference/extensions/#let-an-agent-write-it)
+
+</td>
+<td width="50%" valign="middle">
+
+```bash
+codeg-cli extension init my-board \
+  --template panel --id acme.my-board
+cd my-board
+npm install && npm run build
+codeg-cli extension dev dist
+```
+
+</td>
+</tr>
 </table>
 
 **还有这些：**
@@ -269,7 +310,7 @@ Codeg 通过 [Agent Client Protocol](https://agentclientprotocol.com) 与每个�
 # or:
 irm https://raw.githubusercontent.com/icannotwait/MyCodeBuddy/main/uninstall-server.ps1 | iex
 
-.\install.ps1 -Version v0.45.0-mycodebuddy.1
+.\install.ps1 -Version v0.55.0-mycodebuddy.1
 # or:
 irm https://raw.githubusercontent.com/icannotwait/MyCodeBuddy/main/install.ps1 | iex
 $env:CODEG_STATIC_DIR="$env:LOCALAPPDATA\codeg-server\web"; codeg-server

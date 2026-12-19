@@ -1,10 +1,10 @@
-//! Standalone server update endpoints. This fork gates the public
-//! download/swap, restart, and rollback actions on every platform because it
-//! publishes no compatible standalone release channel.
+//! In-place self-update endpoints for the standalone server / Docker
+//! runtime: download+verify+swap (`perform_app_update`), relaunch
+//! (`restart_app`), and revert (`rollback_app`).
 //!
-//! The low-level implementation remains compiled for its existing tests and
-//! internal contracts. Desktop Tauri updates use separate IPC commands backed
-//! by `tauri-plugin-updater` and are unaffected by this HTTP gate.
+//! All three are gated behind the process-wide `system_op_lock` so a second
+//! click can't race a download already in flight. On desktop (Tauri) builds
+//! they hard-error — desktop updates through `tauri-plugin-updater`.
 
 use std::sync::Arc;
 
@@ -15,14 +15,6 @@ use crate::app_error::AppCommandError;
 use crate::app_state::AppState;
 use crate::update::runtime::UpdateCapability;
 use crate::update::AppUpdateState;
-
-const SERVER_UPDATE_UNSUPPORTED_MESSAGE: &str = "In-place standalone server updates are unavailable under this fork release policy; rerun install.ps1 or replace the Windows ZIP install, or pull source and rebuild/redeploy on Linux/macOS";
-
-fn ensure_public_server_update_supported() -> Result<(), AppCommandError> {
-    Err(AppCommandError::invalid_input(
-        SERVER_UPDATE_UNSUPPORTED_MESSAGE,
-    ))
-}
 
 /// Current update snapshot (in-flight download progress, ready-to-restart, or
 /// error). Mode-agnostic: reads the shared in-memory handle both runtimes
@@ -49,25 +41,27 @@ pub struct UpdateActionResult {
     pub capability: UpdateCapability,
 }
 
-/// Reject standalone in-place updates under the fork release policy.
+/// Kick off the download/verify/swap and return **immediately** with the
+/// current snapshot (`Downloading`). The actual work runs in a detached task so
+/// it survives the client navigating away, reloading, or dropping the
+/// connection — progress is observed via the `app_update_state` event/snapshot,
+/// not by holding this request open. Idempotent: a second call while one is in
+/// flight just returns the live snapshot.
 pub async fn perform_app_update(
     Extension(state): Extension<Arc<AppState>>,
 ) -> Result<Json<AppUpdateState>, AppCommandError> {
-    ensure_public_server_update_supported()?;
     perform_impl(state).await.map(Json)
 }
 
 pub async fn restart_app(
     Extension(state): Extension<Arc<AppState>>,
 ) -> Result<Json<UpdateActionResult>, AppCommandError> {
-    ensure_public_server_update_supported()?;
     restart_impl(state).map(Json)
 }
 
 pub async fn rollback_app(
     Extension(state): Extension<Arc<AppState>>,
 ) -> Result<Json<UpdateActionResult>, AppCommandError> {
-    ensure_public_server_update_supported()?;
     rollback_impl(state).await.map(Json)
 }
 
@@ -96,16 +90,13 @@ fn not_supported() -> AppCommandError {
     AppCommandError::invalid_input("In-place update is only available in server mode")
 }
 
-// ─── retained server implementation ─────────────────────────────────────
+// ─── server build: the real thing ────────────────────────────────────────
 
 #[cfg(not(feature = "tauri-runtime"))]
 fn busy() -> AppCommandError {
     AppCommandError::already_exists("An update operation is already in progress")
 }
 
-/// Refuse on platforms where in-place self-update is not validated. Windows
-/// server self-update is disabled (running-.exe swap + re-exec rebind are
-/// untested there); the desktop Windows app updates via tauri-plugin-updater.
 /// The probation window the frontend should wait out before declaring success,
 /// in seconds — only meaningful under the supervisor (which performs the
 /// auto-rollback). Re-exec mode has no supervisor, hence no trial.
@@ -118,21 +109,9 @@ fn trial_seconds_value() -> u64 {
 }
 
 #[cfg(not(feature = "tauri-runtime"))]
-fn ensure_supported() -> Result<(), AppCommandError> {
-    if cfg!(target_os = "windows") {
-        return Err(AppCommandError::invalid_input(
-            "In-place server self-update is not supported on Windows yet",
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(not(feature = "tauri-runtime"))]
 async fn perform_impl(state: Arc<AppState>) -> Result<AppUpdateState, AppCommandError> {
     use crate::update::install::UpdatePhase;
     use crate::update::state as update_state;
-
-    ensure_supported()?;
 
     // Perform-vs-perform mutual exclusion is the atomic `update_state` claim:
     // a second click or another client that finds a download already in flight
@@ -214,7 +193,6 @@ fn publish_after_releasing<F: FnOnce()>(guard: tokio::sync::OwnedMutexGuard<()>,
 
 #[cfg(not(feature = "tauri-runtime"))]
 fn restart_impl(state: Arc<AppState>) -> Result<UpdateActionResult, AppCommandError> {
-    ensure_supported()?;
     // Atomically claim the relaunch (flips the shared snapshot to `Restarting`)
     // — rejects a stale status-bar / second-window click unless an update is
     // genuinely staged, and serializes against a racing rollback/perform in the
@@ -238,7 +216,7 @@ fn restart_impl(state: Arc<AppState>) -> Result<UpdateActionResult, AppCommandEr
         busy()
     })?;
     let restart_delay_ms = crate::update::runtime::restart_delay_ms();
-    crate::update::schedule_restart(guard);
+    crate::update::schedule_restart(guard, Arc::clone(&state));
     Ok(UpdateActionResult {
         version: None,
         need_restart: false,
@@ -250,7 +228,6 @@ fn restart_impl(state: Arc<AppState>) -> Result<UpdateActionResult, AppCommandEr
 
 #[cfg(not(feature = "tauri-runtime"))]
 async fn rollback_impl(state: Arc<AppState>) -> Result<UpdateActionResult, AppCommandError> {
-    ensure_supported()?;
     // Atomically claim the rollback (flips to `Restarting`) only from a settled
     // state — rejects a stale rollback during a staged/in-flight upgrade, and
     // serializes against a racing `perform` in the single `update_state`
@@ -283,7 +260,7 @@ async fn rollback_impl(state: Arc<AppState>) -> Result<UpdateActionResult, AppCo
     }
     // Responds first, then exits/re-execs after a short flush delay — the lock
     // is held until the process dies, so nothing can race the relaunch.
-    crate::update::schedule_restart(guard);
+    crate::update::schedule_restart(guard, Arc::clone(&state));
     Ok(UpdateActionResult {
         version: None,
         // Restart is already scheduled server-side; the client must not issue a
@@ -295,43 +272,10 @@ async fn rollback_impl(state: Arc<AppState>) -> Result<UpdateActionResult, AppCo
     })
 }
 
-#[cfg(test)]
-mod release_policy_tests {
-    use super::*;
-
-    async fn test_state() -> (Arc<AppState>, tempfile::TempDir) {
-        let db = crate::db::test_helpers::fresh_in_memory_db().await;
-        let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(AppState::new_for_test(db, dir.path().to_path_buf()));
-        (state, dir)
-    }
-
-    fn assert_release_policy_error(error: AppCommandError) {
-        assert!(matches!(
-            error.code,
-            crate::app_error::AppErrorCode::InvalidInput
-        ));
-        assert_eq!(error.message, SERVER_UPDATE_UNSUPPORTED_MESSAGE);
-    }
-
-    #[tokio::test]
-    async fn public_server_update_endpoints_reject_fork_in_place_updates() {
-        let (state, _dir) = test_state().await;
-
-        assert_release_policy_error(
-            perform_app_update(Extension(state.clone()))
-                .await
-                .unwrap_err(),
-        );
-        assert_release_policy_error(restart_app(Extension(state.clone())).await.unwrap_err());
-        assert_release_policy_error(rollback_app(Extension(state)).await.unwrap_err());
-    }
-}
-
-// `ensure_supported` rejects Windows, and the desktop build's `perform_impl` is
-// the not-supported stub, so these low-level implementation tests only apply to
-// a server build on a supported platform.
-#[cfg(all(test, not(feature = "tauri-runtime"), not(target_os = "windows")))]
+// The desktop build's `perform_impl` is the not-supported stub, so this only
+// applies to server builds. None of these tests reach the platform-specific
+// swap, so they run on Windows too.
+#[cfg(all(test, not(feature = "tauri-runtime")))]
 mod tests {
     use super::*;
     use crate::update::state as update_state;

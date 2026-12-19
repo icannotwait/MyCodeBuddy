@@ -8,7 +8,15 @@ import {
   within,
 } from "@testing-library/react"
 import { webcrypto } from "node:crypto"
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type Mock,
+} from "vitest"
 import { RoundtableWorkbench } from "@/components/roundtable/roundtable-workbench"
 import { roundtableHash } from "@/lib/roundtable/api"
 import type {
@@ -160,8 +168,8 @@ describe("roundtable workbench recovery", () => {
   let response: RoomResponse
   let poll: () => void
   let reconnect: () => void
-  let unsubscribe: ReturnType<typeof vi.fn>
-  let removeReconnect: ReturnType<typeof vi.fn>
+  let unsubscribe: Mock<() => void>
+  let removeReconnect: Mock<() => void>
 
   beforeEach(async () => {
     vi.stubGlobal("crypto", webcrypto)
@@ -173,8 +181,8 @@ describe("roundtable workbench recovery", () => {
     listModelProviders.mockResolvedValue([
       { id: 1, name: "Available provider", model: null },
     ])
-    unsubscribe = vi.fn()
-    removeReconnect = vi.fn()
+    unsubscribe = vi.fn<() => void>()
+    removeReconnect = vi.fn<() => void>()
     transport.subscribe.mockResolvedValue(unsubscribe)
     transport.onReconnect.mockImplementation((callback: () => void) => {
       reconnect = callback

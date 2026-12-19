@@ -5,10 +5,9 @@
 // What it does:
 //   1. Resolves the target triple — `--target <triple>` arg, or
 //      `TAURI_TARGET_TRIPLE` env, or the host's `rustc -vV` host triple.
-//   2. Runs `cargo build --release --no-default-features`, with the feature
-//      each binary target requires, for each sidecar bin (`codeg-mcp`,
-//      `codeg-computer-helper`, `codeg-cli`) for that triple from
-//      `src-tauri/`.
+//   2. Runs one `cargo build --release -p codeg-mcp -p codeg-computer-helper
+//      -p codeg-cli` for that triple from `src-tauri/`: each sidecar is a
+//      workspace package of its own under `src-tauri/apps/`.
 //   3. Copies each produced binary to
 //      `src-tauri/binaries/<bin>-<triple>{.exe}` so Tauri's externalBin
 //      bundler picks it up under its bare name at install time.
@@ -35,7 +34,8 @@
 //   - Skippable: set `CODEG_SKIP_SIDECAR=1` when iterating on the frontend
 //     and you don't care about delegation or computer use: a development
 //     codeg refuses a computer helper built from other sources than its own,
-//     so after a change under `src-tauri/src/computer/` run this script once
+//     so after a change under `src-tauri/apps/codeg-computer-helper/` or
+//     `src-tauri/crates/codeg-protocol/src/computer/` run this script once
 //     (it is what rebuilds the helper) and restart `pnpm tauri dev`.
 //
 // Intentionally Node-only: runs identically on macOS, Linux, and Windows
@@ -51,20 +51,17 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs"
-import { dirname, join, resolve } from "node:path"
+import { dirname, isAbsolute, join, resolve } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import process from "node:process"
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
 const SRC_TAURI = resolve(SCRIPT_DIR, "..")
 const BINARIES_DIR = join(SRC_TAURI, "binaries")
-// Every sidecar in `bundle.externalBin`, in the order they are built. (On
-// macOS the helper is bundled as an app instead; see `stageHelperApp`.)
+// Every sidecar in `bundle.externalBin`, in the order they are built. Each is
+// the binary of the workspace package of the same name (`src-tauri/apps/`).
+// (On macOS the helper is bundled as an app instead; see `stageHelperApp`.)
 const BIN_NAMES = ["codeg-mcp", "codeg-computer-helper", "codeg-cli"]
-// The features their binary targets require (Cargo.toml) — all of them, in one
-// cargo invocation: naming only a new sidecar's feature would leave the
-// others' binary targets disabled.
-const FEATURES = "mcp-bin,computer-helper,cli-bin"
 const HELPER = "codeg-computer-helper"
 const HELPER_APP = join(BINARIES_DIR, `${HELPER}.app`)
 
@@ -106,6 +103,32 @@ function resolveHostTriple() {
   }
 }
 
+function resolveCargoTargetDirectory() {
+  try {
+    const metadata = JSON.parse(
+      execFileSync(
+        "cargo",
+        ["metadata", "--no-deps", "--format-version", "1"],
+        {
+          cwd: SRC_TAURI,
+          encoding: "utf8",
+        }
+      )
+    )
+    if (
+      typeof metadata?.target_directory !== "string" ||
+      !isAbsolute(metadata.target_directory)
+    ) {
+      throw new Error(
+        "cargo metadata did not return an absolute target_directory"
+      )
+    }
+    return metadata.target_directory
+  } catch (e) {
+    die(`cannot determine Cargo output directory: ${e.message}`)
+  }
+}
+
 // The helper as an app: its Info.plist (identifier `app.codeg.computer-helper`,
 // no Dock icon), its executable, codeg's icon. Sealed ad hoc, so a bundle
 // signed around it accepts it; release.yml signs it again with the Developer
@@ -144,7 +167,8 @@ function main() {
   if (process.env.CODEG_SKIP_SIDECAR === "1") {
     log("CODEG_SKIP_SIDECAR=1 — skipping sidecar preparation")
     log(
-      "computer use refuses a helper older than src-tauri/src/computer/; " +
+      "computer use refuses a helper older than its sources " +
+        "(src-tauri/apps/codeg-computer-helper/); " +
         "run `pnpm tauri:prepare-sidecars` after changing it"
     )
     return
@@ -157,35 +181,33 @@ function main() {
   const ext = isWindows ? ".exe" : ""
 
   log(`target triple: ${target}`)
-  log(
-    `building ${BIN_NAMES.join(", ")} (--release --no-default-features --features ${FEATURES})`
-  )
+  log(`building ${BIN_NAMES.join(", ")} (--release)`)
 
-  // cargo build needs to run from src-tauri so it resolves the local manifest
-  // and shares the swatinem/rust-cache key with other cargo invocations.
-  // `--no-default-features` keeps the sidecars free of the Tauri runtime deps
-  // — so they cross-compile without dragging in macOS-private-api / Linux
-  // WebKit / Windows WebView2. One cargo invocation for both, so they share
-  // one dependency build. Each binary target needs its own feature (see
-  // Cargo.toml): off by default, so `tauri build` leaves them alone.
+  // cargo build needs to run from src-tauri so it resolves the workspace
+  // manifest and shares the swatinem/rust-cache key with other cargo
+  // invocations. The sidecar packages do not depend on the app's package, so
+  // none of the Tauri runtime deps (Linux WebKit / Windows WebView2) is built
+  // and they cross-compile cleanly. One cargo invocation for all three, so
+  // they share one dependency build; each package's default features are what
+  // its binary needs (the helper's executor is its default `exec`).
   execFileSync(
     "cargo",
     [
       "build",
       "--release",
-      ...BIN_NAMES.flatMap((name) => ["--bin", name]),
-      "--no-default-features",
-      "--features",
-      FEATURES,
+      ...BIN_NAMES.flatMap((name) => ["-p", name]),
       "--target",
       target,
     ],
     { stdio: "inherit", cwd: SRC_TAURI }
   )
 
+  // Cargo resolves CARGO_TARGET_DIR and build.target-dir (including relative
+  // configuration paths). The binaries need not live under src-tauri/target.
+  const targetDirectory = resolveCargoTargetDirectory()
   mkdirSync(BINARIES_DIR, { recursive: true })
   for (const name of BIN_NAMES) {
-    const built = join(SRC_TAURI, "target", target, "release", `${name}${ext}`)
+    const built = join(targetDirectory, target, "release", `${name}${ext}`)
     if (!existsSync(built)) {
       die(`expected ${built} after cargo build, but it does not exist`)
     }

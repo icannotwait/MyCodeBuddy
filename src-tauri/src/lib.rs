@@ -13,19 +13,19 @@
 // allow there as an unused attribute (an error under clippy's -D warnings).
 #![cfg_attr(all(test, debug_assertions), allow(linker_messages))]
 
-pub mod acp;
-pub mod acp_transcript;
-pub mod agent_turn_files;
 pub use acp::scratch_dir::scratch_sweep_task;
 pub use acp::{
     idle_sweep_task, idle_timeout_from_env, lifecycle_subscriber_task, SWEEP_INTERVAL_SECS,
 };
+pub use codeg_acp::acp;
+pub use codeg_acp::agent_turn_files;
+pub use codeg_core::app_error;
+pub use codeg_history::acp_transcript;
 pub use network::proxy::init_proxy_from_db;
-mod app_error;
 #[cfg(all(feature = "tauri-runtime", target_os = "macos"))]
 mod app_menu;
 pub mod app_state;
-pub mod appimage_env;
+pub use codeg_base::appimage_env;
 pub mod auto_title;
 pub mod automation;
 pub mod awaiting_reply_badge;
@@ -34,49 +34,69 @@ pub mod backgrounds;
 /// mode — see `browser/mod.rs` for why those two, and only those two.
 pub mod browser;
 pub mod chat_channel;
-/// The `codeg-cli` binary's client side (feature `cli-bin`).
-#[cfg(feature = "cli-bin")]
-pub mod cli;
 pub mod cli_run;
 pub mod commands;
-pub mod commit_message;
-pub mod computer;
+pub use codeg_acp::computer;
+pub use codeg_work::commit_message;
 pub mod db;
 pub mod deep_link;
 pub mod document_translate;
-pub mod folder_links;
-pub mod forge;
-pub mod git_credential;
-pub mod git_repo;
-pub mod intern;
-pub mod keyring_store;
-pub mod logging;
-pub mod models;
-mod network;
-pub mod office_watch;
-pub mod parsers;
-pub mod paths;
+
+/// The extension system (both runtimes): `extensions::ExtensionHost` and what
+/// it assembles — runtime, gateway, hook chain, event projection,
+/// contributions, MCP relay. Built at both startup points; dormant while
+/// "Experimental: Extensions" is off.
+pub mod extensions;
+pub use codeg_core::folder_links;
+pub use codeg_core::git_credential;
+pub use codeg_core::git_repo;
+/// The SpaceRing Harness catalog: the one client, cache and set of rules
+/// every request to it goes through (both runtimes).
+pub use codeg_harness::harness;
+pub use codeg_protocol::intern;
+pub use codeg_work::forge;
+#[cfg(feature = "tauri-runtime")]
+mod invoke_handler;
+pub use codeg_acp::parsers;
+pub use codeg_base::paths;
+pub use codeg_core::keyring_store;
+pub use codeg_core::logging;
+pub use codeg_core::models;
+pub use codeg_core::network;
+pub use codeg_core::office_watch;
+pub use codeg_personal_agent::personal_agent;
 pub mod pet_sessions;
 pub mod pet_state_mapper;
 pub mod pets;
 #[cfg(feature = "tauri-runtime")]
 pub mod preferences;
-pub mod process;
+#[cfg(feature = "tauri-runtime")]
+pub(crate) mod window_diagnostics;
+pub use codeg_base::process;
+pub use codeg_core::process_tree;
 pub mod reference_search;
 #[cfg(all(feature = "tauri-runtime", target_os = "macos"))]
 mod relaunch;
 pub mod roundtable;
-pub mod runtime_lock;
+pub use codeg_core::runtime_lock;
+/// The skills engine: every skill link, copy, status and store write
+/// (both runtimes).
+pub use codeg_harness::skills;
+/// Signing in to SpaceRing (SRN): the account API client (both runtimes)
+/// and the desktop's account (desktop only).
+pub mod srn;
 pub mod supervise;
-mod terminal;
-pub mod turn_timings;
+pub use codeg_acp::terminal;
+pub use codeg_acp::text_generation;
+pub use codeg_history::turn_timings;
 pub mod update;
+pub use codeg_acp::usage_limits;
 pub mod web;
 #[cfg(feature = "tauri-runtime")]
-pub(crate) mod window_diagnostics;
-pub mod work_task;
+mod webview_visibility;
+pub use codeg_work::work_task;
 pub mod workspace_state;
-pub mod workspace_transfer;
+pub use codeg_core::workspace_transfer;
 
 /// Sweep stale ACP binary cache trash created by the rename-aside fallback in
 /// `acp::binary_cache::clear_agent_cache`. Safe to call any time; intended to
@@ -107,24 +127,8 @@ mod tauri_app {
     use crate::acp::manager::ConnectionManager;
     use crate::chat_channel::manager::ChatChannelManager;
     use crate::commands::{
-        acp as acp_commands, app_update as app_update_commands, assistants as assistant_commands,
-        automation as automation_commands, background as background_commands, backup,
-        browser as browser_commands, canvas as canvas_commands,
-        chat_authoring as chat_authoring_commands, chat_channel as chat_channel_commands,
-        clipboard as clipboard_commands, commit_message as commit_message_commands, config_sync,
-        conversation_popout, conversation_tags, conversations,
-        custom_skills as custom_skills_commands, deepseek_settings as deepseek_settings_commands,
-        delegation as delegation_commands, experts as experts_commands,
-        feedback as feedback_commands, file_io, folder_commands, folder_links, folders,
-        forge as forge_commands, local_command, logging as logging_commands, mcp as mcp_commands,
-        model_provider as model_provider_commands, notification,
-        office_tools as office_tools_commands, open_in, pet as pet_commands, project_boot,
-        question as question_commands, quick_messages as quick_messages_commands,
-        remote_proxy as remote_proxy_commands, remote_workspace as remote_workspace_commands,
-        science as science_commands, session_info as session_info_commands, system_settings,
-        terminal as terminal_commands, token_usage as token_usage_commands, tool_watchdog,
-        version_control, windows, work_task as work_task_commands,
-        workspace_state as workspace_state_commands, workspace_windows,
+        browser as browser_commands, delegation as delegation_commands, notification, windows,
+        workspace_windows,
     };
     use crate::terminal::manager::TerminalManager;
     use crate::{db, git_credential, network, paths, process, web};
@@ -141,6 +145,7 @@ mod tauri_app {
         };
     }
 
+    #[allow(unused_macros)]
     macro_rules! production_tauri_commands {
         ($consumer:ident) => {
             $consumer![
@@ -499,8 +504,6 @@ mod tauri_app {
                 acp_commands::acp_get_agent_status,
                 acp_commands::acp_env_diagnostics,
                 acp_commands::acp_clear_binary_cache,
-                acp_commands::acp_scan_leaked_temp,
-                acp_commands::acp_reclaim_leaked_temp,
                 acp_commands::acp_download_agent_binary,
                 acp_commands::acp_install_uv_tool,
                 acp_commands::acp_detect_agent_local_version,
@@ -539,31 +542,21 @@ mod tauri_app {
                 crate::commands::custom_agents::acp_fetch_registry_catalog,
                 crate::commands::custom_agents::acp_add_registry_agent,
                 crate::commands::custom_agents::acp_current_platform,
-                acp_commands::acp_list_agent_skills,
                 acp_commands::acp_read_agent_skill,
-                acp_commands::acp_save_agent_skill,
-                acp_commands::acp_delete_agent_skill,
                 acp_commands::opencode_list_plugins,
                 acp_commands::opencode_provider_catalog,
                 acp_commands::codex_bundled_catalog,
                 acp_commands::codex_request_device_code,
                 acp_commands::codex_poll_device_code,
                 experts_commands::experts_list,
-                experts_commands::experts_get_install_status,
                 experts_commands::experts_list_all_install_statuses,
-                experts_commands::experts_link_to_agent,
-                experts_commands::experts_unlink_from_agent,
                 experts_commands::experts_apply_links,
                 experts_commands::experts_read_content,
                 experts_commands::experts_open_central_dir,
                 science_commands::science_list,
-                science_commands::science_get_install_status,
                 science_commands::science_list_all_install_statuses,
-                science_commands::science_link_to_agent,
-                science_commands::science_unlink_from_agent,
                 science_commands::science_apply_links,
                 science_commands::science_read_content,
-                science_commands::science_open_central_dir,
                 crate::commands::generative_ui::generative_ui_skill_info,
                 crate::commands::generative_ui::generative_ui_list_all_install_statuses,
                 crate::commands::generative_ui::generative_ui_apply_links,
@@ -583,9 +576,6 @@ mod tauri_app {
                 office_tools_commands::officecli_uninstall,
                 office_tools_commands::officecli_list_skills,
                 office_tools_commands::officecli_sync_skills,
-                office_tools_commands::officecli_skill_link_to_agent,
-                office_tools_commands::officecli_skill_unlink_from_agent,
-                office_tools_commands::officecli_skill_get_install_status,
                 office_tools_commands::officecli_skill_list_all_install_statuses,
                 office_tools_commands::officecli_skill_apply_links,
                 office_tools_commands::officecli_skill_read_content,
@@ -859,6 +849,136 @@ mod tauri_app {
                 crate::commands::cli_access::cli_access_set_enabled,
                 crate::commands::cli_access::cli_tool_status,
                 crate::commands::cli_access::cli_tool_install,
+                crate::deep_link::take_pending_harness_link,
+                deepseek_settings_commands::acp_load_deepseek_provider_routes,
+                deepseek_settings_commands::acp_update_deepseek_provider_routes,
+                acp_commands::skill_page::acp_list_agent_skills,
+                acp_commands::skill_page::acp_save_agent_skill,
+                acp_commands::skill_page::acp_delete_agent_skill,
+                crate::commands::mcp_engine::mcp_inventory,
+                crate::commands::mcp_engine::mcp_apply,
+                crate::commands::mcp_engine::mcp_parse_snippet,
+                crate::commands::harness::harness_status,
+                crate::commands::harness::harness_config,
+                crate::commands::harness::harness_list,
+                crate::commands::harness::harness_item,
+                crate::commands::harness::harness_versions,
+                crate::commands::harness::harness_readme,
+                crate::commands::harness::harness_prompt,
+                crate::commands::harness::harness_blob,
+                crate::commands::harness::srn_asset,
+                crate::commands::harness_mcp::harness_mcp_plan,
+                crate::commands::harness_mcp::harness_mcp_install,
+                crate::commands::harness_mcp::harness_installed,
+                crate::commands::harness_mcp::harness_mcp_uninstall,
+                crate::commands::harness_skills::harness_skill_plan,
+                crate::commands::harness_skills::harness_skill_install,
+                crate::commands::harness_skills::harness_skill_uninstall,
+                crate::commands::harness_updates::harness_updates,
+                crate::commands::harness_updates::harness_check_updates,
+                crate::commands::srn::srn_account,
+                crate::commands::srn::srn_sign_in,
+                crate::commands::srn::srn_reopen_sign_in,
+                crate::commands::srn::srn_cancel_sign_in,
+                crate::commands::srn::srn_check_online,
+                crate::commands::srn::srn_sign_out,
+                crate::commands::srn::srn_open_manage_connections,
+                crate::skills::commands::skills_inventory,
+                crate::skills::commands::skills_apply_links,
+                crate::skills::commands::skills_adopt,
+                crate::skills::commands::skills_repair_link,
+                crate::skills::commands::skills_backups,
+                crate::skills::commands::skills_backup_restore,
+                crate::skills::commands::skills_backup_delete,
+                conversations::create_ask_conversation,
+                conversations::list_ask_conversations,
+                conversations::list_check_conversations,
+                conversations::detach_ask_conversation,
+                crate::commands::personal_agent::personal_agent_get,
+                crate::commands::personal_agent::personal_agent_timeline,
+                crate::commands::personal_agent::personal_agent_timeline_rows,
+                crate::commands::personal_agent::personal_agent_timeline_updated_since,
+                crate::commands::personal_agent::personal_agent_items,
+                crate::commands::personal_agent::personal_agent_dispatches,
+                crate::commands::personal_agent::personal_agent_files,
+                crate::commands::personal_agent::personal_agent_stats,
+                crate::commands::personal_agent::personal_agent_save,
+                crate::commands::personal_agent::personal_agent_send,
+                crate::commands::personal_agent::personal_agent_cancel,
+                crate::commands::personal_agent::personal_agent_message_nudge,
+                crate::commands::personal_agent::personal_agent_pr_merge,
+                crate::commands::personal_agent::personal_agent_dispatch_hand,
+                crate::commands::personal_agent::personal_agent_work_retry,
+                crate::commands::personal_agent::personal_agent_cancel_turn,
+                crate::commands::personal_agent::personal_agent_stop_all,
+                crate::commands::personal_agent::personal_agent_bots,
+                crate::commands::personal_agent::personal_agent_roster_act,
+                crate::commands::personal_agent::personal_agent_outputs,
+                crate::commands::personal_agent::personal_agent_output_read,
+                crate::commands::personal_agent::personal_agent_turn_steps,
+                crate::commands::personal_agent::personal_agent_item_act,
+                crate::commands::personal_agent::personal_agent_item_undo,
+                crate::commands::personal_agent::personal_agent_presence,
+                crate::commands::personal_agent::personal_agent_profile,
+                crate::commands::personal_agent::personal_agent_profile_update,
+                crate::commands::personal_agent::personal_agent_grades,
+                crate::commands::personal_agent::personal_agent_history_search,
+                crate::commands::personal_agent::personal_agent_history_status,
+                crate::commands::personal_agent::personal_agent_history_rebuild,
+                crate::commands::personal_agent::personal_agent_today,
+                crate::commands::personal_agent::personal_agent_activity,
+                crate::commands::personal_agent::personal_agent_activity_dismiss,
+                crate::commands::personal_agent::personal_agent_notice_ignore,
+                crate::commands::personal_agent::notification_prefs_sync,
+                crate::commands::personal_agent::personal_agent_avatar_png,
+                crate::commands::personal_agent::personal_agent_card_act,
+                crate::commands::personal_agent::personal_agent_dispatch_stop,
+                crate::commands::personal_agent::personal_agent_ask_answer,
+                crate::commands::personal_agent::personal_agent_conversation_target,
+                crate::commands::personal_agent::personal_agent_settings_patch,
+                crate::commands::personal_agent::personal_agent_bot_create,
+                crate::commands::personal_agent::personal_agent_bot_copy,
+                crate::commands::personal_agent::personal_agent_bot_impact,
+                crate::commands::personal_agent::personal_agent_bot_delete,
+                crate::commands::personal_agent::personal_agent_choice_answer,
+                crate::commands::personal_agent::personal_agent_meet_projects,
+                crate::commands::personal_agent::personal_agent_starter,
+                crate::commands::personal_agent::personal_agent_thread,
+                crate::commands::personal_agent::personal_agent_compact,
+                crate::commands::personal_agent::personal_agent_new_session,
+                crate::commands::personal_agent::personal_agent_resume_auto_compact,
+                crate::commands::personal_agent::personal_agent_keepalive,
+                crate::commands::personal_agent::personal_agent_resend,
+                crate::commands::personal_agent::personal_agent_mark_seen,
+                crate::commands::personal_agent::personal_agent_notice_act,
+                crate::commands::personal_agent::personal_agent_routines,
+                crate::commands::personal_agent::personal_agent_routine_runs,
+                crate::commands::personal_agent::personal_agent_routine_save,
+                crate::commands::personal_agent::personal_agent_routine_act,
+                crate::commands::personal_agent::personal_agent_rules,
+                crate::commands::personal_agent::personal_agent_rule_reset,
+                crate::commands::personal_agent::personal_agent_answer_question,
+                crate::commands::personal_agent::personal_agent_answer_plan,
+                crate::commands::personal_agent::personal_agent_respond_permission,
+                crate::commands::personal_agent::personal_agent_file_save,
+                crate::commands::personal_agent::personal_agent_file_delete,
+                crate::commands::personal_agent::personal_agent_skill_switch,
+                crate::commands::personal_agent::personal_agent_check_message,
+                crate::commands::personal_agent::personal_agent_checks,
+                crate::commands::personal_agent::personal_agent_set_workdir,
+                open_in::open_local_file,
+                windows::open_personal_agent_page,
+                acp_commands::acp_set_composer_mode,
+                crate::commands::harness::harness_releases,
+                crate::commands::harness_plugins::harness_plugin_plan,
+                crate::commands::harness_plugins::harness_plugin_install,
+                crate::commands::harness_plugins::harness_plugin_uninstall,
+                crate::commands::harness_plugins::harness_plugin_plan_update,
+                crate::commands::harness_plugins::harness_plugin_update,
+                crate::commands::harness_plugins::harness_plugin_set_host,
+                crate::commands::harness_plugins::harness_plugin_set_enabled,
+                crate::commands::harness_plugins::harness_plugin_repair,
+                crate::commands::harness_plugins::harness_plugin_hook_trust,
             ]
         };
     }
@@ -907,15 +1027,29 @@ mod tauri_app {
         // tears them down.
         workspace_windows::remember_on_quit(app);
         // The pet goes down with the process instead of being closed, so its
-        // close handler never writes this.
-        if app.get_webview_window("pet").is_some() {
+        // close handler never writes this. Its live origin goes with it: the
+        // renderer only records a drop ~220 ms after a drag settles, and a
+        // quit inside that window would otherwise bring the pet back where it
+        // was before the drag.
+        if let Some(pet) = app.get_webview_window(windows::PET_WINDOW_LABEL) {
+            let origin = windows::pet_window_live_origin(&pet);
             if let Some(db) = app.try_state::<db::AppDatabase>() {
-                tauri::async_runtime::block_on(persist_pet_closed(&db.conn));
+                tauri::async_runtime::block_on(persist_pet_closed(&db.conn, origin));
             }
         }
         // Unpublished first: from here on no CLI may pick this process.
-        if let Some(access) = app.try_state::<std::sync::Arc<crate::cli_run::CliAccess>>() {
+        if let Some(access) = app.try_state::<std::sync::Arc<crate::cli_run::listener::CliAccess>>()
+        {
             access.unpublish_now();
+        }
+        // Extensions next, while the agents, terminals and web service they
+        // may be using still stand (extensions plan §5: nothing new starts,
+        // up to 5 s to end, then killed). At once when none ran; never more
+        // than `EXIT_SHUTDOWN_TIMEOUT` in all.
+        if let Some(host) = app.try_state::<std::sync::Arc<crate::extensions::ExtensionHost>>() {
+            tauri::async_runtime::block_on(
+                crate::extensions::runtime::process::shut_down_extensions_on_exit(&host),
+            );
         }
         if let Some(ws) = app.try_state::<web::WebServerState>() {
             tauri::async_runtime::block_on(web::do_stop_web_server(&ws));
@@ -927,11 +1061,7 @@ mod tauri_app {
         if let Some(cm) = app.try_state::<ConnectionManager>() {
             // Disconnect first so terminal ACP events enter the desktop
             // queue before we drain the batcher.
-            tauri::async_runtime::block_on(
-                cm.disconnect_all(
-                    crate::acp::termination::AcpDisconnectOrigin::ApplicationShutdown,
-                ),
-            );
+            tauri::async_runtime::block_on(cm.disconnect_all());
         }
         if let Some(slot) = app.try_state::<std::sync::Arc<crate::roundtable::RoundtableSlot>>() {
             if let Some(service) = slot.current() {
@@ -956,7 +1086,7 @@ mod tauri_app {
     /// scheme (a debug build's id means another conversation in release).
     struct DesktopSessionOpener(tauri::AppHandle);
 
-    impl crate::cli_run::SessionOpener for DesktopSessionOpener {
+    impl crate::cli_run::service::SessionOpener for DesktopSessionOpener {
         fn open_conversation(&self, conversation_id: i32) {
             crate::deep_link::handle_raw_urls(
                 &self.0,
@@ -969,15 +1099,21 @@ mod tauri_app {
     /// before the user asks for it. `active_pet_id` is deliberately kept: the
     /// user chose that pet, and they want it back the next time they open the
     /// window.
-    async fn persist_pet_closed(conn: &sea_orm::DatabaseConnection) {
+    ///
+    /// `origin` is the pet's live `(x, y, scale factor)` when the caller could
+    /// read it; `None` leaves the saved position alone.
+    async fn persist_pet_closed(
+        conn: &sea_orm::DatabaseConnection,
+        origin: Option<(f64, f64, Option<f64>)>,
+    ) {
         let _ = crate::commands::pet::pet_save_window_state_core(
             conn,
             crate::models::pet::PetWindowStatePatch {
-                x: None,
-                y: None,
-                scale: None,
-                always_on_top: None,
+                x: origin.map(|o| o.0),
+                y: origin.map(|o| o.1),
+                position_scale_factor: origin.and_then(|o| o.2),
                 enabled: Some(false),
+                ..Default::default()
             },
         )
         .await;
@@ -1023,7 +1159,7 @@ mod tauri_app {
         let running_terminals = |app: &tauri::AppHandle| {
             app.try_state::<TerminalManager>()
                 .map(|tm| {
-                    let emitter = web::event_bridge::EventEmitter::Tauri(app.clone());
+                    let emitter = web::event_bridge::EventEmitter::from_app(app);
                     tm.count_live_by_owner_window(label, Some(&emitter))
                 })
                 .unwrap_or(0)
@@ -1075,9 +1211,16 @@ mod tauri_app {
             let window = window.clone();
             let handle = app.clone();
             windows::with_macos_fullscreen_drained(&app, move || {
+                let label = window.label().to_string();
                 let _ = window.hide();
+                // Hiding sends no resize, so nothing else would tell WebView2
+                // this window is off screen. `window` here is the plain
+                // `Window`; the webview's handle is the other type.
+                if let Some(webview) = tauri::Manager::get_webview_window(&handle, &label) {
+                    crate::webview_visibility::sync(&webview);
+                }
                 // Closed as far as the next launch is concerned.
-                crate::commands::workspace_windows::note_hidden(&handle, window.label());
+                crate::commands::workspace_windows::note_hidden(&handle, &label);
             });
         };
 
@@ -1382,6 +1525,13 @@ mod tauri_app {
         let preferences = crate::preferences::load();
         crate::window_diagnostics::initialize(process_start, &preferences);
 
+        // The upper layers' hooks into the lower ones: the personal agent's
+        // for the ACP layer and the board, and the tray the personal agent's
+        // menu bar draws on. Process-wide and stateless until the agent's
+        // host is built, so first, before anything could call through them.
+        crate::personal_agent::bridge::install_hooks();
+        crate::commands::windows::install_tray_sink();
+
         // macOS must not pause the process every agent session runs through
         // when memory runs out (see the function).
         #[cfg(target_os = "macos")]
@@ -1420,6 +1570,10 @@ mod tauri_app {
         // can run alongside an installed release build of codeg during
         // development. Debug desktop builds use an isolated SQLite file, but
         // they still share other `app.mycodebuddy` data-dir artifacts with release.
+        // (A debug build still names the crate, or Cargo reports the
+        // dependency unused.)
+        #[cfg(debug_assertions)]
+        use tauri_plugin_single_instance as _;
         #[cfg(not(debug_assertions))]
         let builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             // Second launches on Windows/Linux carry `codeg://…` on argv.
@@ -1439,6 +1593,16 @@ mod tauri_app {
             // Computer use's strip and action marker are placed by codeg each
             // time they are made and must never come back where (or as
             // visible as) a previous run left them.
+            //
+            // The desktop pet and its session panel also own their own
+            // geometry: `pet` derives its logical size strictly from
+            // `pet.config.scale` (192×208 × scale) and persists its own
+            // position in SQLite; `pet-panel` anchors to `pet` and resizes to
+            // its live content. Letting `tauri-plugin-window-state` restore
+            // saved physical pixels onto a window built on a different-DPI
+            // primary display halves or doubles `pet` (e.g. 144×157 saved on a
+            // 1× external display becomes 72×79 logical on a 2× Retina primary)
+            // and overrides scale changes.
             .plugin(
                 tauri_plugin_window_state::Builder::new()
                     .with_state_flags(
@@ -1448,6 +1612,8 @@ mod tauri_app {
                     .with_denylist(&[
                         crate::computer::indicator::INDICATOR_LABEL,
                         crate::computer::marker::MARKER_LABEL,
+                        windows::PET_WINDOW_LABEL,
+                        windows::PET_PANEL_LABEL,
                     ])
                     .build(),
             )
@@ -1460,6 +1626,9 @@ mod tauri_app {
             // Computer use's stop shortcut. Registered from Rust alone; no
             // webview is granted the plugin's commands.
             .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+            // No webview navigates to the iframe panels' resource listener
+            // (extensions plan §8.4 "导航守卫").
+            .plugin(crate::extensions::frame::listener::navigation_guard())
             // "Launch at login". LaunchAgent rather than AppleScript on macOS:
             // writing `~/Library/LaunchAgents/codeg.plist` needs no Automation
             // consent prompt, where scripting System Events does. No extra
@@ -1513,7 +1682,6 @@ mod tauri_app {
             .manage(windows::CommitWindowState::new())
             .manage(windows::MergeWindowState::new())
             .manage(windows::AuxWindowState::new())
-            .manage(conversation_popout::ConversationPopoutState::new())
             .manage(workspace_windows::WorkspaceWindowSession::new())
             .manage(web::WebServerState::new())
             // Remote-workspace IPC proxy. Routes HTTP / WS for windows
@@ -1545,6 +1713,18 @@ mod tauri_app {
             // same download progress; lets the upgrade UI survive navigation.
             .manage(crate::update::new_update_state_handle())
             .setup(|app| {
+                // Retain the one `AppHandle` this process will ever clone for
+                // event emission, right here on the main thread, before any
+                // worker that emits is spawned. Every `EventEmitter::Tauri`
+                // afterwards just clones an atomic `Arc`.
+                //
+                // This is a correctness requirement, not an optimisation:
+                // `AppHandle::clone`/`drop` reach `tao`'s non-atomic
+                // `Rc<EventLoopRunner>`, so letting the ACP connection threads
+                // do it races the event loop and aborts the process with
+                // `0xC0000374`. See `web::event_bridge::EventEmitter`.
+                web::event_bridge::install_tauri_app_handle(app.handle());
+
                 // Desktop ACP delivery owner — selected once at startup from
                 // normalized streaming-performance flags. Managed before any
                 // manager / background task that can emit ACP events so the
@@ -1706,6 +1886,43 @@ mod tauri_app {
                     crate::awaiting_reply_badge::set_app_handle(app.handle().clone());
                 }
 
+                // "Experimental: Extensions", read once (mirrored in
+                // `bin/codeg_server.rs`): before anything that asks it — the
+                // web service and the extension host below — and moved only by
+                // `set_experimental_feature` from here on.
+                let extensions_switch = tauri::async_runtime::block_on(
+                    crate::commands::experimental::ExtensionsSwitch::load(
+                        &app.state::<db::AppDatabase>().conn,
+                    ),
+                );
+                app.manage(extensions_switch.clone());
+
+                // The extension system (mirrored in `bin/codeg_server.rs`),
+                // dormant while the switch is off. Built before anything that
+                // could launch an agent or answer a command, so its bridges into
+                // the lower crates are in place first; started further down,
+                // once the rest is up. Construction starts nothing.
+                let extension_host = crate::extensions::ExtensionHost::new(
+                    crate::extensions::HostServices::new(
+                        &app.state::<db::AppDatabase>(),
+                        crate::web::event_bridge::EventEmitter::from_app(app.handle()),
+                        app.state::<std::sync::Arc<crate::acp::InternalEventBus>>()
+                            .inner()
+                            .clone(),
+                        &app.state::<ConnectionManager>(),
+                        &app.state::<ChatChannelManager>(),
+                        &app.state::<TerminalManager>(),
+                        effective_data_dir.clone(),
+                    ),
+                    extensions_switch.clone(),
+                );
+                // IM channel sessions are under the channel's own permission
+                // policy (plan deltas D11).
+                extension_host.install_process_bridges(Some(
+                    app.state::<ChatChannelManager>().explicit_permission_policy(),
+                ));
+                app.manage(extension_host.clone());
+
                 // The `codeg-cli` startup put first on PATH (`cli_run::shim`),
                 // written off the way of the window.
                 if let Some(layout) = crate::cli_run::shim::layout() {
@@ -1763,7 +1980,7 @@ mod tauri_app {
                     let cm = app.state::<ConnectionManager>().clone_ref();
                     let chat_channel_manager =
                         app.state::<ChatChannelManager>().clone_ref();
-                    let emitter = crate::web::event_bridge::EventEmitter::Tauri(app.handle().clone());
+                    let emitter = crate::web::event_bridge::EventEmitter::from_app(app.handle());
                     let conversation_experience_gate = std::sync::Arc::new(
                         crate::commands::conversation_experience::ConversationExperienceMutationGate::default(),
                     );
@@ -1826,6 +2043,12 @@ mod tauri_app {
                     app.manage(registry);
                 }
 
+                // Restore and apply saved system proxy settings before any network operation.
+                let db = app.state::<db::AppDatabase>();
+                tauri::async_runtime::block_on(network::proxy::init_proxy_from_db(&db.conn));
+                // The usage-limit switches hold from the first session on.
+                tauri::async_runtime::block_on(crate::usage_limits::service::init(&db.conn));
+
                 // Logging phase 2/3: override the default level from the
                 // persisted `logging.level` now that the DB is open, then wire
                 // the emitter so the Logs viewer's live tail (`logs://appended`)
@@ -1834,11 +2057,9 @@ mod tauri_app {
                 tauri::async_runtime::block_on(crate::logging::init::apply_persisted_level(
                     &db.conn,
                 ));
-                if let Some(hub) = crate::logging::hub::log_hub() {
-                    hub.set_emitter(crate::web::event_bridge::EventEmitter::Tauri(
-                        app.handle().clone(),
-                    ));
-                }
+                crate::logging::attach_event_emitter(
+                    crate::web::event_bridge::EventEmitter::from_app(app.handle()),
+                );
 
                 // Load saved appearance settings before any window is created.
                 tauri::async_runtime::block_on(windows::load_saved_zoom(&db.conn));
@@ -1877,131 +2098,98 @@ mod tauri_app {
                 // reclamation on a machine leaking gigabytes per launch.
                 tauri::async_runtime::spawn(crate::scratch_sweep_task());
 
-                // Install bundled expert skills into the central store
-                // (`~/.codeg/skills/`). Runs in the background and does
-                // not block startup; failures are logged but non-fatal.
-                tauri::async_runtime::spawn(async move {
-                    let report = crate::commands::experts::ensure_central_experts_installed().await;
-                    if !report.errors.is_empty() {
-                        tracing::error!(
-                            "[Experts] install finished with {} error(s): {:?}",
-                            report.errors.len(),
-                            report.errors
-                        );
-                    } else {
-                        tracing::info!(
-                            "[Experts] install ok: installed={} updated={} pending_review={}",
-                            report.installed_count,
-                            report.updated_count,
-                            report.pending_user_review.len()
-                        );
-                    }
-                });
-
-                // Install bundled scientific-research skills into the same
-                // central store (`~/.codeg/skills/`). Background, non-blocking;
-                // failures are logged but non-fatal.
-                tauri::async_runtime::spawn(async move {
-                    let report = crate::commands::science::ensure_central_science_installed().await;
-                    if !report.errors.is_empty() {
-                        tracing::error!(
-                            "[Science] install finished with {} error(s): {:?}",
-                            report.errors.len(),
-                            report.errors
-                        );
-                    } else {
-                        tracing::info!(
-                            "[Science] install ok: installed={} updated={} pending_review={}",
-                            report.installed_count,
-                            report.updated_count,
-                            report.pending_user_review.len()
-                        );
-                    }
-                });
-
-                // Reclaim orphaned chat scratch dirs (pre-send drafts that never
-                // bound to a conversation, plus dirs left behind by deleted chat
-                // conversations). Background, non-blocking; failures are logged
-                // but non-fatal — anything still in use is left for next startup.
+                // The skills engine's startup work in the central store
+                // (`~/.codeg/skills/`): finish what a crash left half-moved,
+                // move older backups aside, extract the bundled Experts and
+                // Science skills, reconcile the link record — each step under
+                // the skills lock. Runs in the background and does not block
+                // startup; failures are logged but non-fatal.
                 {
-                    let gc_conn = app.state::<db::AppDatabase>().conn.clone();
-                    let gc_data_dir = effective_data_dir.clone();
-                    tauri::async_runtime::spawn(async move {
-                        match crate::commands::conversations::gc_orphan_chat_dirs_core(
-                            &gc_conn,
-                            &gc_data_dir,
-                        )
-                        .await
-                        {
-                            Ok(n) if n > 0 => tracing::info!(
-                                "[conversations] chat-dir GC: reclaimed {n} orphan scratch dir(s)"
-                            ),
-                            Ok(_) => {}
-                            Err(err) => {
-                                tracing::error!("[conversations] chat-dir GC failed: {err}")
-                            }
-                        }
-                    });
+                    let emitter =
+                        crate::web::event_bridge::EventEmitter::from_app(app.handle());
+                    tauri::async_runtime::spawn(crate::skills::startup::run(emitter));
                 }
 
-                // Delegation broker + UDS listener. Built from the managed
-                // ConnectionManager + DB so spawn / depth-lookup work against
-                // live state. Managed alongside the existing per-resource
-                // states so commands (Tauri + web) can resolve them by type.
-                //
-                // MUST run before:
-                //   * chat-channel / automation startup paths that
-                //     `state::<DelegationRuntimeSettings>()`
-                //   * LifecycleSubscriber spawn so the broker handle is available
+
+                // Delegation broker + UDS listener. Built before the
+                // lifecycle subscriber so that task can hold the broker.
                 let broker_for_lifecycle = {
                     let cm_state = app.state::<ConnectionManager>();
                     let db_conn = app.state::<db::AppDatabase>().conn.clone();
-                    let stack = crate::app_state::build_delegation_stack(
-                        &cm_state,
-                        db_conn.clone(),
-                        effective_data_dir.clone(),
+                    let (
+                        broker,
+                        tokens,
+                        socket_path,
+                        feedback_config,
+                        question_config,
+                        session_info_config,
+                        chat_authoring_config,
+                        browser_tools_config,
+                        computer_tools_config,
+                    ) = {
+                        crate::personal_agent::host::pin_data_dir(effective_data_dir.clone());
+                        crate::app_state::build_delegation_stack(
+                            &cm_state,
+                            db_conn.clone(),
+                            effective_data_dir.clone(),
+                        )
+                    };
+                    let delegation_metrics = std::sync::Arc::new(
+                        crate::acp::delegation::metrics::DelegationMetrics::default(),
                     );
-                    let completion_outbox_dispatcher = std::sync::Arc::new(
+                    let continuation_coordinator =
+                        crate::acp::delegation::continuation::coordinator::production_coordinator(
+                            std::sync::Arc::new(
+                                crate::acp::delegation::continuation::store::DbContinuationStore::new(
+                                    db_conn.clone(),
+                                ),
+                            ),
+                            broker.clone(),
+                            delegation_metrics.clone(),
+                            std::sync::Arc::new(cm_state.clone_ref()),
+                        );
+                    let runtime_settings =
+                        crate::commands::delegation::DelegationRuntimeSettings::default();
+                    let leases = std::sync::Arc::new(
+                        crate::acp::delegation::lease::CompanionLeaseRegistry::new(),
+                    );
+                    let completion_outbox = std::sync::Arc::new(
                         crate::acp::delegation::event_emitter::CompletionOutboxDispatcher::new(
                             std::sync::Arc::new(db::AppDatabase {
                                 conn: db_conn.clone(),
                             }),
-                            crate::web::event_bridge::EventEmitter::Tauri(app.handle().clone()),
+                            crate::web::event_bridge::EventEmitter::from_app(app.handle()),
                         )
-                        .with_metrics(stack.metrics.clone()),
+                        .with_metrics(delegation_metrics.clone()),
                     );
-                    app.manage(stack.broker.clone());
-                    app.manage(stack.tokens.clone());
-                    app.manage(stack.leases.clone());
-                    app.manage(stack.feedback.clone());
-                    app.manage(stack.ask.clone());
-                    app.manage(stack.sessions.clone());
-                    app.manage(stack.authoring.clone());
-                    app.manage(stack.browser.clone());
-                    stack.computer.mark_served();
-                    app.manage(stack.computer.clone());
-                    app.manage(stack.runtime_settings.clone());
-                    app.manage(stack.metrics.clone());
-                    app.manage(stack.continuation_coordinator.clone());
-                    app.manage(completion_outbox_dispatcher.clone());
+                    app.manage(broker.clone());
+                    app.manage(tokens.clone());
+                    app.manage(leases.clone());
+                    app.manage(feedback_config.clone());
+                    app.manage(question_config.clone());
+                    app.manage(session_info_config.clone());
+                    app.manage(chat_authoring_config.clone());
+                    app.manage(browser_tools_config.clone());
+                    computer_tools_config.mark_served();
+                    app.manage(computer_tools_config.clone());
+                    app.manage(runtime_settings.clone());
+                    app.manage(delegation_metrics.clone());
+                    app.manage(continuation_coordinator.clone());
+                    app.manage(completion_outbox.clone());
                     app.manage(crate::commands::delegation::DelegationSocketPath(
-                        stack.socket_path.clone(),
+                        socket_path.clone(),
                     ));
 
-                    // Push persisted settings into the broker + runtime snapshot
-                    // + feedback + question + session-info config before listener
-                    // accept.
-                    let broker_for_init = stack.broker.clone();
-                    let coordinator_for_init = stack.continuation_coordinator.clone();
-                    let runtime_for_init = stack.runtime_settings.clone();
+                    let broker_for_init = broker.clone();
+                    let coordinator_for_init = continuation_coordinator.clone();
+                    let runtime_for_init = runtime_settings.clone();
                     let db_for_init = db_conn.clone();
-                    let feedback_for_init = stack.feedback.clone();
-                    let question_for_init = stack.ask.clone();
-                    let session_info_for_init = stack.sessions.clone();
-                    let chat_authoring_for_init = stack.authoring.clone();
-                    let browser_tools_for_init = stack.browser.clone();
-                    let computer_tools_for_init = stack.computer.clone();
-                    let cm_for_watchdog = cm_state.clone_ref();
+                    let feedback_for_init = feedback_config.clone();
+                    let question_for_init = question_config.clone();
+                    let session_info_for_init = session_info_config.clone();
+                    let chat_authoring_for_init = chat_authoring_config.clone();
+                    let browser_tools_for_init = browser_tools_config.clone();
+                    let computer_tools_for_init = computer_tools_config.clone();
                     let reconcile_result = tauri::async_runtime::block_on(async move {
                         delegation_commands::apply_persisted_config(
                             &db_for_init,
@@ -2039,138 +2227,81 @@ mod tauri_app {
                             &computer_tools_for_init,
                         )
                         .await;
-                        // The generative-UI skill's central copy, and the move
-                        // from 0.35.0's `json-render`: here, before any command
-                        // runs, so the move can never undo a change made on
-                        // the settings page.
-                        crate::commands::generative_ui::install_generative_ui_skill(
-                            &db_for_init,
-                        )
-                        .await;
-                        crate::commands::system_settings::apply_persisted_terminal_settings(
-                            &db_for_init,
-                            &cm_for_watchdog.terminal_shell_config(),
-                        )
-                        .await;
-                        // Clamp + apply tool-watchdog settings before the supervisor
-                        // starts. Registry remains empty; old in_progress rows are
-                        // not rehydrated here (existing boot reconciliation owns that).
-                        tool_watchdog::apply_persisted_tool_watchdog_settings(
-                            &db_for_init,
-                            &cm_for_watchdog,
-                        )
-                        .await;
-                        // After migrations + settings, before the listener accepts:
-                        // reconcile Broker children first, then continuation parents.
-                        // Fail-closed: do not start the listener on either error.
-                        crate::acp::delegation::broker::DelegationBroker::require_reconcile_ok(
-                            broker_for_init.reconcile_running_on_startup().await,
-                        )?;
-                        let reconciled = coordinator_for_init
-                            .reconcile_on_startup()
+                        crate::commands::generative_ui::install_generative_ui_skill(&db_for_init)
+                            .await;
+                        broker_for_init
+                            .reconcile_running_on_startup()
                             .await
                             .map_err(|error| {
                                 format!(
-                                    "delegation startup blocked: continuation reconciliation failed: {error}"
+                                    "delegation startup blocked: reconcile_running failed: {error}"
                                 )
                             })?;
+                        let reconciled = coordinator_for_init.reconcile_on_startup().await.map_err(
+                            |error| {
+                                format!(
+                                    "delegation startup blocked: continuation reconciliation failed: {error}"
+                                )
+                            },
+                        )?;
                         tracing::info!(
                             reconciled,
                             "[delegation] continuation startup reconciliation complete"
                         );
                         Ok::<(), String>(())
                     });
-                    if let Err(e) = reconcile_result {
-                        tracing::error!("[delegation] {e}");
-                        return Err(e.into());
+                    if let Err(error) = reconcile_result {
+                        tracing::error!("[delegation] {error}");
+                        return Err(error.into());
                     }
-
-                    // Soft supervisor: after reconcile (fail-closed preserved),
-                    // before/with listener. Observe-only.
-                    crate::app_state::spawn_delegation_supervisor(
-                        stack.broker.clone(),
-                        cm_state.clone_ref(),
-                        &stack.runtime_settings,
-                    );
-
-                    // Tool-execution cancel supervisor (settings already applied).
-                    crate::app_state::spawn_tool_watchdog_supervisor(cm_state.clone_ref());
-                    crate::app_state::spawn_completion_outbox_dispatcher(
-                        completion_outbox_dispatcher,
-                    );
 
                     let computer_service = crate::commands::computer::ComputerService::start(
                         crate::commands::computer::ComputerHost::Desktop(app.handle().clone()),
-                        stack.computer.clone(),
+                        computer_tools_config.clone(),
                     );
                     app.manage(computer_service.clone());
 
-                    let listener_broker = stack.broker.clone();
-                    let workflow_emitter =
-                        crate::web::event_bridge::EventEmitter::Tauri(app.handle().clone());
-                    if let Some(runs) = stack.broker.run_store() {
-                        runs.set_workflow_emitter(workflow_emitter.clone());
-                    }
-                    let listener =
-                        crate::acp::delegation::listener::DelegationListener::new_with_workflow_emitter(
-                        listener_broker,
-                        stack.tokens,
-                        stack.leases,
-                        std::sync::Arc::new(
-                            crate::acp::manager::ConnectionManagerParentLookup {
-                                manager: std::sync::Arc::new(cm_state.clone_ref()),
-                            },
-                        ),
-                        std::sync::Arc::new(
-                            crate::acp::manager::ConnectionManagerFeedbackLookup {
-                                manager: std::sync::Arc::new(cm_state.clone_ref()),
-                            },
-                        ),
-                        std::sync::Arc::new(
-                            crate::acp::manager::ConnectionManagerQuestionLookup {
-                                manager: std::sync::Arc::new(cm_state.clone_ref()),
-                            },
-                        ),
-                        std::sync::Arc::new(
-                            crate::commands::session_info::DbSessionInfoLookup::new(
-                                std::sync::Arc::new(db::AppDatabase {
-                                    conn: db_conn.clone(),
-                                }),
-                                app.state::<std::sync::Arc<
-                                    crate::auto_title::InternalAgentSessionRegistry,
-                                >>()
-                                .inner()
-                                .clone(),
-                            ),
-                        ),
-                        cm_state.wait_cancel_registry(),
-                        workflow_emitter,
+                    let internal_sessions = app
+                        .state::<std::sync::Arc<crate::auto_title::InternalAgentSessionRegistry>>()
+                        .inner()
+                        .clone();
+                    let listener = crate::acp::delegation::listener::DelegationListener::new(
+                        broker.clone(),
+                        tokens,
+                        std::sync::Arc::new(crate::acp::manager::ConnectionManagerParentLookup {
+                            manager: std::sync::Arc::new(cm_state.clone_ref()),
+                        }),
+                        std::sync::Arc::new(crate::acp::manager::ConnectionManagerFeedbackLookup {
+                            manager: std::sync::Arc::new(cm_state.clone_ref()),
+                        }),
+                        std::sync::Arc::new(crate::acp::manager::ConnectionManagerQuestionLookup {
+                            manager: std::sync::Arc::new(cm_state.clone_ref()),
+                        }),
+                        std::sync::Arc::new(crate::commands::session_info::DbSessionInfoLookup::new(
+                            std::sync::Arc::new(db::AppDatabase {
+                                conn: db_conn.clone(),
+                            }),
+                            internal_sessions,
+                        )),
                         std::sync::Arc::new(crate::work_task::EngineWorkTaskTools),
-                        std::sync::Arc::new(
-                            crate::commands::chat_authoring::DbChatAuthoring::new(
-                                std::sync::Arc::new(db::AppDatabase {
-                                    conn: db_conn.clone(),
-                                }),
-                                crate::web::event_bridge::EventEmitter::Tauri(
-                                    app.handle().clone(),
-                                ),
-                                stack.authoring.clone(),
-                            ),
-                        ),
+                        std::sync::Arc::new(crate::commands::chat_authoring::DbChatAuthoring::new(
+                            std::sync::Arc::new(db::AppDatabase {
+                                conn: db_conn.clone(),
+                            }),
+                            crate::web::event_bridge::EventEmitter::from_app(app.handle()),
+                            chat_authoring_config.clone(),
+                        )),
                         std::sync::Arc::new(crate::commands::browser::McpBrowserTools::new(
                             app.handle().clone(),
-                            stack.browser.clone(),
+                            browser_tools_config.clone(),
                         )),
                         std::sync::Arc::new(crate::commands::computer::McpComputerTools::new(
-                            computer_service.clone(),
+                            computer_service,
                         )),
-                        std::sync::Arc::new(
-                            crate::acp::result_tool::ConnectionManagerResultLookup {
-                                manager: std::sync::Arc::new(cm_state.clone_ref()),
-                            },
-                        ),
+                        std::sync::Arc::new(crate::acp::result_tool::ConnectionManagerResultLookup {
+                            manager: std::sync::Arc::new(cm_state.clone_ref()),
+                        }),
                     );
-                    let socket_path = stack.socket_path.clone();
                     let service = crate::acp::delegation::service::DelegationService::new(
                         listener,
                         socket_path,
@@ -2181,8 +2312,9 @@ mod tauri_app {
                             tracing::error!("[delegation] listener failed to start: {e}");
                         }
                     });
-                    stack.broker
+                    broker
                 };
+
 
                 // Seed the close-behavior atomic. `CloseRequested` is a
                 // synchronous callback that reads the cache, not the database,
@@ -2206,8 +2338,8 @@ mod tauri_app {
                 // configures a WebDAV endpoint.
                 {
                     let db_for_sync = app.state::<db::AppDatabase>().conn.clone();
-                    let emitter = std::sync::Arc::new(web::event_bridge::EventEmitter::Tauri(
-                        app.handle().clone(),
+                    let emitter = std::sync::Arc::new(web::event_bridge::EventEmitter::from_app(
+                        app.handle(),
                     ));
                     tauri::async_runtime::spawn(async move {
                         crate::commands::config_sync::auto_sync::run_auto_sync_loop(
@@ -2224,10 +2356,29 @@ mod tauri_app {
                 // what a release left behind. One per process; mirrored in
                 // `bin/codeg_server.rs`.
                 if let Some(scheduler) = crate::acp::codex_catalog_refresh::build(
-                    web::event_bridge::EventEmitter::Tauri(app.handle().clone()),
+                    web::event_bridge::EventEmitter::from_app(app.handle()),
                 ) {
                     tauri::async_runtime::spawn(crate::acp::codex_catalog_refresh::run(scheduler));
                 }
+
+                // The Harness update check: asks SpaceRing daily what became of
+                // the items installed from Harness, keeps the answer in the
+                // cache and announces changes; it only tells, except that it
+                // switches off a plugin's autorun parts SRN no longer vouches
+                // for. Under CODEG_HARNESS=off it asks SRN nothing and only
+                // runs the self-installed extensions' checks. One per process;
+                // mirrored in `bin/codeg_server.rs`.
+                if let Some(checker) = crate::harness::updates::build(
+                    &effective_data_dir,
+                    web::event_bridge::EventEmitter::from_app(app.handle()),
+                    &app.state::<db::AppDatabase>(),
+                ) {
+                    tauri::async_runtime::spawn(crate::harness::updates::run(checker));
+                }
+
+                // The SRN account: read the sign-in from the keychain, then
+                // check it online. Background, non-blocking; desktop only.
+                crate::srn::desktop::start(app.handle());
 
                 // Label worktree folders registered before aliases were seeded at
                 // creation with the branch they have checked out, so the sidebar
@@ -2239,7 +2390,7 @@ mod tauri_app {
                     let db = db::AppDatabase {
                         conn: app.state::<db::AppDatabase>().conn.clone(),
                     };
-                    let emitter = web::event_bridge::EventEmitter::Tauri(app.handle().clone());
+                    let emitter = web::event_bridge::EventEmitter::from_app(app.handle());
                     tauri::async_runtime::spawn(async move {
                         let n =
                             crate::commands::folders::backfill_worktree_folder_aliases(&emitter, &db)
@@ -2273,14 +2424,9 @@ mod tauri_app {
                         .inner()
                         .clone();
                     let cm = app.state::<ConnectionManager>().clone_ref();
-                    let emitter = web::event_bridge::EventEmitter::Tauri(app.handle().clone());
-                    let runtime = app
-                        .state::<crate::commands::delegation::DelegationRuntimeSettings>()
-                        .inner()
-                        .clone();
-                    let runtime_ctx = crate::chat_channel::command_dispatcher::ChatCommandRuntimeContext {
-                        runtime,
-                    };
+                    let emitter = web::event_bridge::EventEmitter::from_app(app.handle());
+                    let runtime_ctx =
+                        crate::chat_channel::command_dispatcher::ChatCommandRuntimeContext;
                     tauri::async_runtime::spawn(async move {
                         ccm_ref
                             .start_background(
@@ -2311,7 +2457,7 @@ mod tauri_app {
                         .state::<std::sync::Arc<web::event_bridge::WebEventBroadcaster>>()
                         .inner()
                         .clone();
-                    let emitter = web::event_bridge::EventEmitter::Tauri(app.handle().clone());
+                    let emitter = web::event_bridge::EventEmitter::from_app(app.handle());
                     let pet_state_handle = app
                         .state::<crate::pet_state_mapper::PetStateHandle>()
                         .inner()
@@ -2342,7 +2488,7 @@ mod tauri_app {
                         .state::<std::sync::Arc<web::event_bridge::WebEventBroadcaster>>()
                         .inner()
                         .clone();
-                    let emitter = web::event_bridge::EventEmitter::Tauri(app.handle().clone());
+                    let emitter = web::event_bridge::EventEmitter::from_app(app.handle());
                     let manager = app.state::<ConnectionManager>().inner().clone_ref();
                     let db_conn = app.state::<db::AppDatabase>().conn.clone();
                     tauri::async_runtime::spawn(
@@ -2370,21 +2516,24 @@ mod tauri_app {
                         .inner()
                         .clone();
                     tauri::async_runtime::spawn(crate::acp::lifecycle_subscriber_task(
-                        db_conn,
+                        db_conn.clone(),
                         cm,
-                        bus,
+                        bus.clone(),
                         Some(broker_for_lifecycle),
                     ));
+                    tauri::async_runtime::spawn(
+                        crate::auto_title::title_completion_subscriber_task(db_conn, bus),
+                    );
                 }
 
                 // Headless `codeg-cli` runs: the service and its loopback
                 // access. Managed before the web service may start below,
                 // which serves the same routes from this state.
                 {
-                    let service = crate::cli_run::CliRunService::new(
+                    let service = crate::cli_run::service::CliRunService::new(
                         &app.state::<db::AppDatabase>(),
                         &app.state::<ConnectionManager>(),
-                        crate::web::event_bridge::EventEmitter::Tauri(app.handle().clone()),
+                        crate::web::event_bridge::EventEmitter::from_app(app.handle()),
                         app.state::<std::sync::Arc<crate::acp::InternalEventBus>>()
                             .inner()
                             .clone(),
@@ -2395,13 +2544,27 @@ mod tauri_app {
                         app.handle().clone(),
                     )));
                     let access =
-                        crate::cli_run::CliAccess::new(service.clone(), effective_data_dir.clone());
+                        crate::cli_run::listener::CliAccess::new(service.clone(), effective_data_dir.clone());
+                    access.attach_extensions(extension_host.clone());
                     app.manage(service.clone());
                     app.manage(access.clone());
                     let db_conn = app.state::<db::AppDatabase>().conn.clone();
                     tauri::async_runtime::spawn(async move {
                         service.spawn_background();
                         access.start_if_enabled(&db_conn).await;
+                    });
+                }
+
+                // Extensions start (a pending backup restore was applied before
+                // the database opened): replay the cleanup log, play back stop
+                // intents, activate what is enabled — nothing while the switch
+                // is off. Off the way of the window; never fatal.
+                {
+                    let host = extension_host.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(error) = host.start().await {
+                            tracing::warn!("[extensions] startup: {error}");
+                        }
                     });
                 }
 
@@ -2432,12 +2595,14 @@ mod tauri_app {
                 // 15-minute default via `CODEG_ACP_IDLE_TIMEOUT_SECS`. Zero
                 // disables Ready/legacy idle reclaim while lease and failed-
                 // record maintenance continue.
-                let cm = app.state::<ConnectionManager>().clone_ref();
-                tauri::async_runtime::spawn(crate::acp::idle_sweep_task(
-                    cm,
-                    crate::acp::idle_timeout_from_env(),
-                    std::time::Duration::from_secs(crate::acp::SWEEP_INTERVAL_SECS),
-                ));
+                if let Some(idle_timeout) = crate::acp::idle_timeout_from_env() {
+                    let cm = app.state::<ConnectionManager>().clone_ref();
+                    tauri::async_runtime::spawn(crate::acp::idle_sweep_task(
+                        cm,
+                        idle_timeout,
+                        std::time::Duration::from_secs(crate::acp::SWEEP_INTERVAL_SECS),
+                    ));
+                }
 
                 // Office watch preview servers: reap dead children + ref0
                 // stragglers (live previews are never swept). Override via
@@ -2457,14 +2622,11 @@ mod tauri_app {
                         conn: app.state::<crate::db::AppDatabase>().conn.clone(),
                     },
                     app.state::<ConnectionManager>().clone_ref(),
-                    crate::web::event_bridge::EventEmitter::Tauri(app.handle().clone()),
+                    crate::web::event_bridge::EventEmitter::from_app(app.handle()),
                     app.state::<std::sync::Arc<crate::acp::InternalEventBus>>()
                         .inner()
                         .clone(),
                     effective_data_dir.clone(),
-                    app.state::<crate::commands::delegation::DelegationRuntimeSettings>()
-                        .inner()
-                        .clone(),
                 ) {
                     tauri::async_runtime::spawn(crate::automation::run_automation_engine(engine));
                 }
@@ -2474,14 +2636,29 @@ mod tauri_app {
                         conn: app.state::<crate::db::AppDatabase>().conn.clone(),
                     },
                     app.state::<ConnectionManager>().clone_ref(),
-                    crate::web::event_bridge::EventEmitter::Tauri(app.handle().clone()),
+                    crate::web::event_bridge::EventEmitter::from_app(app.handle()),
                     app.state::<std::sync::Arc<crate::acp::InternalEventBus>>()
                         .inner()
                         .clone(),
-                    internal_sessions.clone(),
                     effective_data_dir.clone(),
                 ) {
                     tauri::async_runtime::spawn(crate::work_task::run_task_engine(engine));
+                    // The personal agent dispatches kanban tasks and lives
+                    // next to the engine that runs them: the one process
+                    // holding this data directory's task lock.
+                    if let Some(host) = crate::personal_agent::host::build(
+                        crate::db::AppDatabase {
+                            conn: app.state::<crate::db::AppDatabase>().conn.clone(),
+                        },
+                        app.state::<ConnectionManager>().clone_ref(),
+                        crate::web::event_bridge::EventEmitter::from_app(app.handle()),
+                        app.state::<std::sync::Arc<crate::acp::InternalEventBus>>()
+                            .inner()
+                            .clone(),
+                        effective_data_dir.clone(),
+                    ) {
+                        tauri::async_runtime::spawn(crate::personal_agent::host::run(host));
+                    }
                     // The repository panel's auto-processing mints tasks
                     // unattended, so it runs only where the task engine does —
                     // the one process holding this data directory's task lock.
@@ -2489,7 +2666,7 @@ mod tauri_app {
                         crate::db::AppDatabase {
                             conn: app.state::<crate::db::AppDatabase>().conn.clone(),
                         },
-                        crate::web::event_bridge::EventEmitter::Tauri(app.handle().clone()),
+                        crate::web::event_bridge::EventEmitter::from_app(app.handle()),
                     ) {
                         tauri::async_runtime::spawn(crate::forge::auto::run(processor));
                     }
@@ -2613,6 +2790,7 @@ mod tauri_app {
                         // list `restore` came from (it is only saved at exit).
                         if !restore.show_local() && w.is_visible().unwrap_or(false) {
                             let _ = w.hide();
+                            crate::webview_visibility::sync(&w);
                         }
                     }
                 }
@@ -2653,7 +2831,15 @@ mod tauri_app {
                     match id.as_str() {
                         windows::TRAY_MENU_ID_SHOW => windows::show_main_window(app),
                         windows::TRAY_MENU_ID_QUIT => app.exit(0),
-                        _ => {}
+                        windows::TRAY_MENU_ID_SETTINGS => windows::tray_open_settings(app),
+                        other => {
+                            if let Some(bot) = other
+                                .strip_prefix(windows::TRAY_MENU_ID_BOT_PREFIX)
+                                .and_then(|n| n.parse::<i32>().ok())
+                            {
+                                windows::tray_open_bot(app, bot);
+                            }
+                        }
                     }
                     return;
                 }
@@ -2688,6 +2874,12 @@ mod tauri_app {
                 // Which workspace windows are open, for the next launch to
                 // reopen.
                 workspace_windows::on_window_event(window, event);
+
+                // The app back in front: the SRN account's online check, if
+                // one is due (at most hourly).
+                if matches!(event, tauri::WindowEvent::Focused(true)) {
+                    crate::srn::desktop::window_focused(window.app_handle());
+                }
 
                 // A window's browser tabs die with it: child webviews are
                 // destroyed by the platform, owned windows are closed here.
@@ -2763,7 +2955,9 @@ mod tauri_app {
                 {
                     if let Some(db) = window.app_handle().try_state::<db::AppDatabase>() {
                         let conn = db.conn.clone();
-                        tauri::async_runtime::spawn(async move { persist_pet_closed(&conn).await });
+                        tauri::async_runtime::spawn(async move {
+                            persist_pet_closed(&conn, None).await
+                        });
                     }
                 }
 
@@ -2825,7 +3019,7 @@ mod tauri_app {
                     }
                 }
             })
-            .invoke_handler(production_tauri_commands!(generate_production_invoke_handler))
+            .invoke_handler(crate::invoke_handler::handler())
             .build(context)
             .expect("error while building tauri application")
             .run(|app, event| match event {

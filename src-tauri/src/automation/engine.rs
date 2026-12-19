@@ -17,36 +17,32 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use chrono::Utc;
-use sea_orm::{DatabaseConnection, EntityTrait};
+use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::Mutex;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
 use crate::acp::manager::ConnectionManager;
-use crate::acp::termination::AcpDisconnectOrigin;
 use crate::acp::turn_end_hold;
+use crate::acp::types::TurnCompletionOrigin;
 use crate::acp::types::{AcpEvent, EventEnvelope, PromptInputBlock};
 use crate::acp::InternalEventBus;
-use crate::commands::acp::verify_agent_installed;
-use crate::commands::conversations::{
-    create_conversation_core, emit_conversation_state, emit_conversation_upsert,
-};
+use crate::commands::acp::{build_session_runtime_env, verify_agent_installed};
+use crate::commands::conversations::{create_conversation_core_from, emit_conversation_upsert};
 use crate::commands::folders::{
-    emit_folder_close, emit_folder_upsert, get_folder_core, git_checkout, git_is_clean,
-    git_list_branches, git_worktree_add, open_worktree_folder_core, resolve_worktree_folder_core,
+    emit_folder_upsert, get_folder_core, git_checkout, git_is_clean, git_list_branches,
+    git_worktree_add_at, open_worktree_folder_core, resolve_worktree_folder_core,
 };
 use crate::db::entities::conversation::{self, ConversationStatus};
-use crate::db::service::automation_service;
-use crate::db::service::conversation_service;
-use crate::db::service::folder_service;
+use crate::db::service::{automation_service, conversation_service};
 use crate::db::AppDatabase;
 use crate::logging::throttle::{LagLogThrottle, LAG_LOG_WINDOW};
 use crate::models::{
     AgentType, AutomationConfig, AutomationInfo, AutomationRunStatus, IsolationMode,
 };
 use crate::web::event_bridge::{
-    emit_event, AutomationChange, EventEmitter, FolderCloseCause, AUTOMATION_CHANGED_EVENT,
+    emit_event, AutomationChange, EventEmitter, AUTOMATION_CHANGED_EVENT,
 };
 
 /// Generous absolute cap before a run we are no longer tracking (lost index, or
@@ -102,9 +98,6 @@ pub struct AutomationEngine {
     emitter: EventEmitter,
     bus: Arc<InternalEventBus>,
     data_dir: PathBuf,
-    /// Shared live delegation runtime (enabled / route_policy / stall).
-    /// Row-less automation roots resolve routes from `runtime.snapshot()`.
-    runtime: crate::commands::delegation::DelegationRuntimeSettings,
     /// Live automation runs: `connection_id -> (run_id, automation_id)`. The only
     /// way `TurnComplete` (keyed by connection_id) maps back to a run. Lost on
     /// restart — which is why boot reconcile + the conversation-status backstop
@@ -131,70 +124,12 @@ pub struct AutomationEngine {
     /// the OS releases the lock on exit/crash, so the next boot reconciles
     /// correctly.
     _engine_lock: std::fs::File,
-    /// Per-engine early-exit inject for tests. **Not** process-global: each
-    /// test builds its own engine so parallel `cargo test` cannot cross-arm
-    /// KIND/CWD between concurrent launch tests.
-    #[cfg(test)]
-    launch_inject: std::sync::Mutex<Option<LaunchInjectState>>,
 }
 
-#[derive(Clone, Debug)]
 struct ResolvedCwd {
     folder_id: i32,
     working_dir: String,
     worktree_folder_id: Option<i32>,
-}
-
-/// Where to fail inside [`AutomationEngine::launch_after_cwd`] (tests only).
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LaunchInjectKind {
-    /// Fail at the agent install / launch-input site (before cancel gate).
-    AgentFail,
-    /// Pass agent site (skipped), then fail at `spawn_agent`.
-    SpawnFail,
-    /// Pass agent + cancel, inject a test connection, fail conversation insert.
-    InsertFail,
-    /// Pass agent site (skipped), then exercise the real cancel gate
-    /// (`run_no_longer_running`). Caller must settle the run first.
-    Cancel,
-}
-
-/// Per-engine inject payload. `cwd_override` is consumed once by `resolve_cwd`.
-#[cfg(test)]
-struct LaunchInjectState {
-    kind: LaunchInjectKind,
-    cwd_override: Option<ResolvedCwd>,
-}
-
-/// Visibility-only empty-close for a per-run automation worktree folder after
-/// an early exit with no live conversation.
-///
-/// No-ops when `worktree_folder_id` is `None` (shared-root runs), when the
-/// folder still has live conversations, or when it is already closed. Never
-/// removes the on-disk worktree or soft-deletes the history row. Errors are
-/// logged only so they cannot mask the original launch failure/cancel result.
-async fn close_empty_worktree_folder_if_needed(
-    conn: &DatabaseConnection,
-    emitter: &EventEmitter,
-    worktree_folder_id: Option<i32>,
-) {
-    let Some(wt_id) = worktree_folder_id else {
-        return;
-    };
-    match folder_service::close_folder_if_no_live_conversations(conn, wt_id).await {
-        Ok(true) => {
-            emit_folder_close(emitter, wt_id, FolderCloseCause::AutoEmpty);
-        }
-        Ok(false) => {}
-        Err(e) => {
-            tracing::error!(
-                folder_id = wt_id,
-                error = %e,
-                "[automation] failed to close empty worktree folder after early exit"
-            );
-        }
-    }
 }
 
 /// Build the engine and publish it to the process global, then return the handle
@@ -215,7 +150,6 @@ pub fn build_engine(
     emitter: EventEmitter,
     bus: Arc<InternalEventBus>,
     data_dir: PathBuf,
-    runtime: crate::commands::delegation::DelegationRuntimeSettings,
 ) -> Option<Arc<AutomationEngine>> {
     let engine_lock = match acquire_engine_ownership(&data_dir) {
         Ownership::Exclusive(file) => file,
@@ -242,14 +176,11 @@ pub fn build_engine(
         emitter,
         bus,
         data_dir,
-        runtime,
         index: Arc::new(Mutex::new(HashMap::new())),
         held: Arc::new(Mutex::new(HashMap::new())),
         automation_locks: Arc::new(Mutex::new(HashMap::new())),
         root_locks: Arc::new(Mutex::new(HashMap::new())),
         _engine_lock: engine_lock,
-        #[cfg(test)]
-        launch_inject: std::sync::Mutex::new(None),
     });
     let _ = ENGINE.set(engine.clone());
     Some(engine)
@@ -398,34 +329,6 @@ fn delay_interval(secs: u64) -> tokio::time::Interval {
 }
 
 impl AutomationEngine {
-    /// Arm a per-engine early-exit inject for launch-boundary tests.
-    /// State lives on this engine only (not process-global).
-    #[cfg(test)]
-    fn arm_launch_inject(&self, kind: LaunchInjectKind, cwd: ResolvedCwd) {
-        *self.launch_inject.lock().expect("launch_inject lock") = Some(LaunchInjectState {
-            kind,
-            cwd_override: Some(cwd),
-        });
-    }
-
-    #[cfg(test)]
-    fn launch_inject_kind(&self) -> Option<LaunchInjectKind> {
-        self.launch_inject
-            .lock()
-            .expect("launch_inject lock")
-            .as_ref()
-            .map(|s| s.kind)
-    }
-
-    #[cfg(test)]
-    fn take_launch_cwd_override(&self) -> Option<ResolvedCwd> {
-        self.launch_inject
-            .lock()
-            .expect("launch_inject lock")
-            .as_mut()
-            .and_then(|s| s.cwd_override.take())
-    }
-
     // ── fire ────────────────────────────────────────────────────────────────
 
     /// Fire one run of `automation_id`. Records the run row, launches the agent,
@@ -526,6 +429,11 @@ impl AutomationEngine {
             // (the editor blanks it for this mode), so the task branches from
             // the project folder's checkout like any unspecified one.
             base_branch: None,
+            executor_name: None,
+            // The automation's captured tuple is the task's own.
+            agent_config_frozen: true,
+            branch_hint: None,
+            branch_suffix: None,
         };
         let draft = crate::models::WorkTaskDraft {
             folder_id,
@@ -563,6 +471,8 @@ impl AutomationEngine {
     async fn launch(&self, auto: &AutomationInfo, run_id: i32) -> Result<(), String> {
         let cfg: AutomationConfig =
             serde_json::from_value(auto.config.clone()).map_err(|e| format!("bad config: {e}"))?;
+        // Enqueue-task automations never touch the session machinery below —
+        // no worktree, no spawn; the work-task engine owns execution.
         if cfg.action == crate::models::AutomationAction::EnqueueTask {
             return self.enqueue_task(auto, &cfg, run_id).await;
         }
@@ -588,96 +498,11 @@ impl AutomationEngine {
             emit_folder_upsert(&self.emitter, detail);
         }
 
-        // Single cleanup boundary: every pre-conversation exit (launch-input
-        // fail, disabled/missing agent, concurrent cancel, spawn fail,
-        // conversation insert fail) and settle-with-no-conversation paths
-        // leave through here. Atomic empty-close no-ops when a live
-        // conversation exists or when there is no per-run worktree folder.
-        let result = self
-            .launch_after_cwd(auto, run_id, &cwd, &cfg, agent_type, blocks)
-            .await;
-        close_empty_worktree_folder_if_needed(&self.db.conn, &self.emitter, cwd.worktree_folder_id)
-            .await;
-        result
-    }
-
-    /// Launch steps after the working folder is resolved and announced.
-    /// Callers must run [`close_empty_worktree_folder_if_needed`] on exit.
-    async fn launch_after_cwd(
-        &self,
-        auto: &AutomationInfo,
-        run_id: i32,
-        cwd: &ResolvedCwd,
-        cfg: &AutomationConfig,
-        agent_type: AgentType,
-        blocks: Vec<PromptInputBlock>,
-    ) -> Result<(), String> {
-        #[cfg(test)]
-        let inject = self.launch_inject_kind();
-
-        // Recompute launch inputs from current settings (never snapshotted);
-        // hard-fail visibly if the agent is disabled or not installed.
-        // Automation is a row-less root: resolve against the shared live runtime.
-        #[cfg(test)]
-        if matches!(inject, Some(LaunchInjectKind::AgentFail)) {
-            return Err("injected: agent disabled or not installed".to_string());
-        }
-
-        // Test injects for later failure sites skip the real install probe so
-        // CI hosts without the agent CLI still reach cancel/spawn/insert.
-        #[cfg(test)]
-        let skip_real_agent = matches!(
-            inject,
-            Some(
-                LaunchInjectKind::SpawnFail
-                    | LaunchInjectKind::InsertFail
-                    | LaunchInjectKind::Cancel
-            )
-        );
-
-        #[cfg(test)]
-        let launch_inputs = if skip_real_agent {
-            // Placeholder only — inject paths fail or use a test connection
-            // before any real CLI spawn consumes these inputs.
-            crate::acp::terminal_context::AcpLaunchInputs::with_placeholder_route(
-                std::collections::BTreeMap::new(),
-                crate::models::SystemTerminalSettings::default(),
-            )
-        } else {
-            let runtime = self.runtime.snapshot();
-            crate::acp::terminal_context::build_acp_launch_inputs(
-                &self.db,
-                agent_type,
-                None,
-                &self.data_dir,
-                crate::acp::terminal_context::AcpRouteRequest::root(None, None),
-                &runtime,
-            )
+        // Recompute env from current settings (never snapshotted); hard-fail
+        // visibly if the agent is disabled or not installed.
+        let runtime_env = build_session_runtime_env(&self.db, agent_type, None, &self.data_dir)
             .await
-            .map_err(|e| e.to_string())?
-        };
-        #[cfg(test)]
-        if !skip_real_agent {
-            verify_agent_installed(agent_type)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-
-        #[cfg(not(test))]
-        let launch_inputs = {
-            let runtime = self.runtime.snapshot();
-            crate::acp::terminal_context::build_acp_launch_inputs(
-                &self.db,
-                agent_type,
-                None,
-                &self.data_dir,
-                crate::acp::terminal_context::AcpRouteRequest::root(None, None),
-                &runtime,
-            )
-            .await
-            .map_err(|e| e.to_string())?
-        };
-        #[cfg(not(test))]
+            .map_err(|e| e.to_string())?;
         verify_agent_installed(agent_type)
             .await
             .map_err(|e| e.to_string())?;
@@ -705,65 +530,19 @@ impl AutomationEngine {
             return Ok(());
         }
 
-        #[cfg(test)]
-        if matches!(inject, Some(LaunchInjectKind::SpawnFail)) {
-            return Err("injected: spawn_agent failed".to_string());
-        }
-
         // Fresh connection (session_id=None), owner-labelled "automation".
-        // System language + display_text capture for title admission.
-        let (launch_context, capture) =
-            automation_root_title_admission(&self.db.conn, &cfg.display_text).await;
-
-        #[cfg(test)]
-        let conn_id = if matches!(inject, Some(LaunchInjectKind::InsertFail)) {
-            // Reach the conversation-insert site without a real agent CLI.
-            let id = format!("auto-inject-insert-{run_id}");
-            let _rx = self
-                .manager
-                .insert_test_connection_live(
-                    &id,
-                    agent_type,
-                    Some(PathBuf::from(&cwd.working_dir)),
-                    self.emitter.clone(),
-                )
-                .await;
-            let _ = launch_inputs;
-            let _ = launch_context;
-            id
-        } else {
-            self.manager
-                .spawn_agent(
-                    agent_type,
-                    Some(cwd.working_dir.clone()),
-                    None,
-                    launch_inputs,
-                    "automation".to_string(),
-                    self.emitter.clone(),
-                    cfg.mode_id.clone(),
-                    cfg.config_values.clone(),
-                    launch_context,
-                    None,
-                    None,
-                )
-                .await
-                .map_err(|e| e.to_string())?
-        };
-        #[cfg(not(test))]
         let conn_id = self
             .manager
             .spawn_agent(
+                crate::acp::ext_launch::LaunchPurpose::Session,
                 agent_type,
                 Some(cwd.working_dir.clone()),
                 None,
-                launch_inputs,
+                runtime_env,
                 "automation".to_string(),
                 self.emitter.clone(),
                 cfg.mode_id.clone(),
                 cfg.config_values.clone(),
-                launch_context,
-                None,
-                None,
             )
             .await
             .map_err(|e| e.to_string())?;
@@ -777,32 +556,23 @@ impl AutomationEngine {
         // title was no more distinguishing anyway: the prompt is fixed, so
         // every run of an automation carried the identical one.
         let title = first_chars(&auto.name, 80);
-        #[cfg(test)]
-        if matches!(inject, Some(LaunchInjectKind::InsertFail)) {
-            let _ = self
-                .manager
-                .disconnect_with_origin(&conn_id, AcpDisconnectOrigin::InternalJobComplete)
-                .await;
-            return Err("injected: conversation insert failed".to_string());
-        }
-        let conversation_id = match create_conversation_core(
-            &self.db.conn,
-            cwd.folder_id,
-            agent_type,
-            Some(title),
-            None,
-        )
-        .await
-        {
-            Ok(id) => id,
-            Err(e) => {
-                let _ = self
-                    .manager
-                    .disconnect_with_origin(&conn_id, AcpDisconnectOrigin::InternalJobComplete)
-                    .await;
-                return Err(e.to_string());
-            }
-        };
+        let conversation_id =
+            // An automation run's: said with the extensions' `conversation.created`.
+            match create_conversation_core_from(
+                &self.db.conn,
+                cwd.folder_id,
+                agent_type,
+                Some(title),
+                Some(codeg_extension::hooks::Origin::Automation),
+            )
+            .await
+            {
+                Ok(id) => id,
+                Err(e) => {
+                    let _ = self.manager.disconnect(&conn_id).await;
+                    return Err(e.to_string());
+                }
+            };
         // Strictly before the upsert below: that broadcast is how any client
         // first learns this id, so locking first makes a backfill on this row
         // impossible rather than merely unlikely. Failing to lock only costs
@@ -851,10 +621,7 @@ impl AutomationEngine {
         // not when it ran before this row existed); the run stays cancelled.
         if run_no_longer_running(&self.db.conn, run_id).await {
             self.index.lock().await.remove(&conn_id);
-            let _ = self
-                .manager
-                .disconnect_with_origin(&conn_id, AcpDisconnectOrigin::InternalJobComplete)
-                .await;
+            let _ = self.manager.disconnect(&conn_id).await;
             self.cancel_conversation(conversation_id).await;
             return Ok(());
         }
@@ -867,22 +634,43 @@ impl AutomationEngine {
                 blocks,
                 Some(cwd.folder_id),
                 Some(conversation_id),
-                capture,
+                None,
             )
             .await
+            .and_then(crate::acp::types::PromptSendOutcome::into_result)
         {
             Ok(_) => Ok(()),
             Err(e) => {
                 self.index.lock().await.remove(&conn_id);
-                let _ = self
-                    .manager
-                    .disconnect_with_origin(&conn_id, AcpDisconnectOrigin::InternalJobComplete)
-                    .await;
-                // The conversation row was created `InProgress`; with the prompt
-                // never sent and the connection gone, no TurnComplete will flip it
-                // and reconcile won't revisit a Failed run — so flip it terminal
-                // here to avoid stranding a stuck-in-progress conversation.
-                self.cancel_conversation(conversation_id).await;
+                let _ = self.manager.disconnect(&conn_id).await;
+                if matches!(e, crate::acp::error::AcpError::PromptDenied(_)) {
+                    // An extension refused the prompt before anything changed
+                    // (plan §7.3): the row made for it above holds nothing, so
+                    // it goes rather than staying behind empty, and the run
+                    // stops naming it. The run fails with the reason.
+                    if crate::commands::conversations::discard_refused_conversation(
+                        &self.emitter,
+                        &self.db.conn,
+                        conversation_id,
+                        None,
+                    )
+                    .await
+                    {
+                        let _ = automation_service::detach_run_conversation(
+                            &self.db.conn,
+                            run_id,
+                            conversation_id,
+                        )
+                        .await;
+                    }
+                } else {
+                    // The conversation row was created `InProgress`; with the
+                    // prompt never sent and the connection gone, no
+                    // TurnComplete will flip it and reconcile won't revisit a
+                    // Failed run — so flip it terminal here to avoid stranding
+                    // a stuck-in-progress conversation.
+                    self.cancel_conversation(conversation_id).await;
+                }
                 Err(e.to_string())
             }
         }
@@ -892,15 +680,6 @@ impl AutomationEngine {
     /// branch)`, reusing the existing worktree/checkout machinery. v1 requires a
     /// target folder (folderless deferred).
     async fn resolve_cwd(&self, auto: &AutomationInfo, run_id: i32) -> Result<ResolvedCwd, String> {
-        // Tests inject a pre-opened per-run worktree folder so early-exit
-        // coverage does not depend on a real `git worktree add`. Per-engine
-        // state — never process-global — so parallel tests stay isolated.
-        #[cfg(test)]
-        if let Some(cwd) = self.take_launch_cwd_override() {
-            let _ = run_id;
-            return Ok(cwd);
-        }
-
         let Some(root_folder_id) = auto.root_folder_id else {
             return Err("automation has no target folder".to_string());
         };
@@ -920,24 +699,72 @@ impl AutomationEngine {
                     name => name,
                 };
                 let dir = format!("{}-automation-{}-run-{}", repo_name, auto.id, run_id);
-                let mut wt_path = sibling_path(&root.path, &dir);
+                // Extensions' `worktree.create.before` (plan §7.6) for each
+                // candidate, before anything is created: the path to use, or
+                // a refusal that fails the run (final: not a collision, no
+                // retry). The candidate itself while extensions are off.
+                let admitted = codeg_core::commands::ext_workspace::worktree_create_before(
+                    codeg_core::commands::ext_workspace::WorktreeCandidate {
+                        folder_id: Some(root_folder_id),
+                        repository_path: root.path.clone(),
+                        path: sibling_path(&root.path, &dir),
+                        branch: branch.clone(),
+                        origin: codeg_extension::hooks::Origin::Automation,
+                    },
+                )
+                .await
+                .map_err(|denied| denied.to_string())?;
+                let mut wt_path = admitted.path;
 
                 // Retry once with a short suffix if a leftover collides (a prior
-                // attempt for this run id that failed before cleanup).
+                // attempt for this run id that failed before cleanup), unless
+                // an extension chose the path.
                 if let Err(e) =
-                    git_worktree_add(root.path.clone(), branch.clone(), wt_path.clone(), None).await
+                    git_worktree_add_at(root.path.clone(), branch.clone(), wt_path.clone(), None)
+                        .await
                 {
+                    if admitted.chosen_by_extension {
+                        return Err(format!("worktree add failed: {e}"));
+                    }
                     let suffix = short_suffix(run_id);
                     let branch2 = format!("{branch}-{suffix}");
-                    wt_path = sibling_path(&root.path, &format!("{dir}-{suffix}"));
-                    git_worktree_add(root.path.clone(), branch2, wt_path.clone(), None)
+                    // Kept until the add returns (its in-flight guard).
+                    let retry = codeg_core::commands::ext_workspace::worktree_create_before(
+                        codeg_core::commands::ext_workspace::WorktreeCandidate {
+                            folder_id: Some(root_folder_id),
+                            repository_path: root.path.clone(),
+                            path: sibling_path(&root.path, &format!("{dir}-{suffix}")),
+                            branch: branch2.clone(),
+                            origin: codeg_extension::hooks::Origin::Automation,
+                        },
+                    )
+                    .await
+                    .map_err(|denied| denied.to_string())?;
+                    wt_path = retry.path.clone();
+                    git_worktree_add_at(root.path.clone(), branch2, wt_path.clone(), None)
                         .await
                         .map_err(|_| format!("worktree add failed: {e}"))?;
+                    drop(retry);
                 }
+                // The add returned: the hook result is used.
+                drop(admitted.guard);
 
                 let wt = open_worktree_folder_core(&self.db, wt_path, root_folder_id)
                     .await
                     .map_err(|e| e.to_string())?;
+                // `worktree.created` (plan §6.4, §7.6). The branch is the
+                // one checked out there (a retry adds a suffix to it).
+                if codeg_extension::events::backend_events_enabled() {
+                    codeg_extension::events::emit_backend_event(
+                        codeg_extension::events::BackendEvent::WorktreeCreated {
+                            folder_id: Some(wt.id),
+                            repository_folder_id: Some(root_folder_id),
+                            path: wt.path.clone(),
+                            branch: None,
+                            origin: codeg_extension::hooks::Origin::Automation,
+                        },
+                    );
+                }
                 Ok(ResolvedCwd {
                     folder_id: wt.id,
                     working_dir: wt.path,
@@ -1037,9 +864,17 @@ impl AutomationEngine {
     // ── completion ────────────────────────────────────────────────────────────
 
     async fn on_event(self: &Arc<Self>, env: &EventEnvelope) {
-        let AcpEvent::TurnComplete { stop_reason, .. } = &env.payload else {
+        let AcpEvent::TurnComplete {
+            origin,
+            stop_reason,
+            ..
+        } = &env.payload
+        else {
             return;
         };
+        if *origin == TurnCompletionOrigin::AgentInitiatedSuperseded {
+            return;
+        }
         let conn_id = env.connection_id.clone();
         let entry = { self.index.lock().await.get(&conn_id).copied() };
         let Some((run_id, automation_id)) = entry else {
@@ -1168,10 +1003,7 @@ impl AutomationEngine {
         // One prompt, one turn, then disconnect (last_assistant_text is cleared
         // at the next turn start, so an automation connection is never reused).
         self.index.lock().await.remove(conn_id);
-        let _ = self
-            .manager
-            .disconnect_with_origin(conn_id, AcpDisconnectOrigin::InternalJobComplete)
-            .await;
+        let _ = self.manager.disconnect(conn_id).await;
 
         if let Ok(true) = settled {
             self.emit(AutomationChange::RunSettled {
@@ -1382,10 +1214,7 @@ impl AutomationEngine {
         if let Some(conn_id) = conn_id {
             let _ = self.manager.cancel(&self.db.conn, &conn_id).await;
             self.index.lock().await.remove(&conn_id);
-            let _ = self
-                .manager
-                .disconnect_with_origin(&conn_id, AcpDisconnectOrigin::InternalJobComplete)
-                .await;
+            let _ = self.manager.disconnect(&conn_id).await;
         }
 
         // Converge the produced conversation. A run with no live worker (lost
@@ -1402,6 +1231,39 @@ impl AutomationEngine {
     // ── helpers ───────────────────────────────────────────────────────────────
 
     fn emit(&self, change: AutomationChange) {
+        // Extensions' `automation.run.*` (never blocks: may run under the
+        // fire lock). The trigger, conversation and error are read from the
+        // run row by the projection.
+        match &change {
+            AutomationChange::RunStarted {
+                automation_id,
+                run_id,
+            } => {
+                codeg_extension::events::emit_backend_event(
+                    codeg_extension::events::BackendEvent::AutomationRunStarted {
+                        automation_id: *automation_id,
+                        run_id: *run_id,
+                        trigger: String::new(),
+                    },
+                );
+            }
+            AutomationChange::RunSettled {
+                automation_id,
+                run_id,
+                status,
+            } => {
+                codeg_extension::events::emit_backend_event(
+                    codeg_extension::events::BackendEvent::AutomationRunFinished {
+                        automation_id: *automation_id,
+                        run_id: *run_id,
+                        status: status.clone(),
+                        conversation_id: None,
+                        error: None,
+                    },
+                );
+            }
+            AutomationChange::Upsert { .. } | AutomationChange::Deleted { .. } => {}
+        }
         emit_event(&self.emitter, AUTOMATION_CHANGED_EVENT, change);
     }
 
@@ -1416,25 +1278,17 @@ impl AutomationEngine {
     /// Flip a produced conversation to a terminal status — used when a launch
     /// fails after the row was created `InProgress`, so it isn't left stranded.
     async fn cancel_conversation(&self, conversation_id: i32) {
-        // Route through the service so a rare automation-launch cancel also
-        // clears any stale awaiting_reply_token atomically with the status write.
-        // Emit the returned backend patch on conversation://changed (no
-        // synthesized timestamp/token; no full-summary upsert needed for a
-        // pure status flip).
-        match conversation_service::update_status_with_patch(
-            &self.db.conn,
-            conversation_id,
-            ConversationStatus::Cancelled,
-        )
-        .await
+        if let Ok(Some(row)) = conversation::Entity::find_by_id(conversation_id)
+            .one(&self.db.conn)
+            .await
         {
-            Ok(patch) => {
-                emit_conversation_state(&self.emitter, patch);
-            }
-            Err(e) => {
-                tracing::error!(
-                    "[automation] failed to cancel conversation {conversation_id}: {e}"
-                );
+            let mut active = row.into_active_model();
+            active.status = Set(ConversationStatus::Cancelled);
+            if active.update(&self.db.conn).await.is_ok() {
+                // The create-time upsert announced this row as InProgress; converge
+                // every sidebar to the terminal status (this direct flip emits no
+                // ConversationStatusChanged of its own).
+                emit_conversation_upsert(&self.emitter, &self.db.conn, conversation_id).await;
             }
         }
     }
@@ -1477,25 +1331,6 @@ fn classify_stop_reason(stop_reason: &str) -> (AutomationRunStatus, &'static str
 
 fn first_chars(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
-}
-
-/// Title-admission inputs for automation roots: system-language User launch
-/// context plus authoritative `display_text` capture (locale inherits from the
-/// connection). Shared by production `launch` and its focused behavior test.
-async fn automation_root_title_admission(
-    conn: &sea_orm::DatabaseConnection,
-    display_text: &str,
-) -> (
-    crate::auto_title::ConnectionLaunchContext,
-    Option<crate::auto_title::PromptCaptureContext>,
-) {
-    (
-        crate::auto_title::user_launch_context_from_db(conn).await,
-        Some(crate::auto_title::PromptCaptureContext::new(
-            Some(display_text.to_string()),
-            None,
-        )),
-    )
 }
 
 /// The separator `path` writes its own segments with, so a derived sibling
@@ -1582,147 +1417,6 @@ fn short_suffix(run_id: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn automation_root_creation_enrolls_auto_title() {
-        use crate::auto_title::{enable_title_api_for_test, title_key};
-        use crate::db::entities::auto_title_job;
-        use crate::db::test_helpers::{fresh_in_memory_db, seed_folder};
-        use crate::models::agent::AgentType;
-
-        // Automation roots go through `create_conversation_core` only — enrollment
-        // must live in the shared create path, not a second call site here.
-        let db = fresh_in_memory_db().await;
-        let _suite = title_key::test_hooks::SuiteGuard::enter();
-        enable_title_api_for_test(&db.conn).await;
-        let folder = seed_folder(&db, "/tmp/automation-title-enroll").await;
-
-        let conversation_id = create_conversation_core(
-            &db.conn,
-            folder,
-            AgentType::ClaudeCode,
-            Some("automation root".into()),
-            None,
-        )
-        .await
-        .expect("create_conversation_core");
-
-        let jobs = auto_title_job::Entity::find_by_id(conversation_id)
-            .all(&db.conn)
-            .await
-            .expect("jobs");
-        assert_eq!(
-            jobs.len(),
-            1,
-            "automation root create must enroll exactly one auto-title job"
-        );
-        let total = auto_title_job::Entity::find()
-            .all(&db.conn)
-            .await
-            .expect("all jobs");
-        assert_eq!(total.len(), 1);
-    }
-
-    /// Pre-created automation root captures display_text + system locale via
-    /// the same launch/capture helpers production `launch` uses (without
-    /// spawning a real agent CLI).
-    #[tokio::test]
-    async fn automation_root_captures_visible_task_and_system_locale() {
-        use crate::acp::manager::ConnectionManager;
-        use crate::acp::types::PromptInputBlock;
-        use crate::auto_title::{enable_title_api_for_test, title_key};
-        use crate::commands::system_settings::SYSTEM_LANGUAGE_SETTINGS_KEY;
-        use crate::db::entities::auto_title_job;
-        use crate::db::service::app_metadata_service;
-        use crate::db::test_helpers::{fresh_in_memory_db, seed_folder};
-        use crate::models::agent::AgentType;
-        use crate::models::system::{AppLocale, LanguageMode, SystemLanguageSettings};
-        use crate::web::event_bridge::EventEmitter;
-        use sea_orm::EntityTrait;
-        use std::path::PathBuf;
-
-        let db = fresh_in_memory_db().await;
-        let _suite = title_key::test_hooks::SuiteGuard::enter();
-        enable_title_api_for_test(&db.conn).await;
-        app_metadata_service::upsert_value(
-            &db.conn,
-            SYSTEM_LANGUAGE_SETTINGS_KEY,
-            &serde_json::to_string(&SystemLanguageSettings {
-                mode: LanguageMode::Manual,
-                language: AppLocale::Ko,
-            })
-            .expect("serialize language"),
-        )
-        .await
-        .expect("persist language");
-
-        let folder_id = seed_folder(&db, "/tmp/automation-title-capture").await;
-        let display_text = "nightly review task".to_string();
-        // Production admission helper — must load system language + capture
-        // display_text (not English default / wire-block fallback).
-        let (launch, capture) = automation_root_title_admission(&db.conn, &display_text).await;
-        assert_eq!(launch.purpose, crate::auto_title::ConnectionPurpose::User);
-        assert_eq!(
-            launch.inherited_locale,
-            Some(AppLocale::Ko),
-            "automation root must inherit persisted system language, not English default"
-        );
-
-        let conversation_id = create_conversation_core(
-            &db.conn,
-            folder_id,
-            AgentType::ClaudeCode,
-            Some(first_chars(&display_text, 80)),
-            None,
-        )
-        .await
-        .expect("create conversation");
-
-        let mgr = ConnectionManager::new();
-        let conn_id = "auto-capture-conn";
-        let mut rx = mgr
-            .insert_test_connection_live(
-                conn_id,
-                AgentType::ClaudeCode,
-                Some(PathBuf::from("/tmp/automation-title-capture")),
-                EventEmitter::Noop,
-            )
-            .await;
-        {
-            let state = mgr.get_state(conn_id).await.unwrap();
-            let mut s = state.write().await;
-            s.purpose = launch.purpose;
-            s.effective_locale = launch.inherited_locale.unwrap_or(AppLocale::En);
-            s.conversation_id = Some(conversation_id);
-            s.folder_id = Some(folder_id);
-        }
-
-        mgr.send_prompt_linked_background(
-            &db,
-            conn_id,
-            vec![PromptInputBlock::Text {
-                text: "wire block that differs".into(),
-            }],
-            Some(folder_id),
-            Some(conversation_id),
-            capture,
-        )
-        .await
-        .expect("automation background send");
-        let _ = rx.try_recv();
-
-        let job = auto_title_job::Entity::find_by_id(conversation_id)
-            .one(&db.conn)
-            .await
-            .expect("query")
-            .expect("job");
-        assert_eq!(
-            job.first_user_text.as_deref(),
-            Some(display_text.as_str()),
-            "automation must capture display_text, not wire blocks"
-        );
-        assert_eq!(job.locale.as_deref(), Some("ko"));
-    }
 
     #[test]
     fn classify_stop_reason_maps_outcomes() {
@@ -1860,307 +1554,5 @@ mod tests {
             acquire_engine_ownership(file.path()),
             Ownership::Unavailable
         ));
-    }
-
-    async fn raw_folder_is_open(conn: &DatabaseConnection, folder_id: i32) -> bool {
-        use crate::db::entities::folder;
-        folder::Entity::find_by_id(folder_id)
-            .one(conn)
-            .await
-            .expect("query folder")
-            .expect("folder row")
-            .is_open
-    }
-
-    /// Build a non-global engine for launch-boundary tests (does not touch
-    /// process-wide `ENGINE` OnceLock).
-    fn engine_for_launch_test(
-        db: AppDatabase,
-        emitter: EventEmitter,
-        data_dir: PathBuf,
-    ) -> AutomationEngine {
-        use crate::acp::EventBusMetrics;
-        use crate::commands::delegation::DelegationRuntimeSettings;
-
-        let engine_lock = match acquire_engine_ownership(&data_dir) {
-            Ownership::Exclusive(f) => f,
-            Ownership::Taken => panic!("test engine lock already taken"),
-            Ownership::Unavailable => panic!("test engine lock unavailable"),
-        };
-        AutomationEngine {
-            db,
-            manager: ConnectionManager::new(),
-            emitter,
-            bus: Arc::new(InternalEventBus::new(Arc::new(EventBusMetrics::default()))),
-            data_dir,
-            runtime: DelegationRuntimeSettings::default(),
-            index: Arc::new(Mutex::new(HashMap::new())),
-            held: Arc::new(Mutex::new(HashMap::new())),
-            automation_locks: Arc::new(Mutex::new(HashMap::new())),
-            root_locks: Arc::new(Mutex::new(HashMap::new())),
-            _engine_lock: engine_lock,
-            launch_inject: std::sync::Mutex::new(None),
-        }
-    }
-
-    /// Drive production [`AutomationEngine::launch`] with an injected early exit.
-    /// Asserts the single cleanup boundary flips the worktree closed, emits
-    /// AutoEmpty, and leaves the on-disk path/marker intact.
-    ///
-    /// Inject state is stored on the local engine instance only — safe under
-    /// parallel `cargo test` (no process-global KIND/CWD).
-    async fn assert_launch_early_exit_closes_worktree(kind: LaunchInjectKind, label: &str) {
-        use crate::db::test_helpers::fresh_in_memory_db;
-        use crate::models::{AutomationDraft, IsolationMode, TriggerKind};
-        use crate::web::event_bridge::{WebEventBroadcaster, FOLDER_CHANGED_EVENT};
-        use std::sync::Arc;
-
-        let disk = tempfile::tempdir().expect("disk worktree dir");
-        let data_dir = tempfile::tempdir().expect("engine data dir");
-        let wt_path = disk.path().to_string_lossy().to_string();
-        let marker = disk.path().join(format!("{label}-marker.txt"));
-        std::fs::write(&marker, label).expect("write marker");
-
-        let db = fresh_in_memory_db().await;
-        let root = folder_service::add_folder(&db.conn, &format!("/tmp/auto-root-{label}"))
-            .await
-            .expect("root");
-        let wt = open_worktree_folder_core(&db, wt_path.clone(), root.id)
-            .await
-            .expect("open worktree folder");
-        assert!(
-            raw_folder_is_open(&db.conn, wt.id).await,
-            "{label}: worktree folder must start open"
-        );
-
-        let auto = automation_service::create(
-            &db.conn,
-            AutomationDraft {
-                name: format!("early-exit-{label}"),
-                enabled: true,
-                trigger_kind: TriggerKind::Manual,
-                cron: None,
-                timezone: "UTC".to_string(),
-                agent_type: "claude_code".to_string(),
-                root_folder_id: Some(root.id),
-                isolation: IsolationMode::WorktreePerRun,
-                branch: None,
-                is_remote_branch: false,
-                config: serde_json::json!({
-                    "display_text": "task",
-                    "prompt_blocks": [{ "type": "text", "text": "hello" }]
-                }),
-            },
-        )
-        .await
-        .expect("create automation");
-        let run = automation_service::start_run(&db.conn, auto.id, "manual", None)
-            .await
-            .expect("start run");
-
-        if matches!(kind, LaunchInjectKind::Cancel) {
-            // Concurrent cancel settled the run while resolve_cwd was "running".
-            let settled = automation_service::settle_run(
-                &db.conn,
-                run.id,
-                AutomationRunStatus::Cancelled,
-                Some("cancelled".into()),
-                None,
-                None,
-            )
-            .await
-            .expect("settle cancel");
-            assert!(
-                settled,
-                "{label}: cancel settle must flip running→cancelled"
-            );
-        }
-
-        let broadcaster = Arc::new(WebEventBroadcaster::new());
-        let mut rx = broadcaster.subscribe();
-        let emitter = EventEmitter::test_web_only(broadcaster);
-        let engine = engine_for_launch_test(db, emitter, data_dir.path().to_path_buf());
-        // Arm inject on this engine only — not a process-wide static.
-        engine.arm_launch_inject(
-            kind,
-            ResolvedCwd {
-                folder_id: wt.id,
-                working_dir: wt_path.clone(),
-                worktree_folder_id: Some(wt.id),
-            },
-        );
-
-        let launch_result = engine.launch(&auto, run.id).await;
-        match kind {
-            LaunchInjectKind::Cancel => {
-                assert!(
-                    launch_result.is_ok(),
-                    "{label}: cancel path returns Ok (run already settled): {launch_result:?}"
-                );
-            }
-            LaunchInjectKind::AgentFail
-            | LaunchInjectKind::SpawnFail
-            | LaunchInjectKind::InsertFail => {
-                assert!(
-                    launch_result.is_err(),
-                    "{label}: failure inject must return Err: {launch_result:?}"
-                );
-            }
-        }
-
-        // Drain until we see Close{auto_empty} (Upsert is emitted first).
-        let mut saw_auto_empty = false;
-        for _ in 0..8 {
-            match rx.try_recv() {
-                Ok(evt) if evt.channel == FOLDER_CHANGED_EVENT => {
-                    if (&*evt.payload)["kind"] == "close"
-                        && (&*evt.payload)["folder_id"] == wt.id
-                        && (&*evt.payload)["cause"] == "auto_empty"
-                    {
-                        saw_auto_empty = true;
-                        break;
-                    }
-                }
-                Ok(_) => continue,
-                Err(_) => break,
-            }
-        }
-        assert!(
-            saw_auto_empty,
-            "{label}: launch boundary must emit Close{{AutoEmpty}} on flip"
-        );
-
-        assert!(
-            !raw_folder_is_open(&engine.db.conn, wt.id).await,
-            "{label}: empty per-run worktree must flip is_open=false via launch"
-        );
-        assert!(
-            marker.exists(),
-            "{label}: disk worktree / marker must remain after visibility close"
-        );
-        let after_detail = folder_service::get_folder_by_id(&engine.db.conn, wt.id)
-            .await
-            .expect("get after")
-            .expect("row remains");
-        assert_eq!(
-            after_detail.path, wt_path,
-            "{label}: history path unchanged"
-        );
-        let open_ids: Vec<i32> = folder_service::list_open_folders(&engine.db.conn)
-            .await
-            .expect("list open")
-            .into_iter()
-            .map(|f| f.id)
-            .collect();
-        assert!(
-            !open_ids.contains(&wt.id),
-            "{label}: closed worktree must leave open list"
-        );
-        let live = folder_service::count_live_conversations_for_folder(&engine.db.conn, wt.id)
-            .await
-            .expect("count live");
-        assert_eq!(live, 0, "{label}: no live conversation after early exit");
-    }
-
-    #[tokio::test]
-    async fn early_exit_cancel_closes_empty_worktree_folder() {
-        assert_launch_early_exit_closes_worktree(LaunchInjectKind::Cancel, "cancel").await;
-    }
-
-    #[tokio::test]
-    async fn early_exit_agent_fail_closes_empty_worktree_folder() {
-        assert_launch_early_exit_closes_worktree(LaunchInjectKind::AgentFail, "agent-fail").await;
-    }
-
-    #[tokio::test]
-    async fn early_exit_spawn_fail_closes_empty_worktree_folder() {
-        assert_launch_early_exit_closes_worktree(LaunchInjectKind::SpawnFail, "spawn-fail").await;
-    }
-
-    #[tokio::test]
-    async fn early_exit_insert_fail_closes_empty_worktree_folder() {
-        assert_launch_early_exit_closes_worktree(LaunchInjectKind::InsertFail, "insert-fail").await;
-    }
-
-    #[tokio::test]
-    async fn close_empty_worktree_noop_when_live_conversation_exists() {
-        use crate::db::test_helpers::fresh_in_memory_db;
-        use crate::models::agent::AgentType;
-        use crate::web::event_bridge::WebEventBroadcaster;
-        use std::sync::Arc;
-
-        let db = fresh_in_memory_db().await;
-        let wt = folder_service::add_folder(&db.conn, "/tmp/auto-wt-live")
-            .await
-            .expect("open wt");
-        conversation_service::create(&db.conn, wt.id, AgentType::ClaudeCode, None, None)
-            .await
-            .expect("live conv");
-
-        let broadcaster = Arc::new(WebEventBroadcaster::new());
-        let mut rx = broadcaster.subscribe();
-        let emitter = EventEmitter::test_web_only(broadcaster);
-
-        close_empty_worktree_folder_if_needed(&db.conn, &emitter, Some(wt.id)).await;
-
-        assert!(
-            raw_folder_is_open(&db.conn, wt.id).await,
-            "non-empty worktree must stay open"
-        );
-        assert!(
-            rx.try_recv().is_err(),
-            "must not emit AutoEmpty when live conversations exist"
-        );
-    }
-
-    #[tokio::test]
-    async fn close_empty_worktree_noop_when_no_worktree_folder_id() {
-        use crate::db::test_helpers::fresh_in_memory_db;
-        use crate::web::event_bridge::WebEventBroadcaster;
-        use std::sync::Arc;
-
-        let db = fresh_in_memory_db().await;
-        // Shared-in-root: worktree_folder_id is None — helper must not touch anything.
-        let root = folder_service::add_folder(&db.conn, "/tmp/auto-shared-root")
-            .await
-            .expect("root");
-
-        let broadcaster = Arc::new(WebEventBroadcaster::new());
-        let mut rx = broadcaster.subscribe();
-        let emitter = EventEmitter::test_web_only(broadcaster);
-
-        close_empty_worktree_folder_if_needed(&db.conn, &emitter, None).await;
-
-        assert!(
-            raw_folder_is_open(&db.conn, root.id).await,
-            "shared root must stay open when id is None"
-        );
-        assert!(rx.try_recv().is_err(), "None worktree id must not emit");
-    }
-
-    #[tokio::test]
-    async fn close_empty_worktree_idempotent_second_call_no_emit() {
-        use crate::db::test_helpers::fresh_in_memory_db;
-        use crate::web::event_bridge::WebEventBroadcaster;
-        use std::sync::Arc;
-
-        let db = fresh_in_memory_db().await;
-        let wt = folder_service::add_folder(&db.conn, "/tmp/auto-wt-idem")
-            .await
-            .expect("open wt");
-
-        let broadcaster = Arc::new(WebEventBroadcaster::new());
-        let mut rx = broadcaster.subscribe();
-        let emitter = EventEmitter::test_web_only(broadcaster);
-
-        close_empty_worktree_folder_if_needed(&db.conn, &emitter, Some(wt.id)).await;
-        let first = rx.try_recv().expect("first flip emits");
-        assert_eq!((&*first.payload)["cause"], "auto_empty");
-
-        close_empty_worktree_folder_if_needed(&db.conn, &emitter, Some(wt.id)).await;
-        assert!(
-            rx.try_recv().is_err(),
-            "second call after flip must not re-emit AutoEmpty"
-        );
     }
 }

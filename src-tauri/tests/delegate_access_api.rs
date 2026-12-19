@@ -124,7 +124,6 @@ async fn locked_mutations_return_409_delegate_viewer_only_permission_exempt() {
                     },
                 ],
                 is_secret: false,
-                recovery: None,
                 allow_other: true,
             }],
         )
@@ -264,7 +263,6 @@ async fn answer_question_with_interactive_connection_id_and_locked_owner_returns
                     },
                 ],
                 is_secret: false,
-                recovery: None,
                 allow_other: true,
             }],
         )
@@ -367,10 +365,11 @@ async fn unbound_prompt_and_fork_with_locked_conversation_id_return_409() {
 #[tokio::test]
 async fn connect_omitted_conversation_id_with_locked_session_rejects_without_spawn() {
     let fixture = locked_child_fixture().await;
-    conversation_service::update_external_id(
+    conversation_service::bind_external_id(
         &fixture.state.db.conn,
         fixture.child_id,
-        "locked-child-session".into(),
+        "locked-child-session",
+        &[],
     )
     .await
     .unwrap();
@@ -412,10 +411,11 @@ async fn connect_omitted_conversation_id_with_locked_session_rejects_without_spa
 #[tokio::test]
 async fn connect_mismatched_conversation_and_session_rejects_without_spawn() {
     let fixture = locked_child_fixture().await;
-    conversation_service::update_external_id(
+    conversation_service::bind_external_id(
         &fixture.state.db.conn,
         fixture.child_id,
-        "child-session-x".into(),
+        "child-session-x",
+        &[],
     )
     .await
     .unwrap();
