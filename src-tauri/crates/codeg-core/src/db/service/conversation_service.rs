@@ -25,13 +25,14 @@ pub const PROVISIONAL_ADMISSION_REJECTED: &str = "provisional_admission_rejected
 /// Automatic-title enrollment lives above this crate (it reads the title-key
 /// store). The app installs one hook at startup; library tests that go through
 /// the root `db::service::conversation_service` install it before `create`.
-pub struct ConversationCreatedHook(
-    pub  for<'a> fn(
+pub type ConversationCreatedHookFn =
+    for<'a> fn(
         &'a DatabaseConnection,
         i32,
         chrono::DateTime<chrono::Utc>,
-    ) -> Pin<Box<dyn Future<Output = Result<(), DbError>> + Send + 'a>>,
-);
+    ) -> Pin<Box<dyn Future<Output = Result<(), DbError>> + Send + 'a>>;
+
+pub struct ConversationCreatedHook(pub ConversationCreatedHookFn);
 
 static CONVERSATION_CREATED_HOOK: OnceLock<ConversationCreatedHook> = OnceLock::new();
 

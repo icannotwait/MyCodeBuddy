@@ -534,11 +534,11 @@ async fn sample_budget(
     match lease.checkpoint().await {
         Ok(ledger) => Ok(Some(ledger)),
         Err(error) => {
-            // Publication can commit completed before the scheduler's final
-            // reads return. That ends paid execution only for this exact owner.
+            // The scheduler can commit a terminal room before its final reads
+            // return. That ends paid execution only for this exact owner.
             if error.code == ErrorCode::InvalidState
                 && error.details.reason.as_deref() == Some("budget_fence")
-                && completed_for_epoch(store, room, boot_epoch, run_epoch).await?
+                && scheduler_ended_for_epoch(store, room, boot_epoch, run_epoch).await?
             {
                 Ok(None)
             } else {
@@ -1022,7 +1022,7 @@ async fn existing_fence(
     .transpose()
 }
 
-async fn completed_for_epoch(
+async fn scheduler_ended_for_epoch(
     store: &RoundtableStore,
     room: &RoomId,
     boot: Epoch,
@@ -1038,8 +1038,13 @@ async fn completed_for_epoch(
         vec![text(&room.to_string())],
     )
     .await?;
-    Ok(column::<String>(&row, 0)? == "completed"
-        && nonnegative(column(&row, 1)?)? == boot.0
+    // `failed` is quorum loss and `paused` here is a failed synthesis. Both
+    // keep this run's epochs. A control pause advances `run_epoch`, so it
+    // stays a fence.
+    Ok(matches!(
+        column::<String>(&row, 0)?.as_str(),
+        "completed" | "failed" | "paused"
+    ) && nonnegative(column(&row, 1)?)? == boot.0
         && nonnegative(column(&row, 2)?)? == run.0
         && column::<Option<String>>(&row, 3)?.is_none())
 }

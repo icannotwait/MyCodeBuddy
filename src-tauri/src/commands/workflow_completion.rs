@@ -363,7 +363,7 @@ fn desktop_completion_context_for_label(
     if window_label == "main" {
         return Ok(CompletionMutationContext::authenticated(
             parent_conversation_id,
-            "desktop_main_window",
+            "desktop_main_window".to_string(),
         ));
     }
     match parse_conversation_id_from_label(window_label) {
