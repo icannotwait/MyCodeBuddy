@@ -43,7 +43,6 @@ impl Drop for PopoutRegistrationGuard<'_> {
 #[cfg(feature = "tauri-runtime")]
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-#[codeg_macros::boxed_async]
 pub async fn acp_connect(
     agent_type: AgentType,
     working_dir: Option<String>,
