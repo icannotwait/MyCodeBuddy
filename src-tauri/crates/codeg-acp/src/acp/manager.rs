@@ -5212,6 +5212,22 @@ impl ConnectionManager {
         })
     }
 
+    /// Stamp a live connection with a pop-out incarnation token.
+    pub async fn stamp_owner_operation(&self, connection_id: &str, operation_id: &str) -> bool {
+        {
+            let mut connections = self.connections.lock().await;
+            let Some(conn) = connections.get_mut(connection_id) else {
+                return false;
+            };
+            conn.owner_operation_id = Some(operation_id.to_string());
+        }
+        self.window_operations
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(connection_id.to_string(), Some(operation_id.to_string()));
+        true
+    }
+
     /// Point a synthetic window connection at another label. Service owners
     /// cannot be retagged into windows.
     #[cfg(any(test, feature = "test-utils"))]

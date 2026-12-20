@@ -1,4 +1,4 @@
-pub use codeg_acp::commands::acp;
+pub mod acp;
 /// An agent's own skills on the Skills page and in the composer menus,
 /// through the skills engine (both runtimes).
 pub use codeg_harness::commands::agent_skills;

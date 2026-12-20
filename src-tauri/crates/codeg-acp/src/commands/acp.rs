@@ -13815,10 +13815,9 @@ mod connect_selection_tests {
 }
 
 #[cfg(feature = "tauri-runtime")]
-#[cfg_attr(feature = "tauri-runtime", tauri::command)]
 #[allow(clippy::too_many_arguments)]
 #[codeg_macros::boxed_async]
-pub async fn acp_connect(
+pub async fn acp_connect_inner(
     agent_type: AgentType,
     working_dir: Option<String>,
     session_id: Option<String>,
