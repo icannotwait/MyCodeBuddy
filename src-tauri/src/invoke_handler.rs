@@ -426,13 +426,20 @@ mod group_09 {
     }
 }
 
-/// `crate::commands::windows`, `crate::commands::remote_workspace`,
-/// `crate::commands::workspace_windows`
+/// `crate::commands::windows`, `crate::commands::conversation_popout`,
+/// `crate::commands::remote_workspace`, `crate::commands::workspace_windows`
 mod group_10 {
     command_group! {
         crate::commands::windows::open_folder_window,
         crate::commands::windows::open_commit_window,
         crate::commands::windows::open_settings_window,
+        crate::commands::conversation_popout::open_conversation_window,
+        crate::commands::conversation_popout::focus_conversation_window,
+        crate::commands::conversation_popout::close_conversation_window,
+        crate::commands::conversation_popout::complete_conversation_popout_operation,
+        crate::commands::conversation_popout::get_conversation_popout_operation,
+        crate::commands::conversation_popout::abort_conversation_popout_operation,
+        crate::commands::conversation_popout::rebind_connection_owner_window,
         crate::commands::windows::open_merge_window,
         crate::commands::windows::open_stash_window,
         crate::commands::windows::open_push_window,

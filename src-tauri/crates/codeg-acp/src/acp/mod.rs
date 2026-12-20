@@ -66,6 +66,7 @@ pub mod opencode_launch;
 pub mod opencode_plugins;
 pub mod opencode_skills;
 pub mod own_task;
+pub mod owner_rebind;
 pub mod pa_bridge;
 pub use codeg_core::acp::pending_permission;
 pub use codeg_core::acp::plan_approval;

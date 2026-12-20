@@ -71,6 +71,7 @@ struct TerminalInstance {
     _child: Box<dyn portable_pty::Child + Send>,
     title: String,
     owner_window_label: String,
+    owner_operation_id: Option<String>,
     generation: String,
     /// Shared with this terminal's reader thread — the thread appends, viewers
     /// read. Held behind its own lock rather than the map's so a chunk of
@@ -559,6 +560,7 @@ impl TerminalManager {
             _child: child,
             title: "Terminal".to_string(),
             owner_window_label: opts.owner_window_label,
+            owner_operation_id: None,
             generation: generation.clone(),
             scrollback: scrollback.clone(),
             temp_files: opts.temp_files,
@@ -896,6 +898,30 @@ impl TerminalManager {
         live
     }
 
+    /// Rebind every terminal matching `(from_label, operation_id)` to
+    /// `to_label` without killing the PTY process. Used by pop-out close
+    /// residual so child-window terminals survive reverse to `main`.
+    pub fn rebind_owner_window_by_operation(
+        &self,
+        from_label: &str,
+        operation_id: &str,
+        to_label: &str,
+    ) -> usize {
+        let mut terminals = lock_terminals(&self.terminals);
+        let mut n = 0usize;
+        for instance in terminals.values_mut() {
+            if instance.owner_window_label != from_label {
+                continue;
+            }
+            if instance.owner_operation_id.as_deref() != Some(operation_id) {
+                continue;
+            }
+            instance.owner_window_label = to_label.to_string();
+            n += 1;
+        }
+        n
+    }
+
     pub fn kill_by_owner_window(&self, owner_window_label: &str) -> usize {
         let mut instances = {
             let mut terminals = lock_terminals(&self.terminals);
@@ -983,6 +1009,104 @@ impl TerminalManager {
         }
         tracing::info!(target: "codeg_lib::terminal::manager", "[TERM] kill_all killed_terminals={}", killed);
         killed
+    }
+
+    /// Inject a stub terminal for unit tests (no real PTY process).
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn insert_test_terminal(
+        &self,
+        terminal_id: &str,
+        owner_window_label: &str,
+        owner_operation_id: Option<&str>,
+    ) {
+        use portable_pty::{Child, ChildKiller, ExitStatus, MasterPty, PtySize};
+        use std::io::{Read, Result as IoResult, Write};
+
+        struct StubMasterPty;
+        impl MasterPty for StubMasterPty {
+            fn resize(&self, _size: PtySize) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn get_size(&self) -> anyhow::Result<PtySize> {
+                Ok(PtySize::default())
+            }
+            fn try_clone_reader(&self) -> anyhow::Result<Box<dyn Read + Send>> {
+                Ok(Box::new(std::io::empty()))
+            }
+            fn take_writer(&self) -> anyhow::Result<Box<dyn Write + Send>> {
+                Ok(Box::new(std::io::sink()))
+            }
+            #[cfg(unix)]
+            fn process_group_leader(&self) -> Option<libc::pid_t> {
+                None
+            }
+            #[cfg(unix)]
+            fn as_raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
+                None
+            }
+        }
+
+        #[derive(Debug)]
+        struct StubChild;
+        #[derive(Debug)]
+        struct StubChildKiller;
+        impl ChildKiller for StubChildKiller {
+            fn kill(&mut self) -> IoResult<()> {
+                Ok(())
+            }
+            fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+                Box::new(StubChildKiller)
+            }
+        }
+        impl ChildKiller for StubChild {
+            fn kill(&mut self) -> IoResult<()> {
+                Ok(())
+            }
+            fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+                Box::new(StubChildKiller)
+            }
+        }
+        impl Child for StubChild {
+            fn try_wait(&mut self) -> IoResult<Option<ExitStatus>> {
+                Ok(None)
+            }
+            fn wait(&mut self) -> IoResult<ExitStatus> {
+                Ok(ExitStatus::with_exit_code(0))
+            }
+            fn process_id(&self) -> Option<u32> {
+                None
+            }
+            #[cfg(windows)]
+            fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
+                None
+            }
+        }
+
+        let (write_tx, _write_rx) = mpsc::channel();
+        let instance = TerminalInstance {
+            write_tx,
+            master: Box::new(StubMasterPty),
+            _child: Box::new(StubChild),
+            title: "Test".to_string(),
+            owner_window_label: owner_window_label.to_string(),
+            owner_operation_id: owner_operation_id.map(str::to_string),
+            generation: uuid::Uuid::new_v4().to_string(),
+            scrollback: Arc::new(Mutex::new(Scrollback::default())),
+            temp_files: Vec::new(),
+        };
+        lock_terminals(&self.terminals).insert(terminal_id.to_string(), instance);
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn owner_window_label_for_test(&self, terminal_id: &str) -> Option<String> {
+        lock_terminals(&self.terminals)
+            .get(terminal_id)
+            .map(|i| i.owner_window_label.clone())
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn contains_for_test(&self, terminal_id: &str) -> bool {
+        lock_terminals(&self.terminals).contains_key(terminal_id)
     }
 }
 

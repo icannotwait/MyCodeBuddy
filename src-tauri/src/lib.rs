@@ -127,13 +127,14 @@ mod tauri_app {
     use crate::acp::manager::ConnectionManager;
     use crate::chat_channel::manager::ChatChannelManager;
     use crate::commands::{
-        browser as browser_commands, delegation as delegation_commands, notification, windows,
-        workspace_windows,
+        browser as browser_commands, conversation_popout, delegation as delegation_commands,
+        notification, windows, workspace_windows,
     };
     use crate::terminal::manager::TerminalManager;
     use crate::{db, git_credential, network, paths, process, web};
     use tauri::Manager;
 
+    #[allow(unused_macros)]
     macro_rules! generate_production_invoke_handler {
         ($( $(#[$attribute:meta])* $command:path ),* $(,)?) => {
             tauri::generate_handler![
@@ -1682,6 +1683,7 @@ mod tauri_app {
             .manage(windows::CommitWindowState::new())
             .manage(windows::MergeWindowState::new())
             .manage(windows::AuxWindowState::new())
+            .manage(conversation_popout::ConversationPopoutState::new())
             .manage(workspace_windows::WorkspaceWindowSession::new())
             .manage(web::WebServerState::new())
             // Remote-workspace IPC proxy. Routes HTTP / WS for windows

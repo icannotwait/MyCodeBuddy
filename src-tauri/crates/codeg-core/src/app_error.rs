@@ -49,6 +49,12 @@ pub const UPLOAD_I18N_KEY_NOT_A_FILE: &str = "errors.upload.notAFile";
 /// Frontend params: `used`, `limit` (both byte counts as strings).
 pub const UPLOAD_I18N_KEY_QUOTA_EXCEEDED: &str = "errors.upload.quotaExceeded";
 
+/// Emitted only when Windows detects that the available WebView2 Runtime no
+/// longer matches the process-start snapshot before a new conversation WebView.
+#[cfg_attr(not(feature = "tauri-runtime"), allow(dead_code))]
+pub const CONVERSATION_POPOUT_RUNTIME_RESTART_REQUIRED_I18N_KEY: &str =
+    "ConversationPopout.runtimeRestartRequired";
+
 // ─── Backup / restore i18n keys ──────────────────────────────────────
 //
 // Emitted by `commands::backup::*` and consumed by `BackupSettings` on the
@@ -566,6 +572,14 @@ mod tests {
         assert_eq!(
             status_for_app_error_code(AppErrorCode::AuthenticationFailed),
             StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
+    #[test]
+    fn conversation_popout_runtime_restart_key_has_stable_wire_value() {
+        assert_eq!(
+            CONVERSATION_POPOUT_RUNTIME_RESTART_REQUIRED_I18N_KEY,
+            "ConversationPopout.runtimeRestartRequired"
         );
     }
 }

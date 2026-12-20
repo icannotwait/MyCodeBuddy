@@ -161,6 +161,7 @@ fn stable_conversation_write_error(error: &WorkflowStoreError) -> &'static str {
 
 #[cfg(test)]
 #[derive(Clone)]
+#[allow(dead_code)]
 struct DisconnectFinalCasHook {
     reached: Arc<tokio::sync::Notify>,
     resume: Arc<tokio::sync::Notify>,
@@ -168,6 +169,7 @@ struct DisconnectFinalCasHook {
 
 #[cfg(test)]
 #[derive(Clone)]
+#[allow(dead_code)]
 struct AdmissionInsertHold {
     reached: Arc<tokio::sync::Notify>,
     resume: Arc<tokio::sync::Notify>,
@@ -175,6 +177,7 @@ struct AdmissionInsertHold {
 
 #[cfg(test)]
 #[derive(Clone)]
+#[allow(dead_code)]
 struct RebindAfterSnapshotHook {
     reached: Arc<tokio::sync::Notify>,
     resume: Arc<tokio::sync::Notify>,

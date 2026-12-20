@@ -41,6 +41,8 @@ pub mod pr_text;
 pub use codeg_core::commands::conversation_ops;
 pub(crate) mod confined_file;
 pub mod conversation_experience;
+#[cfg(feature = "tauri-runtime")]
+pub mod conversation_popout;
 pub mod conversation_tags;
 pub mod conversations;
 #[cfg(test)]

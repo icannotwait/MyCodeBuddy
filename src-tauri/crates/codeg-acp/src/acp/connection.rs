@@ -1897,6 +1897,19 @@ pub struct AgentConnection {
     pub id: String,
     pub agent_type: AgentType,
     pub owner_window_label: String,
+    /// Pop-out incarnation token; `None` for connections never rebound/owned by a pop-out op.
+    pub owner_operation_id: Option<String>,
+    /// Monotonic ownership generation for rebind CAS (0 = never rebound).
+    pub ownership_generation: u64,
+    /// Immutable host UUID for tool-watchdog lease identity. Minted at spawn;
+    /// owner-window rebind does **not** change this value.
+    pub connection_incarnation: String,
+    /// Parent connection id for delegated children. Set at registration so
+    /// concurrent rebind can find children not yet linked via
+    /// `active_delegations`.
+    pub parent_connection_id: Option<String>,
+    /// Whether this connection is a delegated child.
+    pub origin: crate::acp::delegation::route::DelegationConnectionOrigin,
     pub cmd_tx: mpsc::Sender<ConnectionCommand>,
     /// Cancelled by every manager path that ends this connection, before it
     /// sends `Disconnect` on `cmd_tx`. Only the conversation loop reads that
@@ -3384,6 +3397,11 @@ pub async fn spawn_agent_connection(
             id: connection_id,
             agent_type,
             owner_window_label,
+            owner_operation_id: None,
+            ownership_generation: 0,
+            connection_incarnation: session_state.read().await.connection_incarnation.clone(),
+            parent_connection_id: None,
+            origin: crate::acp::delegation::route::DelegationConnectionOrigin::Root,
             cmd_tx,
             handshake: handshake.clone(),
             state: Arc::clone(&session_state),

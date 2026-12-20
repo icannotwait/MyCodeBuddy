@@ -72,6 +72,12 @@ use tokio::sync::RwLock;
 /// IM message, or the webhook body.
 const USER_PROMPT_PREVIEW_MAX_CHARS: usize = 500;
 
+fn is_idle_for_residual(state: &SessionState, now: chrono::DateTime<chrono::Utc>) -> bool {
+    state.status == ConnectionStatus::Connected
+        && state.pending_permission.is_none()
+        && !state.has_active_background_work(now)
+}
+
 /// Grace window `disconnect_all` waits after firing every `Disconnect` before
 /// hard-killing surviving agent process trees. Long enough for a driver thread
 /// to unwind and run its own post-loop cleanup (delegation/question/plan-approval
@@ -1267,6 +1273,11 @@ impl ConnectionManager {
             id: id.to_string(),
             agent_type,
             owner_window_label: "test-window".to_string(),
+            owner_operation_id: None,
+            ownership_generation: 0,
+            connection_incarnation: uuid::Uuid::new_v4().to_string(),
+            parent_connection_id: None,
+            origin: crate::acp::delegation::route::DelegationConnectionOrigin::Root,
             cmd_tx: tx,
             handshake: tokio_util::sync::CancellationToken::new(),
             state: Arc::new(tokio::sync::RwLock::new(state)),
@@ -1310,6 +1321,11 @@ impl ConnectionManager {
             id: id.to_string(),
             agent_type,
             owner_window_label: "test-window".to_string(),
+            owner_operation_id: None,
+            ownership_generation: 0,
+            connection_incarnation: uuid::Uuid::new_v4().to_string(),
+            parent_connection_id: None,
+            origin: crate::acp::delegation::route::DelegationConnectionOrigin::Root,
             cmd_tx: tx,
             handshake: tokio_util::sync::CancellationToken::new(),
             state: Arc::new(tokio::sync::RwLock::new(state)),
@@ -4950,6 +4966,11 @@ impl ConnectionManager {
                 id: connection_id.to_string(),
                 agent_type,
                 owner_window_label: "shared-http-test".into(),
+                owner_operation_id: None,
+                ownership_generation: 0,
+                connection_incarnation: uuid::Uuid::new_v4().to_string(),
+                parent_connection_id: None,
+                origin: crate::acp::delegation::route::DelegationConnectionOrigin::Root,
                 cmd_tx,
                 handshake: tokio_util::sync::CancellationToken::new(),
                 state,
@@ -5131,6 +5152,11 @@ impl ConnectionManager {
             id: connection_id.clone(),
             agent_type: crate::models::AgentType::ClaudeCode,
             owner_window_label: ROUNDTABLE_SERVICE_LABEL.to_string(),
+            owner_operation_id: None,
+            ownership_generation: 0,
+            connection_incarnation: uuid::Uuid::new_v4().to_string(),
+            parent_connection_id: None,
+            origin: crate::acp::delegation::route::DelegationConnectionOrigin::Root,
             cmd_tx: map_tx,
             handshake: tokio_util::sync::CancellationToken::new(),
             state: std::sync::Arc::clone(&state),
@@ -5621,6 +5647,471 @@ impl ConnectionManager {
             let _ = cmd_tx.send(ConnectionCommand::Disconnect).await;
         }
         disconnected
+    }
+
+    /// Idle-only residual disconnect for pop-out close.
+    pub async fn disconnect_idle_by_owner_window_and_operation(
+        &self,
+        owner_window_label: &str,
+        operation_id: &str,
+    ) -> usize {
+        let now = chrono::Utc::now();
+        let candidates: Vec<(String, String, Option<String>, u64, String)> = {
+            let connections = self.connections.lock().await;
+            connections
+                .iter()
+                .filter_map(|(id, conn)| {
+                    if conn.owner_window_label != owner_window_label {
+                        return None;
+                    }
+                    let conn_op = conn.owner_operation_id.as_deref().unwrap_or("");
+                    if conn_op != operation_id {
+                        return None;
+                    }
+                    Some((
+                        id.clone(),
+                        conn.owner_window_label.clone(),
+                        conn.owner_operation_id.clone(),
+                        conn.ownership_generation,
+                        conn.connection_incarnation.clone(),
+                    ))
+                })
+                .collect()
+        };
+
+        let mut disconnected = 0usize;
+        for (id, expected_owner, expected_op, expected_gen, expected_incarnation) in candidates {
+            let incarnation = {
+                let connections = self.connections.lock().await;
+                let Some(conn) = connections.get(&id) else {
+                    continue;
+                };
+                if conn.owner_window_label != expected_owner
+                    || conn.owner_operation_id != expected_op
+                    || conn.ownership_generation != expected_gen
+                    || conn.connection_incarnation != expected_incarnation
+                {
+                    continue;
+                }
+                let Ok(state) = conn.state.try_read() else {
+                    continue;
+                };
+                if !is_idle_for_residual(&state, now) {
+                    continue;
+                }
+                conn.connection_incarnation.clone()
+            };
+            let removed = {
+                let mut connections = self.connections.lock().await;
+                let Some(conn) = connections.get(&id) else {
+                    continue;
+                };
+                if conn.owner_window_label != expected_owner
+                    || conn.owner_operation_id != expected_op
+                    || conn.ownership_generation != expected_gen
+                    || conn.connection_incarnation != incarnation
+                {
+                    continue;
+                }
+                let state_arc = Arc::clone(&conn.state);
+                let Ok(state) = state_arc.try_write() else {
+                    continue;
+                };
+                if !is_idle_for_residual(&state, now) {
+                    continue;
+                }
+                let removed = connections.remove(&id);
+                if removed.is_some() {
+                    self.window_operations
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .remove(&id);
+                    crate::agent_turn_files::end_turn(&id, false, std::time::SystemTime::now());
+                    crate::acp::prompt_admission::forget_connection(&id);
+                }
+                if let Some(conn) = &removed {
+                    self.park_draining(conn).await;
+                    conn.handshake.cancel();
+                }
+                drop(state);
+                removed
+            };
+            if let Some(conn) = removed {
+                tracing::info!(
+                    target: "codeg_lib::acp::manager",
+                    "[ACP] idle residual disconnecting connection={} owner_window={} op={}",
+                    id,
+                    owner_window_label,
+                    operation_id
+                );
+                let _ = conn.cmd_tx.send(ConnectionCommand::Disconnect).await;
+                disconnected += 1;
+            }
+        }
+        disconnected
+    }
+
+    /// Max `ownership_generation` among connections currently owned by
+    /// `(owner_window_label, operation_id)`.
+    pub async fn max_ownership_generation_for_owner_operation(
+        &self,
+        owner_window_label: &str,
+        operation_id: &str,
+    ) -> Option<u64> {
+        let connections = self.connections.lock().await;
+        let mut max_gen: Option<u64> = None;
+        for conn in connections.values() {
+            if conn.owner_window_label != owner_window_label {
+                continue;
+            }
+            if conn.owner_operation_id.as_deref() != Some(operation_id) {
+                continue;
+            }
+            max_gen = Some(max_gen.map_or(conn.ownership_generation, |m| {
+                m.max(conn.ownership_generation)
+            }));
+        }
+        max_gen
+    }
+
+    /// Best-effort residual reverse: rebind every connection still matching
+    /// `(from_label, operation_id)` to `to_label`.
+    pub async fn rebind_stamped_connections_owner_window(
+        &self,
+        from_label: &str,
+        operation_id: &str,
+        to_label: &str,
+    ) -> (usize, Option<u64>) {
+        let to_write: Vec<(u64, Arc<RwLock<SessionState>>)> = {
+            let mut connections = self.connections.lock().await;
+            let mut to_write = Vec::new();
+            for conn in connections.values_mut() {
+                if conn.owner_window_label != from_label {
+                    continue;
+                }
+                if conn.owner_operation_id.as_deref() != Some(operation_id) {
+                    continue;
+                }
+                conn.owner_window_label = to_label.to_string();
+                conn.ownership_generation = conn.ownership_generation.saturating_add(1).max(1);
+                to_write.push((conn.ownership_generation, Arc::clone(&conn.state)));
+            }
+            to_write
+        };
+        let mut rebound = 0usize;
+        let mut max_gen: Option<u64> = None;
+        for (gen, state) in to_write {
+            let mut st = state.write().await;
+            st.owner_window_label = to_label.to_string();
+            rebound += 1;
+            max_gen = Some(max_gen.map_or(gen, |m| m.max(gen)));
+        }
+        (rebound, max_gen)
+    }
+
+    /// Rebind root (by conversation_id / connection_id) and descendants that
+    /// share the same prior owner label. Returns rebound count + generation.
+    pub async fn rebind_connection_owner_window(
+        &self,
+        conversation_id: i32,
+        connection_id: Option<&str>,
+        from_owner_window: &str,
+        to_owner_window: &str,
+        operation_id: &str,
+        expected_generation: Option<u64>,
+    ) -> Result<crate::acp::owner_rebind::RebindResult, crate::app_error::AppCommandError> {
+        use crate::acp::owner_rebind::RebindResult;
+        use crate::app_error::AppCommandError;
+
+        struct RebindRow {
+            id: String,
+            parent_connection_id: Option<String>,
+            owner_window_label: String,
+            owner_operation_id: Option<String>,
+            ownership_generation: u64,
+            connection_incarnation: String,
+            origin: crate::acp::delegation::route::DelegationConnectionOrigin,
+            state: Arc<tokio::sync::RwLock<SessionState>>,
+        }
+
+        struct ExpectedRebindTarget {
+            id: String,
+            connection_incarnation: String,
+            owner_window_label: String,
+            owner_operation_id: Option<String>,
+            ownership_generation: u64,
+        }
+
+        fn rebind_cas_failed(
+            kind: &str,
+            expected: impl std::fmt::Display,
+            have: impl std::fmt::Display,
+        ) -> AppCommandError {
+            AppCommandError::task_execution_failed(format!(
+                "{kind} CAS failed: expected {expected}, have {have}"
+            ))
+        }
+
+        fn mismatch_expected_rebind_target(
+            live: &AgentConnection,
+            expected: &ExpectedRebindTarget,
+        ) -> Option<AppCommandError> {
+            if live.connection_incarnation != expected.connection_incarnation {
+                return Some(rebind_cas_failed(
+                    "incarnation",
+                    &expected.connection_incarnation,
+                    &live.connection_incarnation,
+                ));
+            }
+            if live.owner_window_label != expected.owner_window_label {
+                return Some(rebind_cas_failed(
+                    "owner label",
+                    &expected.owner_window_label,
+                    &live.owner_window_label,
+                ));
+            }
+            if live.owner_operation_id != expected.owner_operation_id {
+                return Some(rebind_cas_failed(
+                    "owner operation",
+                    expected.owner_operation_id.as_deref().unwrap_or(""),
+                    live.owner_operation_id.as_deref().unwrap_or(""),
+                ));
+            }
+            if live.ownership_generation != expected.ownership_generation {
+                return Some(rebind_cas_failed(
+                    "generation",
+                    expected.ownership_generation,
+                    live.ownership_generation,
+                ));
+            }
+            None
+        }
+
+        let snapshot: Vec<RebindRow> = {
+            let connections = self.connections.lock().await;
+            connections
+                .iter()
+                .map(|(id, conn)| RebindRow {
+                    id: id.clone(),
+                    parent_connection_id: conn.parent_connection_id.clone(),
+                    owner_window_label: conn.owner_window_label.clone(),
+                    owner_operation_id: conn.owner_operation_id.clone(),
+                    ownership_generation: conn.ownership_generation,
+                    connection_incarnation: conn.connection_incarnation.clone(),
+                    origin: conn.origin,
+                    state: Arc::clone(&conn.state),
+                })
+                .collect()
+        };
+
+        let root_id = if let Some(cid) = connection_id {
+            if snapshot.iter().any(|row| row.id == cid) {
+                cid.to_string()
+            } else {
+                return Err(AppCommandError::not_found(format!(
+                    "connection {cid} not found"
+                )));
+            }
+        } else {
+            let mut found: Option<String> = None;
+            for row in &snapshot {
+                let state = row.state.read().await;
+                if state.conversation_id == Some(conversation_id) {
+                    found = Some(row.id.clone());
+                    if !matches!(
+                        row.origin,
+                        crate::acp::delegation::route::DelegationConnectionOrigin::CodegChild
+                    ) {
+                        break;
+                    }
+                }
+            }
+            found.ok_or_else(|| {
+                AppCommandError::not_found(format!(
+                    "no connection for conversation {conversation_id}"
+                ))
+            })?
+        };
+
+        let root = snapshot
+            .iter()
+            .find(|row| row.id == root_id)
+            .ok_or_else(|| AppCommandError::not_found(format!("connection {root_id} not found")))?;
+
+        let current_label = root.owner_window_label.clone();
+        let current_gen = root.ownership_generation;
+        let current_op = root.owner_operation_id.clone();
+        let root_expected = ExpectedRebindTarget {
+            id: root_id.clone(),
+            connection_incarnation: root.connection_incarnation.clone(),
+            owner_window_label: current_label.clone(),
+            owner_operation_id: current_op.clone(),
+            ownership_generation: current_gen,
+        };
+
+        if current_label == to_owner_window && current_op.as_deref() == Some(operation_id) {
+            let connections = self.connections.lock().await;
+            return match connections.get(&root_id) {
+                Some(live) => {
+                    if let Some(err) = mismatch_expected_rebind_target(live, &root_expected) {
+                        Err(err)
+                    } else {
+                        Ok(RebindResult {
+                            rebound_count: 0,
+                            ownership_generation: current_gen,
+                            operation_id: operation_id.to_string(),
+                        })
+                    }
+                }
+                None => Err(AppCommandError::not_found(format!(
+                    "connection {root_id} not found"
+                ))),
+            };
+        }
+
+        if let Some(exp) = expected_generation {
+            if current_gen != exp {
+                return Err(AppCommandError::task_execution_failed(format!(
+                    "generation CAS failed: expected {exp}, have {current_gen}"
+                )));
+            }
+        }
+
+        if current_label != from_owner_window {
+            return Err(AppCommandError::task_execution_failed(format!(
+                "owner label CAS failed: expected {from_owner_window}, have {current_label}"
+            )));
+        }
+
+        if !to_owner_window.starts_with("conversation-") {
+            let root_op = current_op.as_deref().unwrap_or("");
+            if root_op != operation_id {
+                return Err(AppCommandError::task_execution_failed(format!(
+                    "owner operation CAS failed: expected {operation_id}, have {root_op}"
+                )));
+            }
+        }
+
+        let new_gen = current_gen.saturating_add(1).max(1);
+        let prior_label = current_label;
+
+        let mut related_connection_ids = std::collections::HashSet::new();
+        related_connection_ids.insert(root_id.clone());
+        let mut related_conversation_ids = std::collections::HashSet::new();
+        related_conversation_ids.insert(conversation_id);
+        if let Some(root_row) = snapshot.iter().find(|row| row.id == root_id) {
+            let st = root_row.state.read().await;
+            for d in st.active_delegations.values() {
+                related_conversation_ids.insert(d.child_conversation_id);
+            }
+        }
+
+        let mut expanded = true;
+        while expanded {
+            expanded = false;
+            let mut rows = Vec::new();
+            for row in &snapshot {
+                if related_connection_ids.contains(&row.id) {
+                    continue;
+                }
+                if row.owner_window_label != prior_label {
+                    continue;
+                }
+                let st = row.state.read().await;
+                let child_convs: Vec<i32> = st
+                    .active_delegations
+                    .values()
+                    .map(|d| d.child_conversation_id)
+                    .collect();
+                rows.push((
+                    row.id.clone(),
+                    row.parent_connection_id.clone(),
+                    st.conversation_id,
+                    child_convs,
+                ));
+            }
+            for (id, parent_id, conv_id, child_convs) in rows {
+                let parent_linked = parent_id
+                    .as_ref()
+                    .is_some_and(|pid| related_connection_ids.contains(pid));
+                let conv_linked =
+                    conv_id.is_some_and(|cid| related_conversation_ids.contains(&cid));
+                if !(parent_linked || conv_linked) {
+                    continue;
+                }
+                if related_connection_ids.insert(id) {
+                    expanded = true;
+                }
+                for cid in child_convs {
+                    if related_conversation_ids.insert(cid) {
+                        expanded = true;
+                    }
+                }
+            }
+        }
+
+        let expected_targets: Vec<ExpectedRebindTarget> = snapshot
+            .iter()
+            .filter(|row| related_connection_ids.contains(&row.id))
+            .map(|row| ExpectedRebindTarget {
+                id: row.id.clone(),
+                connection_incarnation: row.connection_incarnation.clone(),
+                owner_window_label: row.owner_window_label.clone(),
+                owner_operation_id: row.owner_operation_id.clone(),
+                ownership_generation: row.ownership_generation,
+            })
+            .collect();
+        let to_write: Vec<Arc<tokio::sync::RwLock<SessionState>>> = {
+            let mut connections = self.connections.lock().await;
+            for expected in &expected_targets {
+                match connections.get(&expected.id) {
+                    Some(live) => {
+                        if let Some(err) = mismatch_expected_rebind_target(live, expected) {
+                            return Err(err);
+                        }
+                    }
+                    None => {
+                        return Err(rebind_cas_failed(
+                            "incarnation",
+                            &expected.connection_incarnation,
+                            "<absent>",
+                        ));
+                    }
+                }
+            }
+            let mut to_write = Vec::new();
+            for expected in &expected_targets {
+                let Some(conn) = connections.get_mut(&expected.id) else {
+                    return Err(rebind_cas_failed(
+                        "incarnation",
+                        &expected.connection_incarnation,
+                        "<absent>",
+                    ));
+                };
+                conn.owner_window_label = to_owner_window.to_string();
+                conn.owner_operation_id = Some(operation_id.to_string());
+                conn.ownership_generation = new_gen;
+                self.window_operations
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .insert(expected.id.clone(), Some(operation_id.to_string()));
+                to_write.push(Arc::clone(&conn.state));
+            }
+            to_write
+        };
+
+        let mut rebound = 0usize;
+        for state in to_write {
+            let mut st = state.write().await;
+            st.owner_window_label = to_owner_window.to_string();
+            rebound += 1;
+        }
+
+        Ok(RebindResult {
+            rebound_count: rebound,
+            ownership_generation: new_gen,
+            operation_id: operation_id.to_string(),
+        })
     }
 
     /// End every live connection bound to `conversation_id` and report how many
@@ -8917,6 +9408,11 @@ pub mod test_support {
             id: conn_id.to_string(),
             agent_type,
             owner_window_label: "test-window".to_string(),
+            owner_operation_id: None,
+            ownership_generation: 0,
+            connection_incarnation: uuid::Uuid::new_v4().to_string(),
+            parent_connection_id: None,
+            origin: crate::acp::delegation::route::DelegationConnectionOrigin::Root,
             cmd_tx: tx,
             handshake: tokio_util::sync::CancellationToken::new(),
             state: Arc::new(RwLock::new(state)),
@@ -8957,6 +9453,11 @@ pub mod test_support {
             id: conn_id.to_string(),
             agent_type: AgentType::ClaudeCode,
             owner_window_label: "test-window".to_string(),
+            owner_operation_id: None,
+            ownership_generation: 0,
+            connection_incarnation: uuid::Uuid::new_v4().to_string(),
+            parent_connection_id: None,
+            origin: crate::acp::delegation::route::DelegationConnectionOrigin::Root,
             cmd_tx: tx,
             handshake: tokio_util::sync::CancellationToken::new(),
             state: Arc::new(RwLock::new(state)),
@@ -9508,6 +10009,11 @@ mod tests {
             id: id.to_string(),
             agent_type: crate::models::agent::AgentType::ClaudeCode,
             owner_window_label: "test-window".to_string(),
+            owner_operation_id: None,
+            ownership_generation: 0,
+            connection_incarnation: uuid::Uuid::new_v4().to_string(),
+            parent_connection_id: None,
+            origin: crate::acp::delegation::route::DelegationConnectionOrigin::Root,
             cmd_tx: tx,
             handshake: tokio_util::sync::CancellationToken::new(),
             state: Arc::new(RwLock::new(state)),
@@ -11082,6 +11588,11 @@ mod tests {
             id: "c-shield".to_string(),
             agent_type: AgentType::ClaudeCode,
             owner_window_label: "test-window".to_string(),
+            owner_operation_id: None,
+            ownership_generation: 0,
+            connection_incarnation: uuid::Uuid::new_v4().to_string(),
+            parent_connection_id: None,
+            origin: crate::acp::delegation::route::DelegationConnectionOrigin::Root,
             cmd_tx: tx,
             handshake: tokio_util::sync::CancellationToken::new(),
             state: Arc::new(RwLock::new(state)),
@@ -13721,6 +14232,11 @@ mod tests {
             id: "c-relink".to_string(),
             agent_type: AgentType::ClaudeCode,
             owner_window_label: "test-window".to_string(),
+            owner_operation_id: None,
+            ownership_generation: 0,
+            connection_incarnation: uuid::Uuid::new_v4().to_string(),
+            parent_connection_id: None,
+            origin: crate::acp::delegation::route::DelegationConnectionOrigin::Root,
             cmd_tx: tx,
             handshake: tokio_util::sync::CancellationToken::new(),
             state: Arc::new(RwLock::new(state)),
