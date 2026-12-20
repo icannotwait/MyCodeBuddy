@@ -2684,6 +2684,81 @@ pub async fn acp_current_platform() -> Json<String> {
     Json(custom_agent_commands::acp_current_platform_core())
 }
 
+/// Constructs a process-free registered shared root for HTTP integration
+/// tests. The feature gate keeps the fake driver surface out of production
+/// builds while allowing `tests/shared_session_http.rs` to exercise the real
+/// router and manager registration path.
+#[cfg(any(test, feature = "test-utils"))]
+pub async fn registered_shared_spawn_attempt_for_http_test(
+    connection_id: String,
+    connection_incarnation: String,
+    launch: crate::acp::manager::SharedConnectLaunch,
+    existing_public_state: Option<
+        Arc<tokio::sync::RwLock<crate::acp::session_state::SessionState>>,
+    >,
+    route_bootstrap_rx: tokio::sync::oneshot::Receiver<
+        crate::acp::connection::RouteBootstrapOutcome,
+    >,
+    agent_stderr: Option<String>,
+) -> crate::acp::connection::RegisteredSpawnAttempt {
+    let state = match existing_public_state {
+        Some(state) => {
+            let mut replacement = crate::acp::session_state::SessionState::new(
+                connection_id.clone(),
+                launch.agent_type,
+                launch.working_dir.clone().map(std::path::PathBuf::from),
+                "shared-server".into(),
+                launch.folder_id,
+            );
+            replacement.connection_incarnation = connection_incarnation.clone();
+            replacement.set_route_plan_snapshot(&launch.launch_inputs.route_plan);
+            state
+                .write()
+                .await
+                .prepare_registered_replacement(replacement);
+            state
+        }
+        None => {
+            let mut state = crate::acp::session_state::SessionState::new(
+                connection_id.clone(),
+                launch.agent_type,
+                launch.working_dir.clone().map(std::path::PathBuf::from),
+                "shared-server".into(),
+                launch.folder_id,
+            );
+            state.connection_incarnation = connection_incarnation.clone();
+            state.set_route_plan_snapshot(&launch.launch_inputs.route_plan);
+            Arc::new(tokio::sync::RwLock::new(state))
+        }
+    };
+    if let Some(agent_stderr) = agent_stderr {
+        state
+            .write()
+            .await
+            .apply_event(&crate::acp::types::AcpEvent::Error {
+                message: agent_stderr,
+                agent_type: launch.agent_type.as_wire().into_owned(),
+                code: Some("agent_stderr".into()),
+                details: None,
+                terminal: false,
+            });
+    }
+    let (_session_started_tx, session_started_rx) = tokio::sync::oneshot::channel();
+    crate::acp::connection::RegisteredSpawnAttempt {
+        connection_id,
+        connection_incarnation,
+        state,
+        emitter: crate::web::event_bridge::EventEmitter::Noop,
+        handshake: crate::acp::connection::SpawnHandshake {
+            session_started_rx,
+            route_bootstrap_rx,
+        },
+        route_plan: launch.launch_inputs.route_plan,
+        driver_start_tx: None,
+        child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -2773,80 +2848,5 @@ mod tests {
         };
         assert!(text.contains(r#"{"agentType":"antigravity"}"#));
         assert!(!text.contains("codex"));
-    }
-}
-
-/// Constructs a process-free registered shared root for HTTP integration
-/// tests. The feature gate keeps the fake driver surface out of production
-/// builds while allowing `tests/shared_session_http.rs` to exercise the real
-/// router and manager registration path.
-#[cfg(any(test, feature = "test-utils"))]
-pub async fn registered_shared_spawn_attempt_for_http_test(
-    connection_id: String,
-    connection_incarnation: String,
-    launch: crate::acp::manager::SharedConnectLaunch,
-    existing_public_state: Option<
-        Arc<tokio::sync::RwLock<crate::acp::session_state::SessionState>>,
-    >,
-    route_bootstrap_rx: tokio::sync::oneshot::Receiver<
-        crate::acp::connection::RouteBootstrapOutcome,
-    >,
-    agent_stderr: Option<String>,
-) -> crate::acp::connection::RegisteredSpawnAttempt {
-    let state = match existing_public_state {
-        Some(state) => {
-            let mut replacement = crate::acp::session_state::SessionState::new(
-                connection_id.clone(),
-                launch.agent_type,
-                launch.working_dir.clone().map(std::path::PathBuf::from),
-                "shared-server".into(),
-                launch.folder_id,
-            );
-            replacement.connection_incarnation = connection_incarnation.clone();
-            replacement.set_route_plan_snapshot(&launch.launch_inputs.route_plan);
-            state
-                .write()
-                .await
-                .prepare_registered_replacement(replacement);
-            state
-        }
-        None => {
-            let mut state = crate::acp::session_state::SessionState::new(
-                connection_id.clone(),
-                launch.agent_type,
-                launch.working_dir.clone().map(std::path::PathBuf::from),
-                "shared-server".into(),
-                launch.folder_id,
-            );
-            state.connection_incarnation = connection_incarnation.clone();
-            state.set_route_plan_snapshot(&launch.launch_inputs.route_plan);
-            Arc::new(tokio::sync::RwLock::new(state))
-        }
-    };
-    if let Some(agent_stderr) = agent_stderr {
-        state
-            .write()
-            .await
-            .apply_event(&crate::acp::types::AcpEvent::Error {
-                message: agent_stderr,
-                agent_type: launch.agent_type.as_wire().into_owned(),
-                code: Some("agent_stderr".into()),
-                details: None,
-                terminal: false,
-            });
-    }
-    let (_session_started_tx, session_started_rx) = tokio::sync::oneshot::channel();
-    crate::acp::connection::RegisteredSpawnAttempt {
-        connection_id,
-        connection_incarnation,
-        state,
-        emitter: crate::web::event_bridge::EventEmitter::Noop,
-        handshake: crate::acp::connection::SpawnHandshake {
-            session_started_rx,
-            route_bootstrap_rx,
-        },
-        route_plan: launch.launch_inputs.route_plan,
-        driver_start_tx: None,
-        child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
     }
 }
