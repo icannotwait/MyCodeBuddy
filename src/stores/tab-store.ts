@@ -3161,18 +3161,6 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
       // (folderId + isChat together), so a send issued before any async teardown
       // can never still create/send in the old folder. The agent is re-resolved
       // for chat mode (no folder default).
-      const updated = prevState.rawTabs.map((tab) =>
-        tab.id === existingTab.id
-          ? {
-              ...tab,
-              folderId: 0,
-              workingDir: undefined,
-              isChat: true,
-              agentType: targetAgent,
-              agentTypeProvisional: provisional,
-            }
-          : tab
-      )
       set({
         activeTabId: existingTab.id,
         rawTabs: stampActiveTab(

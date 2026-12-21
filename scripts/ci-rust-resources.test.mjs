@@ -10,7 +10,7 @@ const workflow = parse(
   )
 )
 
-test("Rust CI serializes desktop, server, and small macOS builds without dropping targets", () => {
+test("Rust CI serializes desktop and server builds without dropping targets", () => {
   const rust = workflow.jobs.rust
   const matrix = rust.strategy.matrix
   assert.deepEqual(matrix.os, [
@@ -18,7 +18,7 @@ test("Rust CI serializes desktop, server, and small macOS builds without droppin
     "macos-latest",
     "windows-latest",
   ])
-  assert.deepEqual(matrix.mode, ["desktop", "server", "cli"])
+  assert.deepEqual(matrix.mode, ["desktop", "server", "crates"])
 
   for (const os of matrix.os) {
     for (const mode of matrix.mode) {
@@ -30,10 +30,10 @@ test("Rust CI serializes desktop, server, and small macOS builds without droppin
             (entry.mode === undefined || entry.mode === mode)
         )
       )
-      // Server lib tests link one large binary. One rustc job keeps the
-      // 7 GiB Ubuntu runner from dropping the hosted connection.
-      const expected =
-        mode === "desktop" || mode === "server" || os === "macos-latest" ? 1 : 4
+      // Desktop test binaries and the server lib test each link one large
+      // artifact. One rustc job keeps the hosted runner from dropping the
+      // connection. The crates cell stays on the default job count.
+      const expected = mode === "desktop" || mode === "server" ? 1 : 4
       assert.equal(settings.build_jobs ?? 4, expected, `${os} / ${mode}`)
     }
   }

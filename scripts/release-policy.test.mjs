@@ -89,6 +89,12 @@ test("reads the package version from Cargo.toml", () => {
     ),
     "0.18.8-mycodebuddy.1"
   )
+  assert.equal(
+    readCargoVersion(
+      '[workspace.package]\nversion = "0.55.0-mycodebuddy.1"\n\n[package]\nname = "codeg"\nversion.workspace = true\n'
+    ),
+    "0.55.0-mycodebuddy.1"
+  )
 })
 
 test("requires the MyCodeBuddy version suffix", () => {
@@ -133,7 +139,7 @@ test("finds upstream URLs in runtime-owned files", () => {
 })
 
 test("repository identity matches the MyCodeBuddy release policy", () => {
-  const version = "0.50.2-mycodebuddy.1"
+  const version = "0.55.0-mycodebuddy.1"
   const packageJson = JSON.parse(readRepositoryFile("package.json"))
   const cargoToml = readRepositoryFile("src-tauri/Cargo.toml")
   const tauriConfig = JSON.parse(
@@ -156,7 +162,7 @@ test("repository identity matches the MyCodeBuddy release policy", () => {
   assert.equal(packageJson.version, version)
   assert.match(readRepositoryFile("install.ps1"), new RegExp(`v${version}`))
   const syncGuide = readRepositoryFile("docs/UPSTREAM_SYNC.md")
-  assert.match(syncGuide, /sync\/codeg-0\.50\.2/)
+  assert.match(syncGuide, /sync\/codeg-0\.55\.0/)
   assert.match(syncGuide, new RegExp(version.replaceAll(".", String.raw`\.`)))
   assertComplianceResources(tauriConfig)
   for (const path of [
@@ -708,17 +714,20 @@ test("rejects Tauri Authenticode configuration", () => {
 
 test("Docker ships every standalone runtime companion", () => {
   const dockerfile = readRepositoryFile("Dockerfile")
-  for (const [binary, feature] of [
-    ["codeg-server", "server"],
-    ["codeg-mcp", "mcp-bin"],
-    ["codeg-computer-helper", "computer-helper"],
+  assert.match(
+    dockerfile,
+    /cargo build --release --no-default-features --features server-bin --bin codeg-server/
+  )
+  assert.match(
+    dockerfile,
+    /cargo build --release -p codeg-mcp -p codeg-cli -p codeg-computer-helper/
+  )
+  for (const binary of [
+    "codeg-server",
+    "codeg-mcp",
+    "codeg-computer-helper",
+    "codeg-cli",
   ]) {
-    assert.match(
-      dockerfile,
-      new RegExp(
-        `cargo build --release --bin ${binary} --no-default-features --features ${feature}`
-      )
-    )
     assert.match(
       dockerfile,
       new RegExp(

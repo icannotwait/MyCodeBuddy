@@ -1225,9 +1225,19 @@ export interface AssistantsRow {
   kind: "assistants"
 }
 
+/**
+ * The fully empty workspace's "open a folder" actions — no folders and no
+ * conversations — drawn as a row of the list, under the assistants, so the
+ * way to set the primary assistant up is there from the first start.
+ */
+export interface WorkspaceEmptyRow {
+  kind: "workspace-empty"
+}
+
 export type SidebarRow =
   | SectionHeaderRow
   | AssistantsRow
+  | WorkspaceEmptyRow
   | FolderGroupHeaderRow
   | GroupEmptyRow
   | FolderHeaderRow

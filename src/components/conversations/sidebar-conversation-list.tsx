@@ -3310,10 +3310,75 @@ export function SidebarConversationList({
     )
   }
 
+  const showEmptyWorkspaceActions =
+    folders.length === 0 && conversations.length === 0
+
+  // The fully empty workspace's way in: under the assistants (the primary's
+  // set-up row among them), a row of the list, so both scroll as one.
+  const shownRows = useMemo<SidebarRow[]>(
+    () =>
+      showEmptyWorkspaceActions
+        ? [
+            ...rows.filter(
+              (r) =>
+                r.kind === "assistants" ||
+                (r.kind === "section" && r.section === "assistants")
+            ),
+            { kind: "workspace-empty" },
+          ]
+        : rows,
+    [rows, showEmptyWorkspaceActions]
+  )
+
+  const workspaceEmptyActions = (
+    <div
+      className="flex flex-col items-center justify-center gap-2 px-3 pt-6 pb-3"
+      data-sidebar-workspace-empty
+    >
+      <Button
+        variant="outline"
+        size="sm"
+        className="w-full max-w-[14rem] justify-start"
+        onClick={handleOpenFolderAction}
+      >
+        <FolderOpenDot className="h-3.5 w-3.5 mr-1.5" />
+        {tFolderDropdown("openFolder")}
+      </Button>
+      <Button
+        variant="outline"
+        size="sm"
+        className="w-full max-w-[14rem] justify-start"
+        onClick={handleOpenCloneDialog}
+      >
+        <FolderGit2 className="h-3.5 w-3.5 mr-1.5" />
+        {tFolderDropdown("cloneRepository")}
+      </Button>
+      <Button
+        variant="outline"
+        size="sm"
+        className="w-full max-w-[14rem] justify-start"
+        onClick={handleProjectBoot}
+      >
+        <Rocket className="h-3.5 w-3.5 mr-1.5" />
+        {tFolderDropdown("projectBoot")}
+      </Button>
+      <Button
+        variant="outline"
+        size="sm"
+        className="w-full max-w-[14rem] justify-start"
+        onClick={handleOpenImportWindow}
+      >
+        <Download className="h-3.5 w-3.5 mr-1.5" />
+        {t("importLocalSessions")}
+      </Button>
+    </div>
+  )
+
   const renderRow = (row: SidebarRow) => {
     if (row.kind === "assistants") {
       return <SidebarAssistants dialogs={rosterDialogs.api} />
     }
+    if (row.kind === "workspace-empty") return workspaceEmptyActions
     if (row.kind === "section" && row.section === "assistants") {
       return (
         <SidebarSectionHeader
@@ -3740,6 +3805,7 @@ export function SidebarConversationList({
   const rowKey = (row: SidebarRow): string => {
     if (row.kind === "section") return `section-${row.section}`
     if (row.kind === "assistants") return "assistants"
+    if (row.kind === "workspace-empty") return "workspace-empty"
     if (row.kind === "folder-group") return `foldergroup-${row.groupId}`
     if (row.kind === "group-empty") return `groupempty-${row.groupId}`
     if (row.kind === "folder") return `folder-${row.folderId}`
@@ -3905,7 +3971,7 @@ export function SidebarConversationList({
                   <Virtualizer
                     ref={virtualizerRef}
                     scrollRef={viewportRef}
-                    data={rows}
+                    data={shownRows}
                     itemSize={32}
                     bufferSize={400}
                     onScroll={handleVirtuaScroll}

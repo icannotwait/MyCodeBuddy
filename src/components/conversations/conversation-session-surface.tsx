@@ -120,8 +120,11 @@ import {
   type MessageTurn,
   type PlanApprovalAnswer,
   type PromptDraft,
+  type PromptInputBlock,
+  type PromptReroute,
   type QuestionAnswer,
 } from "@/lib/types"
+import { draftFromDisplayCopy } from "@/lib/extensions/acp-compat"
 import { getAgentLabel } from "@/lib/custom-agents"
 import type { ConnectionIntent } from "@/contexts/acp-connections-context"
 import { useDelegateAccess } from "@/hooks/use-delegate-access"
@@ -2814,10 +2817,17 @@ export const ConversationSessionSurface = memo(
     // the user's note is never lost.
     const feedbackEnabled = useFeedbackEnabled()
     const resendFeedbackAsPrompt = useCallback(
-      (text: string) => {
+      (resend: PromptReroute, blocks?: PromptInputBlock[]) => {
         if (interactionLocked) return
+        if (resend.handle) {
+          mqEnqueue(draftFromDisplayCopy(resend.display), selectedModeId, {
+            promptHandle: resend.handle,
+          })
+          return
+        }
+        const text = resend.display.text
         mqEnqueue(
-          { blocks: [{ type: "text", text }], displayText: text },
+          { blocks: blocks ?? [{ type: "text", text }], displayText: text },
           selectedModeId
         )
       },

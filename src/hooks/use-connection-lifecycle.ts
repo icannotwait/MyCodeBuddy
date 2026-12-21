@@ -791,14 +791,14 @@ export function useConnectionLifecycle({
               locale: getCurrentEffectiveAppLocale(),
             },
           })
-          if (admitted === null || admitted === false) {
+          if (admitted === null) {
             opts?.onNotSent?.()
             finish("failed")
             return null
           }
           finish("success")
-          if (admitted && admitted !== true) opts?.onPromptAdmitted?.(admitted)
-          return admitted === true ? null : (admitted ?? null)
+          if (admitted) opts?.onPromptAdmitted?.(admitted)
+          return admitted ?? null
         } finally {
           // Answered (sent, held, refused or failed): no longer admitting.
           if (dispatched) setSendsInFlight((count) => Math.max(0, count - 1))
@@ -820,11 +820,11 @@ export function useConnectionLifecycle({
         const held = heldPromptOf(e)
         if (held && opts?.onRerouted) {
           opts.onRerouted(held)
-          return
+          return null
         }
         if (e instanceof PromptDeniedError && opts?.onPromptDenied) {
           opts.onPromptDenied(e)
-          return
+          return null
         }
         if (e instanceof TurnBusyError) {
           // A turn was already in flight on the connection (another

@@ -138,6 +138,13 @@ function assertDirectUpdaterSigningEnvMappings(workflowText) {
 }
 
 export function readCargoVersion(text) {
+  const workspaceBlock = text.match(
+    /\[workspace\.package\]([\s\S]*?)(?=\n\[|$)/
+  )?.[1]
+  const workspaceVersion = workspaceBlock?.match(
+    /^\s*version\s*=\s*"([^"]+)"/m
+  )?.[1]
+  if (workspaceVersion) return workspaceVersion
   const packageBlock = text.match(/\[package\]([\s\S]*?)(?=\n\[|$)/)?.[1]
   const version = packageBlock?.match(/^\s*version\s*=\s*"([^"]+)"/m)?.[1]
   if (!version) throw new Error("Cargo package version not found")
