@@ -591,8 +591,9 @@ export function singletonSourceTurns(turn: MessageTurn): MessageTurn[] {
 // `seenTaskIds` de-dupes repeated resumes of one task inside a single reply
 // (the second is refused, but the overlay renders a row per source regardless).
 function collectDelegationSources(
-  parts: AdaptedContentPart[],
+  parts: readonly AdaptedContentPart[],
   out: DelegationCardSource[],
+  parentConversationId: number | null | undefined,
   seenTaskIds: Set<string>
 ): void {
   for (const part of parts) {
@@ -608,6 +609,7 @@ function collectDelegationSources(
       ) {
         out.push({
           parentToolUseId: part.toolCallId,
+          parentConversationId,
           input: part.input ?? null,
           output: part.output ?? null,
           errorText: part.errorText ?? null,
@@ -629,6 +631,7 @@ function collectDelegationSources(
         seenTaskIds.add(taskId)
         out.push({
           parentToolUseId: part.toolCallId,
+          parentConversationId,
           taskIdHint: taskId,
           // Deliberately not the resume's `{task_id, reason}` arguments —
           // `parseInput` looks for `task`/`agent_type`/`working_dir` and would
@@ -641,16 +644,22 @@ function collectDelegationSources(
         })
       }
     } else if (part.type === "goal-run") {
-      collectDelegationSources(part.items, out, seenTaskIds)
+      collectDelegationSources(
+        part.items,
+        out,
+        parentConversationId,
+        seenTaskIds
+      )
     }
   }
 }
 
 export function extractDelegationSources(
-  parts: AdaptedContentPart[]
+  parts: readonly AdaptedContentPart[],
+  parentConversationId?: number | null
 ): DelegationCardSource[] {
   const out: DelegationCardSource[] = []
-  collectDelegationSources(parts, out, new Set())
+  collectDelegationSources(parts, out, parentConversationId, new Set())
   return out
 }
 

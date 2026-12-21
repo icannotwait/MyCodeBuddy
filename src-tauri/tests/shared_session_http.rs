@@ -2055,27 +2055,44 @@ async fn two_clients_have_one_permission_question_and_plan_responder_winner() {
             "optionId": "allow",
         })
     };
-    let (permission_a, permission_b) = tokio::join!(
-        fixture.post_json("/acp_respond_permission", permission_body(&first.lease_id)),
-        fixture.post_json("/acp_respond_permission", permission_body(&second.lease_id))
-    );
-    assert_one_shared_control_winner("permission", permission_a, permission_b);
-    match tokio::time::timeout(Duration::from_secs(2), commands.recv())
-        .await
-        .expect("permission responder called")
-        .expect("command lane open")
-    {
+    // Permission HTTP waits for connection-loop settlement. The fake test
+    // lane replaces cmd_tx, so the test must drain RespondPermission and
+    // reply while the two posts are in flight; joining first deadlocks.
+    let mut permission_responses = Box::pin(async {
+        tokio::join!(
+            fixture.post_json("/acp_respond_permission", permission_body(&first.lease_id)),
+            fixture.post_json("/acp_respond_permission", permission_body(&second.lease_id))
+        )
+    });
+    let permission_command = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            biased;
+            command = commands.recv() => command,
+            _ = &mut permission_responses => {
+                panic!("permission responses completed before the responder command was observed")
+            }
+        }
+    })
+    .await
+    .expect("permission responder called")
+    .expect("command lane open");
+    match permission_command {
         ConnectionCommand::RespondPermission {
             request_id,
             option_id,
             origin: _,
-            reply: _,
+            reply,
         } => {
             assert_eq!(request_id, "permission-race");
             assert_eq!(option_id, "allow");
+            reply
+                .send(codeg_lib::acp::ext_permission::PermissionSettlement::Settled)
+                .expect("permission settlement receiver still waiting");
         }
         _ => panic!("unexpected permission responder command"),
     }
+    let (permission_a, permission_b) = permission_responses.await;
+    assert_one_shared_control_winner("permission", permission_a, permission_b);
     assert!(
         fixture
             .manager()
@@ -2135,10 +2152,11 @@ async fn two_clients_have_one_permission_question_and_plan_responder_winner() {
         )
     );
     assert_one_shared_control_winner("question", question_a, question_b);
-    let question_outcome = registered_question
-        .answer_rx
-        .await
-        .expect("question responder called once");
+    let question_outcome =
+        tokio::time::timeout(Duration::from_secs(2), registered_question.answer_rx)
+            .await
+            .expect("question responder called once")
+            .expect("question responder called once");
     assert_eq!(question_outcome.answers.len(), 1);
     assert!(matches!(
         question_outcome.answers[0].selected.as_slice(),
@@ -2186,9 +2204,9 @@ async fn two_clients_have_one_permission_question_and_plan_responder_winner() {
         )
     );
     assert_one_shared_control_winner("plan approval", plan_a, plan_b);
-    let plan_outcome = registered_plan
-        .answer_rx
+    let plan_outcome = tokio::time::timeout(Duration::from_secs(2), registered_plan.answer_rx)
         .await
+        .expect("plan responder called once")
         .expect("plan responder called once");
     assert!(matches!(
         plan_outcome.decision,
