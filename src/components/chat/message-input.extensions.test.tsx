@@ -76,6 +76,7 @@ vi.mock("@/hooks/use-enabled-skill-ids", () => ({
 }))
 vi.mock("@/components/chat/composer/use-reference-search", () => ({
   useReferenceSearch: () => async () => [],
+  useReferenceSearchController: () => null,
 }))
 vi.mock("@/components/chat/conversation-context-bar", () => ({
   ConversationContextBar: ({
@@ -375,6 +376,8 @@ describe("MessageInput", () => {
       folderId: 3,
       conversationId: 12,
       clientMessageId: "optimistic-2",
+      visibleText: null,
+      locale: null,
       promptHandle: "ph-1",
     })
 
@@ -391,6 +394,8 @@ describe("MessageInput", () => {
       folderId: 3,
       conversationId: 12,
       clientMessageId: "optimistic-3",
+      visibleText: null,
+      locale: null,
     })
   })
 

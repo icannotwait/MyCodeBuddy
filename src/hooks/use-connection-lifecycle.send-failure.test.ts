@@ -20,6 +20,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { TurnBusyError } from "@/lib/turn-busy"
 
 const toastError = vi.fn()
+const recordFrontendTurnTrace = vi.fn()
 
 vi.mock("sonner", () => ({
   toast: {
@@ -35,7 +36,13 @@ vi.mock("next-intl", () => ({
     params ? `${key}:${JSON.stringify(params)}` : key,
 }))
 
+vi.mock("@/lib/acp/frontend-turn-trace", () => ({
+  recordFrontendTurnTrace: (...args: unknown[]) =>
+    recordFrontendTurnTrace(...args),
+}))
+
 const sendPrompt = vi.fn()
+let sharedSession: { generation: number } | null = null
 
 vi.mock("@/contexts/acp-connections-context", () => ({
   useAcpActions: () => ({
@@ -69,6 +76,7 @@ vi.mock("@/hooks/use-connection", () => ({
     hasCachedSelectors: true,
     isViewer: false,
     backgroundOutstanding: 0,
+    sharedSession,
     asyncTasks: [],
     remoteControl: null,
     delegatedChildren: [],
@@ -102,6 +110,39 @@ async function flush() {
 describe("useConnectionLifecycle send-failure surfacing", () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    sharedSession = null
+  })
+
+  it("records send start before the wire call and completion with elapsed time", async () => {
+    const milestones: string[] = []
+    recordFrontendTurnTrace.mockImplementation((trace: { phase: string }) =>
+      milestones.push(trace.phase)
+    )
+    sendPrompt.mockImplementation(async () => {
+      expect(milestones).toEqual(["send_started"])
+      return undefined
+    })
+    const { result } = renderLifecycle()
+    await act(async () => {
+      await result.current.handleSend(draft(), null, {
+        conversationId: 42,
+        clientMessageId: "message-1",
+      })
+    })
+
+    expect(milestones).toEqual(["send_started", "send_completed"])
+    expect(recordFrontendTurnTrace).toHaveBeenLastCalledWith({
+      phase: "send_completed",
+      contextKey: "ctx-1",
+      conversationId: 42,
+      clientMessageId: "message-1",
+      elapsedMs: expect.any(Number),
+      outcome: "success",
+    })
+    expect(
+      (recordFrontendTurnTrace.mock.calls.at(-1)?.[0] as { elapsedMs: number })
+        .elapsedMs
+    ).toBeGreaterThanOrEqual(0)
   })
 
   it("toasts a structured backend error with its message", async () => {
@@ -143,8 +184,10 @@ describe("useConnectionLifecycle send-failure surfacing", () => {
     consoleError.mockRestore()
   })
 
-  it("invokes onSendFailed (after the toast) so the caller can settle optimistic state", async () => {
-    const error = { code: "http_error", message: "HTTP 413" }
+  it("toasts and invokes onSendFailed when the connection disappears before lookup", async () => {
+    const error = Object.assign(new Error("connection not found: ctx-1"), {
+      code: "connection_not_found",
+    })
     sendPrompt.mockRejectedValue(error)
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {})
     const calls: string[] = []
@@ -196,6 +239,30 @@ describe("useConnectionLifecycle send-failure surfacing", () => {
     expect(sendPrompt).toHaveBeenCalledTimes(1)
     expect(toastError).not.toHaveBeenCalled()
   })
+
+  it("returns broker admission only after it resolves and rethrows shared failures", async () => {
+    sharedSession = { generation: 1 }
+    const admitted = {
+      queueItemId: "queue-1",
+      enqueueSeq: 3,
+      state: "queued" as const,
+    }
+    sendPrompt.mockResolvedValue(admitted)
+    const onPromptAdmitted = vi.fn()
+    const { result } = renderLifecycle()
+
+    await expect(
+      result.current.handleSend(draft(), null, { onPromptAdmitted })
+    ).resolves.toEqual(admitted)
+    expect(onPromptAdmitted).toHaveBeenCalledWith(admitted)
+
+    const failure = { code: "lease_expired", message: "lease expired" }
+    sendPrompt.mockRejectedValue(failure)
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {})
+    await expect(result.current.handleSend(draft())).rejects.toBe(failure)
+    consoleError.mockRestore()
+  })
+
   // E2Efix7 (E2E-R-mac O5): once a send went to the backend and until it
   // answers (the extensions are still admitting it), the composer offers its
   // stop. Not while the send still waits for a selector change: a stop then

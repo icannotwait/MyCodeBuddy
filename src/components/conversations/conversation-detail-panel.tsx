@@ -5,6 +5,7 @@ import {
   useFolderTabsStore,
 } from "@/stores/folder-tabs-store"
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useShallow } from "zustand/react/shallow"
 import {
   AlertCircle,
   Check,
@@ -29,6 +30,7 @@ import {
   getCachedSelectors,
   useAcpActions,
   useAcpEvent,
+  useConnectionStore,
 } from "@/contexts/acp-connections-context"
 import { ActivityLiveProvider } from "@/components/message/activity/activity-live-context"
 import {
@@ -44,48 +46,29 @@ import { FolderTabsEmptyState } from "@/components/conversations/folder-tabs-emp
 import { useTabActions, useTabStore } from "@/contexts/tab-context"
 import {
   groupOfTab,
-  useVisibleConversationTabs,
-  useVisibleConversationLayout,
-  shellGroupOfTab,
   isReparentUnmount,
   reparentedViewRuntimeConversationId,
+  shellGroupOfTab,
   trackConversationView,
+  useVisibleConversationLayout,
+  useVisibleConversationTabs,
 } from "@/stores/tab-store"
 import { computeRects, leafIds } from "@/lib/tab-group-layout"
 import { useTaskContext } from "@/contexts/task-context"
-import { cn, copyTextToClipboard, randomUUID } from "@/lib/utils"
+import {
+  cn,
+  copyTextFromMenu,
+  copyTextToClipboard,
+  randomUUID,
+} from "@/lib/utils"
 import { buildQuotedMarkdown } from "@/lib/message-quote"
 import { useConnectionLifecycle } from "@/hooks/use-connection-lifecycle"
 import { useMessageQueue, type QueuedMessage } from "@/hooks/use-message-queue"
 import { useTouchSelectionMenuGuard } from "@/hooks/use-touch-selection-menu-guard"
-import {
-  MessageListView,
-  type LiveRunsSource,
-  type ResolvedMessageGroup,
-} from "@/components/message/message-list-view"
-import {
-  GoalControlProvider,
-  type GoalControlValue,
-} from "@/components/message/goal-control-context"
-import { useAdvertisedGoalActions } from "@/hooks/use-goal-actions"
-import { ConversationShell } from "@/components/chat/conversation-shell"
-import { SessionConfigStaleBanner } from "@/components/chat/session-config-stale-banner"
-import { PiProjectTrustBanner } from "@/components/chat/pi-project-trust-banner"
-import { FeedbackNotesDisplay } from "@/components/chat/feedback-notes-display"
-import { FeedbackDialog } from "@/components/chat/feedback-dialog"
-import { AgentDiagnosticsDialog } from "@/components/settings/agent-diagnostics-dialog"
-import { useFeedbackEnabled } from "@/hooks/use-feedback-enabled"
-import { useSessionFeedback } from "@/hooks/use-session-feedback"
-import { AgentSelector } from "@/components/chat/agent-selector"
-import { ChatInput } from "@/components/chat/chat-input"
-import { WelcomeHero, WelcomeTip } from "@/components/chat/welcome-hero"
-import { QuickActions } from "@/components/chat/quick-actions"
-import type { ComposerInjectContent } from "@/components/chat/message-input"
 import { TileScrollContainer } from "@/components/conversations/tile-scroll-container"
 import { stableTabViewOrder } from "@/lib/tab-view-order"
 import { GroupSplitHandle } from "@/components/conversations/group-split-handle"
 import { OverlayHostHiddenProvider } from "@/components/ui/overlay-host-hidden"
-import { ScrollArea } from "@/components/ui/scroll-area"
 import {
   Popover,
   PopoverContent,
@@ -149,15 +132,7 @@ import {
   useConversationRuntimeStore,
   userTurnExtensionFieldsOf,
 } from "@/stores/conversation-runtime-store"
-import { useShallow } from "zustand/react/shallow"
-import { useConversationDetail } from "@/hooks/use-conversation-detail"
-import { useOutOfTurnContentNotice } from "@/hooks/use-out-of-turn-content-notice"
-import {
-  buildSteerPayload,
-  extractUserImagesFromDraft,
-  getPromptDraftDisplayText,
-  promptDraftTitleSeed,
-} from "@/lib/prompt-draft"
+import type { PointerEvent as ReactPointerEvent } from "react"
 import {
   type AgentType,
   type ContentBlock,
@@ -173,24 +148,6 @@ import {
   type QuestionAnswer,
   type UserMessageBlock,
 } from "@/lib/types"
-import {
-  lastUserPromptText,
-  type SessionFailureAction,
-} from "@/lib/session-failures"
-import { userPromptHistory } from "@/lib/composer-history"
-import { contentBlocksFromUserMessage } from "@/lib/user-message-blocks"
-import { getAgentLabel } from "@/lib/custom-agents"
-import {
-  getSavedModeId,
-  saveModePreference,
-} from "@/lib/selector-prefs-storage"
-import {
-  adoptLegacyNewConversationDraft,
-  buildConversationDraftStorageKey,
-  buildNewConversationDraftStorageKey,
-  clearMessageInputDraft,
-  saveMessageInputDraft,
-} from "@/lib/message-input-draft"
 import {
   ContextMenu,
   ContextMenuContent,
@@ -215,7 +172,56 @@ import {
 import { AskConversationDrawer } from "./ask-conversation-drawer"
 import { ConversationDetailHeader } from "./conversation-detail-header"
 import { SessionDetailsDialog } from "./session-details-dialog"
-
+import { DelegationRouteMenu } from "@/components/conversations/delegation-route-menu"
+import {
+  MessageListView,
+  type LiveRunsSource,
+} from "@/components/message/message-list-view"
+import {
+  GoalControlProvider,
+  type GoalControlValue,
+} from "@/components/message/goal-control-context"
+import { useAdvertisedGoalActions } from "@/hooks/use-goal-actions"
+import { ConversationShell } from "@/components/chat/conversation-shell"
+import { SessionConfigStaleBanner } from "@/components/chat/session-config-stale-banner"
+import { PiProjectTrustBanner } from "@/components/chat/pi-project-trust-banner"
+import { FeedbackNotesDisplay } from "@/components/chat/feedback-notes-display"
+import { FeedbackDialog } from "@/components/chat/feedback-dialog"
+import { AgentDiagnosticsDialog } from "@/components/settings/agent-diagnostics-dialog"
+import { useFeedbackEnabled } from "@/hooks/use-feedback-enabled"
+import { useSessionFeedback } from "@/hooks/use-session-feedback"
+import { AgentSelector } from "@/components/chat/agent-selector"
+import { ChatInput } from "@/components/chat/chat-input"
+import { WelcomeHero, WelcomeTip } from "@/components/chat/welcome-hero"
+import { QuickActions } from "@/components/chat/quick-actions"
+import type { ComposerInjectContent } from "@/components/chat/message-input"
+import { ScrollArea } from "@/components/ui/scroll-area"
+import { useConversationDetail } from "@/hooks/use-conversation-detail"
+import { useOutOfTurnContentNotice } from "@/hooks/use-out-of-turn-content-notice"
+import {
+  buildSteerPayload,
+  extractUserImagesFromDraft,
+  getPromptDraftDisplayText,
+  promptDraftTitleSeed,
+} from "@/lib/prompt-draft"
+import {
+  lastUserPromptText,
+  type SessionFailureAction,
+} from "@/lib/session-failures"
+import { userPromptHistory } from "@/lib/composer-history"
+import { contentBlocksFromUserMessage } from "@/lib/user-message-blocks"
+import { getAgentLabel } from "@/lib/custom-agents"
+import {
+  getSavedModeId,
+  saveModePreference,
+} from "@/lib/selector-prefs-storage"
+import {
+  adoptLegacyNewConversationDraft,
+  buildConversationDraftStorageKey,
+  buildNewConversationDraftStorageKey,
+  clearMessageInputDraft,
+  saveMessageInputDraft,
+} from "@/lib/message-input-draft"
 interface ConversationTabViewProps {
   tabId: string
   conversationId: number | null
@@ -3421,26 +3427,8 @@ const ConversationTabView = memo(function ConversationTabView({
   )
 })
 
-// A group rect (percentages) counts as touching a container edge within this
-// tolerance — ratio math can land a hair off exact 0 / 100.
 const GROUP_EDGE_EPSILON = 0.1
 
-/**
- * Corner reserve for a TOP-EDGE split-group strip. While split there is no
- * dedicated title-bar row above the shells (the workspace layout drops it
- * entirely instead of leaving a blank drag strip), so the strips along the
- * window's top edge must reserve the fixed corner overlays' width themselves —
- * exactly what the unsplit strip row does: left for LeftEdgeChrome while the
- * sidebar is collapsed (the conversation column then owns the window's left
- * edge), right for RightEdgeChrome while the column owns the right edge (aux
- * panel closed + conversation mode, or the column maximized over the file
- * column). Like that row, the reserve is mounted while its column holds the
- * corner — the right one only then; a mode switch or a maximize toggle snaps
- * the layout — and sized by the side panel over the corner, so a sidebar/aux
- * toggle slides it (ChromeReserve). Mobile shows the full-width FolderTitleBar
- * instead of corner overlays — no reserve. Self-subscribed so sidebar/aux/zoom
- * toggles re-render these slivers, not the whole panel.
- */
 function SplitStripCornerReserve({ side }: { side: "left" | "right" }) {
   const isMobile = useIsMobile()
   const { isOpen: sidebarOpen } = useSidebarContext()
@@ -3494,8 +3482,6 @@ export function ConversationDetailPanel() {
   const groupViews = useTabStore((s) => s.groupViews)
   const groupSelection = useTabStore((s) => s.groupSelection)
   const tileByGroup = useTabStore((s) => s.tileByGroup)
-  // Narrow: only the drop-TARGET group id (for the shell highlight ring) — the
-  // per-frame x/y writes during a drag never re-render the panel.
   const dragOverGroupId = useTabStore((s) => s.tabDrag?.overGroupId ?? null)
   const {
     openNewConversationTab,
@@ -3503,7 +3489,9 @@ export function ConversationDetailPanel() {
     switchTab,
     resizeGroupSplit,
     onPreviewTabReplaced,
+    setDraftDelegationRoute,
   } = useTabActions()
+  const { getConnection } = useConnectionStore()
   const newConversation = useMemo(() => {
     const activeTab = tabs.find((tab) => tab.id === activeTabId)
     if (!activeTab || activeTab.conversationId != null) return null
@@ -3533,9 +3521,9 @@ export function ConversationDetailPanel() {
 
   // Background turn_complete handler: for conversations not open in tabs.
   // Subscribes via the context's primary `acp://event` listener (single
-  // physical Tauri/WebSocket subscription, plus seq dedup from Phase 3b).
-  // `useAcpEvent` stabilizes handler identity internally, so the callback
-  // can read closure values directly — no caller-side refs needed.
+  // physical Tauri/WebSocket subscription, plus seq dedup). `useAcpEvent`
+  // stabilizes handler identity internally, so the callback can read closure
+  // values directly.
   useAcpEvent(
     useCallback(
       (envelope: EventEnvelope) => {
@@ -3544,9 +3532,6 @@ export function ConversationDetailPanel() {
         const runtimeConversationId = getConversationIdByExternalIdFromStore(
           envelope.session_id
         )
-        // Event-time read: fresher than a render capture ("`conversations`
-        // may lag the tab update on fast turns" below applies to the render
-        // snapshot; getState() narrows that window).
         const summary = useAppWorkspaceStore
           .getState()
           .conversations.find(
@@ -3556,19 +3541,9 @@ export function ConversationDetailPanel() {
           runtimeConversationId ?? summary?.id ?? null
         if (!matchedConversationId) return
 
-        // Match against every identifier the panel may carry for the same
-        // runtime session — otherwise this background handler races the
-        // panel's own completeTurn effect and double-promotes streamingTurns
-        // into localTurns (visible as a duplicated assistant message until
-        // the conversation is reopened from DB).
-        //
-        // Invariant: `tab.runtimeConversationId` is only set when the panel's
-        // effectiveConversationId differs from its bound conversationId, i.e.
-        // for new conversations whose session lives under a virtual (negative)
-        // id. `dbId2` is always a real DB id, so a runtimeConversationId vs.
-        // dbId2 comparison is unreachable and intentionally omitted.
-        // `conversations` may lag the tab update on fast turns, so dbId2
-        // alone (without the runtime id branch) is not a reliable signal.
+        // Match every identifier the panel may carry for the same runtime
+        // session, or this handler races a mounted tab's own completeTurn and
+        // double-promotes the live turn.
         const dbId2 = summary?.id
         const isOpenInTabs = tabs.some(
           (tab) =>
@@ -3578,11 +3553,8 @@ export function ConversationDetailPanel() {
         )
         if (isOpenInTabs) return
 
-        // Promote liveMessage + optimisticTurns to localTurns immediately
         runtimeCompleteTurn(matchedConversationId)
 
-        // If tab was closed while agent was responding, clean up now.
-        // Event-time read: fresh via getState(), no reactive subscription.
         const session = getRuntimeSession(matchedConversationId)
         if (session?.pendingCleanup) {
           runtimeRemoveConversation(matchedConversationId)
@@ -3608,6 +3580,68 @@ export function ConversationDetailPanel() {
       [activeConversationTab.id]: (prev[activeConversationTab.id] ?? 0) + 1,
     }))
   }, [activeConversationTab])
+
+  const [contextMenuSelectedText, setContextMenuSelectedText] = useState("")
+  const savedSelectionRangeRef = useRef<Range | null>(null)
+  const isContextMenuOpenRef = useRef(false)
+
+  const handleContextMenuOpenChange = useCallback((open: boolean) => {
+    isContextMenuOpenRef.current = open
+    if (!open) {
+      savedSelectionRangeRef.current = null
+      return
+    }
+    const selection = window.getSelection()
+    const text = selection?.toString() ?? ""
+    setContextMenuSelectedText(text)
+    savedSelectionRangeRef.current =
+      selection && selection.rangeCount > 0 && !selection.isCollapsed
+        ? selection.getRangeAt(0).cloneRange()
+        : null
+  }, [])
+
+  const handleContextMenuTriggerPointerDown = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (event.button !== 2) return
+      const selection = window.getSelection()
+      if (selection && !selection.isCollapsed) {
+        event.preventDefault()
+      }
+    },
+    []
+  )
+
+  useEffect(() => {
+    const handler = () => {
+      if (!isContextMenuOpenRef.current) return
+      const range = savedSelectionRangeRef.current
+      if (!range) return
+      if (
+        !document.contains(range.startContainer) ||
+        !document.contains(range.endContainer)
+      ) {
+        savedSelectionRangeRef.current = null
+        return
+      }
+      const selection = window.getSelection()
+      if (!selection) return
+      if (selection.toString().length > 0) return
+      selection.removeAllRanges()
+      selection.addRange(range)
+    }
+    document.addEventListener("selectionchange", handler)
+    return () => document.removeEventListener("selectionchange", handler)
+  }, [])
+
+  const handleCopySelectedText = useCallback(async () => {
+    if (!contextMenuSelectedText) return
+    const ok = await copyTextFromMenu(contextMenuSelectedText)
+    if (ok) {
+      toast.success(t("copyTextSuccess"))
+    } else {
+      toast.error(t("copyTextFailed"))
+    }
+  }, [contextMenuSelectedText, t])
 
   const handleNewConversation = useCallback(() => {
     if (!folder) return
@@ -3662,6 +3696,22 @@ export function ConversationDetailPanel() {
     activeRuntimeDetails,
     conversations
   )
+
+  const activeRouteMenuTab = useMemo(
+    () => tabs.find((tab) => tab.id === activeTabId) ?? null,
+    [tabs, activeTabId]
+  )
+  const activeRouteConnectionId =
+    activeRouteMenuTab != null
+      ? (getConnection(activeRouteMenuTab.id)?.connectionId ?? null)
+      : null
+  // Secret-safe watchdog diagnostics for Session Details (no raw tool input).
+  const activeWatchdogConnection =
+    activeRouteMenuTab != null ? getConnection(activeRouteMenuTab.id) : null
+  const activeToolWatchdogProjections =
+    activeWatchdogConnection?.toolWatchdogProjections ?? null
+  const activeLastToolWatchdogDiagnostic =
+    activeWatchdogConnection?.lastToolWatchdogDiagnostic ?? null
 
   const getExportData = useCallback(async () => {
     if (!activeConversationTab?.conversationId) return null
@@ -3754,11 +3804,6 @@ export function ConversationDetailPanel() {
     tabsFollowFolder,
   ])
 
-  // Split-group render model: the layout tree only ever produces PERCENTAGE
-  // RECTS — every group shell is an absolutely-positioned SIBLING keyed by its
-  // stable group id, so splits/merges/orientation flips/divider drags are pure
-  // style changes and a tab that stays in its group is never reparented (a
-  // reparent would remount the view and tear down a live streaming response).
   const { groups: groupRects, handles: groupHandles } = useMemo(
     () => computeRects(visibleLayout),
     [visibleLayout]
@@ -3778,11 +3823,8 @@ export function ConversationDetailPanel() {
         ? groupOfTab(groupOf, groupLayout, tab.id)
         : shellGroupOfTab(state, tab.id)
       const bucket = byGroup.get(groupId)
-      if (bucket) {
-        bucket.push(tab)
-      } else {
-        byGroup.set(groupId, [tab])
-      }
+      if (bucket) bucket.push(tab)
+      else byGroup.set(groupId, [tab])
     }
     return byGroup
   }, [tabs, groupOf, groupLayout, groupViews, visibleTabIds])
@@ -3797,9 +3839,6 @@ export function ConversationDetailPanel() {
   // selects text would also open it — modal, over the selection's copy bubble.
   const panelMenu = useTouchSelectionMenuGuard(groupContainerRef)
 
-  // Scroll each TILED group's selected tab into view when the selection (or
-  // the group's tiled-ness) changes — the signature string keeps the effect
-  // from refiring on unrelated tab updates.
   const tiledSelectionKey = useMemo(
     () =>
       orderedGroupIds
@@ -3826,13 +3865,10 @@ export function ConversationDetailPanel() {
     }
   }, [tiledSelectionKey])
 
-  // Safety valve: if the dragged tab vanishes mid-drag (a remote snapshot
-  // closing it), the drag-end callback on its unmounted item never fires —
-  // clear the transient drag so the ghost/highlight can't linger.
   useEffect(() => {
-    const st = useTabStore.getState()
-    if (st.tabDrag && !tabs.some((tab) => tab.id === st.tabDrag?.tabId)) {
-      st.endTabDrag()
+    const state = useTabStore.getState()
+    if (state.tabDrag && !tabs.some((tab) => tab.id === state.tabDrag?.tabId)) {
+      state.endTabDrag()
     }
   }, [tabs])
 
@@ -3867,6 +3903,7 @@ export function ConversationDetailPanel() {
     return (
       <div
         key={tab.id}
+        hidden={!visible}
         ref={(el) => {
           if (el) {
             tileTabRefs.current.set(tab.id, el)
@@ -3896,8 +3933,8 @@ export function ConversationDetailPanel() {
         }
       >
         {/* The visible active cue is now the composer's flowing gradient border
-            (see message-input.tsx); keep a non-visual cue for assistive tech
-            when several sessions are visible (tiled and/or split). */}
+            (see message-input.tsx); keep a non-visual cue for assistive tech in
+            tiled mode, where the old top-center icon used to provide it. */}
         {(isSplit || canTileG) && active && (
           <span className="sr-only">{t("activeConversationIndicator")}</span>
         )}
@@ -3913,8 +3950,6 @@ export function ConversationDetailPanel() {
     )
   }
 
-  // Plain function (NOT a component defined in render — that type identity
-  // would change every render and remount the whole shell subtree).
   const renderGroupShell = (groupId: string) => {
     const inScope = groupRects.has(groupId)
     const rect = groupRects.get(groupId) ?? { x: 0, y: 0, w: 100, h: 100 }
@@ -3937,12 +3972,9 @@ export function ConversationDetailPanel() {
       visibleGroupTabs[0] ??
       null
     const selTabFolder = selTab
-      ? allFolders.find((f) => f.id === selTab.folderId)
+      ? allFolders.find((item) => item.id === selTab.folderId)
       : undefined
-    // NOTE: the strip / header / content stay PLAIN SIBLING SLOTS (no fragment
-    // around any pair) — a `false` conditional is a reconciliation hole, so the
-    // content keeps its slot across split flips; wrapping would shift slots and
-    // remount every live view (see group-shell-reconciliation.test.tsx).
+
     return (
       <div
         key={groupId}
@@ -3957,11 +3989,6 @@ export function ConversationDetailPanel() {
           pointerEvents: inScope ? undefined : "none",
         }}
       >
-        {/* While split, each group owns its own strip (the workspace layout's
-            title-bar row is gone entirely), and the TOP-edge strips add the
-            corner reserves that row normally carries. The top-right one also
-            takes over the unsplit strip's maximize/restore button — the
-            column has one, so only one strip may carry it. */}
         {isSplit && (
           <div className="flex h-10 shrink-0 items-stretch bg-muted ws-transparent-bg">
             {touchesLeft && <SplitStripCornerReserve side="left" />}
@@ -3972,9 +3999,6 @@ export function ConversationDetailPanel() {
         {isSplit && selTab && (
           <div
             className="shrink-0"
-            // Clicking a non-focused group's title bar focuses that group
-            // (same gesture as clicking its content) — capture phase so the
-            // header's own controls still receive the event afterwards.
             onPointerDownCapture={() => {
               const selected = groupSelection[groupId]
               if (selected && selected !== useTabStore.getState().activeTabId) {
@@ -4010,7 +4034,6 @@ export function ConversationDetailPanel() {
               )}
             </div>
           </TileScrollContainer>
-          {/* Drop-target cue while a tab from another group hovers here. */}
           {dragOverGroupId === groupId && (
             <div className="pointer-events-none absolute inset-0 z-30 bg-primary/5 ring-2 ring-inset ring-primary/30" />
           )}
@@ -4019,12 +4042,7 @@ export function ConversationDetailPanel() {
     )
   }
 
-  // While UNSPLIT, a single header sits fixed above the horizontally-scrolling
-  // tile row, so it never scrolls on the x-axis when conversations are tiled.
-  // It reflects the ACTIVE conversation (title + owning folder). On mobile
-  // there's no tile row — it's simply the sole conversation's header. While
-  // SPLIT, every group shell renders its own header under its strip (the
-  // "tabs + title bar" pairing per group), so the global one steps aside.
+  // While unsplit the active conversation keeps the shared global header.
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? null
   const activeTabFolder = activeTab
     ? allFolders.find((f) => f.id === activeTab.folderId)
@@ -4046,18 +4064,18 @@ export function ConversationDetailPanel() {
         )}
         <ContextMenu
           open={panelMenu.open}
-          onOpenChange={panelMenu.onOpenChange}
+          onOpenChange={(open) => {
+            panelMenu.onOpenChange(open)
+            handleContextMenuOpenChange(open)
+          }}
         >
           <ContextMenuTrigger asChild>
             <div
               ref={groupContainerRef}
               className="relative min-h-0 flex-1 overflow-hidden"
+              onPointerDown={handleContextMenuTriggerPointerDown}
               onPointerDownCapture={panelMenu.onPointerDownCapture}
             >
-              {/* Flat sibling shells keyed by stable group id + divider
-                  overlays — stable across every split/tile flip, otherwise
-                  sibling tabs remount and a live streaming response is torn
-                  down. */}
               {orderedGroupIds.map((groupId) => renderGroupShell(groupId))}
               {/* The handles resize the on-screen view's own layout (a
                   folder's, while tabs follow the folder), which the visible
@@ -4082,6 +4100,14 @@ export function ConversationDetailPanel() {
             </div>
           </ContextMenuTrigger>
           <ContextMenuContent>
+            <ContextMenuItem
+              disabled={!contextMenuSelectedText}
+              onSelect={handleCopySelectedText}
+            >
+              <Copy className="h-4 w-4" />
+              {t("copyText")}
+            </ContextMenuItem>
+            <ContextMenuSeparator />
             <ContextMenuItem
               disabled={!folder?.path}
               onSelect={handleNewConversation}
@@ -4123,6 +4149,22 @@ export function ConversationDetailPanel() {
               <Info className="h-4 w-4" />
               {tDetails("menuLabel")}
             </ContextMenuItem>
+            {activeRouteMenuTab ? (
+              <DelegationRouteMenu
+                agentType={activeRouteMenuTab.agentType}
+                conversationId={activeRouteMenuTab.conversationId}
+                parentId={activeSessionSummary?.parent_id}
+                connectionId={activeRouteConnectionId}
+                value={
+                  activeRouteMenuTab.conversationId != null
+                    ? (activeSessionSummary?.delegation_route_override ?? null)
+                    : (activeRouteMenuTab.delegationRouteOverride ?? null)
+                }
+                onDraftChange={(value) =>
+                  setDraftDelegationRoute(activeRouteMenuTab.id, value)
+                }
+              />
+            ) : null}
             <ContextMenuSeparator />
             <ContextMenuItem
               disabled={!activeTabId}
@@ -4143,6 +4185,8 @@ export function ConversationDetailPanel() {
           summary={activeSessionSummary}
           stats={activeSessionStats}
           model={activeSessionModel}
+          toolWatchdogProjections={activeToolWatchdogProjections}
+          lastToolWatchdogDiagnostic={activeLastToolWatchdogDiagnostic}
         />
       )}
     </>

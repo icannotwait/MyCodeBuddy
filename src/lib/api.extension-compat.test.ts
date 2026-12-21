@@ -71,14 +71,16 @@ describe("acpPrompt", () => {
       folderId: 3,
       conversationId: 12,
       clientMessageId: "optimistic-1",
+      visibleText: null,
+      locale: null,
     })
   })
 
   it("resolves when admitted, as it did on null", async () => {
     backend.answerOnce("acp_prompt", { kind: "admitted", conversationId: 12 })
-    await expect(send()).resolves.toBeUndefined()
+    await expect(send()).resolves.toBeNull()
     backend.answerOnce("acp_prompt", null)
-    await expect(send()).resolves.toBeUndefined()
+    await expect(send()).resolves.toBeNull()
   })
 
   it("rejects a denied prompt with the extension's reason", async () => {

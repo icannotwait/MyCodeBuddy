@@ -2160,8 +2160,13 @@ export const ConversationSessionSurface = memo(
     // backend orphan.
     const handleAgentSelect = useCallback(
       (nextAgentType: AgentType) => {
-        if (nextAgentType === selectedAgentRef.current) return
         if (dbConvIdRef.current) return
+        if (nextAgentType === selectedAgentRef.current) {
+          // A click on the agent already shown is still a pick: it clears
+          // the provisional flag so TabProvider's correction leaves it.
+          confirmDraftAgent(tabId, nextAgentType)
+          return
+        }
 
         setDraftAgentType(nextAgentType)
         setModeId(getSavedModeId(nextAgentType))

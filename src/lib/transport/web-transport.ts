@@ -79,6 +79,8 @@ const WS_BACKOFF_MAX_MS = 32_000
 // unreachable (keep retrying). Bounded so a SYN black-hole (dead server still
 // completing the TCP handshake) can't hang the "Reconnect now" button.
 const HEALTH_PROBE_TIMEOUT_MS = 8_000
+// Detect a stalled proxy before the default 90s ACP client lease expires.
+const WS_RESPONSE_TIMEOUT_MS = 15_000
 
 // Connection health of the web transport, surfaced to React via
 // `subscribeConnection`/`getConnectionSnapshot` so a single global dialog can
@@ -92,6 +94,28 @@ export type WebConnState =
   | "unauthorized"
   | "proxyUnauthorized"
 
+const WAKE_PROBE_LOG = "[WebTransport][lease-heartbeat]"
+
+function logWakeProbe(
+  result: "sent" | "skipped",
+  reason?:
+    | "destroyed"
+    | "hidden"
+    | "not connected"
+    | "ws closed"
+    | "send failed",
+  state?: WebConnState
+): void {
+  if (result === "sent") {
+    console.debug(`${WAKE_PROBE_LOG} wake probe sent`)
+    return
+  }
+  console.debug(`${WAKE_PROBE_LOG} wake probe skipped`, {
+    reason,
+    ...(state ? { state } : {}),
+  })
+}
+
 interface WebEvent {
   channel: string
   payload: unknown
@@ -99,11 +123,24 @@ interface WebEvent {
 
 const getToken = getCodegToken
 
+/** Opaque root capability issued by authenticated workflow snapshots. */
+export const COMPLETION_CONTEXT_HEADER = "x-codeg-completion-context"
+
+const COMPLETION_MUTATION_COMMANDS = new Set([
+  "resolve_completion_decision",
+  "retry_completion_artifact",
+  "resolve_design_self_review",
+])
+
+const SNAPSHOT_COMMAND = "get_workflow_graph_snapshot"
+
 export class WebTransport implements Transport {
   private ws: WebSocket | null = null
   private handlers = new Map<string, Set<(payload: unknown) => void>>()
   private baseUrl: string
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  private handshakeTimer: ReturnType<typeof setTimeout> | null = null
+  private pongTimer: ReturnType<typeof setTimeout> | null = null
   private wsFailCount = 0
   private readyPromise!: Promise<void>
   private readyResolve!: () => void
@@ -143,6 +180,10 @@ export class WebTransport implements Transport {
   // a late 200 can't reopen the socket behind the session-expired dialog.
   private probeEpoch = 0
   private probeController: AbortController | null = null
+  // Root-scoped completion capabilities issued by
+  // `get_workflow_graph_snapshot`. Mutations must replay the matching root
+  // token; bearer-only maps to GlobalOperator and is rejected server-side.
+  private completionContextByAttention = new Map<string, string>()
   // Asking the server whether a proxy in front of it admits this browser
   // without a token (see `discoverProxyAuth`): the request in flight, the retry
   // while the server cannot be reached, how many tries that took, and whether
@@ -202,6 +243,13 @@ export class WebTransport implements Transport {
       throw cancel.reason ?? new DOMException("Aborted", "AbortError")
     }
     const token = getToken()
+    // Normalize an already-aborted caller signal before any network work so
+    // the controller treats it as silent cancellation, not a timeout.
+    const callerSignal = options?.signal
+    if (callerSignal?.aborted) {
+      throw new DOMException("The operation was aborted.", "AbortError")
+    }
+
     const controller = new AbortController()
     // Per-call override beats the transport-wide default. Used for
     // commands whose backend handler has its own long deadline that
@@ -209,35 +257,61 @@ export class WebTransport implements Transport {
     // "Request timed out" before the backend can return a structured
     // error. See `describeAgentOptions` in `lib/api.ts`.
     const effectiveTimeoutMs = options?.timeoutMs ?? WEB_CALL_TIMEOUT_MS
-    const timeout = window.setTimeout(
-      () => controller.abort(),
-      effectiveTimeoutMs
-    )
-    // The caller's cancel aborts the same request.
-    const onCancel = () => controller.abort()
-    cancel?.addEventListener("abort", onCancel, { once: true })
+    let timedOut = false
+    const timeout = window.setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, effectiveTimeoutMs)
+
+    const onCallerAbort = () => {
+      controller.abort()
+    }
+    // Register before fetch and recheck immediately after to close the
+    // check/listener race with a concurrent abort.
+    callerSignal?.addEventListener("abort", onCallerAbort, { once: true })
+    if (callerSignal?.aborted) {
+      window.clearTimeout(timeout)
+      callerSignal.removeEventListener("abort", onCallerAbort)
+      throw (
+        callerSignal.reason ??
+        new DOMException("The operation was aborted.", "AbortError")
+      )
+    }
+
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      ...codegAuthHeaders(token),
+    }
+    const completionContext = this.completionContextForCall(command, args)
+    if (completionContext) {
+      headers[COMPLETION_CONTEXT_HEADER] = completionContext
+    }
+
     let res: Response
     try {
       res = await fetch(`${this.baseUrl}/api/${command}`, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...codegAuthHeaders(token),
-        },
+        headers,
         body: JSON.stringify(args ?? {}),
         signal: controller.signal,
       })
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
-        if (cancel?.aborted) {
-          throw cancel.reason ?? new DOMException("Aborted", "AbortError")
+        if (timedOut) {
+          throw new Error("Request timed out")
         }
-        throw new Error("Request timed out")
+        if (callerSignal?.aborted) {
+          throw (
+            callerSignal.reason ??
+            new DOMException("The operation was aborted.", "AbortError")
+          )
+        }
+        throw new DOMException("The operation was aborted.", "AbortError")
       }
       throw err
     } finally {
       window.clearTimeout(timeout)
-      cancel?.removeEventListener("abort", onCancel)
+      callerSignal?.removeEventListener("abort", onCallerAbort)
     }
     if (res.status === 401) {
       // Definitive auth failure. Surface the unified unauthorized dialog
@@ -264,7 +338,87 @@ export class WebTransport implements Transport {
     // else a user could report. Exactly that error was reported against the
     // Agents settings page (#736) and could not be traced to a source.
     const body = await res.text()
-    return parseJsonOrThrow<T>(body, `API ${command}`)
+    const parsed = parseJsonOrThrow<T>(body, `API ${command}`)
+    this.captureCompletionContext(command, res, parsed)
+    const request = args?.request
+    if (request && typeof request === "object") {
+      // HTTP authorization precedes the per-socket private forwarder.
+      if (command === "roundtable_attach") {
+        this.sendWsFrame({ action: "roundtable_attach", request })
+      } else if (command === "roundtable_detach") {
+        this.sendWsFrame({
+          action: "roundtable_detach",
+          subscription_id: (request as { subscription_id?: unknown })
+            .subscription_id,
+        })
+      }
+    }
+    return parsed
+  }
+
+  /**
+   * Resolve the root-scoped capability for a completion mutation using the
+   * attention_id indexed from the last snapshot for that root.
+   */
+  private completionContextForCall(
+    command: string,
+    args?: Record<string, unknown>
+  ): string | undefined {
+    if (!COMPLETION_MUTATION_COMMANDS.has(command)) {
+      return undefined
+    }
+    const cas = args?.cas
+    if (cas && typeof cas === "object") {
+      const attentionId = (cas as { attention_id?: unknown }).attention_id
+      if (typeof attentionId === "string" && attentionId.length > 0) {
+        return this.completionContextByAttention.get(attentionId)
+      }
+    }
+    return undefined
+  }
+
+  /**
+   * Capture `x-codeg-completion-context` from snapshot responses and index
+   * it by every attention_id projected in the body.
+   */
+  private captureCompletionContext(
+    command: string,
+    res: Response,
+    body: unknown
+  ): void {
+    if (command !== SNAPSHOT_COMMAND) {
+      return
+    }
+    const context = res.headers.get(COMPLETION_CONTEXT_HEADER)
+    if (!context) {
+      return
+    }
+    this.indexAttentionsFromSnapshot(body, context)
+  }
+
+  private indexAttentionsFromSnapshot(body: unknown, context: string): void {
+    if (!body || typeof body !== "object") {
+      return
+    }
+    const snapshot = body as {
+      completion?: { card?: { attention?: { attention_id?: unknown } } }
+      nodes?: Array<{
+        completion?: { card?: { attention?: { attention_id?: unknown } } }
+      }>
+    }
+    const rootAttention = snapshot.completion?.card?.attention?.attention_id
+    if (typeof rootAttention === "string" && rootAttention.length > 0) {
+      this.completionContextByAttention.set(rootAttention, context)
+    }
+    if (!Array.isArray(snapshot.nodes)) {
+      return
+    }
+    for (const node of snapshot.nodes) {
+      const attentionId = node?.completion?.card?.attention?.attention_id
+      if (typeof attentionId === "string" && attentionId.length > 0) {
+        this.completionContextByAttention.set(attentionId, context)
+      }
+    }
   }
 
   async subscribe<T>(
@@ -461,11 +615,59 @@ export class WebTransport implements Transport {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false
     try {
       this.ws.send(JSON.stringify(frame))
+      if ("action" in frame && frame.action === "ping" && !this.pongTimer) {
+        this.pongTimer = setTimeout(() => {
+          this.pongTimer = null
+          // Background timers may be suspended. Probe afresh on visibility
+          // restore instead of treating a sleeping page as a failed server.
+          if (document.visibilityState === "hidden") return
+          this.recoverWs("heartbeat_timeout")
+        }, WS_RESPONSE_TIMEOUT_MS)
+      }
       return true
     } catch (err) {
       console.warn("[WebTransport] sendWsFrame failed:", err)
+      this.recoverWs("send_failed")
       return false
     }
+  }
+
+  private clearPongTimer(): void {
+    if (this.pongTimer !== null) clearTimeout(this.pongTimer)
+    this.pongTimer = null
+  }
+
+  private readonly probeOnWake = (): void => {
+    if (this.destroyed) {
+      logWakeProbe("skipped", "destroyed")
+      return
+    }
+    if (document.visibilityState === "hidden") {
+      logWakeProbe("skipped", "hidden")
+      return
+    }
+    if (this.connState !== "connected") {
+      logWakeProbe("skipped", "not connected", this.connState)
+      return
+    }
+    if (!this.wsOpen) {
+      logWakeProbe("skipped", "ws closed")
+      return
+    }
+    this.clearPongTimer()
+    if (this.sendWsFrame({ action: "ping" })) {
+      logWakeProbe("sent")
+      return
+    }
+    logWakeProbe("skipped", "send failed")
+  }
+
+  private recoverWs(reason: string): void {
+    if (this.destroyed || this.connState === "unauthorized") return
+    console.warn("[WebTransport] recovering WebSocket:", reason)
+    this.teardownWs()
+    this.setConnState("reconnecting")
+    this.scheduleReconnect()
   }
 
   // Returns false when there are no credentials to connect with (caller decides how to
@@ -483,9 +685,17 @@ export class WebTransport implements Transport {
     this.teardownWs()
 
     const wsUrl = this.baseUrl.replace(/^http/, "ws") + "/ws/events"
-    this.ws = new WebSocket(wsUrl, buildCodegWebSocketProtocols(token))
+    const ws = new WebSocket(wsUrl, buildCodegWebSocketProtocols(token))
+    this.ws = ws
+    this.handshakeTimer = setTimeout(
+      () => this.recoverWs("handshake_timeout"),
+      WS_RESPONSE_TIMEOUT_MS
+    )
+    window.addEventListener("online", this.probeOnWake)
+    document.addEventListener("visibilitychange", this.probeOnWake)
 
     this.ws.onopen = () => {
+      if (this.ws !== ws) return
       this.wsOpen = true
       // NB: connection health is NOT flipped to "connected" here. `onopen`
       // only means the socket is physically up; the application-level
@@ -509,6 +719,7 @@ export class WebTransport implements Transport {
     }
 
     this.ws.onmessage = (msg) => {
+      if (this.ws !== ws) return
       try {
         if (shouldSkipOversizedWsFrame(msg.data)) {
           console.warn(
@@ -529,11 +740,16 @@ export class WebTransport implements Transport {
           typeof parsed === "object" &&
           "type" in (parsed as object)
         ) {
+          if ((parsed as { type: unknown }).type === "pong") {
+            this.clearPongTimer()
+          }
           this.eventStreamInstance?.handleServerFrame(parsed)
           return
         }
         const event = parsed as WebEvent
         if (event.channel === WS_READY_CHANNEL) {
+          if (this.handshakeTimer !== null) clearTimeout(this.handshakeTimer)
+          this.handshakeTimer = null
           this.readyResolve()
           // Application-level ready: the link is fully usable again. Reset the
           // backoff counter and clear the reconnect dialog. Reset happens here
@@ -577,11 +793,10 @@ export class WebTransport implements Transport {
     }
 
     this.ws.onclose = () => {
-      this.ws = null
-      this.wsOpen = false
+      if (this.ws !== ws) return
+      this.teardownWs()
       // New subscribers (and any concurrent subscribe() calls in flight)
       // must wait for the next connection's `__ready__` before resolving.
-      this.resetReady()
       // A close fired by destroy()/teardownWs() detaches handlers first, so
       // this runs only for genuine drops. Surface "reconnecting" immediately
       // (honest, instant) and let the backoff loop + health probe drive
@@ -593,7 +808,7 @@ export class WebTransport implements Transport {
     }
 
     this.ws.onerror = () => {
-      this.ws?.close()
+      if (this.ws === ws) this.recoverWs("socket_error")
     }
 
     return true
@@ -685,6 +900,16 @@ export class WebTransport implements Transport {
   // Shared by connectWs (pre-rebuild), reconnectNow, markUnauthorized, and
   // destroy. Idempotent — a no-op when there's no live socket.
   private teardownWs() {
+    // Keep pending ready waiters across failed handshakes. Only a socket
+    // that actually readied has a settled promise that needs replacing.
+    if (this.ws && this.handshakeTimer === null && !this.destroyed) {
+      this.resetReady()
+    }
+    if (this.handshakeTimer !== null) clearTimeout(this.handshakeTimer)
+    this.handshakeTimer = null
+    this.clearPongTimer()
+    window.removeEventListener("online", this.probeOnWake)
+    document.removeEventListener("visibilitychange", this.probeOnWake)
     if (this.ws) {
       this.ws.onopen = null
       this.ws.onmessage = null
@@ -724,6 +949,7 @@ export class WebTransport implements Transport {
     this.readyCallbacks.clear()
     this.wsReadyCallbacks.clear()
     this.connListeners.clear()
+    this.completionContextByAttention.clear()
     this.eventStreamInstance?.destroy()
     this.eventStreamInstance = null
     // Settle any in-flight `subscribe()` awaiters so their promises don't

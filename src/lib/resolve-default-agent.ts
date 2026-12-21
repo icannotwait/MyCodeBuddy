@@ -81,10 +81,14 @@ export function resolveDefaultAgent(
   }
   if (folderRecent) {
     if (!fresh) {
-      return { agentType: folderRecent, provisional: true }
+      return { agentType: folderRecent, provisional: true, source: "fallback" }
     }
     if (sortedTypes.includes(folderRecent)) {
-      return { agentType: folderRecent, provisional: false }
+      return {
+        agentType: folderRecent,
+        provisional: false,
+        source: "fallback",
+      }
     }
   }
   if (sortedTypes.length > 0) {

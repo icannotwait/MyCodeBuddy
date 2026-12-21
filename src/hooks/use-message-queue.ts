@@ -17,6 +17,8 @@ export interface QueuedMessage {
    * "deliberately none" are different intents.
    */
   modeId: string | null
+  /** Timeline bubble id retained while this item waits to dispatch. */
+  optimisticTurnId?: string
   /**
    * Resolve the mode when this message actually SENDS, ignoring `modeId`.
    *
@@ -51,12 +53,17 @@ function withoutPromptHandle(item: QueuedMessage): QueuedMessage {
   return next
 }
 
+interface QueueMessageOptions {
+  optimisticTurnId?: string
+  adoptSendTimeMode?: boolean
+}
+
 export interface UseMessageQueueReturn {
   queue: QueuedMessage[]
   enqueue: (
     draft: PromptDraft,
     modeId: string | null,
-    opts?: QueueItemOptions
+    options?: QueueMessageOptions & QueueItemOptions
   ) => void
   /**
    * Put a draft back at the FRONT of the queue. Used when an auto-flushed item
@@ -67,7 +74,7 @@ export interface UseMessageQueueReturn {
   requeueFront: (
     draft: PromptDraft,
     modeId: string | null,
-    opts?: { promptHandle?: PromptHandle | null }
+    options?: QueueMessageOptions & { promptHandle?: PromptHandle | null }
   ) => void
   dequeue: () => QueuedMessage | undefined
   remove: (id: string) => void
@@ -92,8 +99,8 @@ export interface UseMessageQueueReturn {
    * The queue length, read SYNCHRONOUSLY from the authoritative ref — it
    * reflects the same-tick result of an enqueue/requeue/dequeue, before React
    * commits the next render. Callers gating on "is the queue non-empty right
-   * now" — the direct-send routing — must use this rather than `queue.length`
-   * (which lags a render).
+   * now" (the fork-send guard, the direct-send routing) must use this rather
+   * than `queue.length` (which lags a render).
    */
   getQueueLength: () => number
   editingItemId: string | null
@@ -106,11 +113,11 @@ export function useMessageQueue(): UseMessageQueueReturn {
   const [editingItemId, setEditingItemId] = useState<string | null>(null)
   // Authoritative copy of the queue, updated SYNCHRONOUSLY by every mutation
   // (before the React state commit). Reads that must observe the same-tick
-  // result of a mutation — the direct-send queue routing — go through this
-  // ref / `getQueueLength`, NOT the `queue` state (which lags until React
-  // commits) and NOT a passive-effect-synced mirror (which lags a full
-  // render). Without this, a bounce that re-queues a draft leaves a window
-  // where a caller still sees an empty queue.
+  // result of a mutation — the fork-send guard and the direct-send queue
+  // routing — go through this ref / `getQueueLength`, NOT the `queue` state
+  // (which lags until React commits) and NOT a passive-effect-synced mirror
+  // (which lags a full render). Without this, a bounce that re-queues a draft
+  // leaves a window where the guard still sees an empty queue.
   const queueRef = useRef<QueuedMessage[]>(queue)
 
   // Update the authoritative ref first, then schedule the render. A plain value
@@ -122,15 +129,22 @@ export function useMessageQueue(): UseMessageQueueReturn {
   }, [])
 
   const enqueue = useCallback(
-    (draft: PromptDraft, modeId: string | null, opts?: QueueItemOptions) => {
+    (
+      draft: PromptDraft,
+      modeId: string | null,
+      options?: QueueMessageOptions & QueueItemOptions
+    ) => {
       commit([
         ...queueRef.current,
         {
           id: randomUUID(),
           draft,
           modeId,
-          ...(opts?.adoptSendTimeMode ? { adoptSendTimeMode: true } : {}),
-          ...(opts?.promptHandle ? { promptHandle: opts.promptHandle } : {}),
+          optimisticTurnId: options?.optimisticTurnId,
+          ...(options?.adoptSendTimeMode ? { adoptSendTimeMode: true } : {}),
+          ...(options?.promptHandle
+            ? { promptHandle: options.promptHandle }
+            : {}),
         },
       ])
     },
@@ -141,14 +155,18 @@ export function useMessageQueue(): UseMessageQueueReturn {
     (
       draft: PromptDraft,
       modeId: string | null,
-      opts?: { promptHandle?: PromptHandle | null }
+      options?: QueueMessageOptions & { promptHandle?: PromptHandle | null }
     ) => {
       commit([
         {
           id: randomUUID(),
           draft,
           modeId,
-          ...(opts?.promptHandle ? { promptHandle: opts.promptHandle } : {}),
+          optimisticTurnId: options?.optimisticTurnId,
+          ...(options?.adoptSendTimeMode ? { adoptSendTimeMode: true } : {}),
+          ...(options?.promptHandle
+            ? { promptHandle: options.promptHandle }
+            : {}),
         },
         ...queueRef.current,
       ])

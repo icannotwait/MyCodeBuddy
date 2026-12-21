@@ -904,12 +904,31 @@ describe("syncTurnMetadata archived reasoning effort", () => {
   })
 
   it("backfills parser and Claude message identity onto a live turn", async () => {
-    seedMetadataSyncSession(asst({ id: "live-claude-reply" }))
+    // A reply is named only once a later prompt closes its round.
+    seedDetail([
+      asst({
+        id: "turn-3",
+        agent_message_id: "msg_01CLAUDE",
+      }),
+      user("p2"),
+    ])
+    useConversationRuntimeStore.setState((state) => {
+      const byId = new Map(state.byConversationId)
+      const current = byId.get(CID)
+      if (!current) throw new Error("missing metadata sync session")
+      byId.set(CID, {
+        ...current,
+        localTurns: [asst({ id: "live-claude-reply" }), user("p2")],
+        historyAssistantBaseline: 0,
+      })
+      return { byConversationId: byId }
+    })
     const parsed = detailWith([
       asst({
         id: "turn-3",
         agent_message_id: "msg_01CLAUDE",
       }),
+      user("p2"),
     ])
     parsed.summary.agent_type = "claude_code"
     mockGetFolderConversation.mockResolvedValueOnce(parsed)

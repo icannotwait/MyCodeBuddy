@@ -2,10 +2,12 @@
 
 import type { ConversationFolderPickerOverride } from "@/components/chat/conversation-context-bar"
 import { memo } from "react"
+import { RotateCcw } from "lucide-react"
 import { useTranslations } from "next-intl"
 import type {
   AgentType,
   ConnectionStatus,
+  ContinuationWaitingProjection,
   PromptCapabilitiesInfo,
   PromptDraft,
   PromptHandle,
@@ -15,20 +17,29 @@ import type {
   AvailableCommandInfo,
 } from "@/lib/types"
 import type { QueuedMessage } from "@/hooks/use-message-queue"
+import type { SharedQueuedPrompt } from "@/lib/snapshot-denormalize"
 import {
   MessageInput,
   type ComposerInjectContent,
+  type PromptDraftRestore,
 } from "@/components/chat/message-input"
 import { MessageQueueDisplay } from "@/components/chat/message-queue-display"
+import { SharedMessageQueueDisplay } from "@/components/chat/shared-message-queue-display"
 import { cn } from "@/lib/utils"
 
 interface ChatInputProps {
   status: ConnectionStatus | null
   promptCapabilities: PromptCapabilitiesInfo
   defaultPath?: string
+  /** Authoritative folder scope for mention search (not the `0` command fallback). */
+  folderId?: number | null
   agentName?: string
   onFocus?: () => void
-  onSend: (draft: PromptDraft, modeId?: string | null) => void
+  onSend: (
+    draft: PromptDraft,
+    modeId?: string | null
+  ) => void | Promise<unknown>
+  sendClearMode?: "immediate" | "after-admission"
   onCancel: () => void
   /** Pass-through: see `MessageInput.isAdmitting`. */
   admitting?: boolean
@@ -55,6 +66,9 @@ interface ChatInputProps {
    *  tab when tiled across multiple sessions; passed through to MessageInput. */
   showActiveFlow?: boolean
   queue?: QueuedMessage[]
+  sharedQueue?: SharedQueuedPrompt[]
+  onSharedQueueCancel?: (queueItemId: string) => Promise<void>
+  onSharedQueueFailedDismiss?: (queueItemId: string) => void
   /** Pass-through: see `MessageInput.onEnqueue` (the third argument carries
    *  the handle of a prompt the backend holds). */
   onEnqueue?: (
@@ -76,6 +90,7 @@ interface ChatInputProps {
   isEditingQueueItem?: boolean
   onSaveQueueEdit?: (draft: PromptDraft) => void
   onCancelQueueEdit?: () => void
+  onForkSend?: (draft: PromptDraft, modeId?: string | null) => void
   /** Send the draft into the RUNNING turn over the session's live-feedback
    *  channel. Present only when the session has a working delivery channel
    *  (`useSessionFeedback().steerAvailable`); resolves once recorded, rejects
@@ -100,6 +115,14 @@ interface ChatInputProps {
    * disabled and the chat could never be started.
    */
   allowOfflineCompose?: boolean
+  /**
+   * Durable continuation waiting projection for this conversation. Independent
+   * of connection status / turn_in_flight. Disables send and shows Stop while
+   * set; does not set isPrompting (would enqueue the draft).
+   */
+  waitingForSubagents?: ContinuationWaitingProjection | null
+  /** Strictly newer revisions rehydrate the composer after a rejected direct send. */
+  draftRestore?: PromptDraftRestore | null
   injectContent?: ComposerInjectContent | null
   onInjectConsumed?: () => void
   /** Pass-through: see `MessageInput.conversationId`. */
@@ -111,15 +134,33 @@ interface ChatInputProps {
    *  (new-conversation) composer, which sits in a roomy empty state; active and
    *  historical conversations keep the compact default. */
   tall?: boolean
+  /** Terminal-disconnect reconnect affordance (Task 5 wires the latch). */
+  showReconnect?: boolean
+  onReconnect?: () => void
+  /** Queue paused by terminal disconnect — shown on the queue display. */
+  queuePaused?: boolean
+  onResumeQueue?: () => void
+  /**
+   * Independent access capability lock (delegated child viewer-only). Blocks
+   * send/enqueue/cancel without relying solely on connection status.
+   */
+  interactionLocked?: boolean
+  /**
+   * Shared sessions queue follow-ups on the server. The composer still shows
+   * Stop, and Enter calls `onSend` instead of holding the draft.
+   */
+  deliverWhilePrompting?: boolean
 }
 
 export const ChatInput = memo(function ChatInput({
   status,
   promptCapabilities,
   defaultPath,
+  folderId = null,
   agentName,
   onFocus,
   onSend,
+  sendClearMode = "immediate",
   onCancel,
   admitting = false,
   modes,
@@ -140,6 +181,9 @@ export const ChatInput = memo(function ChatInput({
   isActive,
   showActiveFlow,
   queue,
+  sharedQueue,
+  onSharedQueueCancel,
+  onSharedQueueFailedDismiss,
   onEnqueue,
   onQueueReorder,
   onQueueEdit,
@@ -151,21 +195,44 @@ export const ChatInput = memo(function ChatInput({
   isEditingQueueItem,
   onSaveQueueEdit,
   onCancelQueueEdit,
+  onForkSend,
   onSteer,
   steerChannel,
   onAddFeedback,
   feedbackAddDisabled,
   allowOfflineCompose = false,
+  waitingForSubagents = null,
+  draftRestore = null,
   injectContent,
   onInjectConsumed,
   conversationId,
   flush = false,
   tall = false,
+  showReconnect = false,
+  onReconnect,
+  queuePaused = false,
+  onResumeQueue,
+  interactionLocked = false,
+  deliverWhilePrompting = false,
 }: ChatInputProps) {
   const t = useTranslations("Folder.chat.chatInput")
   const isConnected = status === "connected"
   const isPrompting = status === "prompting"
   const isConnecting = status === "connecting"
+  const isWaitingForSubagents = waitingForSubagents != null
+  // Waiting lock is independent of connection status and cannot be bypassed by
+  // allowOfflineCompose (that flag only relaxes the disconnected gate).
+  // interactionLocked is a separate access capability (viewer-only delegate).
+  const sendDisabled =
+    interactionLocked ||
+    isWaitingForSubagents ||
+    (!allowOfflineCompose &&
+      ((!isConnected && !isPrompting) || selectorsLoading))
+  // showCancel drives Stop visibility only — it must NOT set isPrompting, which
+  // would enqueue the draft instead of blocking send. Cancel is disabled while
+  // the access lock is active (permission responses stay on PermissionDialog).
+  const showCancel =
+    !interactionLocked && (isPrompting || isWaitingForSubagents)
   // The agent names its slash commands as part of coming up, so until it has
   // the composer's `/` panel shows a loading row rather than refusing to open.
   //
@@ -201,6 +268,13 @@ export const ChatInput = memo(function ChatInput({
         if (event.pointerType !== "mouse") event.stopPropagation()
       }}
     >
+      {sharedQueue && onSharedQueueCancel && onSharedQueueFailedDismiss ? (
+        <SharedMessageQueueDisplay
+          queue={sharedQueue}
+          onCancel={onSharedQueueCancel}
+          onDismissFailed={onSharedQueueFailedDismiss}
+        />
+      ) : null}
       {queue &&
         queue.length > 0 &&
         onQueueReorder &&
@@ -212,21 +286,40 @@ export const ChatInput = memo(function ChatInput({
             onEdit={onQueueEdit}
             onDelete={onQueueDelete}
             editingItemId={editingItemId ?? null}
+            paused={queuePaused}
+            onResumeQueue={onResumeQueue}
             onSteerItem={onQueueSteer}
             steerChannel={steerChannel}
           />
         )}
+      {showReconnect && onReconnect ? (
+        <div className="mb-1 flex justify-start">
+          <button
+            type="button"
+            onClick={onReconnect}
+            title={t("reconnect")}
+            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+          >
+            <RotateCcw className="h-3 w-3" aria-hidden />
+            {t("reconnect")}
+          </button>
+        </div>
+      ) : null}
       <MessageInput
         onSend={onSend}
+        sendClearMode={sendClearMode}
         promptCapabilities={promptCapabilities}
         onFocus={onFocus}
         defaultPath={defaultPath}
-        disabled={
-          allowOfflineCompose
-            ? false
-            : (!isConnected && !isPrompting) || selectorsLoading
-        }
-        isPrompting={isPrompting}
+        folderId={folderId}
+        disabled={sendDisabled}
+        interactionLocked={interactionLocked}
+        // Waiting is not ordinary turn-busy: suppress isPrompting so MessageInput
+        // does not take the disabled+prompting enqueue bypass. Stop still comes
+        // from showCancel (isPrompting || isWaitingForSubagents).
+        isPrompting={isPrompting && !isWaitingForSubagents}
+        deliverWhilePrompting={deliverWhilePrompting}
+        showCancel={showCancel}
         isAdmitting={admitting}
         onCancel={onCancel}
         modes={modes}
@@ -253,19 +346,27 @@ export const ChatInput = memo(function ChatInput({
         isEditingQueueItem={isEditingQueueItem}
         onSaveQueueEdit={onSaveQueueEdit}
         onCancelQueueEdit={onCancelQueueEdit}
-        onSteer={onSteer}
+        onForkSend={
+          isWaitingForSubagents || interactionLocked ? undefined : onForkSend
+        }
+        onSteer={
+          isWaitingForSubagents || interactionLocked ? undefined : onSteer
+        }
         steerChannel={steerChannel}
         onAddFeedback={onAddFeedback}
-        feedbackAddDisabled={feedbackAddDisabled}
+        feedbackAddDisabled={feedbackAddDisabled || interactionLocked}
+        draftRestore={draftRestore}
         injectContent={injectContent}
         onInjectConsumed={onInjectConsumed}
         conversationId={conversationId}
         placeholder={
-          isConnecting
-            ? t("connecting")
-            : isPrompting
-              ? t("agentResponding", { agent: agentName ?? "Agent" })
-              : t("sendMessage")
+          isWaitingForSubagents
+            ? t("waitingForSubagents")
+            : isConnecting
+              ? t("connecting")
+              : isPrompting
+                ? t("agentResponding", { agent: agentName ?? "Agent" })
+                : t("sendMessage")
         }
         // The floor goes through `tall`, not through a `min-h-*` here: the box
         // and its editable area carry two halves of the same number, and only
@@ -273,6 +374,11 @@ export const ChatInput = memo(function ChatInput({
         tall={tall}
         className="max-h-60"
       />
+      {isWaitingForSubagents ? (
+        <p className="mt-1 text-xs text-muted-foreground">
+          {t("waitingForSubagentsHint")}
+        </p>
+      ) : null}
     </div>
   )
 })

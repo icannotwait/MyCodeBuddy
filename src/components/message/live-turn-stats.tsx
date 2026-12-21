@@ -1,28 +1,72 @@
 "use client"
 
-import { useEffect, useMemo, useState, type ReactNode } from "react"
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react"
 import { useLocale, useTranslations } from "next-intl"
 import type {
   LiveContentBlock,
   LiveMessage,
 } from "@/contexts/acp-connections-context"
 import { inferLiveToolName } from "@/lib/tool-call-normalization"
-import { formatElapsedLabel } from "@/lib/format-elapsed"
+import { tryParseJsonForOwner } from "@/lib/try-parse-json"
+import {
+  formatElapsedLabel,
+  type ElapsedUnitTranslator,
+} from "@/lib/format-elapsed"
 import {
   countUnifiedDiffLineChanges,
   estimateChangedLineStats,
 } from "@/lib/line-change-stats"
 import { FilePenLine, Plane, Timer } from "lucide-react"
-import { useTokenOutputSpeed } from "@/hooks/use-token-output-speed"
+import type { AgentType } from "@/lib/types"
+import { AgentIcon } from "@/components/agent-icon"
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/components/ui/tooltip"
+import {
+  EMPTY_REQUEST_USAGE,
+  supportsRequestUsageDisplay,
+} from "@/lib/request-usage-speed"
+import type { RequestUsageSnapshot } from "@/lib/request-usage-speed"
+import {
+  getPublishedRequestUsage,
+  subscribeRequestUsage,
+} from "@/lib/request-usage-live"
+import { cn } from "@/lib/utils"
+
+export type LiveTurnStatusMode = "auto" | "waiting_for_subagents"
+
+/** Live tok/s and generation-share are unfinished. Set true to show them. */
+export const LIVE_TURN_REQUEST_USAGE_VISIBLE = false
 
 interface LiveTurnStatsProps {
-  /** The running turn; `null` once it has ended while `trailing` still has
-   *  something to say (work the turn left running). */
+  /** Running turn. `null` when the turn ended but `trailing` still has a chip. */
   message: LiveMessage | null
-  /** Drawn after the figures, at the row's end — the "N running" chip. */
+  /**
+   * Set by the bottom banner. When omitted, the row is figures only (time,
+   * edits, trailing chip) — the transcript already says what the agent is doing.
+   */
+  agentType?: AgentType
+  conversationId?: number
+  isStreaming?: boolean
+  /**
+   * `waiting_for_subagents` replaces the thinking/streaming label while keeping
+   * the same elapsed / edit / tool-call layout for the bottom banner.
+   */
+  statusMode?: LiveTurnStatusMode
+  /** Drawn after the figures — the "N running" chip. */
   trailing?: ReactNode
-  /** Suspend the elapsed clock and token-speed sampler while the surface is
-   *  hidden (background tab, covered workspace, or minimized window). */
+  /** Suspend the elapsed clock while the surface is hidden. */
   paused?: boolean
 }
 
@@ -33,6 +77,12 @@ interface LineChangeStats {
 
 interface LiveEditStats extends LineChangeStats {
   files: number
+}
+
+const EMPTY_EDIT_STATS: LiveEditStats = {
+  files: 0,
+  additions: 0,
+  deletions: 0,
 }
 
 function formatCompactInt(n: number, formatter: Intl.NumberFormat): string {
@@ -46,14 +96,11 @@ function asObject(value: unknown): Record<string, unknown> | null {
 }
 
 function parseInputObject(
-  input: string | null
+  input: string | null,
+  owner: object
 ): Record<string, unknown> | null {
   if (!input) return null
-  try {
-    return asObject(JSON.parse(input))
-  } catch {
-    return null
-  }
+  return tryParseJsonForOwner(owner, input)
 }
 
 function unescapeInlineEscapes(text: string): string {
@@ -250,11 +297,13 @@ function computeBlockEditContribution(
   block: LiveContentBlock
 ): BlockEditContribution | null {
   if (block.type !== "tool_call") return null
+  const owner = block.info
   const toolName = inferLiveToolName({
     title: block.info.title,
     kind: block.info.kind,
     rawInput: block.info.raw_input,
     meta: block.info.meta,
+    owner,
   })
   if (toolName !== "edit" && toolName !== "write" && toolName !== "apply_patch")
     return null
@@ -263,7 +312,7 @@ function computeBlockEditContribution(
   let additions = 0
   let deletions = 0
 
-  const parsed = parseInputObject(block.info.raw_input)
+  const parsed = parseInputObject(block.info.raw_input, owner)
   for (const path of collectParsedPaths(parsed)) files.add(path)
 
   if (toolName === "apply_patch") {
@@ -310,54 +359,241 @@ export function extractLiveEditStats(message: LiveMessage): LiveEditStats {
   return { files: files.size, additions, deletions }
 }
 
-/**
- * The live activity row above the composer: the running turn's figures — how
- * long the turn has run, the files it has changed and how fast it is writing —
- * then whatever `trailing` adds (the "N running" chip), which can outlast the
- * turn. That the agent is at work, and at what — thinking, running a step,
- * writing — the transcript's own timeline says ("Working" on the reply's
- * header, a shimmer on the step, a turning ring at the foot of its rail), so
- * this row carries neither a word for it nor a pulsing mark.
- *
- * Narrow, the row sheds the edit figures first, then the speed; the time and
- * the trailing chip stay.
- */
-export function LiveTurnStats({
-  message,
-  trailing,
-  paused = false,
-}: LiveTurnStatsProps) {
+interface DisplayedUsage {
+  tps: number
+  generationMs: number
+}
+
+interface UsageTransition {
+  startedAt: number
+  start: DisplayedUsage
+  target: DisplayedUsage
+}
+
+const ZERO_DISPLAYED_USAGE: DisplayedUsage = { tps: 0, generationMs: 0 }
+const USAGE_TRANSITION_MS = 5_000
+const USAGE_TICK_MS = 33
+
+function easeOutCubic(progress: number): number {
+  return 1 - Math.pow(1 - progress, 3)
+}
+
+function interpolateUsage(
+  transition: UsageTransition,
+  now: number
+): DisplayedUsage {
+  const progress = Math.min(
+    1,
+    Math.max(0, (now - transition.startedAt) / USAGE_TRANSITION_MS)
+  )
+  const eased = easeOutCubic(progress)
+  return {
+    tps:
+      transition.start.tps +
+      (transition.target.tps - transition.start.tps) * eased,
+    generationMs:
+      transition.start.generationMs +
+      (transition.target.generationMs - transition.start.generationMs) * eased,
+  }
+}
+
+function useAnimatedRequestUsage(
+  conversationId: number | null | undefined,
+  enabled: boolean,
+  snapshot: RequestUsageSnapshot
+): DisplayedUsage {
+  const [displayed, setDisplayed] = useState(ZERO_DISPLAYED_USAGE)
+  const displayedRef = useRef(displayed)
+  const transitionRef = useRef<UsageTransition | null>(null)
+  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const conversationRef = useRef(conversationId)
+
+  useLayoutEffect(() => {
+    const clearTargetInterval = () => {
+      if (intervalRef.current !== null) {
+        clearInterval(intervalRef.current)
+        intervalRef.current = null
+      }
+    }
+    const commit = (value: DisplayedUsage) => {
+      displayedRef.current = value
+      setDisplayed(value)
+    }
+    const changedConversation = conversationRef.current !== conversationId
+    conversationRef.current = conversationId
+    const validTarget =
+      enabled &&
+      snapshot.sampleCount > 0 &&
+      Number.isFinite(snapshot.tps) &&
+      snapshot.tps > 0 &&
+      Number.isFinite(snapshot.generationMs) &&
+      snapshot.generationMs > 0
+
+    if (!validTarget) {
+      clearTargetInterval()
+      transitionRef.current = null
+      commit(ZERO_DISPLAYED_USAGE)
+      return clearTargetInterval
+    }
+
+    const now = performance.now()
+    const start = changedConversation
+      ? ZERO_DISPLAYED_USAGE
+      : transitionRef.current
+        ? interpolateUsage(transitionRef.current, now)
+        : displayedRef.current
+    clearTargetInterval()
+    commit(start)
+    transitionRef.current = {
+      startedAt: now,
+      start,
+      target: {
+        tps: snapshot.tps,
+        generationMs: snapshot.generationMs,
+      },
+    }
+    intervalRef.current = setInterval(() => {
+      const transition = transitionRef.current
+      if (!transition) return
+      const tickNow = performance.now()
+      if (tickNow - transition.startedAt >= USAGE_TRANSITION_MS) {
+        clearTargetInterval()
+        transitionRef.current = null
+        commit(transition.target)
+        return
+      }
+      commit(interpolateUsage(transition, tickNow))
+    }, USAGE_TICK_MS)
+
+    return clearTargetInterval
+  }, [
+    conversationId,
+    enabled,
+    snapshot.generationMs,
+    snapshot.sampleCount,
+    snapshot.tps,
+  ])
+
+  return displayed
+}
+
+function isVisibleTps(tps: number): boolean {
+  return Number.isFinite(tps) && tps > 0 && tps.toFixed(1) !== "0.0"
+}
+
+function generationSharePercent(
+  generationMs: number,
+  elapsedMs: number
+): number {
+  if (
+    !Number.isFinite(generationMs) ||
+    generationMs <= 0 ||
+    !Number.isFinite(elapsedMs) ||
+    elapsedMs <= 0
+  ) {
+    return 0
+  }
+  return Math.min(100, Math.round((generationMs / elapsedMs) * 100))
+}
+
+function isVisibleGeneration(
+  generationMs: number,
+  elapsedMs: number,
+  t: ElapsedUnitTranslator
+): boolean {
+  if (!Number.isFinite(generationMs) || generationMs <= 0) return false
+  if (formatElapsedLabel(generationMs, t) === formatElapsedLabel(0, t)) {
+    return false
+  }
+  return generationSharePercent(generationMs, elapsedMs) > 0
+}
+
+function ApproximationMarker({
+  label,
+  tooltip,
+}: {
+  label: string
+  tooltip: string
+}) {
+  const [open, setOpen] = useState(false)
   return (
-    <div className="@container/turnstats shrink-0">
-      <div className="flex min-h-8 flex-wrap items-center justify-center gap-x-3 gap-y-1 px-4 py-1 text-xs leading-none text-muted-foreground">
-        {/* Keyed by its turn: a turn that starts while the last one's figures
-            are still on screen gets figures of its own, its clock from zero. */}
-        {message && (
-          <LiveTurnFigures key={message.id} message={message} paused={paused} />
-        )}
-        {message && trailing ? (
-          <span className="text-border leading-none">|</span>
-        ) : null}
-        {trailing}
-      </div>
-    </div>
+    <Tooltip open={open} onOpenChange={setOpen}>
+      <TooltipTrigger asChild>
+        <button
+          type="button"
+          aria-label={label}
+          className="shrink-0 cursor-help text-foreground/80 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          onClick={() => setOpen((value) => !value)}
+        >
+          ≈
+        </button>
+      </TooltipTrigger>
+      <TooltipContent side="top">{tooltip}</TooltipContent>
+    </Tooltip>
   )
 }
 
-function LiveTurnFigures({
+export function LiveTurnStats({
   message,
-  paused,
-}: {
-  message: LiveMessage
-  paused: boolean
-}) {
+  agentType,
+  conversationId,
+  isStreaming = true,
+  statusMode = "auto",
+  trailing = null,
+  paused = false,
+}: LiveTurnStatsProps) {
   const locale = useLocale()
   const t = useTranslations("Folder.chat.liveTurnStats")
-  const [elapsedSeconds, setElapsedSeconds] = useState(() =>
-    Math.max(0, Math.floor((Date.now() - message.startedAt) / 1_000))
+  const startedAt = message?.startedAt ?? 0
+  const [elapsed, setElapsed] = useState(() =>
+    message ? Date.now() - message.startedAt : 0
   )
-  const editStats = useMemo(() => extractLiveEditStats(message), [message])
-  const tps = useTokenOutputSpeed(message, paused)
+  const editStats = useMemo(
+    () => (message ? extractLiveEditStats(message) : EMPTY_EDIT_STATS),
+    [message]
+  )
+  const showUsage =
+    LIVE_TURN_REQUEST_USAGE_VISIBLE &&
+    agentType != null &&
+    supportsRequestUsageDisplay(agentType)
+  const usageSnap = useSyncExternalStore(
+    subscribeRequestUsage,
+    () =>
+      conversationId != null
+        ? getPublishedRequestUsage(conversationId)
+        : EMPTY_REQUEST_USAGE,
+    () => EMPTY_REQUEST_USAGE
+  )
+  const displayedUsage = useAnimatedRequestUsage(
+    conversationId,
+    showUsage,
+    usageSnap
+  )
+  const tpsLabel = displayedUsage.tps.toFixed(1)
+  const validTps = isVisibleTps(displayedUsage.tps)
+  // Keep the slots in the row only when a real target exists (covers the
+  // 5s tween from 0). Empty/invalid snapshots must collapse — previously
+  // `invisible` plus leftover rem boxes sat to the right of a justify-center
+  // row, so "streaming | 26s" looked left of center and "tok/s ≈" had a
+  // trailing gap.
+  const reserveTps =
+    showUsage && usageSnap.sampleCount > 0 && isVisibleTps(usageSnap.tps)
+  const generationShare = generationSharePercent(
+    displayedUsage.generationMs,
+    elapsed
+  )
+  const generationLabel = isVisibleGeneration(
+    displayedUsage.generationMs,
+    elapsed,
+    t
+  )
+    ? formatElapsedLabel(displayedUsage.generationMs, t)
+    : ""
+  const validGeneration = generationLabel !== ""
+  const reserveGeneration =
+    showUsage &&
+    usageSnap.sampleCount > 0 &&
+    isVisibleGeneration(usageSnap.generationMs, elapsed, t)
   const compactNumberFormatter = useMemo(
     () =>
       new Intl.NumberFormat(locale, {
@@ -370,9 +606,7 @@ function LiveTurnFigures({
   useEffect(() => {
     if (paused) return
     const tick = () => {
-      setElapsedSeconds(
-        Math.max(0, Math.floor((Date.now() - message.startedAt) / 1_000))
-      )
+      setElapsed(message ? Date.now() - startedAt : 0)
     }
     const resumeTimer = setTimeout(tick, 0)
     const timer = setInterval(tick, 1_000)
@@ -380,50 +614,156 @@ function LiveTurnFigures({
       clearTimeout(resumeTimer)
       clearInterval(timer)
     }
-  }, [message.startedAt, paused])
+  }, [message, paused, startedAt])
 
-  const elapsedLabel = formatElapsedLabel(elapsedSeconds * 1_000, t)
+  const hasThinkingBlock =
+    message?.content.some((b) => b.type === "thinking") ?? false
+
+  // Only active streams should show thinking/streaming state.
+  const lastBlock = message?.content[message.content.length - 1]
+  const isThinking =
+    statusMode === "auto" &&
+    isStreaming &&
+    hasThinkingBlock &&
+    message != null &&
+    message.content.length <= 1 &&
+    lastBlock?.type === "thinking"
+
+  const statusLabel =
+    statusMode === "waiting_for_subagents"
+      ? t("waitingForSubagents")
+      : isThinking
+        ? t("thinking")
+        : t("streaming")
+
+  const elapsedLabel = formatElapsedLabel(elapsed, t)
 
   return (
-    <>
-      <span className="inline-flex items-center gap-1 leading-none">
-        <Timer className="h-3 w-3 shrink-0" />
-        {elapsedLabel}
-      </span>
-      {editStats.files > 0 && (
-        <>
-          <span className="hidden text-border leading-none @[24rem]/turnstats:inline">
-            |
-          </span>
-          <span className="hidden items-center gap-1 leading-none @[24rem]/turnstats:inline-flex">
-            <FilePenLine className="h-3 w-3 shrink-0" />
-            {editStats.files}F +
-            {formatCompactInt(editStats.additions, compactNumberFormatter)}/-
-            {formatCompactInt(editStats.deletions, compactNumberFormatter)}
-          </span>
-        </>
-      )}
-      {tps != null && (
-        <>
-          <span className="hidden text-border leading-none @[30rem]/turnstats:inline">
-            |
-          </span>
-          {/* `tabular-nums` so the digits stop shimmering as the rate moves. */}
-          <span
-            className="hidden items-center gap-1 leading-none tabular-nums @[30rem]/turnstats:inline-flex"
-            title={t("outputSpeedTooltip")}
-          >
-            {/* Name hangs off the icon, matching `ComposerContextUsage` —
-                  `aria-label` on the bare wrapper span carries no role and
-                  isn't reliably exposed. */}
-            <Plane
-              aria-label={t("outputSpeedAria")}
-              className="h-3 w-3 shrink-0"
+    <div
+      className="@container/turnstats shrink-0"
+      data-testid="live-turn-stats"
+      data-status-mode={statusMode}
+    >
+      <div className="flex min-h-8 flex-wrap items-center justify-center gap-x-3 gap-y-1 px-4 py-1 text-xs leading-none text-muted-foreground">
+        {agentType ? (
+          <>
+            <AgentIcon
+              agentType={agentType}
+              className="h-3.5 w-3.5 animate-pulse"
             />
-            {tps.toFixed(1)} tok/s
-          </span>
-        </>
-      )}
-    </>
+            <span data-testid="live-turn-stats-status">{statusLabel}</span>
+            <span className="text-border leading-none">|</span>
+          </>
+        ) : null}
+        {message ? (
+          <>
+            <span className="inline-flex items-center gap-1 leading-none">
+              <Timer className="h-3 w-3 shrink-0" />
+              {elapsedLabel}
+            </span>
+            {editStats.files > 0 && (
+              <>
+                <span className="hidden text-border leading-none @[24rem]/turnstats:inline">
+                  |
+                </span>
+                <span className="hidden items-center gap-1 leading-none @[24rem]/turnstats:inline-flex">
+                  <FilePenLine className="h-3 w-3 shrink-0" />
+                  {editStats.files}F +
+                  {formatCompactInt(
+                    editStats.additions,
+                    compactNumberFormatter
+                  )}
+                  /-
+                  {formatCompactInt(
+                    editStats.deletions,
+                    compactNumberFormatter
+                  )}
+                </span>
+              </>
+            )}
+            {showUsage && (
+              <TooltipProvider delayDuration={0}>
+                <span
+                  className={cn(
+                    "hidden text-border leading-none",
+                    reserveTps && "@[30rem]/turnstats:inline",
+                    reserveTps && !validTps && "invisible"
+                  )}
+                >
+                  |
+                </span>
+                <span
+                  data-testid="output-speed-slot"
+                  className={cn(
+                    "hidden items-center gap-1 leading-none tabular-nums",
+                    reserveTps && "@[30rem]/turnstats:inline-flex",
+                    reserveTps && !validTps && "invisible"
+                  )}
+                  title={validTps ? t("outputSpeedTooltip") : undefined}
+                >
+                  {validTps && (
+                    <>
+                      <Plane
+                        aria-label={t("outputSpeedAria")}
+                        className="h-3 w-3 shrink-0"
+                      />
+                      <span>{tpsLabel} tok/s</span>
+                      {usageSnap.estimatedSampleCount > 0 && (
+                        <ApproximationMarker
+                          label={t("estimatedAria")}
+                          tooltip={t("estimatedTooltip")}
+                        />
+                      )}
+                    </>
+                  )}
+                </span>
+                <span
+                  className={cn(
+                    "hidden text-border leading-none",
+                    reserveGeneration && "@[36rem]/turnstats:inline",
+                    reserveGeneration && !validGeneration && "invisible"
+                  )}
+                >
+                  |
+                </span>
+                <span
+                  data-testid="generation-share-slot"
+                  className={cn(
+                    "hidden items-center gap-1 leading-none tabular-nums",
+                    reserveGeneration && "@[36rem]/turnstats:inline-flex",
+                    reserveGeneration && !validGeneration && "invisible"
+                  )}
+                  title={
+                    validGeneration
+                      ? t("generationShareTooltip", {
+                          generation: generationLabel,
+                          wall: formatElapsedLabel(elapsed, t),
+                          percent: generationShare,
+                        })
+                      : undefined
+                  }
+                >
+                  {validGeneration && (
+                    <>
+                      {generationLabel}
+                      <span className="text-muted-foreground/80">
+                        ({generationShare}%)
+                      </span>
+                      {usageSnap.estimatedSampleCount > 0 && (
+                        <ApproximationMarker
+                          label={t("estimatedAria")}
+                          tooltip={t("estimatedTooltip")}
+                        />
+                      )}
+                    </>
+                  )}
+                </span>
+              </TooltipProvider>
+            )}
+          </>
+        ) : null}
+        {trailing}
+      </div>
+    </div>
   )
 }

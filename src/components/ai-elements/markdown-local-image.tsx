@@ -6,6 +6,7 @@ import {
   useEffect,
   useMemo,
   useState,
+  type ComponentProps,
   type ReactNode,
 } from "react"
 import type { Components } from "streamdown"
@@ -192,6 +193,21 @@ function LocalMarkdownImage({
   )
 }
 
+type ForgeSpanRenderer = (
+  props: ComponentProps<"span"> & { node?: unknown }
+) => ReactNode
+
+// Forge upload images ride the same `span` node. The app span stays
+// authoritative (callers must not replace it); Forge registers its renderer
+// here so a `data-codeg-forge-image` span still becomes an upload image.
+let forgeImageSpan: ForgeSpanRenderer | null = null
+
+export function setForgeImageSpanRenderer(
+  render: ForgeSpanRenderer | null
+): void {
+  forgeImageSpan = render
+}
+
 /**
  * The `<img>` attributes for a local image shown from the bytes read for it:
  * the picture comes from `srcSet`, and `src` keeps a Markdown destination
@@ -222,6 +238,7 @@ function pathAsDestination(path: string): string {
 
 /** A local image's element (`remarkLocalImages`), drawn as the image. */
 function MarkdownLocalImage({
+  node: _node,
   children,
   ...props
 }: {
@@ -235,6 +252,12 @@ function MarkdownLocalImage({
   // author-written raw HTML — leave that element as the plain text it is
   // instead of decorating it with a broken-image icon.
   const source = props["data-codeg-local-image"]
+  const forgeSource = (props as { "data-codeg-forge-image"?: string })[
+    "data-codeg-forge-image"
+  ]
+  if (forgeSource && forgeImageSpan) {
+    return forgeImageSpan({ node: _node, children, ...props })
+  }
   if (source) {
     return (
       <LocalMarkdownImage
@@ -249,6 +272,16 @@ function MarkdownLocalImage({
 
 /** Local images only: a `<span>` is left to render as itself (see
  *  `LOCAL_IMAGE_TAG`). */
+export function MarkdownImageSpan(
+  props: ComponentProps<"span"> & {
+    node?: unknown
+    "data-codeg-local-image"?: string
+    "data-codeg-image-linked"?: string
+  }
+) {
+  return <MarkdownLocalImage {...props} />
+}
+
 export const markdownLocalImageComponents: Components = {
   [LOCAL_IMAGE_TAG]: MarkdownLocalImage as Components[string],
 }

@@ -5,6 +5,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -13,15 +14,33 @@ import {
 } from "react"
 import {
   isLiveTurnId,
+  selectDelegationActivities,
+  selectHistoricalTimelineTurns,
+  selectTimelineTurns,
   useConversationRuntimeActions,
   useConversationRuntimeStore,
 } from "@/stores/conversation-runtime-store"
+import { useStreamingPerformanceFlag } from "@/lib/acp/streaming-performance-config"
+import { recordFrontendTurnTrace } from "@/lib/acp/frontend-turn-trace"
+import { streamingPerfRecorder } from "@/lib/perf/streaming-perf-recorder"
+import {
+  useHasLiveTranscript,
+  useLiveTranscriptConversation,
+  type LiveTranscriptSnapshot,
+} from "@/stores/live-transcript-store"
+import type {
+  LiveContentBlock,
+  LiveMessage,
+} from "@/contexts/acp-connections-context"
+import { useAgentThinkingVisibility } from "@/hooks/use-acp-agents"
 import { useOverlayHostHidden } from "@/components/ui/overlay-host-hidden"
 import { useOptionalAuxPanelContext } from "@/contexts/aux-panel-context"
 import { useOptionalWorkbenchRoute } from "@/contexts/workbench-route-context"
-import { useVisibleRuntimeSession } from "@/hooks/use-visible-runtime-session"
 import { useDocumentVisible } from "@/lib/document-visibility"
 import { isWindowedDetail } from "@/lib/turn-window"
+import { GrokConversationProvider } from "@/components/ai-elements/grok-session-image-context"
+import { ContentPartsRendererOptionsProvider } from "./content-parts-renderer"
+import { LiveTranscriptRow } from "./live-transcript-row"
 import { CompletedTurnContent } from "./completed-turn-content"
 import { ContextCompactionCard } from "./context-compaction-card"
 import { CollapsibleUserMessage } from "./collapsible-user-message"
@@ -68,13 +87,16 @@ import {
   getLatestPlanEntries,
 } from "@/components/chat/agent-plan-overlay"
 import { SubAgentOverlay } from "@/components/chat/sub-agent-overlay"
+import {
+  inferLiveToolName,
+  normalizeToolName,
+} from "@/lib/tool-call-normalization"
 import { SessionViewerHost } from "@/components/message/session-viewer-host"
 import {
   ExtensionSurfaceVisibleProvider,
   ExtensionTimelineItems,
 } from "@/components/extensions/mounts/timeline-items"
 import { useExtensionUiEnabled } from "@/components/extensions/use-extension-ui"
-import { normalizeToolName } from "@/lib/tool-call-normalization"
 import { parseResumeTaskId } from "@/lib/codeg-mcp-tool"
 import {
   isCodeModeDelegationCall,
@@ -83,6 +105,17 @@ import {
   parseDelegateTaskId,
 } from "@/lib/delegation-card"
 import type { DelegationCardSource } from "@/hooks/use-delegation-card-model"
+import { useDurableDelegationSources } from "@/hooks/use-durable-delegation-sources"
+import { mergeDelegationSourceLayers } from "@/lib/delegation-overlay-history"
+import {
+  dedupeDelegationActivities,
+  deriveNativeActivitiesFromToolCalls,
+} from "@/lib/delegation-activity"
+import { projectDelegationTranscript } from "@/lib/delegation-transcript-projection"
+import { filterCodexCompactionAdvisoryParts } from "@/lib/codex-compaction-advisory"
+import { filterConversationInterruptedParts } from "@/lib/delegation-conversation-interrupted"
+import type { DelegationActivityView } from "@/lib/types"
+import { projectNativeActivitiesFromTranscript } from "@/lib/acp/live-transcript-projector"
 import {
   collectDelegationStatusTasks,
   createDelegationStatusIndexer,
@@ -100,7 +133,9 @@ import {
 import {
   AlertCircle,
   CheckIcon,
+  CircleStop,
   CopyIcon,
+  History,
   Loader2,
   PencilIcon,
   Plus,
@@ -118,11 +153,13 @@ import {
 import type {
   AgentType,
   AsyncTaskRecord,
+  AutonomousTurnOrigin,
   AvailableCommandInfo,
   BackgroundOutstandingTask,
   ConnectionStatus,
   MessageTurn,
   PlanEntryInfo,
+  TurnOutcome,
 } from "@/lib/types"
 import {
   collectLiveRuns,
@@ -141,6 +178,7 @@ import {
 import { SelectionActionBubble } from "@/components/message/selection-action-bubble"
 import type { MessageNavEntry } from "@/components/message/conversation-message-nav"
 import type { MessageScrollContextValue } from "@/components/message/message-scroll-context"
+import { InitialHistoryScrollController } from "./initial-history-scroll-controller"
 import {
   buildMessageNavEntries,
   type LoadedMessageSubAgents,
@@ -172,20 +210,12 @@ interface MessageListViewProps {
    * The slash commands this transcript's agent advertises right now (the same
    * list behind the composer's `/` menu). A bare `/word` in a sent user message
    * is shown as a command badge only when it names one of these (or, for Codex,
-   * one of its `$` skills).
-   *
-   * `null`/`undefined` while the agent has not advertised (no connection, or
-   * one still coming up): the transcript then badges what this agent last
-   * advertised in this folder, and no command if it never has. `[]` is an
-   * answer, not that gap: the agent offers no commands, so only Codex's disk
-   * skills can badge.
-   *
-   * Required, though it may be null: a surface that left it out would badge
-   * from whatever this agent last advertised in the folder, on any
-   * connection, instead of from its own connection's list, so every surface
-   * mounting a transcript must decide.
+   * one of its `$` skills). `null`/`undefined` while the agent has not
+   * advertised; `[]` is an answer (no commands). Required, though it may be
+   * null, so every surface mounting a transcript must decide.
    */
-  availableCommands: readonly AvailableCommandInfo[] | null | undefined
+  availableCommands?: readonly AvailableCommandInfo[] | null | undefined
+  workspaceRootPath?: string | null
   connStatus?: ConnectionStatus | null
   isActive?: boolean
   /** Whether the mounted transcript is shown, including unfocused tiles. */
@@ -202,6 +232,8 @@ interface MessageListViewProps {
    * Reload / New session actions), since the agent can't continue the thread.
    */
   acpLoadError?: string | null
+  /** Stable backend code for the ACP load failure. */
+  acpLoadErrorCode?: string | null
   hideEmptyState?: boolean
   onReload?: () => void
   onNewSession?: () => void
@@ -214,6 +246,23 @@ interface MessageListViewProps {
    * keeps the plan and sub-agent chips in the transcript's top inline-start
    * corner, with no navigator.
    */
+  showMessageNav?: boolean
+  /** Immutable mount-time eligibility supplied by the owning conversation view. */
+  initialHistoryScrollEligible?: boolean
+  /** True only after a persisted detail payload has loaded successfully. */
+  historyLoadComplete?: boolean
+  /** Optional durable child turn id to reveal after the transcript loads. */
+  focusTurnAnchor?: string | null
+  /**
+   * Parent continuation owns admission while subagents run (suspend + join).
+   * When set, the bottom LiveTurnStats banner swaps the streaming label for
+   * "waiting for subagents" while keeping elapsed / files / tool metrics.
+   * Value is `armed_at` epoch ms for timer fallback when no latched live
+   * message remains.
+   */
+  waitingForSubagentsArmedAtMs?: number | null
+  onResumeRoot?: () => void | Promise<void>
+  onOpenRootConversation?: (conversationId: number) => void | Promise<void>
   insightsInSidebar?: boolean
   /**
    * Optional phase label for a user turn (work-task transcripts label each
@@ -301,22 +350,89 @@ export interface LiveRunsSource {
   agentName?: string
 }
 
+export function canReloadSessionLoadError(
+  code: string | null | undefined
+): boolean {
+  return code !== "legacy_cli_session"
+}
+
+function resolvableForkTurnId(
+  turn: MessageTurn | undefined,
+  agentType: AgentType
+): string | undefined {
+  if (!turn || turn.role !== "assistant") return undefined
+  const turnId = (
+    turn.source_turn_id ?? (!turn.id.startsWith("live-") ? turn.id : undefined)
+  )?.trim()
+  if (!turnId || turnId.startsWith("live-")) return undefined
+  const hasText = turn.blocks.some(
+    (block) => block.type === "text" && block.text.trim().length > 0
+  )
+  const hasAgentMessageId = Boolean(turn.agent_message_id?.trim())
+  if (agentType === "claude_code" && hasAgentMessageId) return turnId
+  if (agentType === "codex" && hasText) return turnId
+  if (agentType === "deepseek" && (hasAgentMessageId || hasText)) return turnId
+  return undefined
+}
+
+type AutolinkableTextPart = Extract<AdaptedContentPart, { type: "text" }>
+
+const EMPTY_AUTOLINKABLE_TEXT_PARTS: ReadonlySet<AutolinkableTextPart> =
+  new Set()
+
 export interface ResolvedMessageGroup {
   id: string
   role: "user" | "assistant" | "system"
   parts: AdaptedContentPart[]
   resources: UserResourceDisplay[]
   images: UserImageDisplay[]
+  /**
+   * Top-level adapted text parts from source-role `assistant` messages only.
+   * Object-identity membership gates local-path autolinking; tool text that
+   * is display-normalized to assistant is intentionally excluded.
+   */
+  autolinkableTextParts: ReadonlySet<AutolinkableTextPart>
+  /**
+   * Top-level text identities whose original adapted/source role was
+   * `assistant`. Kept separate from the display role because source `tool`
+   * turns are rendered in assistant bubbles and can be merged into them.
+   */
+  grokSessionImageTextParts: ReadonlySet<AutolinkableTextPart>
   usage?: import("@/lib/types").TurnUsage | null
   duration_ms?: number | null
+  generation_ms?: number | null
+  generation_tokens?: number | null
   model?: string | null
   models?: string[]
+  reasoning_effort?: string | null
+  reasoning_efforts?: string[]
   /**
    * Wall-clock completion time supplied by the Rust parser. For merged
    * sub-turns this is the latest non-null completion across the run — the
    * post-turn metadata patch may sit on any sub-turn, not just the last.
    */
   completed_at?: string | null
+  /**
+   * Terminal turn outcome for interruption footers. For merged assistant runs
+   * this is the last non-null outcome across the run.
+   */
+  outcome?: TurnOutcome | null
+  /**
+   * Provider-stamped autonomous origin. Present only on background
+   * continuations; origin-only updates must produce a new group so memoized
+   * assistant rows re-render the marker.
+   */
+  autonomous_origin?: AutonomousTurnOrigin | null
+}
+
+function topLevelAssistantTextParts(
+  message: AdaptedMessage
+): ReadonlySet<AutolinkableTextPart> {
+  if (message.role !== "assistant") return EMPTY_AUTOLINKABLE_TEXT_PARTS
+  const parts = message.content.filter(
+    (part): part is AutolinkableTextPart => part.type === "text"
+  )
+  return parts.length > 0 ? new Set(parts) : EMPTY_AUTOLINKABLE_TEXT_PARTS
 }
 
 export type ThreadRenderItem =
@@ -541,7 +657,7 @@ export function advanceReplyFold(
 const getThreadItemKey = (item: ThreadRenderItem) => item.key
 
 // Stable empty reference so the SubAgentOverlay memo can bail out when there
-// are no delegations in the last reply.
+// are no delegations in the conversation.
 const EMPTY_DELEGATIONS: DelegationCardSource[] = []
 
 // Stable empty reference so the navigator memo / equality checks don't churn
@@ -643,6 +759,20 @@ function collectDelegationSources(
           meta: part.meta ?? null,
         })
       }
+    } else if (part.type === "delegation-work-unit") {
+      collectDelegationSources(
+        part.sources,
+        out,
+        parentConversationId,
+        seenTaskIds
+      )
+    } else if (part.type === "tool-group") {
+      collectDelegationSources(
+        part.items,
+        out,
+        parentConversationId,
+        seenTaskIds
+      )
     } else if (part.type === "goal-run") {
       collectDelegationSources(
         part.items,
@@ -839,11 +969,12 @@ export function currentNavTurnIdAt(
   return earlierRoundTurnId
 }
 
-function extractTextFromParts(parts: AdaptedContentPart[]): string {
+export function extractTextFromParts(parts: AdaptedContentPart[]): string {
   return parts
-    .flatMap((p): string[] => {
-      if (p.type === "text") return [p.text]
-      if (p.type === "goal-run") return [extractTextFromParts(p.items)]
+    .flatMap((part): string[] => {
+      if (part.type === "text") return [part.text]
+      if (part.type === "reasoning") return [part.content]
+      if (part.type === "goal-run") return [extractTextFromParts(part.items)]
       return []
     })
     .filter((text) => text.length > 0)
@@ -851,6 +982,44 @@ function extractTextFromParts(parts: AdaptedContentPart[]): string {
 }
 
 type AssistantTurnItem = Extract<ThreadRenderItem, { kind: "turn" }>
+
+function normalizeAutonomousOrigin(
+  origin: AutonomousTurnOrigin | null | undefined
+): AutonomousTurnOrigin | null {
+  return origin ?? null
+}
+
+/** Stable episode key used as a merge boundary for autonomous assistant runs. */
+function autonomousEpisodeKey(turnId: string): string {
+  const grok = turnId.match(/^grok-autonomous:(.+):assistant:\d+$/)
+  if (grok) return `grok-autonomous:${grok[1]}`
+  const claudeOverlay = turnId.match(/^bg-(\d+)-\d+$/)
+  if (claudeOverlay) return `bg-${claudeOverlay[1]}`
+  return turnId
+}
+
+function assistantAutonomousIdentity(item: AssistantTurnItem): {
+  origin: AutonomousTurnOrigin | null
+  episode: string | null
+} {
+  const origin = normalizeAutonomousOrigin(
+    item.group.autonomous_origin ?? item.sourceTurns[0]?.autonomous_origin
+  )
+  return {
+    origin,
+    episode: origin ? autonomousEpisodeKey(item.group.id) : null,
+  }
+}
+
+function shouldFlushAutonomousAssistantRun(
+  prev: AssistantTurnItem,
+  next: AssistantTurnItem
+): boolean {
+  const left = assistantAutonomousIdentity(prev)
+  const right = assistantAutonomousIdentity(next)
+  if (left.origin !== right.origin) return true
+  return left.origin != null && left.episode !== right.episode
+}
 
 /**
  * Cache entry for one merged assistant run, keyed on the run's FIRST member
@@ -887,6 +1056,8 @@ function isEmptyTurnItem(item: ThreadRenderItem): boolean {
   if (g.parts.length > 0) return false
   if (g.resources.length > 0) return false
   if (g.images.length > 0) return false
+  // Outcome-only turns are grouping participants (footer must not be absorbed).
+  if (g.outcome) return false
   return true
 }
 
@@ -1069,6 +1240,10 @@ export function dedupeCompactionItems(
  * transparent and do not break the run — that handles cases where parsers
  * leave empty placeholder turns between tool exchanges.
  *
+ * Autonomous origin is a hard grouping boundary: a change in origin, or a
+ * change in autonomous episode id, flushes the buffer. Foreground assistants
+ * (neither side has origin) keep the current merge behavior.
+ *
  * Exported for tests.
  */
 export function mergeConsecutiveAssistantTurns(
@@ -1129,23 +1304,46 @@ export function mergeConsecutiveAssistantTurns(
       const last = buffer[buffer.length - 1]
       const first = buffer[0]
 
+      // Union source-assistant text identities across sub-turns so eligibility
+      // survives display-role merges (tool text identities stay out).
+      const mergedAutolinkableTextParts = new Set<AutolinkableTextPart>()
+      const mergedGrokSessionImageTextParts = new Set<AutolinkableTextPart>()
+      for (const item of buffer) {
+        for (const part of item.group.autolinkableTextParts) {
+          mergedAutolinkableTextParts.add(part)
+        }
+        for (const part of item.group.grokSessionImageTextParts) {
+          mergedGrokSessionImageTextParts.add(part)
+        }
+      }
+
       // Aggregate stats across the merged sub-turns so the post-stream
       // stats row reflects the whole assistant response, not just the
       // last sub-turn. Without this, multi-turn agents (Task tool, codex
       // agent loops, etc.) would visibly under-report tokens.
       let mergedUsage: import("@/lib/types").TurnUsage | null = null
       let mergedDuration: number | null = null
+      let mergedGenerationMs: number | null = null
+      let mergedGenerationTokens: number | null = null
       // Post-turn metadata may land on ANY sub-turn (Cursor's reparse patches
       // the FIRST local sub-turn when the parser emits fewer turns than the
       // live stream split into), so the merged completion time is the latest
       // non-null across the run — not whatever the last sub-turn happens to
       // carry.
       let mergedCompletedAt: string | null = null
+      // Last non-null outcome wins so a trailing outcome-only sub-turn places
+      // the interruption footer on the merged response group.
+      let mergedOutcome: TurnOutcome | null | undefined
       const seenModels = new Set<string>()
       const mergedModels: string[] = []
+      const seenReasoningEfforts = new Set<string>()
+      const mergedReasoningEfforts: string[] = []
       for (const it of buffer) {
         if (it.group.completed_at) {
           mergedCompletedAt = it.group.completed_at
+        }
+        if (it.group.outcome) {
+          mergedOutcome = it.group.outcome
         }
         const u = it.group.usage
         if (u) {
@@ -1167,9 +1365,22 @@ export function mergeConsecutiveAssistantTurns(
         if (typeof it.group.duration_ms === "number") {
           mergedDuration = (mergedDuration ?? 0) + it.group.duration_ms
         }
+        if (typeof it.group.generation_ms === "number") {
+          mergedGenerationMs =
+            (mergedGenerationMs ?? 0) + it.group.generation_ms
+        }
+        if (typeof it.group.generation_tokens === "number") {
+          mergedGenerationTokens =
+            (mergedGenerationTokens ?? 0) + it.group.generation_tokens
+        }
         if (it.group.model && !seenModels.has(it.group.model)) {
           seenModels.add(it.group.model)
           mergedModels.push(it.group.model)
+        }
+        const effort = it.group.reasoning_effort?.trim()
+        if (effort && !seenReasoningEfforts.has(effort)) {
+          seenReasoningEfforts.add(effort)
+          mergedReasoningEfforts.push(effort)
         }
       }
 
@@ -1187,12 +1398,31 @@ export function mergeConsecutiveAssistantTurns(
         group: {
           ...last.group,
           id: first.group.id,
+          autonomous_origin:
+            first.group.autonomous_origin ?? last.group.autonomous_origin,
           parts: mergedParts,
+          autolinkableTextParts:
+            mergedAutolinkableTextParts.size > 0
+              ? mergedAutolinkableTextParts
+              : EMPTY_AUTOLINKABLE_TEXT_PARTS,
+          grokSessionImageTextParts:
+            mergedGrokSessionImageTextParts.size > 0
+              ? mergedGrokSessionImageTextParts
+              : EMPTY_AUTOLINKABLE_TEXT_PARTS,
           usage: mergedUsage,
           duration_ms: mergedDuration,
+          generation_ms: mergedGenerationMs,
+          generation_tokens: mergedGenerationTokens,
           model: mergedModels[0] ?? last.group.model,
           models: mergedModels.length > 1 ? mergedModels : undefined,
+          reasoning_effort:
+            mergedReasoningEfforts[0] ?? last.group.reasoning_effort,
+          reasoning_efforts:
+            mergedReasoningEfforts.length > 1
+              ? mergedReasoningEfforts
+              : undefined,
           completed_at: mergedCompletedAt,
+          outcome: mergedOutcome,
         },
       }
       result.push(merged)
@@ -1218,6 +1448,11 @@ export function mergeConsecutiveAssistantTurns(
       if (buffer.length === 0) {
         for (const s of skipped) result.push(s)
         skipped.length = 0
+      } else if (
+        buffer[buffer.length - 1].phase !== item.phase ||
+        shouldFlushAutonomousAssistantRun(buffer[buffer.length - 1], item)
+      ) {
+        flush()
       }
       buffer.push(item)
       continue
@@ -1477,11 +1712,15 @@ export function isForkPointUnnamed(
 
 const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
   group,
+  parentConversationId,
   dimmed = false,
   showStats = true,
   previousUserIndex = null,
   isResponseComplete = true,
   sourceTurns,
+  renderKind = "historicalRow",
+  showThinking = true,
+  agentType,
   currentRound = false,
   roundOpen = true,
   onRoundOpenChange,
@@ -1496,11 +1735,15 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
   editDisabled = false,
 }: {
   group: ResolvedMessageGroup
+  parentConversationId?: number | null
   dimmed?: boolean
   showStats?: boolean
   previousUserIndex?: number | null
   isResponseComplete?: boolean
   sourceTurns?: MessageTurn[]
+  renderKind?: "historicalRow" | "liveRow"
+  showThinking?: boolean
+  agentType: AgentType
   currentRound?: boolean
   roundOpen?: boolean
   onRoundOpenChange?: (open: boolean) => void
@@ -1522,6 +1765,8 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
   /** A turn is in flight: the edit button greys out. */
   editDisabled?: boolean
 }) {
+  streamingPerfRecorder.countRender(renderKind)
+  const t = useTranslations("Folder.chat.messageList")
   // A message the user has just sent rises into the thread. Decided once, as
   // it mounts on its way (`dimmed`): the virtual list bringing a stored one
   // back never replays it.
@@ -1537,6 +1782,15 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
     return <CollapsibleSystemMessage parts={group.parts} />
   }
 
+  const hasBody =
+    group.parts.length > 0 ||
+    group.resources.length > 0 ||
+    group.images.length > 0
+  const showInterruptedFooter =
+    group.role === "assistant" && group.outcome?.status === "interrupted"
+  const grokSessionImagePhase =
+    agentType === "grok" ? (isResponseComplete ? "complete" : "live") : null
+  const forkTurnId = resolvableForkTurnId(sourceTurns?.at(-1), agentType)
   // The fork point is the group's LAST turn: forking is "up to and including
   // this reply", and a merged group ends where the reply does.
   const forkPoint = sourceTurns?.length
@@ -1555,67 +1809,105 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
   const canEdit = !!onEditUserTurn && editable && !dimmed && editTurn !== null
 
   return (
-    // Dimmed while the message is on its way (not yet stored); it brightens
-    // into place rather than at once.
     <div
       className={cn("transition-opacity duration-300", dimmed && "opacity-70")}
     >
-      <Message
-        from={group.role}
-        className={risesIn ? "chat-enter-rise" : undefined}
-        data-check-key={
-          checks && group.role === "assistant" && isResponseComplete
-            ? checkKey
-            : undefined
-        }
-      >
-        {group.role === "user" && group.images.length > 0 ? (
-          <UserImageAttachments images={group.images} className="self-end" />
-        ) : null}
-        {group.role === "user" && editing && editTurn && onEditUserTurn ? (
-          <UserMessageEditor
-            initialText={unescapeComposerText(
-              extractTextFromParts(group.parts)
-            )}
-            disabled={editDisabled}
-            onCancel={() => setEditing(false)}
-            onSubmit={async (text) => {
-              if (await onEditUserTurn(editTurn.id, text)) setEditing(false)
-            }}
-          />
-        ) : group.role === "user" ? (
-          <div className="group/user-msg flex w-fit ml-auto max-w-full items-start gap-1">
-            <UserMessageTaskButton parts={group.parts} />
-            {canEdit ? (
-              <UserMessageEditButton
-                disabled={editDisabled}
-                onClick={() => setEditing(true)}
-              />
-            ) : null}
-            <UserMessageCopyButton parts={group.parts} />
-            <MessageContent>
-              <CollapsibleUserMessage parts={group.parts} />
-            </MessageContent>
-          </div>
-        ) : (
-          <MessageContent>
-            <CompletedTurnContent
-              parts={group.parts}
-              durationMs={group.duration_ms}
-              completed={isResponseComplete}
-              currentRound={currentRound}
-              roundOpen={roundOpen}
-              onRoundOpenChange={onRoundOpenChange}
-              foldEpoch={foldEpoch}
+      {group.role === "assistant" && group.autonomous_origin ? (
+        <div
+          data-testid="background-continuation-marker"
+          className="mb-1.5 flex items-center gap-1.5 text-xs text-muted-foreground"
+        >
+          <History aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+          <span>{t("backgroundContinuation")}</span>
+        </div>
+      ) : null}
+      {/* Outcome-only turns keep the footer but suppress an empty bubble. */}
+      {hasBody || group.role === "user" ? (
+        <Message
+          from={group.role}
+          className={risesIn ? "chat-enter-rise" : undefined}
+          data-check-key={
+            checks && group.role === "assistant" && isResponseComplete
+              ? checkKey
+              : undefined
+          }
+        >
+          {group.role === "user" && group.images.length > 0 ? (
+            <UserImageAttachments images={group.images} className="self-end" />
+          ) : null}
+          {group.role === "user" && editing && editTurn && onEditUserTurn ? (
+            <UserMessageEditor
+              initialText={unescapeComposerText(
+                extractTextFromParts(group.parts)
+              )}
+              disabled={editDisabled}
+              onCancel={() => setEditing(false)}
+              onSubmit={async (text) => {
+                if (await onEditUserTurn(editTurn.id, text)) setEditing(false)
+              }}
             />
-          </MessageContent>
-        )}
-        {group.role === "user" && group.resources.length > 0 ? (
-          <UserResourceLinks resources={group.resources} className="self-end" />
-        ) : null}
-      </Message>
+          ) : group.role === "user" ? (
+            <div className="group/user-msg flex w-fit ml-auto max-w-full items-start gap-1">
+              <UserMessageTaskButton parts={group.parts} />
+              {canEdit ? (
+                <UserMessageEditButton
+                  disabled={editDisabled}
+                  onClick={() => setEditing(true)}
+                />
+              ) : null}
+              <UserMessageCopyButton parts={group.parts} />
+              <MessageContent>
+                <CollapsibleUserMessage
+                  parts={group.parts}
+                  parentConversationId={parentConversationId}
+                  showThinking={showThinking}
+                />
+              </MessageContent>
+            </div>
+          ) : (
+            <MessageContent>
+              <ContentPartsRendererOptionsProvider
+                value={{
+                  parentConversationId,
+                  autolinkLocalPathParts: isResponseComplete
+                    ? group.autolinkableTextParts
+                    : undefined,
+                  grokSessionImageTextParts: group.grokSessionImageTextParts,
+                  showThinking,
+                  grokSessionImagePhase,
+                }}
+              >
+                <CompletedTurnContent
+                  parts={group.parts}
+                  durationMs={group.duration_ms}
+                  completed={isResponseComplete}
+                  currentRound={currentRound}
+                  roundOpen={roundOpen}
+                  onRoundOpenChange={onRoundOpenChange}
+                  foldEpoch={foldEpoch}
+                />
+              </ContentPartsRendererOptionsProvider>
+            </MessageContent>
+          )}
+          {group.role === "user" && group.resources.length > 0 ? (
+            <UserResourceLinks
+              resources={group.resources}
+              className="self-end"
+            />
+          ) : null}
+        </Message>
+      ) : null}
       {checks && replyText ? (
         <CheckMarks text={replyText} askedOf={askedOf} />
+      ) : null}
+      {showInterruptedFooter ? (
+        <div
+          data-testid="response-interrupted-footer"
+          className="mt-2 -ms-[0.3125rem] flex items-center gap-1.5 text-xs text-muted-foreground"
+        >
+          <CircleStop aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+          <span>{t("responseInterrupted")}</span>
+        </div>
       ) : null}
       {showStats && group.role === "assistant" && sourceTurns && (
         <ReplyArtifacts
@@ -1627,8 +1919,13 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
         <TurnStats
           usage={group.usage}
           duration_ms={group.duration_ms}
+          generationMs={group.generation_ms}
+          generationTokens={group.generation_tokens}
+          agentType={agentType}
           model={group.model}
           models={group.models}
+          reasoningEffort={group.reasoning_effort}
+          reasoningEfforts={group.reasoning_efforts}
           previousUserIndex={previousUserIndex}
           isResponseComplete={isResponseComplete}
           // The row shows nothing until the reply is done; joining all of a
@@ -1638,18 +1935,19 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
           forkDisabled={forkDisabled || forkPointUnnamed}
           forkDisabledReason={forkPointUnnamed ? "unnamed" : "busy"}
           onForkFromHere={
-            // Gated on a settled turn — forking mid-stream would name a message
-            // the agent is still writing.
+            // Gated on a settled, agent-resolvable turn — forking mid-stream
+            // would name a message the agent is still writing, and an id the
+            // backend cannot resolve (live-*, unsupported agent, Claude
+            // without agent_message_id) would silently tail-fork.
             //
-            // `source_turn_id` first: a turn produced in THIS session is named
-            // `live-…`, which the backend cannot resolve against its own parse
-            // — sending it forked at the tail and produced a copy of the parent.
-            // The post-turn reparse backfills the parser's name; `id` is the
-            // right answer only for turns that came from the parser already,
-            // and for the newest reply, where the tail IS the fork point.
-            onForkFromTurn && isResponseComplete && forkPoint
+            // `forkPointUnnamed` still withholds a live-named reply that is
+            // not the thread tail, even if a parser id later appears.
+            onForkFromTurn &&
+            isResponseComplete &&
+            forkTurnId &&
+            !forkPointUnnamed
               ? () => {
-                  onForkFromTurn(forkPoint.source_turn_id ?? forkPoint.id)
+                  onForkFromTurn(forkTurnId)
                 }
               : undefined
           }
@@ -1698,6 +1996,15 @@ const PendingReply = memo(function PendingReply() {
     </div>
   )
 })
+
+function waitingPlaceholderLiveMessage(startedAtMs: number): LiveMessage {
+  return {
+    id: "waiting-for-subagents",
+    role: "assistant",
+    content: [],
+    startedAt: startedAtMs,
+  }
+}
 
 /**
  * The live activity row above the composer: the running turn's figures and the
@@ -1766,11 +2073,350 @@ const AutoScrollOnSend = memo(function AutoScrollOnSend({
   return null
 })
 
+/**
+ * Build a UI-only LiveMessage projection from the live transcript snapshot so
+ * plan/stats overlays can reuse existing components without MessageListView
+ * subscribing to live content (keeps historicalThread cold).
+ */
+function liveSnapshotToLiveMessage(snap: LiveTranscriptSnapshot): LiveMessage {
+  const content: LiveContentBlock[] = []
+  for (const id of snap.segmentIds) {
+    const segment = snap.segments.get(id)
+    if (!segment) continue
+    switch (segment.type) {
+      case "text":
+        content.push({ type: "text", text: segment.text })
+        break
+      case "thinking":
+        content.push({ type: "thinking", text: segment.text })
+        break
+      case "plan":
+        content.push({ type: "plan", entries: segment.entries })
+        break
+      case "tool":
+      case "generated-image": {
+        const tool = snap.tools.get(segment.toolCallId)
+        if (tool) content.push({ type: "tool_call", info: tool })
+        break
+      }
+    }
+  }
+  return {
+    id: snap.messageId,
+    role: "assistant",
+    content,
+    startedAt: snap.startedAt,
+  }
+}
+
+function extractLiveDelegationSources(
+  message: LiveMessage,
+  parentConversationId: number
+): DelegationCardSource[] {
+  const liveSources: DelegationCardSource[] = []
+  for (const block of message.content) {
+    if (block.type !== "tool_call") continue
+    const toolName = normalizeToolName(
+      inferLiveToolName({
+        title: block.info.title,
+        kind: block.info.kind,
+        rawInput: block.info.raw_input,
+        meta: block.info.meta,
+        owner: block.info,
+      })
+    )
+    if (!isDelegateToAgentToolName(toolName)) continue
+    const resolvedOutput =
+      block.info.raw_output_chunks.length > 0
+        ? block.info.raw_output_chunks.join("")
+        : block.info.content
+    liveSources.push({
+      parentToolUseId: block.info.tool_call_id,
+      parentConversationId,
+      input: block.info.raw_input ?? null,
+      output: resolvedOutput,
+      errorText:
+        block.info.status === "failed" ? (resolvedOutput ?? null) : null,
+      state:
+        block.info.status === "completed"
+          ? "output-available"
+          : block.info.status === "failed"
+            ? "output-error"
+            : "input-available",
+      meta: block.info.meta ?? null,
+    })
+  }
+  return liveSources
+}
+
+const EMPTY_ACTIVITIES: DelegationActivityView[] = []
+
+type RuntimeStoreState = ReturnType<typeof useConversationRuntimeStore.getState>
+
+/** Subscribe to the runtime store only while this transcript is live. */
+function usePausedConversationRuntimeStore<T>(
+  live: boolean,
+  selector: (state: RuntimeStoreState) => T
+): T {
+  const heldRef = useRef<{ value: T } | null>(null)
+  return useConversationRuntimeStore((state) => {
+    if (!live && heldRef.current) return heldRef.current.value
+    const value = selector(state)
+    heldRef.current = { value }
+    return value
+  })
+}
+
+/**
+ * Bottom live-turn banner. While streaming, tracks the live transcript.
+ * While waiting for subagents, keeps the same layout but swaps the status
+ * label; metrics come from the latched pre-suspend live message when
+ * available, otherwise a timer-only placeholder from `armed_at`.
+ */
+const LiveTurnStatsBanner = memo(function LiveTurnStatsBanner({
+  conversationId,
+  agentType,
+  isStreaming,
+  isWaitingForSubagents,
+  waitingArmedAtMs,
+}: {
+  conversationId: number
+  agentType: AgentType
+  isStreaming: boolean
+  isWaitingForSubagents: boolean
+  waitingArmedAtMs: number | null
+}) {
+  const snap = useLiveTranscriptConversation(conversationId)
+  const liveMessage = useMemo(
+    () => (snap ? liveSnapshotToLiveMessage(snap) : null),
+    [snap]
+  )
+  // Compatibility path may still publish session.liveMessage without incremental
+  // transcript; keep it as a latch source.
+  const runtimeLiveMessage = useConversationRuntimeStore(
+    (s) => s.byConversationId.get(conversationId)?.liveMessage ?? null
+  )
+  const activeLive = liveMessage ?? runtimeLiveMessage
+  const activeLiveId = activeLive?.id ?? null
+  const hasIncrementalLive = snap != null
+  const [latchedLive, setLatchedLive] = useState<LiveMessage | null>(null)
+  const tracedBannerRef = useRef<string | null>(null)
+  const paintedBannerRef = useRef<string | null>(null)
+  const bannerPaintFrameRef = useRef<number | null>(null)
+
+  useLayoutEffect(() => {
+    if (!isStreaming || !activeLiveId) {
+      if (bannerPaintFrameRef.current != null) {
+        cancelAnimationFrame(bannerPaintFrameRef.current)
+        bannerPaintFrameRef.current = null
+      }
+      return
+    }
+    const traceKey = `${conversationId}:${activeLiveId}`
+    const trace = {
+      conversationId,
+      liveMessageId: activeLiveId,
+      hasLiveTranscript: hasIncrementalLive,
+    }
+    if (tracedBannerRef.current !== traceKey) {
+      if (bannerPaintFrameRef.current != null) {
+        cancelAnimationFrame(bannerPaintFrameRef.current)
+        bannerPaintFrameRef.current = null
+      }
+      tracedBannerRef.current = traceKey
+      recordFrontendTurnTrace({ phase: "banner_commit", ...trace })
+    }
+    if (
+      paintedBannerRef.current === traceKey ||
+      bannerPaintFrameRef.current != null
+    ) {
+      return
+    }
+    bannerPaintFrameRef.current = requestAnimationFrame(() => {
+      paintedBannerRef.current = traceKey
+      recordFrontendTurnTrace({ phase: "banner_paint", ...trace })
+      bannerPaintFrameRef.current = null
+    })
+  }, [activeLiveId, conversationId, hasIncrementalLive, isStreaming])
+
+  useLayoutEffect(
+    () => () => {
+      if (bannerPaintFrameRef.current != null) {
+        cancelAnimationFrame(bannerPaintFrameRef.current)
+        bannerPaintFrameRef.current = null
+      }
+    },
+    []
+  )
+
+  useEffect(() => {
+    // Preserve the last live metrics when the runtime clears them before waiting.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    if (activeLive) setLatchedLive(activeLive)
+  }, [activeLive])
+
+  useEffect(() => {
+    if (!isWaitingForSubagents && !isStreaming) {
+      // Reset only after both live display modes have ended.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setLatchedLive(null)
+    }
+  }, [isWaitingForSubagents, isStreaming])
+
+  if (isWaitingForSubagents) {
+    const startedAt =
+      activeLive?.startedAt ?? latchedLive?.startedAt ?? waitingArmedAtMs
+    if (startedAt == null) return null
+    const message =
+      activeLive ?? latchedLive ?? waitingPlaceholderLiveMessage(startedAt)
+    return (
+      <LiveTurnStats
+        message={message}
+        agentType={agentType}
+        conversationId={conversationId}
+        isStreaming
+        statusMode="waiting_for_subagents"
+      />
+    )
+  }
+
+  if (isStreaming && activeLive) {
+    return (
+      <LiveTurnStats
+        message={activeLive}
+        agentType={agentType}
+        conversationId={conversationId}
+        isStreaming
+        statusMode="auto"
+      />
+    )
+  }
+
+  return null
+})
+
+/** Narrow-subscription plan overlay driven by live transcript segments. */
+const LiveAgentPlanOverlay = memo(function LiveAgentPlanOverlay({
+  conversationId,
+  entries,
+  planKey,
+  isStreaming,
+}: {
+  conversationId: number
+  entries: ReturnType<typeof extractLatestPlanEntriesFromMessages>
+  planKey: string | null
+  isStreaming: boolean
+}) {
+  const snap = useLiveTranscriptConversation(conversationId)
+  const message = useMemo(
+    () => (snap ? liveSnapshotToLiveMessage(snap) : null),
+    [snap]
+  )
+  return (
+    <AgentPlanOverlay
+      key={message?.id != null ? `plan-${message.id}` : (planKey ?? undefined)}
+      message={message}
+      entries={entries}
+      planKey={planKey}
+      defaultExpanded={false}
+      isStreaming={isStreaming}
+    />
+  )
+})
+
+/**
+ * Sub-agent overlay: full conversation history, with live-transcript rows
+ * preferred for the in-flight turn so status updates without waiting on
+ * historical adaptation. Native activity is derived alongside and never
+ * replaces original tool rendering.
+ */
+const LiveAwareSubAgentOverlay = memo(function LiveAwareSubAgentOverlay({
+  conversationId,
+  durableConversationId,
+  agentType,
+  isStreaming,
+  historicalDelegations,
+  historicalActivities,
+  historicalKey,
+  workspaceRootPath,
+  isActive,
+  onResumeRoot,
+  onOpenRootConversation,
+}: {
+  conversationId: number
+  durableConversationId: number
+  agentType: AgentType
+  isStreaming: boolean
+  historicalDelegations: DelegationCardSource[]
+  /**
+   * Store + full-session historical composition from the parent. Live
+   * projection always merges on top while streaming (never gated on store
+   * non-emptiness).
+   */
+  historicalActivities: DelegationActivityView[]
+  historicalKey: string
+  workspaceRootPath: string | null
+  isActive: boolean
+  onResumeRoot?: () => void | Promise<void>
+  onOpenRootConversation?: (conversationId: number) => void | Promise<void>
+}) {
+  const snap = useLiveTranscriptConversation(
+    isStreaming ? conversationId : null
+  )
+  const liveDelegations = useMemo(() => {
+    if (!snap || !isStreaming) return EMPTY_DELEGATIONS
+    return extractLiveDelegationSources(
+      liveSnapshotToLiveMessage(snap),
+      durableConversationId
+    )
+  }, [snap, isStreaming, durableConversationId])
+  // Always project live natives while streaming; merge/dedupe with the
+  // parent store+historical set (deterministic by task_id / precedence rules).
+  const liveActivities = useMemo(() => {
+    if (!snap || !isStreaming) return EMPTY_ACTIVITIES
+    return projectNativeActivitiesFromTranscript(snap, agentType)
+  }, [snap, isStreaming, agentType])
+  const activities = useMemo(() => {
+    if (liveActivities.length > 0) {
+      return dedupeDelegationActivities(historicalActivities, liveActivities)
+    }
+    return historicalActivities
+  }, [liveActivities, historicalActivities])
+  // Full-session historical rows + fresher live transcript rows for in-flight
+  // turns. Live wins on tool / child / task identity.
+  const delegations = useMemo(() => {
+    if (liveDelegations.length === 0) return historicalDelegations
+    return mergeDelegationSourceLayers(historicalDelegations, liveDelegations)
+  }, [historicalDelegations, liveDelegations])
+  // Conversation-scoped key so expand/collapse survives new turns and the
+  // live↔historical handoff (unlike a per-message key which remounts the panel).
+  const workflowGraph = useConversationRuntimeStore(
+    (s) => s.byConversationId.get(conversationId)?.detail?.workflow_graph
+  )
+
+  return (
+    <SubAgentOverlay
+      key={historicalKey}
+      delegations={delegations}
+      activities={activities}
+      overlayKey={historicalKey}
+      defaultExpanded
+      conversationId={durableConversationId}
+      workflowGraph={workflowGraph}
+      workspaceRootPath={workspaceRootPath}
+      isActive={isActive}
+      onResumeRoot={onResumeRoot}
+      onOpenRootConversation={onOpenRootConversation}
+    />
+  )
+})
+
 export function MessageListView({
   conversationId,
   imageRoot,
   agentType,
   availableCommands,
+  workspaceRootPath = null,
   connStatus,
   isActive = true,
   isVisible = true,
@@ -1778,9 +2424,17 @@ export function MessageListView({
   detailLoading = false,
   detailError = null,
   acpLoadError = null,
+  acpLoadErrorCode = null,
   hideEmptyState = false,
   onReload,
   onNewSession,
+  showMessageNav = true,
+  initialHistoryScrollEligible = false,
+  historyLoadComplete = false,
+  focusTurnAnchor = null,
+  waitingForSubagentsArmedAtMs = null,
+  onResumeRoot,
+  onOpenRootConversation,
   insightsInSidebar = false,
   userTurnHeader = null,
   userTurnFooter = null,
@@ -1792,25 +2446,12 @@ export function MessageListView({
   onEditUserTurn,
   liveRuns = null,
 }: MessageListViewProps) {
+  const isWaitingForSubagents =
+    waitingForSubagentsArmedAtMs != null &&
+    Number.isFinite(waitingForSubagentsArmedAtMs)
   const t = useTranslations("Folder.chat.messageList")
   const sharedT = useTranslations("Folder.chat.shared")
   const pageHandoffName = usePageHandoffName()
-  // A tab that opened as a draft keeps its virtual (negative) id after the
-  // row exists; the backend files a session's rejections under the row's.
-  const dbConversationId = useConversationRuntimeStore(
-    (s) => s.byConversationId.get(conversationId)?.dbConversationId ?? null
-  )
-  const turnAgent = useMemo(
-    () => ({
-      agentType,
-      conversationId:
-        dbConversationId ?? (conversationId > 0 ? conversationId : null),
-    }),
-    [agentType, conversationId, dbConversationId]
-  )
-  // Resolved once for the whole thread rather than per reply: the labels are a
-  // property of the agent, not of any one turn.
-  const modelLabel = useModelLabels(agentType)
   // Pause runtime store subscriptions while this transcript is off screen
   // (inactive tab, covered workspace route, or minimized window) so background
   // streaming sessions do not re-render hidden DOM trees. Keep feeding the
@@ -1834,10 +2475,112 @@ export function MessageListView({
   const surfaceVisible = documentVisible && isVisible && !hostHidden
   const runtimeLive =
     surfaceVisible || (documentVisible && isVisible && sessionDetailsShowing)
+  // A tab that opened as a draft keeps its virtual (negative) id after the
+  // row exists; the backend files a session's rejections under the row's.
+  const dbConversationId = usePausedConversationRuntimeStore(
+    runtimeLive,
+    (s) => s.byConversationId.get(conversationId)?.dbConversationId ?? null
+  )
+  const turnAgent = useMemo(
+    () => ({
+      agentType,
+      conversationId:
+        dbConversationId ?? (conversationId > 0 ? conversationId : null),
+    }),
+    [agentType, conversationId, dbConversationId]
+  )
+  // Resolved once for the whole thread rather than per reply: the labels are a
+  // property of the agent, not of any one turn.
+  const modelLabel = useModelLabels(agentType)
+  const durableConversationId = usePausedConversationRuntimeStore(
+    runtimeLive,
 
-  const { session, timelineTurns } = useVisibleRuntimeSession(
-    conversationId,
-    runtimeLive
+    useCallback(
+      (s) =>
+        s.byConversationId.get(conversationId)?.dbConversationId ??
+        conversationId,
+      [conversationId]
+    )
+  )
+  const persistedAgentType = usePausedConversationRuntimeStore(
+    runtimeLive,
+
+    useCallback(
+      (s) =>
+        s.byConversationId.get(conversationId)?.detail?.summary.agent_type ??
+        null,
+      [conversationId]
+    )
+  )
+  const grokConversationId =
+    agentType === "grok" &&
+    persistedAgentType === "grok" &&
+    durableConversationId > 0
+      ? durableConversationId
+      : null
+  const durableDelegationSources = useDurableDelegationSources(
+    durableConversationId
+  )
+  const useIncrementalLive = useStreamingPerformanceFlag(
+    "incremental_live_transcript"
+  )
+  const snapshotOmittedToolCalls = usePausedConversationRuntimeStore(
+    runtimeLive,
+
+    useCallback(
+      (s) => {
+        const live = s.byConversationId.get(conversationId)?.liveMessage
+        return Math.max(
+          live?.snapshotOmittedToolCalls ?? 0,
+          live?.snapshotOmittedLiveToolRefs ?? 0
+        )
+      },
+      [conversationId]
+    )
+  )
+  const showThinking = useAgentThinkingVisibility(agentType)
+  const historyWindow = usePausedConversationRuntimeStore(
+    runtimeLive,
+
+    useCallback(
+      (s) =>
+        s.byConversationId.get(conversationId)?.detail?.history_window ?? null,
+      [conversationId]
+    )
+  )
+  const detail = usePausedConversationRuntimeStore(
+    runtimeLive,
+
+    useCallback(
+      (s) => s.byConversationId.get(conversationId)?.detail ?? null,
+      [conversationId]
+    )
+  )
+  const detailHistoryLoadingOlder = usePausedConversationRuntimeStore(
+    runtimeLive,
+
+    useCallback(
+      (s) =>
+        s.byConversationId.get(conversationId)?.detailHistoryLoadingOlder ??
+        false,
+      [conversationId]
+    )
+  )
+  const loadOlderHistory = usePausedConversationRuntimeStore(
+    runtimeLive,
+
+    (s) => s.actions.loadOlderHistory
+  )
+  const onLoadOlderHistory = useCallback(() => {
+    loadOlderHistory(conversationId)
+  }, [conversationId, loadOlderHistory])
+  const imageFolderId = usePausedConversationRuntimeStore(
+    runtimeLive,
+
+    useCallback(
+      (s) => s.byConversationId.get(conversationId)?.detail?.summary.folder_id,
+      [conversationId]
+    )
   )
   // A held transcript takes everything that streamed meanwhile in the render
   // that reveals it. Snap the thread down to that growth instead of springing
@@ -1857,13 +2600,6 @@ export function MessageListView({
       cancelAnimationFrame(inner)
     }
   }, [runtimeLive, snapOnReveal])
-  const liveMessage = session?.liveMessage ?? null
-
-  // Reverse infinite scroll: older history exists above the loaded window
-  // (windowed detail with a non-zero offset). Legacy full responses never
-  // report an offset, so the loader row and near-top trigger stay off.
-  const detail = session?.detail ?? null
-  const imageFolderId = detail?.summary.folder_id
   const storedImageRoot = useAppWorkspaceStore(
     (s) =>
       s.allFolders.find((folder) => folder.id === imageFolderId)?.path ?? null
@@ -1872,21 +2608,22 @@ export function MessageListView({
     imageRoot === undefined ? storedImageRoot : imageRoot
   // What a bare `/word`·`$word` in a user bubble has to be on to render as a
   // command badge: what the composer's menu offers this agent (or, until its
-  // connection advertises, what it last advertised in this folder), so the
-  // bubble never claims a command for a path or a word in prose.
+  // connection advertises, what it last advertised in this folder).
   const knownInvocations = useTranscriptKnownInvocations(
     agentType,
     availableCommands,
     resolvedImageRoot
   )
-  const hasOlderTurns = isWindowedDetail(detail) && detail.turns_offset > 0
-  const loadingOlderTurns = session?.loadingOlderTurns ?? false
+  const chatAnimations = useChatAnimationsEnabled()
   const { loadOlderTurns, loadOlderTurnsThrough, refetchDetail } =
     useConversationRuntimeActions()
-  const handleLoadOlder = useCallback(() => {
-    loadOlderTurns(conversationId)
-  }, [loadOlderTurns, conversationId])
+  // Narrow selectors: the whole session object changes on live tokens, and
+  // subscribing to it would re-render the historical thread during streaming.
+  const olderTurnsPrependEpoch = usePausedConversationRuntimeStore(
+    runtimeLive,
 
+    (s) => s.byConversationId.get(conversationId)?.olderTurnsPrependEpoch ?? 0
+  )
   // The agent ran a turn on its own and the wire content was dropped unrendered
   // (see `pendingOutOfTurnContent`). Offer a re-read rather than doing one on a
   // timer: the transcript's last write races the wire by single-digit
@@ -1895,17 +2632,149 @@ export function MessageListView({
   // lands far outside that window. `preserveLive` so a turn the user started in
   // the meantime keeps streaming underneath. The flag clears on the response,
   // so the pill doubles as its own progress indicator via `detailLoading`.
-  const pendingOutOfTurnContent = session?.pendingOutOfTurnContent ?? false
+  const pendingOutOfTurnContent = usePausedConversationRuntimeStore(
+    runtimeLive,
+
+    (s) =>
+      s.byConversationId.get(conversationId)?.pendingOutOfTurnContent ?? false
+  )
   const handleLoadOutOfTurnContent = useCallback(() => {
     refetchDetail(conversationId, { preserveLive: true })
   }, [refetchDetail, conversationId])
-
-  const chatAnimations = useChatAnimationsEnabled()
-  const shouldUseSmoothResize = !(
-    isActive &&
-    !detailLoading &&
-    timelineTurns.length
+  const sessionLoadingOlderTurns = usePausedConversationRuntimeStore(
+    runtimeLive,
+    (s) => Boolean(s.byConversationId.get(conversationId)?.loadingOlderTurns)
   )
+  const sessionTurnsOffset = usePausedConversationRuntimeStore(
+    runtimeLive,
+    (s) => {
+      const detail = s.byConversationId.get(conversationId)?.detail ?? null
+      if (!isWindowedDetail(detail)) return 0
+      return detail.turns_offset ?? 0
+    }
+  )
+  const hasOlderTurns =
+    Boolean(historyWindow?.has_more_before) || sessionTurnsOffset > 0
+  const loadingOlderTurns =
+    detailHistoryLoadingOlder || sessionLoadingOlderTurns
+  const handleLoadOlder = useCallback(() => {
+    if (historyWindow?.has_more_before) {
+      onLoadOlderHistory()
+      return
+    }
+    loadOlderTurns(conversationId)
+  }, [
+    conversationId,
+    historyWindow?.has_more_before,
+    loadOlderTurns,
+    onLoadOlderHistory,
+  ])
+
+  // One-shot latch: initialized once from mount-time eligibility; only the
+  // controller clears it. Later prop changes never re-arm this state.
+  const [initialHistoryScrollPending, setInitialHistoryScrollPending] =
+    useState(() => initialHistoryScrollEligible && !focusTurnAnchor)
+  const initialHistoryScrollActive =
+    initialHistoryScrollPending && !focusTurnAnchor
+  const focusedTurnAnchorRef = useRef<string | null>(null)
+  // Updated each render after threadItems is built; finish reads the latest.
+  const lastHistoryIndexRef = useRef(0)
+  // Declared early so the finish callback can close over it; VirtualizedMessageThread
+  // publishes into this after mount.
+  const scrollApiRef = useRef<MessageScrollContextValue | null>(null)
+  const finishInitialHistoryScroll = useCallback(() => {
+    setInitialHistoryScrollPending(false)
+    // Protective: virtua may still hold a stale offset after stick-to-bottom's
+    // programmatic jump. Align to the last history row without changing the
+    // intended "open at bottom" placement. Re-read the ref inside rAF so a
+    // publish that races finish still works.
+    const index = lastHistoryIndexRef.current
+    if (index < 0) return
+    requestAnimationFrame(() => {
+      scrollApiRef.current?.scrollToIndex(index, { align: "end" })
+    })
+  }, [])
+
+  // Compatibility `selectTimelineTurns` allocates a new outer array whenever a
+  // live message is present. Zustand v5's getSnapshot must return a stable
+  // reference across consecutive reads or React 19 infinite-loops. Cache the
+  // result by the stable historical array + liveMessage object identity.
+  const compatibilityTimelineCacheRef = useRef<{
+    conversationId: number
+    historical: ReturnType<typeof selectHistoricalTimelineTurns>
+    liveMessage: LiveMessage | null
+    result: ReturnType<typeof selectTimelineTurns>
+  } | null>(null)
+
+  // When incremental live is on: historical timeline only (reference-stable
+  // across live content updates) + narrow syncState. Compatibility path keeps
+  // the full timeline (incl. streaming phase) and liveMessage for overlays.
+  const timelineTurns = usePausedConversationRuntimeStore(
+    runtimeLive,
+
+    useCallback(
+      (s) => {
+        if (useIncrementalLive) {
+          return selectHistoricalTimelineTurns(s, conversationId)
+        }
+        const historical = selectHistoricalTimelineTurns(s, conversationId)
+        const liveMessage =
+          s.byConversationId.get(conversationId)?.liveMessage ?? null
+        const cached = compatibilityTimelineCacheRef.current
+        if (
+          cached &&
+          cached.conversationId === conversationId &&
+          cached.historical === historical &&
+          cached.liveMessage === liveMessage
+        ) {
+          return cached.result
+        }
+        const result = selectTimelineTurns(s, conversationId)
+        compatibilityTimelineCacheRef.current = {
+          conversationId,
+          historical,
+          liveMessage,
+          result,
+        }
+        return result
+      },
+      [conversationId, useIncrementalLive]
+    )
+  )
+  const sessionSyncState = usePausedConversationRuntimeStore(
+    runtimeLive,
+
+    useCallback(
+      (s) => s.byConversationId.get(conversationId)?.syncState ?? "idle",
+      [conversationId]
+    )
+  )
+  const compatibilityLiveMessage = usePausedConversationRuntimeStore(
+    runtimeLive,
+
+    useCallback(
+      (s) =>
+        useIncrementalLive
+          ? null
+          : (s.byConversationId.get(conversationId)?.liveMessage ?? null),
+      [conversationId, useIncrementalLive]
+    )
+  )
+  const hasLiveTranscript = useHasLiveTranscript(
+    runtimeLive && useIncrementalLive ? conversationId : null
+  )
+  // Compatibility path only: incremental mode never reads session.liveMessage
+  // so content-only SET_LIVE_MESSAGE updates cannot re-render this list.
+  const liveMessage = compatibilityLiveMessage
+
+  streamingPerfRecorder.countRender("historicalThread")
+
+  // After React commit, drain pending deliveries and let the recorder schedule
+  // a coalesced next-paint RAF. Paint scheduling lives on the recorder so
+  // rapid re-render effect cleanup cannot cancel samples before paint.
+  useLayoutEffect(() => {
+    streamingPerfRecorder.markReactCommit()
+  })
 
   const adapterText = useMemo(
     () => ({
@@ -1915,8 +2784,6 @@ export function MessageListView({
     }),
     [sharedT, pageHandoffName]
   )
-
-  const sessionSyncState = session?.syncState ?? "idle"
 
   // Per-instance turn adapter: caches per-turn `AdaptedMessage` so unchanged
   // historical turns survive every streaming-token re-render with stable refs.
@@ -1964,45 +2831,54 @@ export function MessageListView({
     const nonStreaming = allAdapted.filter(
       (_, index) => timelineTurns[index].phase !== "streaming"
     )
+    // Drop exact Codex interrupt markers on every session (parent + child).
+    // The marker is a turn-abort fence, not a user-facing answer.
+    const displayAdapted = allAdapted.map((message) => {
+      if (message.role !== "assistant") return message
+      const content = filterCodexCompactionAdvisoryParts(
+        filterConversationInterruptedParts(message.content)
+      )
+      return content === message.content ? message : { ...message, content }
+    })
+    const projected = projectDelegationTranscript(
+      displayAdapted,
+      conversationId
+    )
 
     // Map each adapted message directly to a render item (1:1).
     // Backend group_into_turns() already ensures each turn is a complete unit.
-    const groups = allAdapted.map((msg) => {
+    const groups = projected.messages.map((msg, i) => {
+      const sourceAssistantTextParts = topLevelAssistantTextParts(msg)
+      const autonomousOrigin = allTurns[i].autonomous_origin ?? undefined
       let group = groupCache.get(msg)
-      if (!group) {
+      if (!group || group.autonomous_origin !== autonomousOrigin) {
         group = {
           id: msg.id,
           role: msg.role === "tool" ? "assistant" : msg.role,
           parts: msg.content,
           resources: msg.userResources ?? [],
           images: msg.userImages ?? [],
+          autolinkableTextParts: sourceAssistantTextParts,
+          grokSessionImageTextParts: sourceAssistantTextParts,
           usage: msg.usage,
           duration_ms: msg.duration_ms,
+          generation_ms: msg.generation_ms,
+          generation_tokens: msg.generation_tokens,
           model: msg.model,
+          reasoning_effort: msg.reasoning_effort,
           completed_at: msg.completed_at,
+          outcome: msg.outcome,
+          autonomous_origin: autonomousOrigin,
         }
         groupCache.set(msg, group)
       }
       return group
     })
     const rawItems: ThreadRenderItem[] = groups.map((group, i) => {
-      const phase = timelineTurns[i].phase
-      // Role and id: the timeline holds one turn per role and id (a streaming
-      // turn just promoted into localTurns while the liveMessage is still
-      // attached is deduped there, `dedupeTimeline`), and deliberately keeps
-      // different-role turns that share one. NO phase: a reply settling into
-      // history keeps its id, and a key that changed with the phase would
-      // remount the whole reply at the moment it finishes. NO positional
-      // index either: paging in older history prepends items, and an
-      // index-bearing key would shift every existing row's identity —
-      // remounting the whole list and dropping the virtualizer's measurement
-      // cache mid-scroll.
+      // Role and id only: a phase in the key remounts a reply as it settles,
+      // and an index remounts the list when older history is prepended.
       const key = `${group.role}-${group.id}`
-      // Hoist a compaction-only turn that ends a run to its own standalone
-      // divider item so it renders BETWEEN turns instead of being merged into
-      // (and wedged inside) the preceding assistant reply by
-      // `mergeConsecutiveAssistantTurns`. One the reply goes on after stays a
-      // turn, to be merged into that reply as one of its steps.
+      const phase = timelineTurns[i]?.phase ?? "persisted"
       const compaction = hoistedCompaction(groups, i)
       if (compaction !== null) {
         return {
@@ -2096,8 +2972,11 @@ export function MessageListView({
     }
     markThreadTail(items)
 
+    // Pending typing is a footer concern under incremental live (outside
+    // Virtua). Compatibility path keeps the typing virtua item.
     const lastPhase = timelineTurns[timelineTurns.length - 1]?.phase ?? null
     if (
+      !useIncrementalLive &&
       lastPhase === "optimistic" &&
       (connStatus === "prompting" || sessionSyncState === "awaiting_persist")
     ) {
@@ -2107,6 +2986,8 @@ export function MessageListView({
     return {
       threadItems: items,
       nonStreamingAdapted: nonStreaming,
+      delegationIdentityIndex: projected.identityIndex,
+      delegationRunRecords: projected.runRecords,
       // "The agent is replying right now." True for the local stream and for a
       // passive viewer reading a round the backend still flags in-flight, and
       // false the instant the reply settles — see `ReplyFoldState`.
@@ -2119,9 +3000,47 @@ export function MessageListView({
     timelineTurns,
     turnAdapter,
     groupCache,
+    useIncrementalLive,
     mergedRunCache,
+    conversationId,
   ])
-  const { threadItems, nonStreamingAdapted, lastAssistantRunning } = threadState
+  const {
+    threadItems,
+    nonStreamingAdapted,
+    delegationIdentityIndex,
+    delegationRunRecords,
+    lastAssistantRunning,
+  } = threadState
+
+  const lastTimelinePhase =
+    timelineTurns[timelineTurns.length - 1]?.phase ?? null
+  const showPendingTypingFooter =
+    useIncrementalLive &&
+    lastTimelinePhase === "optimistic" &&
+    (connStatus === "prompting" || sessionSyncState === "awaiting_persist")
+  const showLiveFooter =
+    useIncrementalLive && (hasLiveTranscript || showPendingTypingFooter)
+  const liveFooter = useMemo(() => {
+    if (!showLiveFooter) return null
+    return (
+      <LiveTranscriptRow
+        conversationId={conversationId}
+        parentConversationId={durableConversationId}
+        agentType={agentType}
+        showThinking={showThinking}
+        delegationRunRecords={delegationRunRecords}
+        delegationIdentityIndex={delegationIdentityIndex}
+      />
+    )
+  }, [
+    showLiveFooter,
+    conversationId,
+    durableConversationId,
+    agentType,
+    showThinking,
+    delegationRunRecords,
+    delegationIdentityIndex,
+  ])
   // What the virtualized thread draws: the thread, then — while extensions
   // are on, for a saved conversation with something in it — the extensions'
   // timeline items (an empty thread shows them under its empty state,
@@ -2150,7 +3069,6 @@ export function MessageListView({
   // lost).
   const extensionTimelineRendered =
     renderedThreadItems.length > threadItems.length
-
   // See `ReplyFoldState`. Derived during render rather than in an effect so a
   // send and the fold it causes land in the same commit — an effect would paint
   // one frame of the previous reply still expanded under the new message.
@@ -2185,7 +3103,7 @@ export function MessageListView({
 
   // A turn in flight doesn't take the fork affordance away, it greys it out:
   // the host keeps `onForkFromTurn` set for the whole "prompting" window (see
-  // its gate in `conversation-detail-panel`), and every reply's footer says
+  // its gate in `conversation-session-surface`), and every reply's footer says
   // "not right now" instead of dropping its button and shifting the icon row.
   const forkBusy = connStatus === "prompting"
   // The conversation's first user message is the one no rewind can reach.
@@ -2221,11 +3139,17 @@ export function MessageListView({
               ) : null}
               <HistoricalMessageGroup
                 group={item.group}
+                parentConversationId={durableConversationId}
                 dimmed={item.phase === "optimistic"}
                 showStats={item.showStats}
                 previousUserIndex={item.previousUserIndex}
                 isResponseComplete={item.isResponseComplete}
                 sourceTurns={item.sourceTurns}
+                renderKind={
+                  item.phase === "streaming" ? "liveRow" : "historicalRow"
+                }
+                showThinking={showThinking}
+                agentType={agentType}
                 currentRound={item.isLastAssistantRun && fold.armed}
                 roundOpen={fold.roundOpen}
                 onRoundOpenChange={handleRoundOpenChange}
@@ -2274,7 +3198,10 @@ export function MessageListView({
       }
     },
     [
+      showThinking,
+      durableConversationId,
       userTurnHeader,
+      agentType,
       userTurnFooter,
       fold.armed,
       fold.roundOpen,
@@ -2322,38 +3249,108 @@ export function MessageListView({
       ? `plan-${liveMessage.id}`
       : `plan-history-${conversationId}`
 
-  // Sub-agents delegated in the LAST agent reply. Scan the merged timeline
-  // backward for the most recent assistant turn (the live streaming turn is
-  // merged in too, so this covers both live and historical), and pull its
-  // `delegate_to_agent` tool calls. The list holds only while the last reply
-  // carries delegation cards — a newer non-delegating reply clears it.
-  const lastAssistantGroup = useMemo(() => {
-    let group: ResolvedMessageGroup | null = null
-    for (let i = threadItems.length - 1; i >= 0; i -= 1) {
-      const item = threadItems[i]
+  const transcriptDelegations = useMemo(() => {
+    const out: DelegationCardSource[] = []
+    for (const item of threadItems) {
       if (item.kind === "turn" && item.group.role === "assistant") {
-        group = item.group
-        break
+        out.push(
+          ...extractDelegationSources(item.group.parts, durableConversationId)
+        )
       }
     }
-    return group
-  }, [threadItems])
-  const lastAssistantDelegations = useMemo(
-    () =>
-      lastAssistantGroup
-        ? groupDelegationSources(lastAssistantGroup)
-        : EMPTY_DELEGATIONS,
-    [lastAssistantGroup]
-  )
-  const subAgentOverlayKey = lastAssistantGroup
-    ? `subagents-${lastAssistantGroup.id}`
-    : `subagents-history-${conversationId}`
+    return out.length > 0 ? out : EMPTY_DELEGATIONS
+  }, [threadItems, durableConversationId])
+  const allSessionDelegations = useMemo(() => {
+    if (durableDelegationSources.length === 0) return transcriptDelegations
+    const merged = mergeDelegationSourceLayers(
+      durableDelegationSources,
+      transcriptDelegations
+    )
+    return merged.length > 0 ? merged : EMPTY_DELEGATIONS
+  }, [durableDelegationSources, transcriptDelegations])
+  const workflowGraph = usePausedConversationRuntimeStore(
+    runtimeLive,
 
-  // Which status row of the thread speaks for each delegated task: only that
-  // one reaches the live sub-agent and carries the decision it is parked on,
-  // however many cards the agent's re-polls left. The indexer keeps its last
-  // result while no task's newest row changes, so a streaming batch that
-  // leaves them alone re-renders no row through the context.
+    (s) => s.byConversationId.get(conversationId)?.detail?.workflow_graph
+  )
+
+  const storeActivities = usePausedConversationRuntimeStore(runtimeLive, (s) =>
+    selectDelegationActivities(s, conversationId)
+  )
+  // Full-session walk of adapted parts — including background-task-group polls
+  // so Claude TaskOutput/TaskStop still project after adapter grouping (I2).
+  // Merge/dedupe with store materialization so prior-turn native rows survive
+  // when the store only holds the latest assistant turn.
+  const sessionActivities = useMemo(() => {
+    const tools: Array<{
+      toolCallId: string
+      toolName: string
+      input?: string | null
+      output?: string | null
+      status?: string | null
+      meta?: Record<string, unknown> | null
+    }> = []
+    const walk = (parts: readonly AdaptedContentPart[]) => {
+      for (const part of parts) {
+        if (part.type === "tool-call" && part.toolCallId) {
+          tools.push({
+            toolCallId: part.toolCallId,
+            toolName: part.toolName,
+            input: part.input ?? null,
+            output: part.output ?? part.errorText ?? null,
+            status:
+              part.state === "output-error"
+                ? "failed"
+                : part.state === "output-available"
+                  ? "completed"
+                  : "in_progress",
+            meta: part.meta ?? null,
+          })
+        } else if (part.type === "delegation-work-unit") {
+          walk(part.sources)
+        } else if (part.type === "tool-group") {
+          walk(part.items)
+        } else if (part.type === "goal-run") {
+          walk(part.items)
+        } else if (part.type === "background-task-group") {
+          // Historical Claude TaskOutput/TaskStop are grouped; walk polls
+          // without flattening/replacing the original background-task card.
+          for (const poll of part.polls) {
+            if (!poll.toolCallId) continue
+            tools.push({
+              toolCallId: poll.toolCallId,
+              toolName: poll.toolName,
+              input: poll.input ?? null,
+              output: poll.output ?? poll.errorText ?? null,
+              status:
+                poll.state === "output-error"
+                  ? "failed"
+                  : poll.state === "output-available"
+                    ? "completed"
+                    : "in_progress",
+              meta: poll.meta ?? null,
+            })
+          }
+        }
+      }
+    }
+    for (const item of threadItems) {
+      if (item.kind === "turn" && item.group.role === "assistant") {
+        walk(item.group.parts)
+      }
+    }
+    const derived = deriveNativeActivitiesFromToolCalls(tools, agentType)
+    if (storeActivities.length === 0) {
+      return derived.length === 0 ? EMPTY_ACTIVITIES : derived
+    }
+    if (derived.length === 0) {
+      return storeActivities
+    }
+    return dedupeDelegationActivities(storeActivities, derived)
+  }, [threadItems, agentType, storeActivities])
+  // Conversation-scoped so expand/collapse is retained across turns.
+  const subAgentOverlayKey = `subagents-${conversationId}`
+
   const [indexDelegationStatus] = useState(() =>
     createDelegationStatusIndexer()
   )
@@ -2361,13 +3358,6 @@ export function MessageListView({
     () => indexDelegationStatus(threadDelegationStatusTasks(threadItems)),
     [indexDelegationStatus, threadItems]
   )
-
-  // --- Message navigator ------------------------------------------------------
-  // Lifted scroll handle so the navigator — in the Session Details side panel,
-  // outside the MessageScrollProvider subtree — can drive scrollToIndex.
-  const scrollApiRef = useRef<MessageScrollContextValue | null>(null)
-  // The per-message rows are computed only while the side panel shows them:
-  // grouping them parses every turn's diffs.
   const navDemanded = useTranscriptNavDemanded(
     conversationId,
     insightsInSidebar
@@ -2434,7 +3424,7 @@ export function MessageListView({
     : 0
   const userMessageCount = earlierUserCount + loadedUserMessages.count
   const earlierOutline = useConversationOutline({
-    fetchId: session?.dbConversationId ?? conversationId,
+    fetchId: durableConversationId,
     offset: windowedDetail?.turns_offset ?? 0,
     prefixHash: windowedDetail?.prefix_hash ?? null,
     enabled: navDemanded && earlierUserCount > 0,
@@ -2693,7 +3683,37 @@ export function MessageListView({
     </SlideSlot>
   )
 
-  const hasRenderableContent = threadItems.length > 0 || Boolean(liveMessage)
+  // -1 when empty so finish does not call scrollToIndex on a vacant virtua.
+  // Keep this out of render so react-hooks/refs does not treat it as a side effect.
+  useLayoutEffect(() => {
+    lastHistoryIndexRef.current =
+      threadItems.length > 0 ? threadItems.length - 1 : -1
+  }, [threadItems.length])
+
+  useEffect(() => {
+    if (!focusTurnAnchor) {
+      focusedTurnAnchorRef.current = null
+      return
+    }
+    const focusKey = `${conversationId}\0${focusTurnAnchor}`
+    if (focusedTurnAnchorRef.current === focusKey) return
+    const index = threadItems.findIndex(
+      (item) => item.kind === "turn" && item.group.id === focusTurnAnchor
+    )
+    const scrollApi = scrollApiRef.current
+    if (index < 0 || !scrollApi) return
+    scrollApi.scrollToIndex(index, { align: "start", smooth: true })
+    focusedTurnAnchorRef.current = focusKey
+  }, [conversationId, focusTurnAnchor, threadItems])
+
+  const hasPersistedHistoryRows = threadItems.some(
+    (item) => item.kind === "turn" && item.phase === "persisted"
+  )
+
+  const hasRenderableContent =
+    threadItems.length > 0 ||
+    Boolean(liveMessage) ||
+    (useIncrementalLive && (hasLiveTranscript || showLiveFooter))
 
   if (detailLoading && !hasRenderableContent) {
     return (
@@ -2724,7 +3744,10 @@ export function MessageListView({
     detailError && !hasRenderableContent ? detailError : null
   const renderedLoadError = blockingLoadError ?? fallbackLoadError
   if (renderedLoadError) {
-    const showActions = Boolean(onReload || onNewSession)
+    const showReload = Boolean(
+      onReload && canReloadSessionLoadError(acpLoadErrorCode)
+    )
+    const showActions = showReload || Boolean(onNewSession)
     const reloading = detailLoading
     return (
       <SessionViewerHost>
@@ -2746,7 +3769,7 @@ export function MessageListView({
               </div>
               {showActions && (
                 <div className="flex flex-wrap items-center justify-center gap-2">
-                  {onReload && (
+                  {showReload && onReload && (
                     <Button
                       size="sm"
                       onClick={onReload}
@@ -2790,103 +3813,184 @@ export function MessageListView({
     // those live in virtua's rows and take their drawer down with them when
     // they scroll out of the buffer. This is the nearest ancestor that owns
     // the virtualizer instead of sitting inside it — and it covers the
-    // inline SubAgentOverlay's rows too. (The Session Details side panel's
-    // sub-agent rows sit in another tree and bring their own host.)
-    <SessionViewerHost>
-      <div
-        ref={selectionBoxRef}
-        className="chat-motion-scope relative flex h-full min-h-0 flex-col"
-      >
-        <MessageThread
-          className="flex-1 min-h-0"
-          resize={
-            !chatAnimations || snapOnReveal
-              ? "instant"
-              : shouldUseSmoothResize
-                ? "smooth"
-                : undefined
-          }
+    <GrokConversationProvider conversationId={grokConversationId}>
+      <SessionViewerHost>
+        <div
+          ref={selectionBoxRef}
+          className="chat-motion-scope relative flex h-full min-h-0 flex-col"
         >
-          <AutoScrollOnSend signal={sendSignal} />
-          <VirtualizedMessageThread
-            items={renderedThreadItems}
-            getItemKey={getThreadItemKey}
-            renderItem={renderThreadItem}
-            emptyState={renderedEmptyState}
-            scrollApiRef={scrollApiRef}
-            hasOlder={hasOlderTurns}
-            isLoadingOlder={loadingOlderTurns}
-            onLoadOlder={handleLoadOlder}
-            loadOlderLabel={t("loadEarlier")}
-            loadingOlderLabel={t("loadingEarlier")}
-            prependEpoch={session?.olderTurnsPrependEpoch ?? 0}
-            prependScopeKey={conversationId}
-            onViewportTopChange={navDemanded ? setViewportTop : undefined}
-            keepLastMounted={extensionTimelineRendered}
-          />
-          {/* Stacked, not overlapping: both pin to the thread's bottom centre,
-          so the scroll button steps up while the pill is showing. */}
-          <MessageThreadScrollButton
-            className={pendingOutOfTurnContent ? "bottom-16" : undefined}
-          />
-          {pendingOutOfTurnContent && (
-            <Button
-              className="absolute bottom-4 left-[50%] translate-x-[-50%] gap-1.5 rounded-full bg-background/90 shadow-sm hover:bg-muted/90"
-              disabled={detailLoading}
-              onClick={handleLoadOutOfTurnContent}
-              size="sm"
-              type="button"
-              variant="outline"
+          {snapshotOmittedToolCalls > 0 ? (
+            <p
+              className="mx-4 mt-2 shrink-0 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-foreground"
+              data-testid="snapshot-omitted-tool-calls"
+              role="status"
             >
-              {detailLoading ? (
-                <span aria-hidden="true" className="inline-flex animate-spin">
-                  <Loader2 className="size-3.5" />
-                </span>
+              {t("snapshotOmittedToolCalls", {
+                count: snapshotOmittedToolCalls,
+              })}
+            </p>
+          ) : null}
+          <MessageThread
+            className="flex-1 min-h-0"
+            resize={
+              !chatAnimations ||
+              hasLiveTranscript ||
+              initialHistoryScrollActive ||
+              snapOnReveal
+                ? "instant"
+                : "smooth"
+            }
+          >
+            <InitialHistoryScrollController
+              pending={initialHistoryScrollActive}
+              historyReady={historyLoadComplete}
+              hasHistoryRows={hasPersistedHistoryRows}
+              onFinish={finishInitialHistoryScroll}
+            />
+            <AutoScrollOnSend signal={sendSignal} />
+            <VirtualizedMessageThread
+              items={renderedThreadItems}
+              getItemKey={getThreadItemKey}
+              renderItem={renderThreadItem}
+              emptyState={renderedEmptyState}
+              header={
+                historyWindow?.has_more_before ? (
+                  <div className="flex justify-center pb-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={onLoadOlderHistory}
+                      disabled={detailHistoryLoadingOlder}
+                      aria-busy={detailHistoryLoadingOlder}
+                      data-testid="load-older-history"
+                    >
+                      {detailHistoryLoadingOlder ? (
+                        <Loader2
+                          aria-hidden="true"
+                          className="me-1.5 h-3.5 w-3.5 animate-spin"
+                        />
+                      ) : null}
+                      {detailHistoryLoadingOlder
+                        ? t("loading")
+                        : t("loadOlderHistory")}
+                    </Button>
+                  </div>
+                ) : null
+              }
+              footer={liveFooter}
+              scrollApiRef={scrollApiRef}
+              hasOlder={hasOlderTurns}
+              isLoadingOlder={loadingOlderTurns}
+              onLoadOlder={handleLoadOlder}
+              loadOlderLabel={t("loadEarlier")}
+              loadingOlderLabel={t("loadingEarlier")}
+              prependEpoch={olderTurnsPrependEpoch}
+              prependScopeKey={conversationId}
+              onViewportTopChange={navDemanded ? setViewportTop : undefined}
+              keepLastMounted={extensionTimelineRendered}
+            />
+            <MessageThreadScrollButton
+              className={pendingOutOfTurnContent ? "bottom-16" : undefined}
+              onBeforeScrollToBottom={() => {
+                scrollApiRef.current?.footerScroll?.markAtBottom()
+              }}
+            />
+            {pendingOutOfTurnContent && (
+              <Button
+                className="absolute bottom-4 left-[50%] translate-x-[-50%] gap-1.5 rounded-full bg-background/90 shadow-sm hover:bg-muted/90"
+                disabled={detailLoading}
+                onClick={handleLoadOutOfTurnContent}
+                size="sm"
+                type="button"
+                variant="outline"
+              >
+                {detailLoading ? (
+                  <Loader2 className="size-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="size-3.5" />
+                )}
+                {t("loadBackgroundActivity")}
+              </Button>
+            )}
+          </MessageThread>
+          {activityRow}
+          <LiveTurnStatsBanner
+            conversationId={conversationId}
+            agentType={agentType}
+            isStreaming={
+              connStatus === "prompting" &&
+              (useIncrementalLive ? hasLiveTranscript : Boolean(liveMessage))
+            }
+            isWaitingForSubagents={isWaitingForSubagents}
+            waitingArmedAtMs={
+              isWaitingForSubagents ? waitingForSubagentsArmedAtMs : null
+            }
+          />
+          {!insightsInSidebar && (
+            <div
+              className="pointer-events-none absolute start-0 top-4 z-20 flex max-w-[min(28rem,calc(100%-2rem))] flex-col items-start gap-2"
+              data-message-nav={showMessageNav ? "on" : "off"}
+            >
+              {useIncrementalLive ? (
+                <LiveAgentPlanOverlay
+                  conversationId={conversationId}
+                  entries={historicalPlanEntries}
+                  planKey={historicalPlanKey}
+                  isStreaming={connStatus === "prompting"}
+                />
               ) : (
-                <RefreshCw className="size-3.5" />
+                <AgentPlanOverlay
+                  key={agentPlanOverlayKey}
+                  message={liveMessage ?? null}
+                  entries={historicalPlanEntries}
+                  planKey={historicalPlanKey}
+                  defaultExpanded={false}
+                  isStreaming={connStatus === "prompting"}
+                />
               )}
-              {t("loadBackgroundActivity")}
-            </Button>
+              {useIncrementalLive ? (
+                <LiveAwareSubAgentOverlay
+                  conversationId={conversationId}
+                  durableConversationId={durableConversationId}
+                  agentType={agentType}
+                  isStreaming={connStatus === "prompting"}
+                  historicalDelegations={allSessionDelegations}
+                  historicalActivities={sessionActivities}
+                  historicalKey={subAgentOverlayKey}
+                  workspaceRootPath={workspaceRootPath}
+                  isActive={isActive}
+                  onResumeRoot={onResumeRoot}
+                  onOpenRootConversation={onOpenRootConversation}
+                />
+              ) : (
+                <SubAgentOverlay
+                  key={subAgentOverlayKey}
+                  delegations={allSessionDelegations}
+                  activities={sessionActivities}
+                  overlayKey={subAgentOverlayKey}
+                  defaultExpanded
+                  conversationId={durableConversationId}
+                  workflowGraph={workflowGraph}
+                  workspaceRootPath={workspaceRootPath}
+                  isActive={isActive}
+                  onResumeRoot={onResumeRoot}
+                  onOpenRootConversation={onOpenRootConversation}
+                />
+              )}
+            </div>
           )}
-        </MessageThread>
-        {activityRow}
-        {/* Overlay stack pinned to the inline-start edge (top-left in LTR,
-        top-right in RTL) — only where the plan and sub-agents have no side
-        panel to go to (see `insightsInSidebar`). A flex column keeps the order
-        stable regardless of each panel's expand/collapse height: the plan
-        panel first, then the sub-agent panel. Empty panels render null and
-        collapse out. Positioning lives here (not in the child overlays); the
-        chips are "bullets" — flat on the start side (flush to the pinned
-        edge), rounded on the end side — that expand toward the inline-end on
-        hover. Logical `start-0` + `items-start` keep the anchor and the bullet
-        on the same side, so the whole stack mirrors cleanly in RTL. */}
-        {!insightsInSidebar && (
-          <div className="pointer-events-none absolute start-0 top-4 z-20 flex max-w-[min(22rem,calc(100%-2rem))] flex-col items-start gap-2">
-            <AgentPlanOverlay
-              key={agentPlanOverlayKey}
-              message={liveMessage ?? null}
-              entries={historicalPlanEntries}
-              planKey={historicalPlanKey}
-              defaultExpanded={false}
-              isStreaming={connStatus === "prompting"}
-            />
-            <SubAgentOverlay
-              key={subAgentOverlayKey}
-              delegations={lastAssistantDelegations}
-              overlayKey={subAgentOverlayKey}
-            />
-          </div>
-        )}
-        <CheckableSelectionBubble
-          containerRef={selectionBoxRef}
-          isVisible={isVisible}
-          onQuote={onQuoteSelection}
-          renderAskComposer={renderAskComposer}
-          onSaveAsNote={onSaveNoteSelection}
-          resolveCheck={resolveCheck}
-        />
-      </div>
-    </SessionViewerHost>
+          <CheckableSelectionBubble
+            containerRef={selectionBoxRef}
+            isVisible={isVisible}
+            onQuote={onQuoteSelection}
+            renderAskComposer={renderAskComposer}
+            onSaveAsNote={onSaveNoteSelection}
+            resolveCheck={resolveCheck}
+          />
+        </div>
+      </SessionViewerHost>
+    </GrokConversationProvider>
   )
 
   return (

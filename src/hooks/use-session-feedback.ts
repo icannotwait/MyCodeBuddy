@@ -44,6 +44,7 @@ import {
   submitSessionFeedback,
 } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
+import { isDelegateViewerOnlyRejection } from "@/lib/delegate-access"
 import { heldPromptOf, PromptDeniedError } from "@/lib/extensions/acp-compat"
 import { notify } from "@/lib/notify"
 import { isNoActiveTurnRejection } from "@/lib/turn-busy"
@@ -111,6 +112,11 @@ export interface UseSessionFeedbackArgs {
   /** Whether the live-feedback feature is enabled (global setting). */
   enabled: boolean
   /**
+   * Viewer-only access lock: notes stay visible but open/submit/resend are
+   * no-ops while locked.
+   */
+  interactionLocked?: boolean
+  /**
    * Note ids the live transcript adopted as mid-turn user turns
    * (`ConnectionState.steeredMessageIds`). Their strips are dropped: the note
    * IS the message now, and showing both would print it twice.
@@ -132,6 +138,11 @@ export interface UseSessionFeedbackArgs {
     resend: PromptReroute,
     blocks?: PromptInputBlock[]
   ) => void
+  /**
+   * Shared typed-rejection surface handler. Called on `delegate_viewer_only`
+   * so the host can refresh access (and restore drafts where applicable).
+   */
+  onDelegateViewerOnly?: () => void
   /** The "Experimental: Extensions" switch. While it is off a resend never
    *  asks the backend for a handle. */
   extensionsEnabled?: boolean
@@ -199,8 +210,10 @@ export function useSessionFeedback({
   connectionId,
   connStatus,
   enabled,
+  interactionLocked = false,
   steeredMessageIds,
   onResendAsPrompt,
+  onDelegateViewerOnly,
   extensionsEnabled = false,
   onResendExchange,
 }: UseSessionFeedbackArgs): UseSessionFeedback {
@@ -425,6 +438,14 @@ export function useSessionFeedback({
     )
   )
 
+  // Close the dialog when access relocks so a stale open sheet cannot submit.
+  useEffect(() => {
+    if (interactionLocked) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- close a stale sheet when access relocks
+      setDialogOpen(false)
+    }
+  }, [interactionLocked])
+
   // Converge the channel from a submit RESULT. Two signals:
   //
   // * A `pending` item on a supposedly-native session PROVES the backend
@@ -477,9 +498,9 @@ export function useSessionFeedback({
     },
     [nativeSteering, connectionId, t]
   )
-
   const submit = useCallback(
     async (rawText: string) => {
+      if (interactionLocked) return
       const text = rawText.trim()
       if (!text || submitting || !connectionId) return
       // Eligibility can drop while the dialog is open (e.g. the feature is
@@ -504,6 +525,12 @@ export function useSessionFeedback({
         }
         setDialogOpen(false)
       } catch (err: unknown) {
+        if (isDelegateViewerOnlyRejection(err)) {
+          // Access race: close, then refresh via the shared surface handler.
+          setDialogOpen(false)
+          onDelegateViewerOnly?.()
+          return
+        }
         if (err instanceof PromptDeniedError) {
           // An extension refused the note (or the turn was stopped while it
           // was admitted): nothing was recorded. The dialog stays open with
@@ -536,13 +563,15 @@ export function useSessionFeedback({
       }
     },
     [
+      interactionLocked,
       submitting,
       connectionId,
       enabled,
       toolAvailable,
       nativeSteering,
-      onResendAsPrompt,
       reconcileChannel,
+      onResendAsPrompt,
+      onDelegateViewerOnly,
       rememberNote,
       t,
       tExt,
@@ -590,7 +619,10 @@ export function useSessionFeedback({
     [connectionId, reconcileChannel, rememberNote]
   )
 
-  const openDialog = useCallback(() => setDialogOpen(true), [])
+  const openDialog = useCallback(() => {
+    if (interactionLocked) return
+    setDialogOpen(true)
+  }, [interactionLocked])
   const closeDialog = useCallback(() => setDialogOpen(false), [])
 
   // Retire an expired row. Tombstone first, then drop it — the note stays
@@ -618,6 +650,7 @@ export function useSessionFeedback({
   // one starts.
   const resendNote = useCallback(
     (id: string) => {
+      if (interactionLocked) return
       // Tombstone first, not `notesRef`: two clicks landing in the same tick
       // both still see the note (the row only leaves on the next render), and
       // resending is the one action here that must not happen twice.
@@ -680,7 +713,14 @@ export function useSessionFeedback({
         )
         .finally(() => onResendExchange?.(false))
     },
-    [onResendAsPrompt, extensionsEnabled, connectionId, onResendExchange, tExt]
+    [
+      interactionLocked,
+      onResendAsPrompt,
+      extensionsEnabled,
+      connectionId,
+      onResendExchange,
+      tExt,
+    ]
   )
 
   // `connectionId` belongs here, not only in `canSubmit`: a note rides
@@ -689,7 +729,8 @@ export function useSessionFeedback({
   // possible outcome is `steer`'s "nothing to steer" rejection.
   const steerAvailable =
     Boolean(connectionId) && (toolAvailable || nativeSteering)
-  const canSubmit = enabled && steerAvailable && isPrompting
+  const canSubmit =
+    !interactionLocked && enabled && steerAvailable && isPrompting
   const channel: "native" | "pull" = nativeSteering ? "native" : "pull"
   // Drop the notes the transcript is already rendering as user turns. Kept as
   // a derivation rather than a filter on `setNotes` so a note stays recoverable
@@ -724,7 +765,9 @@ export function useSessionFeedback({
   // instruction lands twice. So the ambiguous states keep the historical hide.
   const turnEnded = connStatus === "connected"
   const visibleNotes = turnEnded ? unsettledNotes : unadoptedNotes
-  const showList = visibleNotes.length > 0 && (isPrompting || turnEnded)
+  // Notes remain visible while locked so the user can still read them.
+  const showList =
+    visibleNotes.length > 0 && (isPrompting || turnEnded || interactionLocked)
   const notesExpired =
     turnEnded && visibleNotes.some((n) => n.status === "pending")
 

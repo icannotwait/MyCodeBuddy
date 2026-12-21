@@ -17,6 +17,10 @@ import {
   type MessageResponseProps,
 } from "@/components/ai-elements/message"
 import {
+  MarkdownImageSpan,
+  setForgeImageSpanRenderer,
+} from "@/components/ai-elements/markdown-local-image"
+import {
   useImageZoom,
   ZoomableMarkdownImage,
   ZoomButton,
@@ -193,6 +197,8 @@ function ForgeImageSpan({
     />
   )
 }
+
+setForgeImageSpanRenderer(ForgeImageSpan)
 
 const forgeImageComponents: Components = {
   span: ForgeImageSpan as Components["span"],

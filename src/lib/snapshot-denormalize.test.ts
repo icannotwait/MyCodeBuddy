@@ -614,6 +614,7 @@ describe("denormalizeSnapshot — truncated tool projections", () => {
   it("keeps a dangling tool_call_ref instead of dropping the card", () => {
     const patch = denormalizeSnapshot(
       baseSnapshot({
+        status: "prompting",
         truncation: {
           omitted_tool_calls: 1,
           omitted_live_tool_refs: 1,
@@ -652,6 +653,7 @@ describe("denormalizeSnapshot — truncated tool projections", () => {
   it("counts a dangling ref when an older snapshot has no omitted_live_tool_refs", () => {
     const patch = denormalizeSnapshot(
       baseSnapshot({
+        status: "prompting",
         truncation: {
           omitted_tool_calls: 2,
           omitted_images: 0,
@@ -707,6 +709,7 @@ describe("denormalizeSnapshot — truncated tool projections", () => {
     }
     const patch = denormalizeSnapshot(
       baseSnapshot({
+        status: "prompting",
         live_message: refs,
         active_tool_calls: calls,
         truncation: {

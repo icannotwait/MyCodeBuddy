@@ -26,19 +26,19 @@ import { FolderTitleBar } from "@/components/layout/folder-title-bar"
 import { Sidebar } from "@/components/layout/sidebar"
 import { WorkspaceDocumentTitle } from "@/components/layout/workspace-document-title"
 import { StatusBar } from "@/components/layout/status-bar"
-import {
-  AppWorkspaceProvider,
-  ConversationStatusEventBridge,
-} from "@/contexts/app-workspace-context"
+import { AppWorkspaceProvider } from "@/contexts/app-workspace-context"
+import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { AssistantsSync } from "@/stores/assistants-store"
 import { ExtensionsSync } from "@/stores/extensions-store"
 import { ConversationTagsSync } from "@/stores/conversation-tags-store"
 import { ConversationTagsManagerHost } from "@/components/conversations/conversation-tags-manager"
+import { WebPopoutWorkspaceGuard } from "@/components/conversations/web-popout-workspace-guard"
 import { TaskProvider } from "@/contexts/task-context"
 import { AlertProvider } from "@/contexts/alert-context"
 import {
   AcpConnectionsProvider,
   useAcpActions,
+  useAcpEvent,
 } from "@/contexts/acp-connections-context"
 import { DelegationProvider } from "@/contexts/delegation-context"
 import { ConversationRuntimeProvider } from "@/contexts/conversation-runtime-context"
@@ -100,6 +100,7 @@ import {
   PetFocusBridge,
 } from "@/components/workspace/deep-link-bootstrap"
 import { HarnessLinkBootstrap } from "@/components/workspace/harness-link-bootstrap"
+import { ConversationAwaitingReplyClearer } from "@/components/conversations/conversation-awaiting-reply-clearer"
 import { ExtensionUiEvents } from "@/components/extensions/ui-events"
 import { CommandPaletteHost } from "@/components/extensions/command-palette"
 import { WorkspaceOpenFolderListener } from "@/components/workspace/workspace-open-folder-listener"
@@ -129,6 +130,25 @@ import { useIsMobile } from "@/hooks/use-mobile"
 import { usePlatform } from "@/hooks/use-platform"
 import { Drawer, DrawerContent, DrawerTitle } from "@/components/ui/drawer"
 import { OverlayHostHiddenProvider } from "@/components/ui/overlay-host-hidden"
+
+/**
+ * Patches the in-memory conversation list when the backend emits
+ * `conversation_status_changed`. Upstream exports this from
+ * `app-workspace-context`; that module is outside this merge slice and does
+ * not currently export it, so the same bridge lives next to its mount.
+ * Must render inside `AcpConnectionsProvider`.
+ */
+function ConversationStatusEventBridge() {
+  useAcpEvent((envelope) => {
+    if (envelope.type !== "conversation_status_changed") return
+    useAppWorkspaceStore
+      .getState()
+      .updateConversationLocal(envelope.conversation_id, {
+        status: envelope.status,
+      })
+  })
+  return null
+}
 
 const TOAST_DURATION_MS = 15000
 const WORKSPACE_PANEL_GROUP_ID = "workspace-panel-group"
@@ -1520,11 +1540,11 @@ function WorkspaceLayoutInner({ children }: { children: React.ReactNode }) {
           <TaskProvider>
             <AcpConnectionsProvider>
               <DelegationProvider>
-                <ConversationStatusEventBridge />
                 {/* Tag definitions (names, colours) for every chip in this
                     window; which tags a conversation carries rides on its
                     summary instead. */}
                 <ConversationTagsSync />
+                <ConversationStatusEventBridge />
                 <AssistantsSync />
                 {/* Extension contributions (plan §8.1); does nothing while
                     "Experimental: Extensions" is off. */}
@@ -1536,6 +1556,8 @@ function WorkspaceLayoutInner({ children }: { children: React.ReactNode }) {
                 <ConversationRuntimeProvider>
                   <WorkspaceProvider>
                     <TabProvider>
+                      <WebPopoutWorkspaceGuard />
+                      <WorkspaceDocumentTitle />
                       <TabKeysSync />
                       <BrowserEventsBridge />
                       {/* Beside the events bridge and not inside it: that one
@@ -1587,6 +1609,7 @@ function WorkspaceLayoutInner({ children }: { children: React.ReactNode }) {
                                       <PersonalAgentViewScope>
                                         <WorkbenchRouteProvider>
                                           <WorkbenchRouteConversationSync />
+                                          <ConversationAwaitingReplyClearer />
                                           {/* Inside WorkbenchRouteProvider: they
                                               show the conversations for the one
                                               they open, which may be the tab

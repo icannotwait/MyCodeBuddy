@@ -100,8 +100,8 @@ import {
   SIDEBAR_SECTION_KEYS,
   type SidebarSectionCollapsed,
   type SidebarSectionKey,
-  type SidebarSortMode,
   type SidebarSectionOrder,
+  type SidebarSortMode,
 } from "@/lib/sidebar-view-mode-storage"
 import {
   FOLDER_THEME_COLOR_INHERIT,
@@ -154,6 +154,7 @@ import {
   type SidebarLayout,
   type SidebarRow,
 } from "./sidebar-conversation-grouping"
+import { useSidebarReorderAnimation } from "./use-sidebar-reorder-animation"
 import { useRemoteWorkspaceConnections } from "@/hooks/use-remote-workspace-connections"
 import { useSubsessionSync } from "@/hooks/use-subsession-sync"
 import { useConversationAttentionIndex } from "@/hooks/use-conversation-attention"
@@ -1051,7 +1052,7 @@ export function SidebarConversationList({
   ref,
   showCompleted = true,
   showAssistant = true,
-  sortMode = "created",
+  sortMode = "updated",
   sectionOrder = DEFAULT_SECTION_ORDER,
   showWorktrees = false,
   showRecent = false,
@@ -1064,6 +1065,7 @@ export function SidebarConversationList({
   const tTags = useTranslations("ConversationTags")
   const tFolderDropdown = useTranslations("Folder.folderNameDropdown")
   const tFileTree = useTranslations("Folder.fileTreeTab")
+  const tCard = useTranslations("Folder.conversationCard")
   const tRemote = useTranslations("RemoteWorkspace")
   // Extensions (plan §8.5): the badges' width query is only on while they
   // can show, and the list hides (staying mounted) while an extension's
@@ -1076,6 +1078,17 @@ export function SidebarConversationList({
   const folders = useAppWorkspaceStore((s) => s.folders)
   const allFolders = useAppWorkspaceStore((s) => s.allFolders)
   const conversations = useAppWorkspaceStore((s) => s.conversations)
+  const optimisticActivityById = useAppWorkspaceStore(
+    (state) => state.optimisticActivityById
+  )
+  // Narrow activity signals for the reorder FLIP hook — sequence/id only so
+  // unrelated store churn does not resubscribe the animation path.
+  const conversationActivitySequence = useAppWorkspaceStore(
+    (state) => state.conversationActivitySequence
+  )
+  const lastConversationActivityId = useAppWorkspaceStore(
+    (state) => state.lastConversationActivityId
+  )
   // Live HEAD branch per folder, for the container repos' "root" sub-group
   // labels. Safe to subscribe to from a list this hot: `applyGitHead` is
   // equality-guarded, so the Map reference only changes when a branch actually
@@ -1111,6 +1124,9 @@ export function SidebarConversationList({
 
   const activeTabId = useTabStore((s) => s.activeTabId)
   const tabs = useTabStore((s) => s.tabs)
+  // Detached pop-out focus has no main tab; openTab stamps this so the card
+  // still shows selected chrome / suppresses the awaiting-reply red dot.
+  const sidebarSelection = useTabStore((s) => s.sidebarSelection)
   const {
     openTab,
     closeConversationTab,
@@ -1152,15 +1168,23 @@ export function SidebarConversationList({
   const selectedConvRef = useRef<{ id: number; agentType: string } | null>(null)
   /* eslint-disable react-hooks/refs -- render-time identity cache: reuses the previous value when equal so memoised children skip work */
   const selectedConversation = useMemo(() => {
-    const activeTab = tabs.find((tab) => tab.id === activeTabId)
-    const next =
-      !activeTab || activeTab.conversationId == null
-        ? null
-        : { id: activeTab.conversationId, agentType: activeTab.agentType }
+    // Prefer detached sidebar selection (no main-tab mirror) over the active
+    // main tab so a pop-out re-click highlights the focused conversation.
+    const next = sidebarSelection
+      ? {
+          id: sidebarSelection.id,
+          agentType: sidebarSelection.agentType,
+        }
+      : (() => {
+          const activeTab = tabs.find((tab) => tab.id === activeTabId)
+          return !activeTab || activeTab.conversationId == null
+            ? null
+            : { id: activeTab.conversationId, agentType: activeTab.agentType }
+        })()
     const reused = reuseSelected(selectedConvRef.current, next)
     selectedConvRef.current = reused
     return reused
-  }, [tabs, activeTabId])
+  }, [tabs, activeTabId, sidebarSelection])
   /* eslint-enable react-hooks/refs */
 
   const openTabKeysRef = useRef<Set<string>>(new Set())
@@ -1599,7 +1623,8 @@ export function SidebarConversationList({
     const next = selectChatConversationsWithReuse(
       listedConversations,
       showCompleted,
-      chatConvsRef.current
+      chatConvsRef.current,
+      optimisticActivityById
     )
     chatConvsRef.current = next
     return next
@@ -1607,8 +1632,9 @@ export function SidebarConversationList({
   /* eslint-enable react-hooks/refs */
 
   // Pinned bucket: the FULL conversation list (ignores "Show completed" — a
-  // pinned conversation stays visible regardless), sorted most-recently-pinned
-  // first, with reference reuse so an unrelated status event doesn't rebuild it.
+  // pinned conversation stays visible regardless), sorted by effective activity,
+  // then pinned_at, then id, with reference reuse so an unrelated status event
+  // doesn't rebuild it.
   const pinnedRef = useRef<DbConversationSummary[]>([])
   /* eslint-disable react-hooks/refs -- render-time identity cache: reuses the previous value when equal so memoised children skip work */
   const pinned = useMemo(() => {
@@ -1681,13 +1707,19 @@ export function SidebarConversationList({
   const byFolder = useMemo(() => {
     const grouped = groupByFolderWithReuse(
       folderConversations,
-      sortMode,
       byFolderRef.current,
-      displayChildToParent
+      displayChildToParent,
+      optimisticActivityById,
+      sortMode
     )
     byFolderRef.current = grouped
     return grouped
-  }, [folderConversations, sortMode, displayChildToParent])
+  }, [
+    folderConversations,
+    displayChildToParent,
+    optimisticActivityById,
+    sortMode,
+  ])
   /* eslint-enable react-hooks/refs */
 
   // Counts the unfiltered-but-non-pinned conversations per display group, so the
@@ -1895,6 +1927,16 @@ export function SidebarConversationList({
   // re-subscribed.
   const rowsRef = useRef<SidebarRow[]>(rows)
 
+  // WAAPI FLIP on stable inner wrappers only. Consumes the store activity
+  // sequence/id, the live rows snapshot, the real OverlayScrollbars viewport,
+  // and folder-drag state. Does not own sticky/scrollToActive.
+  const { handleUserScroll } = useSidebarReorderAnimation({
+    rows,
+    activitySequence: conversationActivitySequence,
+    activityConversationId: lastConversationActivityId,
+    viewportEl,
+    dragging: dragging !== null,
+  })
   // Drop-target rows for the in-flight drag, and the surface that renders them.
   // Rebuilt from the (reconciled) layout on every render so a folder that
   // appeared or vanished mid-drag is immediately a valid / invalid target — the
@@ -2288,15 +2330,17 @@ export function SidebarConversationList({
     setStickyFolderId((prev) => (prev === nextFolderId ? prev : nextFolderId))
   }, [])
 
-  // virtua fires onScroll synchronously per scroll event; coalesce to one
-  // recompute per frame and keep the DOM write frame-aligned.
+  // virtua fires onScroll synchronously per scroll event. Cancel/rebase any
+  // in-flight reorder wave first, then coalesce sticky recompute to one frame
+  // so the DOM write stays frame-aligned.
   const handleVirtuaScroll = useCallback(() => {
+    handleUserScroll()
     if (stickyRafRef.current != null) return
     stickyRafRef.current = requestAnimationFrame(() => {
       stickyRafRef.current = null
       recomputeSticky()
     })
-  }, [recomputeSticky])
+  }, [handleUserScroll, recomputeSticky])
 
   // Collapse from the overlay, then bring the now-collapsed header to the top so
   // the eye lands on the folder just folded (the in-list toggle leaves you mid
@@ -2402,18 +2446,32 @@ export function SidebarConversationList({
   // for the card `memo` actually bailing out (see Phase 1 of the perf plan).
   const handleSelect = useCallback(
     (id: number, agentType: string, folderId: number) => {
-      // Selecting a conversation returns to the conversation workspace if a
-      // workbench route (e.g. Automations) was taking over the content region.
-      openConversations()
-      openTab(folderId, id, agentType as Parameters<typeof openTab>[2], false)
+      // Root (parent) sessions always open pinned — single-click must not use
+      // the preview slot, or opening a child/subagent can replace the parent.
+      // openTab awaits detached focus first; only force the conversation
+      // workspace when a main tab was actually opened/activated.
+      void openTab(
+        folderId,
+        id,
+        agentType as Parameters<typeof openTab>[2],
+        true
+      ).then((openedMain) => {
+        if (openedMain) openConversations()
+      })
     },
     [openTab, openConversations]
   )
 
   const handleDoubleClick = useCallback(
     (id: number, agentType: string, folderId: number) => {
-      openConversations()
-      openTab(folderId, id, agentType as Parameters<typeof openTab>[2], true)
+      void openTab(
+        folderId,
+        id,
+        agentType as Parameters<typeof openTab>[2],
+        true
+      ).then((openedMain) => {
+        if (openedMain) openConversations()
+      })
     },
     [openTab, openConversations]
   )
@@ -2442,25 +2500,50 @@ export function SidebarConversationList({
 
   const handleStatusChange = useCallback(
     async (id: number, status: ConversationStatus) => {
+      const previousStatus = useAppWorkspaceStore
+        .getState()
+        .conversations.find((c) => c.id === id)?.status
       updateConversationLocal(id, { status })
-      await updateConversationStatus(id, status)
+      try {
+        await updateConversationStatus(id, status)
+      } catch (err) {
+        console.error("[SidebarConversationList] status change:", err)
+        const current = useAppWorkspaceStore
+          .getState()
+          .conversations.find((c) => c.id === id)
+        if (previousStatus !== undefined && current?.status === status) {
+          updateConversationLocal(id, { status: previousStatus })
+        }
+        toast.error(tCard("statusChangeFailed"))
+      }
     },
-    [updateConversationLocal]
+    [updateConversationLocal, tCard]
   )
 
   const handleTogglePin = useCallback(
     async (id: number, nextPinned: boolean) => {
-      // Optimistic: instantly move the row into / out of the Pinned section. The
-      // upsert echo (emit_conversation_upsert) reconciles the exact server
-      // `pinned_at`; on failure the next refresh / WS reconnect corrects it
-      // (mirrors handleStatusChange's lenient pattern). Stable callback — only
-      // `updateConversationLocal` as a dep — so the card memo keeps bailing out.
-      updateConversationLocal(id, {
-        pinned_at: nextPinned ? new Date().toISOString() : null,
-      })
-      await updateConversationPinned(id, nextPinned)
+      const previousPinnedAt = useAppWorkspaceStore
+        .getState()
+        .conversations.find((c) => c.id === id)?.pinned_at
+      const optimisticPinnedAt = nextPinned ? new Date().toISOString() : null
+      updateConversationLocal(id, { pinned_at: optimisticPinnedAt })
+      try {
+        await updateConversationPinned(id, nextPinned)
+      } catch (err) {
+        console.error("[SidebarConversationList] toggle pin:", err)
+        const current = useAppWorkspaceStore
+          .getState()
+          .conversations.find((c) => c.id === id)
+        if (
+          previousPinnedAt !== undefined &&
+          current?.pinned_at === optimisticPinnedAt
+        ) {
+          updateConversationLocal(id, { pinned_at: previousPinnedAt })
+        }
+        toast.error(tCard("pinFailed"))
+      }
     },
-    [updateConversationLocal]
+    [updateConversationLocal, tCard]
   )
 
   // "Move to folder" — the row's submenu picks the folder, this one dialog for
@@ -3621,11 +3704,16 @@ export function SidebarConversationList({
           selectedConversation?.id === conv.id
         }
         isOpenInTab={openTabKeys.has(`${conv.agent_type}:${conv.id}`)}
+        mainTabCount={tabs.length}
         // The stamp the row is ordered by, so the label explains its position:
         // Recent's and Chat's own rows read their last activity even while the
         // rest of the sidebar is sorted by creation time, and sub-sessions
         // their creation time even while it is sorted by activity.
-        relativeTimeAt={conversationRowTimestamp(row, sortMode)}
+        relativeTimeAt={conversationRowTimestamp(
+          row,
+          sortMode,
+          optimisticActivityById
+        )}
         relativeTimeClock={relativeClock}
         onSelect={handleSelect}
         onDoubleClick={handleDoubleClick}
@@ -3822,9 +3910,31 @@ export function SidebarConversationList({
                     bufferSize={400}
                     onScroll={handleVirtuaScroll}
                   >
-                    {(row: SidebarRow) => (
-                      <div key={rowKey(row)}>{renderRow(row)}</div>
-                    )}
+                    {(row: SidebarRow) => {
+                      // Metadata and keys live ONLY on this stable inner child.
+                      // Never style/pass ownership attrs to virtua's outer item
+                      // (no custom item/shift/transform/transition props).
+                      const ownedRow =
+                        row.kind === "conversation" ||
+                        row.kind === "subsession-loading"
+                          ? row
+                          : null
+                      return (
+                        <div
+                          key={rowKey(row)}
+                          data-sidebar-row-key={rowKey(row)}
+                          data-sidebar-root-id={ownedRow?.rootId}
+                          data-sidebar-bucket-key={ownedRow?.bucketKey}
+                          data-conversation-id={
+                            row.kind === "conversation"
+                              ? row.conversation.id
+                              : undefined
+                          }
+                        >
+                          {renderRow(row)}
+                        </div>
+                      )
+                    }}
                   </Virtualizer>
                 ) : (
                   <div className="flex flex-col gap-1.5 pt-1">

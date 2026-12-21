@@ -19,7 +19,9 @@ import {
 import {
   groupOfTab,
   isReparentUnmount,
+  reparentedViewRuntimeConversationId,
   resetTabStore,
+  trackConversationView,
   selectIsSplit,
   useTabStore,
   type OpenedDraftTarget,
@@ -86,10 +88,15 @@ vi.mock("@/contexts/acp-connections-context", () => ({
   }),
 }))
 
+const agentRegistryMock = vi.hoisted(() => ({
+  sortedTypes: ["codex", "claude_code"] as AgentType[],
+  fresh: true,
+}))
+
 vi.mock("@/hooks/use-sorted-available-agents", () => ({
   useSortedAvailableAgents: () => ({
-    sortedTypes: ["codex", "claude_code"] satisfies AgentType[],
-    fresh: true,
+    sortedTypes: agentRegistryMock.sortedTypes,
+    fresh: agentRegistryMock.fresh,
   }),
 }))
 
@@ -107,6 +114,7 @@ const defaultFoldersMock: FolderDetail[] = [
     path: "/repo",
     git_branch: null,
     default_agent_type: "codex",
+    last_agent_type: null,
     last_opened_at: "2026-05-24T00:00:00Z",
     sort_order: 0,
     color: "blue",
@@ -121,6 +129,7 @@ const defaultFoldersMock: FolderDetail[] = [
     path: "/other",
     git_branch: null,
     default_agent_type: "codex",
+    last_agent_type: null,
     last_opened_at: "2026-05-24T00:00:00Z",
     sort_order: 1,
     color: "green",
@@ -137,8 +146,10 @@ const defaultConversationsMock: DbConversationSummary[] = [
     folder_id: 1,
     title: "First",
     title_locked: false,
+    auto_title_finalized: false,
     agent_type: "codex",
     status: "in_progress",
+    awaiting_reply_token: null,
     kind: "regular",
     model: null,
     git_branch: null,
@@ -154,8 +165,10 @@ const defaultConversationsMock: DbConversationSummary[] = [
     folder_id: 1,
     title: "Second",
     title_locked: false,
+    auto_title_finalized: false,
     agent_type: "codex",
     status: "in_progress",
+    awaiting_reply_token: null,
     kind: "regular",
     model: null,
     git_branch: null,
@@ -171,8 +184,10 @@ const defaultConversationsMock: DbConversationSummary[] = [
     folder_id: 2,
     title: "Third",
     title_locked: false,
+    auto_title_finalized: false,
     agent_type: "codex",
     status: "in_progress",
+    awaiting_reply_token: null,
     kind: "regular",
     model: null,
     git_branch: null,
@@ -192,6 +207,11 @@ const defaultConversationsMock: DbConversationSummary[] = [
 // to loaded (false) so most tests seed immediately. Individual tests override
 // slices via `useAppWorkspaceStore.setState` (e.g. an empty root list for the
 // loaded-but-empty case).
+beforeEach(() => {
+  agentRegistryMock.sortedTypes = ["codex", "claude_code"]
+  agentRegistryMock.fresh = true
+})
+
 function seedWorkspaceStore() {
   resetFolderTabsStore()
   resetAppWorkspaceStore()
@@ -245,19 +265,21 @@ function renderTabs() {
   )
 }
 
-function openConversationTab(
+async function openConversationTab(
   folderId: number,
   conversationId: number,
   title: string
 ) {
-  act(() => {
-    latestContext?.openTab(folderId, conversationId, "codex", true, title)
+  await act(async () => {
+    await latestContext?.openTab(folderId, conversationId, "codex", true, title)
   })
 }
 
 describe("TabProvider tab state transitions", () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    agentRegistryMock.sortedTypes = ["codex"]
+    agentRegistryMock.fresh = true
     seedWorkspaceStore()
     listOpenedTabsMock.mockReturnValue(new Promise(() => {}))
     saveOpenedTabsMock.mockResolvedValue({
@@ -284,13 +306,13 @@ describe("TabProvider tab state transitions", () => {
     onTransportReconnectMock.mockReturnValue(() => {})
   })
 
-  it("activates the neighboring tab when another tab update is already queued", () => {
+  it("activates the neighboring tab when another tab update is already queued", async () => {
     renderTabs()
 
     expect(latestContext).not.toBeNull()
 
-    openConversationTab(1, 1, "First")
-    openConversationTab(1, 2, "Second")
+    await openConversationTab(1, 1, "First")
+    await openConversationTab(1, 2, "Second")
     act(() => {
       latestContext?.switchTab("conv-1-codex-1")
     })
@@ -306,13 +328,13 @@ describe("TabProvider tab state transitions", () => {
     expect(screen.getByTestId("active")).toHaveTextContent("conv-1-codex-2")
   })
 
-  it("keeps the current active tab when closing an inactive tab", () => {
+  it("keeps the current active tab when closing an inactive tab", async () => {
     renderTabs()
 
     expect(latestContext).not.toBeNull()
 
-    openConversationTab(1, 1, "First")
-    openConversationTab(1, 2, "Second")
+    await openConversationTab(1, 1, "First")
+    await openConversationTab(1, 2, "Second")
     act(() => {
       latestContext?.switchTab("conv-1-codex-1")
     })
@@ -327,12 +349,12 @@ describe("TabProvider tab state transitions", () => {
     expect(screen.getByTestId("active")).toHaveTextContent("conv-1-codex-1")
   })
 
-  it("creates and activates a replacement draft when closing the last tab with folders available", () => {
+  it("creates and activates a replacement draft when closing the last tab with folders available", async () => {
     renderTabs()
 
     expect(latestContext).not.toBeNull()
 
-    openConversationTab(1, 1, "First")
+    await openConversationTab(1, 1, "First")
 
     act(() => {
       latestContext?.closeTab("conv-1-codex-1")
@@ -343,7 +365,7 @@ describe("TabProvider tab state transitions", () => {
     expect(screen.getByTestId("active")).toHaveTextContent(tabsText)
   })
 
-  it("clears the active tab when closing the last tab with no folders available", () => {
+  it("clears the active tab when closing the last tab with no folders available", async () => {
     act(() => {
       useAppWorkspaceStore.setState({ folders: [] })
     })
@@ -351,7 +373,7 @@ describe("TabProvider tab state transitions", () => {
 
     expect(latestContext).not.toBeNull()
 
-    openConversationTab(1, 1, "First")
+    await openConversationTab(1, 1, "First")
 
     act(() => {
       latestContext?.closeTab("conv-1-codex-1")
@@ -361,14 +383,14 @@ describe("TabProvider tab state transitions", () => {
     expect(screen.getByTestId("active")).toHaveTextContent("none")
   })
 
-  it("activates a remaining tab when closing a folder after switching to one of its tabs in the same batch", () => {
+  it("activates a remaining tab when closing a folder after switching to one of its tabs in the same batch", async () => {
     renderTabs()
 
     expect(latestContext).not.toBeNull()
 
-    openConversationTab(1, 1, "First")
-    openConversationTab(1, 2, "Second")
-    openConversationTab(2, 3, "Third")
+    await openConversationTab(1, 1, "First")
+    await openConversationTab(1, 2, "Second")
+    await openConversationTab(2, 3, "Third")
     act(() => {
       latestContext?.switchTab("conv-2-codex-3")
     })
@@ -384,13 +406,13 @@ describe("TabProvider tab state transitions", () => {
     expect(screen.getByTestId("active")).toHaveTextContent("conv-2-codex-3")
   })
 
-  it("ignores closeOtherTabs when its target was removed earlier in the same batch", () => {
+  it("ignores closeOtherTabs when its target was removed earlier in the same batch", async () => {
     renderTabs()
 
     expect(latestContext).not.toBeNull()
 
-    openConversationTab(1, 1, "First")
-    openConversationTab(1, 2, "Second")
+    await openConversationTab(1, 1, "First")
+    await openConversationTab(1, 2, "Second")
 
     act(() => {
       latestContext?.closeTab("conv-1-codex-1")
@@ -434,6 +456,7 @@ describe("TabProvider tab state transitions", () => {
       path: "/data/chat-sessions/x",
       git_branch: null,
       default_agent_type: null,
+      last_agent_type: null,
       last_opened_at: "2026-06-11T00:00:00Z",
       sort_order: 99,
       color: "inherit",
@@ -462,13 +485,14 @@ describe("TabProvider tab state transitions", () => {
     expect(draft?.folderId).toBe(0)
   })
 
-  it("seeds a non-chat replacement draft when closing a bound chat tab whose folder is filtered from the open list", () => {
+  it("seeds a non-chat replacement draft when closing a bound chat tab whose folder is filtered from the open list", async () => {
     const chatFolder: FolderDetail = {
       id: 42,
       name: "Chat",
       path: "/data/chat-sessions/x",
       git_branch: null,
       default_agent_type: null,
+      last_agent_type: null,
       last_opened_at: "2026-06-11T00:00:00Z",
       sort_order: 99,
       color: "inherit",
@@ -486,8 +510,8 @@ describe("TabProvider tab state transitions", () => {
     renderTabs()
     expect(latestContext).not.toBeNull()
 
-    act(() => {
-      latestContext?.openTab(42, 5, "codex", true, "chat conversation")
+    await act(async () => {
+      await latestContext?.openTab(42, 5, "codex", true, "chat conversation")
     })
     act(() => {
       latestContext?.closeTab("conv-42-codex-5")
@@ -524,7 +548,10 @@ describe("TabProvider tab state transitions", () => {
     expect(screen.getByTestId("active")).toHaveTextContent(replacementTabId)
 
     await waitFor(() => {
-      expect(disconnectMock).toHaveBeenCalledWith(replacementTabId)
+      expect(disconnectMock).toHaveBeenCalledWith(
+        replacementTabId,
+        "draft_retarget"
+      )
       expect(screen.getByTestId("active-folder")).toHaveTextContent("2")
     })
   })
@@ -548,6 +575,31 @@ describe("TabProvider tab state transitions", () => {
     const draft = latestContext?.tabs.find((tab) => tab.id === activeId)
     expect(draft?.folderId).toBe(999)
     expect(draft?.agentType).toBe("claude_code")
+  })
+
+  it("uses the folder recent agent for a normal new draft", () => {
+    agentRegistryMock.sortedTypes = ["codex", "gemini"]
+    const recentFolder: FolderDetail = {
+      ...defaultFoldersMock[0],
+      default_agent_type: null,
+      last_agent_type: "gemini",
+    }
+    useAppWorkspaceStore.setState({
+      folders: [recentFolder],
+      allFolders: [recentFolder],
+    })
+    renderTabs()
+
+    act(() => {
+      latestContext?.openNewConversationTab(recentFolder.id, recentFolder.path)
+    })
+
+    const draft = latestContext?.tabs.find(
+      (tab) => tab.id === latestContext?.activeTabId
+    )
+    expect(draft?.conversationId).toBeNull()
+    expect(draft?.agentType).toBe("gemini")
+    expect(draft?.agentTypeProvisional).toBe(false)
   })
 
   it("pins the draft to a forced agent, outranking the folder default", () => {
@@ -577,7 +629,7 @@ describe("TabProvider tab state transitions", () => {
     ).toBe(false)
   })
 
-  it("promises the retargeted identity when it reuses the group's draft", () => {
+  it("promises the retargeted identity when it reuses the group's draft", async () => {
     // Each group keeps a single draft, so the second open retargets the first
     // tab rather than adding one — ASYNCHRONOUSLY. Callers that hand work to the
     // returned tab (the "ask about this selection" hand-off) must be told the
@@ -593,11 +645,12 @@ describe("TabProvider tab state transitions", () => {
     expect((first as OpenedDraftTarget | null)?.tabId).toMatch(/^new-/)
 
     let second: OpenedDraftTarget | null = null
-    act(() => {
+    await act(async () => {
       // A different agent — the retarget path, not the plain focus path.
       second = latestContext!.openNewConversationTab(1, "/repo", {
         forceAgent: "claude_code",
       })
+      await Promise.resolve()
     })
 
     const reused = second as OpenedDraftTarget | null
@@ -644,18 +697,18 @@ describe("TabProvider tab state transitions", () => {
     ).toBe(false)
   })
 
-  it("activates an opened tab when another tab update is already queued", () => {
+  it("activates an opened tab when another tab update is already queued", async () => {
     renderTabs()
 
     expect(latestContext).not.toBeNull()
 
-    openConversationTab(1, 1, "First")
+    await openConversationTab(1, 1, "First")
 
     expect(screen.getByTestId("active")).toHaveTextContent("conv-1-codex-1")
 
-    act(() => {
+    await act(async () => {
       latestContext?.setTabRuntimeConversationId("conv-1-codex-1", -1)
-      latestContext?.openTab(1, 2, "codex", true, "Second")
+      await latestContext?.openTab(1, 2, "codex", true, "Second")
     })
 
     expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-1")
@@ -663,12 +716,12 @@ describe("TabProvider tab state transitions", () => {
     expect(screen.getByTestId("active")).toHaveTextContent("conv-1-codex-2")
   })
 
-  it("keeps the retained draft tab active when binding it over an existing duplicate conversation tab", () => {
+  it("keeps the retained draft tab active when binding it over an existing duplicate conversation tab", async () => {
     renderTabs()
 
     expect(latestContext).not.toBeNull()
 
-    openConversationTab(1, 1, "First")
+    await openConversationTab(1, 1, "First")
     act(() => {
       latestContext?.openNewConversationTab(1, "/repo")
     })
@@ -688,7 +741,7 @@ describe("TabProvider tab state transitions", () => {
     expect(screen.getByTestId("active")).toHaveTextContent(draftTabId!)
   })
 
-  it("does not report a preview replacement for a preview tab already closed in the same batch", () => {
+  it("does not report a preview replacement for a preview tab already closed in the same batch", async () => {
     const replacedTabIds: string[] = []
     renderTabs()
 
@@ -697,15 +750,15 @@ describe("TabProvider tab state transitions", () => {
     latestContext?.onPreviewTabReplaced((tabId) => {
       replacedTabIds.push(tabId)
     })
-    act(() => {
-      latestContext?.openTab(1, 1, "codex", false, "First")
+    await act(async () => {
+      await latestContext?.openTab(1, 1, "codex", false, "First")
     })
 
     expect(screen.getByTestId("active")).toHaveTextContent("conv-1-codex-1")
 
-    act(() => {
+    await act(async () => {
       latestContext?.closeTab("conv-1-codex-1")
-      latestContext?.openTab(1, 2, "codex", false, "Second")
+      await latestContext?.openTab(1, 2, "codex", false, "Second")
     })
 
     expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-2")
@@ -1060,8 +1113,8 @@ describe("TabProvider cross-client sync", () => {
     // Open c2 (arms a debounced save for [c1,c2]) then close it before 500ms —
     // the set reverts to the already-saved [c1], so the armed save (which would
     // persist & broadcast the closed c2) must be cancelled, not just skipped.
-    act(() => {
-      latestContext?.openTab(1, 2, "codex", true, "Second")
+    await act(async () => {
+      await latestContext?.openTab(1, 2, "codex", true, "Second")
     })
     act(() => {
       latestContext?.closeTab("conv-1-codex-2")
@@ -1087,8 +1140,8 @@ describe("TabProvider cross-client sync", () => {
     await renderHydrated()
 
     // Open c2 → arm a save; let the 500ms debounce fire (now in flight).
-    act(() => {
-      latestContext?.openTab(1, 2, "codex", true, "Second")
+    await act(async () => {
+      await latestContext?.openTab(1, 2, "codex", true, "Second")
     })
     await waitFor(() => expect(saveOpenedTabsMock).toHaveBeenCalledTimes(1), {
       timeout: 2000,
@@ -1135,8 +1188,8 @@ describe("TabProvider cross-client sync", () => {
     await renderHydrated()
 
     // Arm + fire a save (in flight, based on v1).
-    act(() => {
-      latestContext?.openTab(1, 2, "codex", true, "Second")
+    await act(async () => {
+      await latestContext?.openTab(1, 2, "codex", true, "Second")
     })
     await waitFor(() => expect(saveOpenedTabsMock).toHaveBeenCalledTimes(1), {
       timeout: 2000,
@@ -1182,8 +1235,8 @@ describe("TabProvider cross-client sync", () => {
     await renderHydrated()
 
     // Arm + fire a save (in flight, based on v1).
-    act(() => {
-      latestContext?.openTab(1, 2, "codex", true, "Second")
+    await act(async () => {
+      await latestContext?.openTab(1, 2, "codex", true, "Second")
     })
     await waitFor(() => expect(saveOpenedTabsMock).toHaveBeenCalledTimes(1), {
       timeout: 2000,
@@ -1249,8 +1302,8 @@ describe("TabProvider cross-client sync", () => {
     await renderHydrated()
 
     // Arm + fire a save (in flight, based on v1).
-    act(() => {
-      latestContext?.openTab(1, 2, "codex", true, "Second")
+    await act(async () => {
+      await latestContext?.openTab(1, 2, "codex", true, "Second")
     })
     await waitFor(() => expect(saveOpenedTabsMock).toHaveBeenCalledTimes(1), {
       timeout: 2000,
@@ -1543,8 +1596,8 @@ describe("TabProvider post-hydration recovery", () => {
     await renderHydrated()
     await waitFor(() => expect(saveLastActiveContextMock).toHaveBeenCalled())
     clearLastActiveContextMock.mockClear()
-    act(() => {
-      latestContext?.openTab(1, 1, "codex", true, "First")
+    await act(async () => {
+      await latestContext?.openTab(1, 1, "codex", true, "First")
       latestContext?.switchTab("conv-1-codex-1")
     })
     await waitFor(() => expect(clearLastActiveContextMock).toHaveBeenCalled())
@@ -1608,8 +1661,10 @@ describe("TabProvider sub-session tabs", () => {
       folder_id: 1,
       title: "Review the auth module",
       title_locked: false,
+      auto_title_finalized: false,
       agent_type: "codex",
       status: "in_progress",
+      awaiting_reply_token: null,
       kind: "delegate",
       model: null,
       git_branch: null,
@@ -1628,31 +1683,47 @@ describe("TabProvider sub-session tabs", () => {
     // Sub-session id 99 is absent from the root conversations list (1,2,3), so a
     // tab for it can ONLY get its title/status from the seed fetch + the live
     // conversation channel — the exact gap this fix closes.
-    getFolderConversationMock.mockResolvedValue({
-      summary: subSummary(),
-      turns: [],
-      session_stats: null,
-    })
+    let resolveSeed!: (v: {
+      summary: DbConversationSummary
+      turns: never[]
+      session_stats: null
+    }) => void
+    getFolderConversationMock.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveSeed = resolve
+        })
+    )
     renderTabs()
     await act(async () => {}) // flush mount: subscribe() captures the handler
     // Open WITHOUT a seed title — mirrors handleSelect opening a sidebar child.
-    act(() => {
-      latestContext?.openTab(1, 99, "codex", true)
+    await act(async () => {
+      await latestContext?.openTab(1, 99, "codex", true)
     })
     const subTab = () =>
       latestContext?.tabs.find((tab) => tab.conversationId === 99)
     // Before the fetch resolves the tab can't resolve a title (root-only map).
     expect(subTab()?.title).toBe("untitledConversation")
     // Flush the seed fetch → title + status fill in from the fetched summary.
-    await act(async () => {})
+    await act(async () => {
+      resolveSeed({
+        summary: subSummary(),
+        turns: [],
+        session_stats: null,
+      })
+    })
     expect(subTab()?.title).toBe("Review the auth module")
     expect(subTab()?.status).toBe("in_progress")
-    // A live status event for the running sub-agent flips the tab's status dot.
+    // A live state event for the running sub-agent flips the tab's status + token.
     act(() => {
       conversationChangedHandler?.({
-        kind: "status",
-        id: 99,
-        status: "completed",
+        kind: "state",
+        patch: {
+          id: 99,
+          status: "completed",
+          awaiting_reply_token: "generation-b",
+          updated_at: "2026-07-16T02:03:04.000Z",
+        },
       })
     })
     expect(subTab()?.status).toBe("completed")
@@ -1663,8 +1734,8 @@ describe("TabProvider sub-session tabs", () => {
     // and the sub-session seed fetch must never fire for it.
     renderTabs()
     await act(async () => {})
-    act(() => {
-      latestContext?.openTab(1, 1, "codex", true)
+    await act(async () => {
+      await latestContext?.openTab(1, 1, "codex", true)
     })
     await act(async () => {})
     expect(getFolderConversationMock).not.toHaveBeenCalled()
@@ -1673,7 +1744,7 @@ describe("TabProvider sub-session tabs", () => {
     ).toBe("First")
   })
 
-  it("applies a status event that arrives while the seed fetch is still in flight (no lost event)", async () => {
+  it("applies a state event that arrives while the seed fetch is still in flight (no lost event)", async () => {
     // Hold the seed fetch open so an event can land mid-flight.
     let resolveFetch: (detail: unknown) => void = () => {}
     getFolderConversationMock.mockReturnValue(
@@ -1683,32 +1754,47 @@ describe("TabProvider sub-session tabs", () => {
     )
     renderTabs()
     await act(async () => {}) // capture the conversation://changed handler
-    act(() => {
-      latestContext?.openTab(1, 99, "codex", true)
+    await act(async () => {
+      await latestContext?.openTab(1, 99, "codex", true)
     })
     await act(async () => {}) // reconcile effect → seed fetch in flight
     // An event lands before the seed resolves — it must be buffered, then win
-    // over the (older) fetched status when the seed commits.
+    // over all three older fetched fields when the seed commits.
     act(() => {
       conversationChangedHandler?.({
-        kind: "status",
-        id: 99,
-        status: "completed",
+        kind: "state",
+        patch: {
+          id: 99,
+          status: "completed",
+          awaiting_reply_token: "generation-b",
+          updated_at: "2026-07-16T02:03:04.000Z",
+        },
       })
     })
     await act(async () => {
       resolveFetch({
-        summary: subSummary({ status: "in_progress" }),
+        summary: subSummary({
+          status: "in_progress",
+          awaiting_reply_token: null,
+          updated_at: "2026-07-16T01:00:00.000Z",
+        }),
         turns: [],
         session_stats: null,
       })
     })
     const subTab = latestContext?.tabs.find((tab) => tab.conversationId === 99)
     expect(subTab?.title).toBe("Review the auth module")
-    expect(subTab?.status).toBe("completed") // buffered event won over the fetch
+    expect(subTab?.status).toBe("completed") // buffered state won over the fetch
+    // TabItem exposes status; assert the full three-field merge via the store.
+    const summary = useTabStore.getState().childSummaries.get(99)
+    expect(summary).toMatchObject({
+      status: "completed",
+      awaiting_reply_token: "generation-b",
+      updated_at: "2026-07-16T02:03:04.000Z",
+    })
   })
 
-  it("merges an upsert then a status that both land during the seed window (upsert title + later status)", async () => {
+  it("merges an upsert then a state that both land during the seed window (upsert title + later state)", async () => {
     let resolveFetch: (detail: unknown) => void = () => {}
     getFolderConversationMock.mockReturnValue(
       new Promise((res) => {
@@ -1717,25 +1803,34 @@ describe("TabProvider sub-session tabs", () => {
     )
     renderTabs()
     await act(async () => {})
-    act(() => {
-      latestContext?.openTab(1, 99, "codex", true)
+    await act(async () => {
+      await latestContext?.openTab(1, 99, "codex", true)
     })
     await act(async () => {}) // seed in flight
-    // Two events during the fetch: a full upsert (new title) THEN a status. The
-    // status must not clobber the upsert's title — both must survive.
+    // Two events during the fetch: a full upsert (new title) THEN a state. The
+    // state must not clobber the upsert's title — both must survive.
     act(() => {
       conversationChangedHandler?.({
         kind: "upsert",
-        summary: subSummary({ title: "Renamed by AI", status: "in_progress" }),
+        summary: subSummary({
+          title: "Renamed by AI",
+          status: "in_progress",
+          awaiting_reply_token: "token-a",
+          updated_at: "2026-07-16T01:30:00.000Z",
+        }),
       })
       conversationChangedHandler?.({
-        kind: "status",
-        id: 99,
-        status: "completed",
+        kind: "state",
+        patch: {
+          id: 99,
+          status: "completed",
+          awaiting_reply_token: "generation-b",
+          updated_at: "2026-07-16T02:03:04.000Z",
+        },
       })
     })
     // The fetched snapshot carries the OLD title; the merge must prefer the
-    // upsert's summary and the later status.
+    // upsert's summary and the later state patch on top.
     await act(async () => {
       resolveFetch({
         summary: subSummary({ title: "OLD", status: "pending" }),
@@ -1745,10 +1840,17 @@ describe("TabProvider sub-session tabs", () => {
     })
     const subTab = latestContext?.tabs.find((tab) => tab.conversationId === 99)
     expect(subTab?.title).toBe("Renamed by AI") // upsert summary won over the fetch
-    expect(subTab?.status).toBe("completed") // later status patched on top
+    expect(subTab?.status).toBe("completed") // later state patched on top
+    const summary = useTabStore.getState().childSummaries.get(99)
+    expect(summary).toMatchObject({
+      title: "Renamed by AI",
+      status: "completed",
+      awaiting_reply_token: "generation-b",
+      updated_at: "2026-07-16T02:03:04.000Z",
+    })
   })
 
-  it("keeps a delete terminal across a late status during the seed window (no resurrection)", async () => {
+  it("keeps a delete terminal across a late state during the seed window (no resurrection)", async () => {
     let resolveFetch: (detail: unknown) => void = () => {}
     getFolderConversationMock.mockReturnValue(
       new Promise((res) => {
@@ -1757,16 +1859,20 @@ describe("TabProvider sub-session tabs", () => {
     )
     renderTabs()
     await act(async () => {})
-    act(() => {
-      latestContext?.openTab(1, 99, "codex", true)
+    await act(async () => {
+      await latestContext?.openTab(1, 99, "codex", true)
     })
     await act(async () => {}) // seed in flight
     act(() => {
       conversationChangedHandler?.({ kind: "deleted", id: 99 })
       conversationChangedHandler?.({
-        kind: "status",
-        id: 99,
-        status: "completed",
+        kind: "state",
+        patch: {
+          id: 99,
+          status: "completed",
+          awaiting_reply_token: "generation-b",
+          updated_at: "2026-07-16T02:03:04.000Z",
+        },
       })
     })
     await act(async () => {
@@ -1777,10 +1883,67 @@ describe("TabProvider sub-session tabs", () => {
       })
     })
     // A child deleted mid-fetch must not be committed by the seed despite a later
-    // status — the tab stays unresolved ("Untitled"), with no status.
+    // state — the tab stays unresolved ("Untitled"), with no status.
     const subTab = latestContext?.tabs.find((tab) => tab.conversationId === 99)
     expect(subTab?.title).toBe("untitledConversation")
     expect(subTab?.status).toBeUndefined()
+  })
+
+  it("lets a post-state upsert supersede the buffered state during seed fetch", async () => {
+    let resolveFetch: (detail: unknown) => void = () => {}
+    getFolderConversationMock.mockReturnValue(
+      new Promise((res) => {
+        resolveFetch = res
+      })
+    )
+    renderTabs()
+    await act(async () => {})
+    await act(async () => {
+      await latestContext?.openTab(1, 99, "codex", true)
+    })
+    await act(async () => {})
+    // State first, then a full upsert — the upsert must clear the buffered
+    // state so the upsert's three fields win over both the earlier state and
+    // the older fetch snapshot.
+    act(() => {
+      conversationChangedHandler?.({
+        kind: "state",
+        patch: {
+          id: 99,
+          status: "completed",
+          awaiting_reply_token: "stale-token",
+          updated_at: "2026-07-16T02:00:00.000Z",
+        },
+      })
+      conversationChangedHandler?.({
+        kind: "upsert",
+        summary: subSummary({
+          title: "From upsert",
+          status: "in_progress",
+          awaiting_reply_token: "fresh-token",
+          updated_at: "2026-07-16T03:00:00.000Z",
+        }),
+      })
+    })
+    await act(async () => {
+      resolveFetch({
+        summary: subSummary({
+          title: "OLD",
+          status: "pending",
+          awaiting_reply_token: null,
+          updated_at: "2026-07-16T01:00:00.000Z",
+        }),
+        turns: [],
+        session_stats: null,
+      })
+    })
+    const summary = useTabStore.getState().childSummaries.get(99)
+    expect(summary).toMatchObject({
+      title: "From upsert",
+      status: "in_progress",
+      awaiting_reply_token: "fresh-token",
+      updated_at: "2026-07-16T03:00:00.000Z",
+    })
   })
 
   it("seeds an open child tab even when the (loaded) root list is empty", async () => {
@@ -1799,8 +1962,8 @@ describe("TabProvider sub-session tabs", () => {
     })
     renderTabs()
     await act(async () => {})
-    act(() => {
-      latestContext?.openTab(1, 99, "codex", true)
+    await act(async () => {
+      await latestContext?.openTab(1, 99, "codex", true)
     })
     await act(async () => {})
     // Only the summary is consumed, so the seed asks for the smallest window
@@ -1817,8 +1980,8 @@ describe("TabProvider sub-session tabs", () => {
     })
     renderTabs()
     await act(async () => {})
-    act(() => {
-      latestContext?.openTab(1, 99, "codex", true)
+    await act(async () => {
+      await latestContext?.openTab(1, 99, "codex", true)
     })
     await act(async () => {})
     expect(getFolderConversationMock).not.toHaveBeenCalled()
@@ -1847,8 +2010,8 @@ describe("TabProvider sub-session tabs", () => {
       )
     renderTabs()
     await act(async () => {})
-    act(() => {
-      latestContext?.openTab(1, 99, "codex", true)
+    await act(async () => {
+      await latestContext?.openTab(1, 99, "codex", true)
     })
     await act(async () => {}) // seed #1 in flight
     act(() => {
@@ -1888,8 +2051,8 @@ describe("TabProvider sub-session tabs", () => {
     })
     renderTabs()
     await act(async () => {})
-    act(() => {
-      latestContext?.openTab(1, 99, "codex", true)
+    await act(async () => {
+      await latestContext?.openTab(1, 99, "codex", true)
     })
     await act(async () => {})
     expect(getFolderConversationMock).toHaveBeenCalledTimes(1)
@@ -1901,8 +2064,8 @@ describe("TabProvider sub-session tabs", () => {
     })
     await act(async () => {})
     // Reopen → a pruned cache forces a fresh fetch (a leaked entry would not).
-    act(() => {
-      latestContext?.openTab(1, 99, "codex", true)
+    await act(async () => {
+      await latestContext?.openTab(1, 99, "codex", true)
     })
     await act(async () => {})
     expect(getFolderConversationMock).toHaveBeenCalledTimes(2)
@@ -2908,6 +3071,32 @@ describe("TabProvider tab groups", () => {
       // The tab that stayed in the surviving group is untouched.
       expect(isReparentUnmount(store(), "conv-1-codex-1", home)).toBe(false)
     })
+
+    it("drops only the releasing view and keeps a successor registered", async () => {
+      await renderWithTabs([tabItem(1, 1, true), tabItem(1, 2)])
+      const home = leaves()[0]
+      act(() => {
+        store().splitTab("conv-1-codex-2", "right", { move: true })
+      })
+      const next = newLeafBeside(home)
+      const tabId = "conv-1-codex-2"
+      const releasePredecessor = trackConversationView(tabId, home, -11)
+      const releaseSuccessor = trackConversationView(tabId, next, -22)
+      try {
+        releasePredecessor()
+        // The tab leaves the successor's group while that view is still
+        // registered. The arriving view must inherit the successor's key.
+        act(() => {
+          store().moveTabToGroup(tabId, home)
+        })
+        expect(reparentedViewRuntimeConversationId(store(), tabId)).toBe(-22)
+        releaseSuccessor()
+        expect(reparentedViewRuntimeConversationId(store(), tabId)).toBeNull()
+      } finally {
+        releasePredecessor()
+        releaseSuccessor()
+      }
+    })
   })
 })
 
@@ -3054,6 +3243,7 @@ describe("TabProvider: a conversation moved to another project", () => {
     path: "/data/chat-sessions/2026-11-12/abc",
     git_branch: null,
     default_agent_type: null,
+    last_agent_type: null,
     last_opened_at: "2026-11-12T00:00:00Z",
     sort_order: 99,
     color: "inherit",
