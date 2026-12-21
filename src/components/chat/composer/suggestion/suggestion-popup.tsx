@@ -184,6 +184,8 @@ export interface SuggestionPopupProps {
   countLabel?: (count: number) => string
   /** Non-selectable hint shown under a tab whose matches were capped. */
   moreLabel?: string
+  /** A row closing the assistants tab, opening where they are managed. */
+  manageAssistants?: { label: string; open: () => void }
   /** Localized per-kind tab labels (English fallbacks apply when omitted). */
   tabLabels?: Partial<Record<ReferenceKind, string>>
   /** Optional invalid-regex chrome (Task 10 supplies localized values). */
@@ -247,6 +249,7 @@ export const SuggestionPopup = forwardRef<
     invalidPatternLabel = DEFAULT_INVALID_PATTERN,
     sourceErrorLabel = DEFAULT_SOURCE_ERROR,
     profileErrorLabel = DEFAULT_PROFILE_ERROR,
+    manageAssistants,
     anchorRef,
     onActiveOptionChange,
     isEditorComposing,
@@ -347,6 +350,7 @@ export const SuggestionPopup = forwardRef<
   }, [pinnedTab, firstNonEmpty, groupByKind, selectedUri])
 
   const activeGroup = groupByKind.get(activeTab) ?? null
+  const activeKind: string | undefined = activeGroup?.kind
   const flat = useMemo(
     () => visibleItemsForSelection(activeGroup?.items ?? [], selectedUri),
     [activeGroup?.items, selectedUri]
@@ -896,6 +900,22 @@ export const SuggestionPopup = forwardRef<
               {moreLabel}
             </div>
           )}
+          {manageAssistants && activeKind === "assistant" ? (
+            // Not an option: a way out of the panel, to where the
+            // assistants are managed.
+            <button
+              type="button"
+              data-mention-manage-assistants
+              className="mt-0.5 flex w-full items-center rounded-md border-t border-border/50 px-2 py-1.5 text-start text-xs text-muted-foreground hover:bg-accent/50 hover:text-foreground"
+              onMouseDown={(event) => {
+                event.preventDefault()
+                onClose()
+                manageAssistants.open()
+              }}
+            >
+              {manageAssistants.label}
+            </button>
+          ) : null}
         </div>
       </div>
       <div role="status" aria-live="polite" className="sr-only">

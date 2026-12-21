@@ -1,12 +1,28 @@
-pub mod entities;
-pub mod error;
-pub mod migration;
+//! `db` in the app's package: everything `codeg-core`'s `db` has, plus the
+//! startup entry point `init_database`, which applies a pending backup restore
+//! before it opens the database through `init_database_with` (the restore
+//! reaches far above the database layer, so it cannot live in core).
+
+pub use codeg_core::db::*;
+
+#[path = "service_facade.rs"]
 pub mod service;
 
-#[cfg(any(test, feature = "test-utils"))]
-pub mod test_helpers;
+mod bootstrap;
+pub use bootstrap::init_database;
 
-use std::path::Path;
+/// Name of the roundtable schema migration. Integration tests pin this string
+/// so a rename cannot land without updating the store-schema contract.
+pub const ROUNDTABLE_MIGRATION_NAME: &str = "m20261003_000001_roundtable";
+
+/// Whether the roundtable migration is in the migrator the app actually runs.
+pub fn roundtable_migration_registered() -> bool {
+    use sea_orm_migration::MigratorTrait;
+    migration::Migrator::migrations()
+        .iter()
+        .any(|migration| migration.name() == ROUNDTABLE_MIGRATION_NAME)
+}
+
 use std::time::Duration;
 
 use roundtable_protocol::{ErrorCode, ErrorDetails, RtError, RtResult};
@@ -15,18 +31,10 @@ use sea_orm::sqlx::query_scalar;
 use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
 use sea_orm::sqlx::Sqlite;
 use sea_orm::{ConnectOptions, Database, DatabaseConnection};
-use sea_orm_migration::MigratorTrait;
 
 use error::DbError;
-use migration::Migrator;
-
-pub struct AppDatabase {
-    pub conn: DatabaseConnection,
-}
 
 /// Pool open request for the shared SQLite file.
-///
-/// `url` must be a `sqlite:` URL. Limits match the existing SeaORM pool knobs.
 #[derive(Debug, Clone)]
 pub struct DbOpenOptions {
     pub url: String,
@@ -51,111 +59,6 @@ pub struct ConnectionProfile {
 pub struct ConnectionProfileReport {
     pub distinct_connections: usize,
     pub connections: Vec<ConnectionProfile>,
-}
-
-/// `seaql_migrations` name for the roundtable logical model.
-pub const ROUNDTABLE_MIGRATION_NAME: &str = "m20261003_000001_roundtable";
-
-/// The roundtable tables are part of [`migration::Migrator`]. Registering them
-/// does not enable the product gate and does not change `synchronous`.
-pub fn roundtable_migration_registered() -> bool {
-    migration::Migrator::migrations()
-        .iter()
-        .any(|migration| migration.name() == ROUNDTABLE_MIGRATION_NAME)
-}
-
-pub(crate) fn database_file_name() -> &'static str {
-    if cfg!(all(debug_assertions, feature = "tauri-runtime")) {
-        "codeg-dev.db"
-    } else {
-        "codeg.db"
-    }
-}
-
-pub async fn init_database(
-    app_data_dir: impl AsRef<Path>,
-    app_version: &str,
-) -> Result<AppDatabase, DbError> {
-    let app_data_dir = app_data_dir.as_ref();
-    std::fs::create_dir_all(app_data_dir)?;
-
-    // Apply any pending restore BEFORE opening a connection — swapping
-    // `codeg.db` under a live SQLite handle would corrupt it. A failure here
-    // aborts startup loudly (leaving the safety snapshot intact) rather than
-    // booting a half-restored data dir.
-    match crate::commands::backup::restore::apply_pending_restore_on_startup(app_data_dir) {
-        Ok(crate::commands::backup::restore::RestoreApplied::Applied { .. }) => {}
-        Ok(crate::commands::backup::restore::RestoreApplied::None) => {}
-        Err(e) => return Err(DbError::Io(e)),
-    }
-    crate::commands::backup::restore::cleanup_transient_dirs(app_data_dir);
-
-    let db_path = app_data_dir.join(database_file_name());
-    let db_url = format!(
-        "sqlite:{}?mode=rwc",
-        urlencoding::encode(&db_path.to_string_lossy())
-    );
-
-    // Apply migrations on a dedicated single connection. The runtime pool below
-    // keeps several connections open for read concurrency, but sea-orm spreads a
-    // migration's statements across whichever pooled connections are free. A
-    // statement that references a column an earlier migration just added (e.g.
-    // the `is_chat` → `kind` backfill) can then land on a connection whose
-    // cached SQLite schema predates the `ALTER TABLE`, producing a flaky
-    // `no such column: "is_chat"` under load. One connection observes every DDL
-    // change in order, so the schema it compiles against is always current.
-    let migrate_conn = connect_configured(&DbOpenOptions {
-        url: db_url.clone(),
-        max_connections: 1,
-        min_connections: 1,
-        connect_timeout: Duration::from_secs(10),
-        idle_timeout: None,
-    })
-    .await?;
-    Migrator::up(&migrate_conn, None)
-        .await
-        .map_err(|e| DbError::Migration(e.to_string()))?;
-    migrate_conn.close().await?;
-
-    // Runtime connection pool. Migrations are already applied above, so the
-    // schema is stable and spreading queries across pooled connections is safe.
-    let conn = connect_configured(&DbOpenOptions {
-        url: db_url,
-        max_connections: 5,
-        min_connections: 1,
-        connect_timeout: Duration::from_secs(10),
-        idle_timeout: Some(Duration::from_secs(300)),
-    })
-    .await?;
-
-    service::app_metadata_service::update_app_version(&conn, app_version).await?;
-
-    crate::roundtable::migrate_roundtable(&conn)
-        .await
-        .map_err(|error| DbError::Migration(error.to_string()))?;
-
-    // Publish user-registered ACP agents into the process-global launch
-    // registry before anything can ask for agent metadata. This is the single
-    // chokepoint every runtime (desktop, server) goes through, so custom agents
-    // are live from the first `all_acp_agents()` / `get_agent_meta()` call.
-    // A failure here must not block startup — the built-in agents still work.
-    if let Err(e) = service::custom_agent_service::hydrate_registry(&conn).await {
-        tracing::warn!("[custom-agent] failed to hydrate custom agent registry: {e}");
-    }
-
-    // Load user-authorized workspace links before any file command can run, so
-    // the workspace path guard follows exactly the symlinks the user created
-    // and nothing else. A failure here fails *closed* (registry stays empty:
-    // linked subtrees look unreadable) rather than blocking startup.
-    match crate::folder_links::hydrate(&conn).await {
-        Ok(count) if count > 0 => {
-            tracing::info!("[folder-link] hydrated {count} workspace link(s)");
-        }
-        Ok(_) => {}
-        Err(e) => tracing::warn!("[folder-link] failed to hydrate workspace links: {e}"),
-    }
-
-    Ok(AppDatabase { conn })
 }
 
 /// Open a SQLite pool whose sqlx connect hook sets the profile on every
@@ -239,7 +142,10 @@ async fn read_one_profile(
     })
 }
 
-async fn pragma_i64(connection: &mut PoolConnection<Sqlite>, sql: &str) -> Result<i64, DbError> {
+async fn pragma_i64(
+    connection: &mut PoolConnection<Sqlite>,
+    sql: &'static str,
+) -> Result<i64, DbError> {
     let value: i64 = query_scalar::<Sqlite, i64>(sql)
         .fetch_one(&mut **connection)
         .await
@@ -249,7 +155,7 @@ async fn pragma_i64(connection: &mut PoolConnection<Sqlite>, sql: &str) -> Resul
 
 async fn pragma_text(
     connection: &mut PoolConnection<Sqlite>,
-    sql: &str,
+    sql: &'static str,
 ) -> Result<String, DbError> {
     let value: String = query_scalar::<Sqlite, String>(sql)
         .fetch_one(&mut **connection)

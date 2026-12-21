@@ -1,4 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type Mock,
+} from "vitest"
 
 import {
   ReferenceSearchCache,
@@ -441,8 +449,8 @@ function makeSummary(
 // ── Controller factory ──────────────────────────────────────────────────────
 
 let cache: ReferenceSearchCache
-let fetchGitHead: ReturnType<typeof vi.fn>
-let applyGitHead: ReturnType<typeof vi.fn>
+let fetchGitHead: Mock<() => Promise<GitHeadInfo>>
+let applyGitHead: Mock<(head: GitHeadInfo) => void>
 let heldGitFetch: Resolver<GitHeadInfo> | null = null
 
 function baseInputs(
@@ -527,8 +535,8 @@ beforeEach(() => {
   mocks.cancelReferenceSearch.mockClear()
   mocks.validateReferenceCandidate.mockClear()
   mocks.matchReferenceRegex.mockClear()
-  applyGitHead = vi.fn()
-  fetchGitHead = vi.fn(async () => {
+  applyGitHead = vi.fn<(head: GitHeadInfo) => void>()
+  fetchGitHead = vi.fn<() => Promise<GitHeadInfo>>(async () => {
     if (heldGitFetch) return heldGitFetch.promise
     return gitHeadB()
   })

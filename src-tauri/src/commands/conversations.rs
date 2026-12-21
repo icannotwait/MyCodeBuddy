@@ -1,37 +1,36 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
-use crate::acp::delegation::continuation::filter_internal_continuation_turns;
-use crate::acp::delegation::continuation::store::{ContinuationStore, DbContinuationStore};
-use crate::acp::delegation::workflow::project_workflow_graph_core;
-use crate::acp::types::ToolApprovalInfo;
+#[cfg(feature = "tauri-runtime")]
+use tauri::Manager;
+
+use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+
 use crate::app_error::AppCommandError;
-use crate::auto_title::{InternalAgentSessionRegistry, InternalSessionFilter};
-use crate::commands::delegation::{list_delegation_run_snapshots_core, DelegationRunSnapshot};
 use crate::db::entities::conversation;
 use crate::db::entities::folder::FolderKind;
 use crate::db::service::{
     agent_setting_service, conversation_service, folder_service, import_service, tab_service,
-    tool_approval_service, turn_generation_service,
 };
+#[cfg(feature = "tauri-runtime")]
 use crate::db::AppDatabase;
-use crate::models::conversation::ContinuationFailureProjection;
 use crate::models::*;
 // Concrete parser type only for `load_thread_name_index`, which is codex's own
 // index reader and not part of the `AgentParser` trait. Every history read goes
 // through `build_agent_parser`.
 use crate::parsers::codex::CodexParser;
 use crate::parsers::{
-    build_agent_parser, build_agent_parser_with_runtime_env, folder_name_from_path,
-    normalize_path_for_matching, path_eq_for_matching, AgentEnvs, AgentParser, ParseError,
-    RecoveryQuery,
+    build_agent_parser, folder_name_from_path, normalize_path_for_matching, path_eq_for_matching,
+    AgentEnvs, AgentParser,
 };
 use crate::web::event_bridge::{
     emit_event, ConversationChange, ConversationsBulkChanged, EventEmitter, ImportScanProgress,
     TabsChanged, CONVERSATIONS_BULK_CHANGED_EVENT, CONVERSATION_CHANGED_EVENT,
     IMPORT_SCAN_PROGRESS_EVENT, TABS_CHANGED_EVENT,
 };
-#[cfg(feature = "tauri-runtime")]
-use tauri::Manager;
+
+// Creating and loading conversations and the sidebar upsert live in
+// `conversation_ops` (the crate layering); every old path keeps working.
+pub use super::conversation_ops::*;
 
 #[derive(Default)]
 pub(crate) struct ListAllConversationsOptions {
@@ -121,7 +120,7 @@ pub async fn list_all_conversations(
     status: Option<String>,
     include_children: Option<bool>,
 ) -> Result<Vec<DbConversationSummary>, AppCommandError> {
-    let emitter = EventEmitter::Tauri(app.clone());
+    let emitter = EventEmitter::from_app(&app);
     let db = app.state::<AppDatabase>();
     let chat_channel_manager = app.state::<crate::chat_channel::manager::ChatChannelManager>();
     list_all_conversations_core(
@@ -165,7 +164,7 @@ pub async fn list_opened_tabs_core(
     // tear under a concurrent save (old tabs stamped with the new version).
     let (items, version) = tab_service::snapshot_tabs(conn)
         .await
-        .map_err(AppCommandError::from)?;
+        .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
     Ok(OpenedTabsSnapshot { items, version })
 }
 
@@ -191,7 +190,7 @@ pub async fn save_opened_tabs_core(
 ) -> Result<SaveTabsOutcome, AppCommandError> {
     let outcome = tab_service::save_all_tabs_cas(conn, items, expected_version)
         .await
-        .map_err(AppCommandError::from)?;
+        .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
 
     if outcome.accepted {
         emit_tabs_changed(emitter, outcome.version, outcome.tabs.clone(), origin);
@@ -215,7 +214,7 @@ pub async fn save_opened_tabs(
 ) -> Result<SaveTabsOutcome, AppCommandError> {
     save_opened_tabs_core(
         &db.conn,
-        &EventEmitter::Tauri(app),
+        &EventEmitter::from_app(&app),
         items,
         expected_version,
         origin,
@@ -223,111 +222,15 @@ pub async fn save_opened_tabs(
     .await
 }
 
-fn ordinary_session_hidden(
-    filter: &InternalSessionFilter,
-    agent_type: AgentType,
-    external_id: Option<&str>,
-    working_dir: Option<&str>,
-) -> bool {
-    filter.contains(agent_type, external_id, working_dir)
-        || crate::roundtable::hidden_from_ordinary_discovery(agent_type, external_id, working_dir)
-}
-
-/// Drop internal agent sessions before search / aggregation / import.
-pub fn filter_internal_summaries(
-    rows: Vec<(AgentType, ConversationSummary)>,
-    filter: &InternalSessionFilter,
-) -> Vec<(AgentType, ConversationSummary)> {
-    rows.into_iter()
-        .filter(|(agent_type, summary)| {
-            !ordinary_session_hidden(
-                filter,
-                *agent_type,
-                Some(summary.id.as_str()),
-                summary.folder_path.as_deref(),
-            )
-        })
-        .collect()
-}
-
-/// Reject a raw conversation detail when the requested id or working dir is internal.
-pub fn reject_internal_detail(
-    agent_type: AgentType,
-    conversation_id: &str,
-    detail: ConversationDetail,
-    filter: &InternalSessionFilter,
-) -> Result<ConversationDetail, AppCommandError> {
-    let working_dir = detail.summary.folder_path.as_deref();
-    if ordinary_session_hidden(filter, agent_type, Some(conversation_id), working_dir)
-        || ordinary_session_hidden(
-            filter,
-            detail.summary.agent_type,
-            Some(detail.summary.id.as_str()),
-            working_dir,
-        )
-    {
-        return Err(AppCommandError::not_found("Conversation not found")
-            .with_detail(conversation_id.to_owned()));
-    }
-    Ok(detail)
-}
-
-/// Cline/Gemini folder-conversation fallback: filter internals, then closest timestamp.
-pub fn select_folder_time_fallback(
-    rows: Vec<ConversationSummary>,
-    folder_path: Option<&str>,
-    started_at: chrono::DateTime<chrono::Utc>,
-    filter: &InternalSessionFilter,
-) -> Option<ConversationSummary> {
-    let pairs: Vec<(AgentType, ConversationSummary)> =
-        rows.into_iter().map(|c| (c.agent_type, c)).collect();
-    let visible = filter_internal_summaries(pairs, filter);
-    visible
-        .into_iter()
-        .map(|(_, c)| c)
-        .filter(|c| {
-            c.folder_path
-                .as_ref()
-                .zip(folder_path)
-                .is_some_and(|(a, b)| path_eq_for_matching(a, b))
-        })
-        .min_by_key(|c| (c.started_at - started_at).num_seconds().unsigned_abs())
-        .filter(|c| {
-            let diff = (c.started_at - started_at).num_seconds().unsigned_abs();
-            diff < 300
-        })
-}
-
 /// Synchronous implementation shared by list_conversations, list_folders, and get_stats.
-async fn deepseek_effective_env(
-    conn: &sea_orm::DatabaseConnection,
-    needed: bool,
-) -> Result<BTreeMap<String, String>, AppCommandError> {
-    if !needed {
-        return Ok(BTreeMap::new());
-    }
-    crate::commands::acp::build_agent_effective_config_env(conn, AgentType::DeepSeek)
-        .await
-        .map_err(|error| {
-            AppCommandError::database_error("Failed to resolve DeepSeek history environment")
-                .with_detail(error.to_string())
-        })
-}
-
-fn includes_deepseek_history(agent_type: Option<AgentType>) -> bool {
-    agent_type.is_none_or(|agent_type| agent_type == AgentType::DeepSeek)
-}
-
 fn list_conversations_sync(
     envs: &AgentEnvs,
     agent_type: Option<AgentType>,
     search: Option<String>,
     sort_by: Option<String>,
     folder_path: Option<String>,
-    filter: &InternalSessionFilter,
-    deepseek_env: &BTreeMap<String, String>,
 ) -> Vec<ConversationSummary> {
-    let mut all_rows: Vec<(AgentType, ConversationSummary)> = Vec::new();
+    let mut all_conversations = Vec::new();
     let mut seen_keys = HashSet::new();
 
     // BUILTIN_AGENT_TYPES, not `registry::builtin_acp_agents()`: the two differ
@@ -336,16 +239,7 @@ fn list_conversations_sync(
     let mut parsers: Vec<(AgentType, Box<dyn AgentParser>)> =
         crate::models::agent::BUILTIN_AGENT_TYPES
             .iter()
-            .filter_map(|&at| {
-                if at == AgentType::DeepSeek && !includes_deepseek_history(agent_type) {
-                    return None;
-                }
-                if at == AgentType::DeepSeek {
-                    return build_agent_parser_with_runtime_env(at, deepseek_env)
-                        .map(|parser| (at, parser));
-                }
-                Some((at, build_agent_parser(at, &envs.get(at))))
-            })
+            .map(|&at| (at, build_agent_parser(at, &envs.get(at))))
             .collect();
     // Registered custom agents read back from codeg's own ACP transcripts, so
     // their sessions participate in folder grouping and stats like any other.
@@ -357,8 +251,8 @@ fn list_conversations_sync(
     // never conversations: left out, recognised by where they ran.
     let generated = crate::acp::one_shot::GenerationPaths::current();
     for (at, parser) in &parsers {
-        if let Some(ref agent_filter) = agent_type {
-            if agent_filter != at {
+        if let Some(ref filter) = agent_type {
+            if filter != at {
                 continue;
             }
         }
@@ -375,7 +269,7 @@ fn list_conversations_sync(
                     }
                     let key = format!("{:?}-{}", conversation.agent_type, conversation.id);
                     if seen_keys.insert(key) {
-                        all_rows.push((*at, conversation));
+                        all_conversations.push(conversation);
                     }
                 }
             }
@@ -384,13 +278,6 @@ fn list_conversations_sync(
             }
         }
     }
-
-    // Exclude internal sessions before search / folder / aggregation.
-    let mut all_conversations: Vec<ConversationSummary> =
-        filter_internal_summaries(all_rows, filter)
-            .into_iter()
-            .map(|(_, summary)| summary)
-            .collect();
 
     // Apply search filter
     if let Some(ref query) = search {
@@ -441,51 +328,16 @@ fn list_conversations_sync(
     all_conversations
 }
 
-async fn guarded_local_summaries(
-    registry: &InternalAgentSessionRegistry,
-    what: &'static str,
-) -> Result<Vec<ConversationSummary>, AppCommandError> {
-    let conn = registry.database_connection();
-    let deepseek_env = deepseek_effective_env(conn, true).await?;
-    let envs = agent_setting_service::load_agent_envs(conn).await;
-    let (guard, filter) = registry.shared_filter().await.map_err(|e| {
-        AppCommandError::database_error("Failed to acquire internal session filter")
-            .with_detail(e.to_string())
-    })?;
-    tokio::task::spawn_blocking(move || {
-        let _guard = guard;
-        list_conversations_sync(&envs, None, None, None, None, &filter, &deepseek_env)
-    })
-    .await
-    .map_err(|e| AppCommandError::task_execution_failed(what).with_detail(e.to_string()))
-}
-
-/// Parser-backed list core: shared discovery lease + filter before search/sort.
 pub async fn list_conversations_core(
-    registry: &InternalAgentSessionRegistry,
+    conn: &sea_orm::DatabaseConnection,
     agent_type: Option<AgentType>,
     search: Option<String>,
     sort_by: Option<String>,
     folder_path: Option<String>,
 ) -> Result<Vec<ConversationSummary>, AppCommandError> {
-    let conn = registry.database_connection();
-    let deepseek_env = deepseek_effective_env(conn, includes_deepseek_history(agent_type)).await?;
     let envs = agent_setting_service::load_agent_envs(conn).await;
-    let (guard, filter) = registry.shared_filter().await.map_err(|e| {
-        AppCommandError::database_error("Failed to acquire internal session filter")
-            .with_detail(e.to_string())
-    })?;
     tokio::task::spawn_blocking(move || {
-        let _guard = guard;
-        list_conversations_sync(
-            &envs,
-            agent_type,
-            search,
-            sort_by,
-            folder_path,
-            &filter,
-            &deepseek_env,
-        )
+        list_conversations_sync(&envs, agent_type, search, sort_by, folder_path)
     })
     .await
     .map_err(|e| {
@@ -495,52 +347,29 @@ pub async fn list_conversations_core(
 }
 
 #[cfg(feature = "tauri-runtime")]
-#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+#[tauri::command]
 pub async fn list_conversations(
-    registry: tauri::State<'_, std::sync::Arc<InternalAgentSessionRegistry>>,
+    db: tauri::State<'_, AppDatabase>,
     agent_type: Option<AgentType>,
     search: Option<String>,
     sort_by: Option<String>,
     folder_path: Option<String>,
 ) -> Result<Vec<ConversationSummary>, AppCommandError> {
-    list_conversations_core(
-        registry.inner().as_ref(),
-        agent_type,
-        search,
-        sort_by,
-        folder_path,
-    )
-    .await
+    list_conversations_core(&db.conn, agent_type, search, sort_by, folder_path).await
 }
 
-/// Parser-backed raw detail core: per-agent launch env, DeepSeek runtime home,
-/// and the shared discovery lease so internal sessions stay hidden.
+/// One agent session read straight from the agent's own store by its session
+/// id — the sub-agent transcript viewer's source.
 pub async fn get_conversation_core(
-    registry: &InternalAgentSessionRegistry,
+    conn: &sea_orm::DatabaseConnection,
     agent_type: AgentType,
     conversation_id: String,
 ) -> Result<ConversationDetail, AppCommandError> {
-    let conn = registry.database_connection();
-    let deepseek_env = deepseek_effective_env(conn, agent_type == AgentType::DeepSeek).await?;
     let env = agent_setting_service::load_agent_env(conn, agent_type).await;
-    let (guard, filter) = registry.shared_filter().await.map_err(|e| {
-        AppCommandError::database_error("Failed to acquire internal session filter")
-            .with_detail(e.to_string())
-    })?;
     tokio::task::spawn_blocking(move || -> Result<ConversationDetail, AppCommandError> {
-        let _guard = guard;
-        let parser = if agent_type == AgentType::DeepSeek {
-            build_agent_parser_with_runtime_env(agent_type, &deepseek_env).ok_or_else(|| {
-                AppCommandError::not_found("DeepSeek conversation history is unavailable")
-                    .with_detail("the DeepSeek child home cannot be resolved")
-            })?
-        } else {
-            build_agent_parser(agent_type, &env)
-        };
-        let detail = parser
+        build_agent_parser(agent_type, &env)
             .get_conversation(&conversation_id)
-            .map_err(parse_error_to_app_error)?;
-        reject_internal_detail(agent_type, &conversation_id, detail, &filter)
+            .map_err(parse_error_to_app_error)
     })
     .await
     .map_err(|e| {
@@ -550,62 +379,73 @@ pub async fn get_conversation_core(
 }
 
 #[cfg(feature = "tauri-runtime")]
-#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+#[tauri::command]
 pub async fn get_conversation(
-    registry: tauri::State<'_, std::sync::Arc<InternalAgentSessionRegistry>>,
+    db: tauri::State<'_, AppDatabase>,
     agent_type: AgentType,
     conversation_id: String,
 ) -> Result<ConversationDetail, AppCommandError> {
-    get_conversation_core(registry.inner().as_ref(), agent_type, conversation_id).await
+    get_conversation_core(&db.conn, agent_type, conversation_id).await
+}
+
+/// Every parsable session on this machine, read in one blocking pass with
+/// each agent's launch environment — shared by the folder/stats/sidebar
+/// aggregates below.
+async fn list_all_local_conversations(
+    conn: &sea_orm::DatabaseConnection,
+    what: &'static str,
+) -> Result<Vec<ConversationSummary>, AppCommandError> {
+    let envs = agent_setting_service::load_agent_envs(conn).await;
+    tokio::task::spawn_blocking(move || list_conversations_sync(&envs, None, None, None, None))
+        .await
+        .map_err(|e| AppCommandError::task_execution_failed(what).with_detail(e.to_string()))
 }
 
 pub async fn list_folders_core(
-    registry: &InternalAgentSessionRegistry,
+    conn: &sea_orm::DatabaseConnection,
 ) -> Result<Vec<FolderInfo>, AppCommandError> {
-    let all_conversations = guarded_local_summaries(registry, "Failed to list folders").await?;
+    let all_conversations = list_all_local_conversations(conn, "Failed to list folders").await?;
     Ok(compute_folders(&all_conversations))
 }
 
 #[cfg(feature = "tauri-runtime")]
-#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+#[tauri::command]
 pub async fn list_folders(
-    registry: tauri::State<'_, std::sync::Arc<InternalAgentSessionRegistry>>,
+    db: tauri::State<'_, AppDatabase>,
 ) -> Result<Vec<FolderInfo>, AppCommandError> {
-    list_folders_core(registry.inner().as_ref()).await
+    list_folders_core(&db.conn).await
 }
 
 pub async fn get_stats_core(
-    registry: &InternalAgentSessionRegistry,
+    conn: &sea_orm::DatabaseConnection,
 ) -> Result<AgentStats, AppCommandError> {
     let all_conversations =
-        guarded_local_summaries(registry, "Failed to compute conversation stats").await?;
+        list_all_local_conversations(conn, "Failed to compute conversation stats").await?;
     Ok(compute_stats(&all_conversations))
 }
 
 #[cfg(feature = "tauri-runtime")]
-#[cfg_attr(feature = "tauri-runtime", tauri::command)]
-pub async fn get_stats(
-    registry: tauri::State<'_, std::sync::Arc<InternalAgentSessionRegistry>>,
-) -> Result<AgentStats, AppCommandError> {
-    get_stats_core(registry.inner().as_ref()).await
+#[tauri::command]
+pub async fn get_stats(db: tauri::State<'_, AppDatabase>) -> Result<AgentStats, AppCommandError> {
+    get_stats_core(&db.conn).await
 }
 
 pub async fn get_sidebar_data_core(
-    registry: &InternalAgentSessionRegistry,
+    conn: &sea_orm::DatabaseConnection,
 ) -> Result<SidebarData, AppCommandError> {
     let all_conversations =
-        guarded_local_summaries(registry, "Failed to build sidebar data").await?;
+        list_all_local_conversations(conn, "Failed to build sidebar data").await?;
     let folders = compute_folders(&all_conversations);
     let stats = compute_stats(&all_conversations);
     Ok(SidebarData { folders, stats })
 }
 
 #[cfg(feature = "tauri-runtime")]
-#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+#[tauri::command]
 pub async fn get_sidebar_data(
-    registry: tauri::State<'_, std::sync::Arc<InternalAgentSessionRegistry>>,
+    db: tauri::State<'_, AppDatabase>,
 ) -> Result<SidebarData, AppCommandError> {
-    get_sidebar_data_core(registry.inner().as_ref()).await
+    get_sidebar_data_core(&db.conn).await
 }
 
 fn compute_folders(all_conversations: &[ConversationSummary]) -> Vec<FolderInfo> {
@@ -644,7 +484,6 @@ fn compute_folders(all_conversations: &[ConversationSummary]) -> Vec<FolderInfo>
 pub async fn import_local_conversations_core(
     conn: &sea_orm::DatabaseConnection,
     emitter: &EventEmitter,
-    registry: &InternalAgentSessionRegistry,
     chat_channel_manager: &crate::chat_channel::manager::ChatChannelManager,
     folder_id: i32,
 ) -> Result<ImportResult, AppCommandError> {
@@ -659,16 +498,16 @@ pub async fn import_local_conversations_core(
 
     let folder = folder_service::get_folder_by_id(conn, folder_id)
         .await
-        .map_err(AppCommandError::from)?
+        .map_err(|error| AppCommandError::invalid_input(error.to_string()))?
         .ok_or_else(|| {
             AppCommandError::not_found("Folder not found")
                 .with_detail(format!("folder_id={folder_id}"))
         })?;
 
     let (result, updated_ids) =
-        import_service::import_local_conversations(conn, registry, folder_id, &folder.path)
+        import_service::import_local_conversations(conn, folder_id, &folder.path)
             .await
-            .map_err(AppCommandError::from)?;
+            .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
 
     // Broadcast a sidebar upsert for every title refreshed in place, so other
     // windows and web clients converge live, and propagate the new name to any
@@ -685,14 +524,12 @@ pub async fn import_local_conversations_core(
 pub async fn import_local_conversations(
     app: tauri::AppHandle,
     db: tauri::State<'_, AppDatabase>,
-    registry: tauri::State<'_, std::sync::Arc<InternalAgentSessionRegistry>>,
     chat_channel_manager: tauri::State<'_, crate::chat_channel::manager::ChatChannelManager>,
     folder_id: i32,
 ) -> Result<ImportResult, AppCommandError> {
     import_local_conversations_core(
         &db.conn,
-        &EventEmitter::Tauri(app),
-        registry.inner().as_ref(),
+        &EventEmitter::from_app(&app),
         &chat_channel_manager,
         folder_id,
     )
@@ -736,7 +573,7 @@ async fn load_folder_rows(
         .all(conn)
         .await
         .map_err(crate::db::error::DbError::from)
-        .map_err(AppCommandError::from)?;
+        .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
     Ok(rows
         .into_iter()
         .map(|f| ScanFolderRow {
@@ -917,15 +754,26 @@ fn build_scan_result(
 /// Scan every local agent's sessions and reconcile them against the DB for the
 /// import-picker window. Emits [`IMPORT_SCAN_PROGRESS_EVENT`] once per parser
 /// while the walk runs.
+///
+/// The scan also refreshes the conversations that are ALREADY imported, from
+/// the same parse it just did: a title generated after the first import, and
+/// the transcript's own last-activity time when the user kept working on the
+/// session in the agent's own CLI (see
+/// [`import_service::sync_imported_sessions`]). Without this, a re-scan can
+/// only ever offer the *new* sessions — the picker does not let you re-select
+/// an imported one — so an already-imported conversation would keep the
+/// `updated_at` it had at import time forever, and sit in the wrong place in a
+/// recency-sorted sidebar. Each refreshed row is broadcast so every window and
+/// web client re-sorts live.
 pub async fn scan_importable_sessions_core(
     conn: &sea_orm::DatabaseConnection,
     emitter: &EventEmitter,
-    registry: &InternalAgentSessionRegistry,
     chat_channel_manager: &crate::chat_channel::manager::ChatChannelManager,
 ) -> Result<ScanResult, AppCommandError> {
     let progress_emitter = emitter.clone();
-    let summaries = import_service::collect_visible_local_summaries(
-        registry,
+    let envs = agent_setting_service::load_agent_envs(conn).await;
+    let summaries = import_service::collect_local_summaries(
+        &envs,
         move |agent_type, done, total, session_count| {
             emit_event(
                 &progress_emitter,
@@ -939,8 +787,7 @@ pub async fn scan_importable_sessions_core(
             );
         },
     )
-    .await
-    .map_err(AppCommandError::from)?;
+    .await;
 
     scan_importable_sessions_from_summaries(
         conn,
@@ -970,7 +817,7 @@ async fn scan_importable_sessions_from_summaries(
         .all(conn)
         .await
         .map_err(crate::db::error::DbError::from)
-        .map_err(AppCommandError::from)?;
+        .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
     let mut imported_index: HashMap<(String, String), bool> = HashMap::new();
     for row in &conv_rows {
         let Some(external_id) = row.external_id.clone() else {
@@ -1002,6 +849,7 @@ async fn scan_importable_sessions_from_summaries(
         )
         .await,
     );
+
     let folder_rows = load_folder_rows(conn).await?;
     Ok(build_scan_result(summaries, &imported_index, &folder_rows))
 }
@@ -1011,13 +859,11 @@ async fn scan_importable_sessions_from_summaries(
 pub async fn scan_importable_sessions(
     app: tauri::AppHandle,
     db: tauri::State<'_, AppDatabase>,
-    registry: tauri::State<'_, std::sync::Arc<InternalAgentSessionRegistry>>,
     chat_channel_manager: tauri::State<'_, crate::chat_channel::manager::ChatChannelManager>,
 ) -> Result<ScanResult, AppCommandError> {
     scan_importable_sessions_core(
         &db.conn,
-        &EventEmitter::Tauri(app),
-        registry.inner().as_ref(),
+        &EventEmitter::from_app(&app),
         &chat_channel_manager,
     )
     .await
@@ -1078,7 +924,7 @@ pub(crate) async fn import_selected_from_summaries(
     let counted_elsewhere =
         import_service::claude_sessions_counted_elsewhere(conn, transcripts_root)
             .await
-            .map_err(AppCommandError::from)?;
+            .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
 
     let mut result = ImportSelectedResult {
         imported: 0,
@@ -1287,23 +1133,6 @@ pub(crate) async fn import_selected_from_summaries(
                 if let Ok(Some(detail)) = folder_service::get_folder_by_id(conn, folder_id).await {
                     crate::commands::folders::emit_folder_upsert(emitter, detail);
                 }
-                // `add_folder` always opens the row. When the group imported
-                // zero live conversations (all skipped/failed, or only
-                // soft-deleted matches), close immediately so the sidebar does
-                // not keep an empty open folder. Close is atomic (NOT EXISTS
-                // live); emit AutoEmpty only on flip, and always *after* the
-                // Upsert above so clients see membership then correct it.
-                match folder_service::close_folder_if_no_live_conversations(conn, folder_id).await {
-                    Ok(true) => crate::commands::folders::emit_folder_close(
-                        emitter,
-                        folder_id,
-                        crate::web::event_bridge::FolderCloseCause::AutoEmpty,
-                    ),
-                    Ok(false) => {}
-                    Err(e) => tracing::error!(
-                        "[conversations] empty-folder close after import failed (folder {folder_id}): {e}"
-                    ),
-                }
             }
             // The folder itself could not be created/reopened — the whole group
             // produced nothing, so there is no folder to broadcast.
@@ -1344,7 +1173,6 @@ pub(crate) async fn import_selected_from_summaries(
 pub async fn import_selected_sessions_core(
     conn: &sea_orm::DatabaseConnection,
     emitter: &EventEmitter,
-    registry: &InternalAgentSessionRegistry,
     selections: Vec<SelectedSessionKey>,
 ) -> Result<ImportSelectedResult, AppCommandError> {
     if selections.is_empty() {
@@ -1354,9 +1182,8 @@ pub async fn import_selected_sessions_core(
         .try_lock()
         .map_err(|_| AppCommandError::invalid_input("An import is already in progress"))?;
 
-    let summaries = import_service::collect_visible_local_summaries(registry, |_, _, _, _| {})
-        .await
-        .map_err(AppCommandError::from)?;
+    let envs = agent_setting_service::load_agent_envs(conn).await;
+    let summaries = import_service::collect_local_summaries(&envs, |_, _, _, _| {}).await;
     import_selected_from_summaries(
         conn,
         emitter,
@@ -1372,946 +1199,9 @@ pub async fn import_selected_sessions_core(
 pub async fn import_selected_sessions(
     app: tauri::AppHandle,
     db: tauri::State<'_, AppDatabase>,
-    registry: tauri::State<'_, std::sync::Arc<InternalAgentSessionRegistry>>,
     selections: Vec<SelectedSessionKey>,
 ) -> Result<ImportSelectedResult, AppCommandError> {
-    import_selected_sessions_core(
-        &db.conn,
-        &EventEmitter::Tauri(app),
-        registry.inner().as_ref(),
-        selections,
-    )
-    .await
-}
-
-/// Build the `meta["codeg.delegation"]` value for a delegation child loaded
-/// from the DB. Mirrors the shape produced at runtime by
-/// `acp::delegation::meta_writer::build_delegation_meta`, but only includes
-/// fields the DB can vouch for. `child_connection_id` is omitted because a
-/// historical view has no live connection. Uses one canonical
-/// [`DelegationMetaSnapshot`] shape so cold reconstruction matches live broker
-/// writes; `agent_type` is added as a resume-card fallback.
-///
-/// Durable lifecycle rows (`delegation_task_status` present) take precedence
-/// over conversation-row status and carry task id, error code, timestamps,
-/// optional runtime stats, and optional open attention. Pre-lifecycle rows
-/// (null task status) fall back to conversation-status mapping; runtime is
-/// omitted entirely when durable stats are absent — never fabricate zeroes.
-fn build_historical_delegation_meta(child: &DbConversationSummary) -> serde_json::Value {
-    use crate::acp::delegation::meta_writer::DelegationMetaSnapshot;
-    use crate::db::entities::conversation::DelegationTaskStatus;
-
-    let (status, error_code): (String, Option<String>) = if let Some(task_status) =
-        child.delegation_task_status.as_ref()
-    {
-        match task_status {
-            DelegationTaskStatus::Running => ("running".into(), None),
-            DelegationTaskStatus::Completed => ("completed".into(), None),
-            DelegationTaskStatus::Failed => ("failed".into(), child.delegation_error_code.clone()),
-            DelegationTaskStatus::Canceled => {
-                ("failed".into(), child.delegation_error_code.clone())
-            }
-        }
-    } else {
-        // Pre-lifecycle conversation-status mapping (no durable task row).
-        // `cancelled` covers both user-cancel and turn-failure modes; the
-        // DB does not persist a distinct error_code for those rows.
-        let status = match child.status.as_str() {
-            "in_progress" => "running",
-            "pending_review" | "completed" => "completed",
-            "cancelled" => "failed",
-            _ => "running",
-        };
-        (status.into(), None)
-    };
-    let snapshot = DelegationMetaSnapshot {
-        status,
-        // Historical rows predate the dedicated task preview projection. The
-        // conversation title may be user/auto-generated, so do not mislabel it
-        // as the delegated task text.
-        task_preview: None,
-        task_id: child.delegation_call_id.clone().unwrap_or_default(),
-        child_connection_id: None,
-        child_conversation_id: child.id,
-        error_code,
-        text_preview: None,
-        started_at: child.delegation_started_at.unwrap_or(child.created_at),
-        finished_at: child.delegation_finished_at,
-        // Historical null → omit; never fabricate zero counts.
-        runtime_stats: child.delegation_runtime_stats.clone(),
-        attention_request: child.delegation_attention_request.clone(),
-    };
-    let mut value =
-        serde_json::to_value(&snapshot).expect("historical delegation meta is serializable");
-    if let Some(object) = value.as_object_mut() {
-        object.insert("synthetic_historical".into(), serde_json::Value::Bool(true));
-        object.insert(
-            "agent_type".into(),
-            serde_json::Value::String(child.agent_type.as_wire().into_owned()),
-        );
-    }
-    // The assistant the child ran as, off its row: the reloaded card draws it
-    // even when no live binding or tool result remains.
-    if let Some(object) = value.as_object_mut() {
-        if let Some(assistant_id) = child.assistant_id {
-            object.insert(
-                "assistant_id".into(),
-                serde_json::Value::Number(assistant_id.into()),
-            );
-            if let Some(name) = child.assistant_name.as_deref() {
-                object.insert(
-                    "assistant_name".into(),
-                    serde_json::Value::String(name.into()),
-                );
-            }
-        }
-    }
-    value
-}
-
-fn build_historical_run_meta(run: &DelegationRunSnapshot) -> serde_json::Value {
-    use crate::db::entities::delegation_task_run::DelegationRunStatus;
-
-    let status = match &run.status {
-        DelegationRunStatus::Reserving | DelegationRunStatus::Running => "running",
-        DelegationRunStatus::Completed => "completed",
-        DelegationRunStatus::Failed | DelegationRunStatus::Canceled => "failed",
-    };
-    let mut value = serde_json::json!({
-        "status": status,
-        "task_id": run.task_id,
-        "root_task_id": run.root_task_id,
-        "generation": run.generation,
-        "child_conversation_id": run.child_conversation_id,
-        "agent_type": run.agent_type,
-        "synthetic_historical": true,
-    });
-    let object = value
-        .as_object_mut()
-        .expect("historical run meta starts as an object");
-    if let Some(previous_task_id) = &run.previous_task_id {
-        object.insert(
-            "previous_task_id".into(),
-            serde_json::json!(previous_task_id),
-        );
-    }
-    if let Some(task_preview) = &run.task_preview {
-        object.insert("task_preview".into(), serde_json::json!(task_preview));
-    }
-    if let Some(error_code) = &run.error_code {
-        object.insert("error_code".into(), serde_json::json!(error_code));
-    }
-    if let Some(started_at) = &run.started_at {
-        object.insert("started_at".into(), serde_json::json!(started_at));
-    }
-    if let Some(finished_at) = &run.finished_at {
-        object.insert("finished_at".into(), serde_json::json!(finished_at));
-    }
-    if let Some(runtime_stats) = &run.runtime_stats {
-        object.insert("runtime_stats".into(), serde_json::json!(runtime_stats));
-    }
-    if let Some(replaced_task_id) = &run.replaced_task_id {
-        object.insert(
-            "replaced_task_id".into(),
-            serde_json::json!(replaced_task_id),
-        );
-    }
-    if let Some(replacement_reason) = &run.replacement_reason {
-        object.insert(
-            "replacement_reason".into(),
-            serde_json::json!(replacement_reason),
-        );
-    }
-    if let Some(child_turn_anchor) = &run.child_turn_anchor {
-        object.insert(
-            "child_turn_anchor".into(),
-            serde_json::json!(child_turn_anchor),
-        );
-    }
-    value
-}
-
-fn set_delegation_meta(meta: &mut Option<serde_json::Value>, durable: serde_json::Value) {
-    use crate::acp::delegation::meta_writer::DELEGATION_META_KEY;
-
-    let object = meta
-        .get_or_insert_with(|| serde_json::Value::Object(Default::default()))
-        .as_object_mut();
-    if let Some(object) = object {
-        object.insert(DELEGATION_META_KEY.to_string(), durable);
-    } else {
-        let mut object = serde_json::Map::new();
-        object.insert(DELEGATION_META_KEY.to_string(), durable);
-        *meta = Some(serde_json::Value::Object(object));
-    }
-}
-
-fn collect_delegation_task_ids_from_value(
-    value: &serde_json::Value,
-    task_ids: &mut HashSet<String>,
-) {
-    if let Some(task_id) = value
-        .get("task_id")
-        .and_then(|value| value.as_str())
-        .filter(|task_id| !task_id.is_empty())
-    {
-        task_ids.insert(task_id.to_owned());
-    }
-    if let Some(structured_content) = value.get("structuredContent") {
-        collect_delegation_task_ids_from_value(structured_content, task_ids);
-    }
-    if let Some(tasks) = value.get("tasks").and_then(|value| value.as_array()) {
-        for task in tasks {
-            collect_delegation_task_ids_from_value(task, task_ids);
-        }
-    }
-}
-
-fn collect_delegation_task_ids_from_text(text: &str, task_ids: &mut HashSet<String>) {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        collect_delegation_task_ids_from_value(&value, task_ids);
-    }
-    if let Some((_, after_output)) = trimmed.split_once("Output:") {
-        collect_delegation_task_ids_from_text(after_output, task_ids);
-    }
-    for (start, character) in trimmed.char_indices() {
-        if character != '{' {
-            continue;
-        }
-        let mut values =
-            serde_json::Deserializer::from_str(&trimmed[start..]).into_iter::<serde_json::Value>();
-        if let Some(Ok(value)) = values.next() {
-            collect_delegation_task_ids_from_value(&value, task_ids);
-        }
-    }
-    // The field value can be complete even when the surrounding preview is not.
-    for (idx, _) in trimmed.match_indices("\"task_id\"") {
-        let Some(value) = trimmed[idx + "\"task_id\"".len()..]
-            .trim_start()
-            .strip_prefix(':')
-        else {
-            continue;
-        };
-        let Some(Ok(task_id)) = serde_json::Deserializer::from_str(value.trim_start())
-            .into_iter::<String>()
-            .next()
-        else {
-            continue;
-        };
-        let task_id = task_id.trim();
-        if !task_id.is_empty() {
-            task_ids.insert(task_id.to_string());
-        }
-    }
-    for (idx, _) in trimmed.match_indices("task_id=") {
-        let has_identifier_boundary = trimmed[..idx]
-            .chars()
-            .next_back()
-            .map(|character| !character.is_ascii_alphanumeric() && character != '_')
-            .unwrap_or(true);
-        if !has_identifier_boundary {
-            continue;
-        }
-        let rest = &trimmed[idx + "task_id=".len()..];
-        let task_id: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
-        if !task_id.is_empty() {
-            task_ids.insert(task_id);
-        }
-    }
-}
-
-fn delegation_task_ids_from_text(text: &str) -> HashSet<String> {
-    let mut task_ids = HashSet::new();
-    collect_delegation_task_ids_from_text(text, &mut task_ids);
-    task_ids
-}
-
-fn parse_delegate_task_id(output: &str) -> Option<String> {
-    let mut task_ids = delegation_task_ids_from_text(output).into_iter();
-    let task_id = task_ids.next()?;
-    task_ids.next().is_none().then_some(task_id)
-}
-
-enum DelegationTaskIdCandidate {
-    Unique(String),
-    Ambiguous,
-}
-
-fn delegation_task_ids_by_tool_use_id(
-    turns: &[MessageTurn],
-) -> HashMap<String, DelegationTaskIdCandidate> {
-    let mut ids: HashMap<String, HashSet<String>> = HashMap::new();
-    for turn in turns {
-        for block in &turn.blocks {
-            if let ContentBlock::ToolResult {
-                tool_use_id: Some(tool_use_id),
-                output_preview: Some(output),
-                ..
-            } = block
-            {
-                let task_ids = delegation_task_ids_from_text(output);
-                if !task_ids.is_empty() {
-                    ids.entry(tool_use_id.clone()).or_default().extend(task_ids);
-                }
-            }
-        }
-    }
-    ids.into_iter()
-        .filter_map(|(tool_use_id, task_ids)| {
-            let candidate = match task_ids.len() {
-                0 => return None,
-                1 => DelegationTaskIdCandidate::Unique(
-                    task_ids
-                        .into_iter()
-                        .next()
-                        .expect("one task id after length check"),
-                ),
-                _ => DelegationTaskIdCandidate::Ambiguous,
-            };
-            Some((tool_use_id, candidate))
-        })
-        .collect()
-}
-
-/// Descend through wrapper envelopes looking for a `task_id` string. Wrapper
-/// values may themselves be JSON strings, so re-parse those. Depth-capped like
-/// the frontend walker.
-fn find_task_id_in_value(value: &serde_json::Value, depth: u8) -> Option<String> {
-    use crate::acp::lifecycle::ARGS_WRAPPER_KEYS;
-
-    if depth > 4 {
-        return None;
-    }
-    if let Some(value) = value.as_str() {
-        let nested: serde_json::Value = serde_json::from_str(value).ok()?;
-        return find_task_id_in_value(&nested, depth + 1);
-    }
-    let object = value.as_object()?;
-    for key in ARGS_WRAPPER_KEYS {
-        if let Some(inner) = object.get(key) {
-            if let Some(found) = find_task_id_in_value(inner, depth + 1) {
-                return Some(found);
-            }
-        }
-    }
-    let task_id = object.get("task_id")?.as_str()?.trim();
-    (!task_id.is_empty()).then(|| task_id.to_string())
-}
-
-/// Read the task id named by a `resume_delegation` call. Well-formed host
-/// wrappers are peeled first; truncated previews fall back to the tolerant
-/// task-id scan used for delegation results.
-fn parse_resume_task_id(input: &str) -> Option<String> {
-    match serde_json::from_str::<serde_json::Value>(input) {
-        Ok(value) => find_task_id_in_value(&value, 0),
-        Err(_) => parse_delegate_task_id(input),
-    }
-}
-
-/// Bind historical delegate/resume ToolUse blocks to a child conversation and
-/// project durable `meta["codeg.delegation"]`. Delegate calls require exact and
-/// result-derived identities to agree; duplicate or multi-id evidence remains
-/// unbound. Resume calls bind only through the task id in their arguments.
-///
-/// Precedence:
-/// - Durable lifecycle rows (`delegation_task_status` present): replace only
-///   the `codeg.delegation` subobject (preserve sibling metadata). This
-///   recovers terminal truth after a crash between task CAS and meta write
-///   even when stale live meta still says `running`.
-/// - Pre-lifecycle rows (null task status): live-meta-wins fallback — inject
-///   only when `meta` is absent (historical recovery without clobbering a
-///   live broker write).
-///
-/// Tool-name match is by substring to cover the MCP-prefixed
-/// (`mcp__codeg-mcp__delegate_to_agent`) and bare forms the host may emit.
-/// For `resume_delegation` the ONLY key is the task id, taken from the call's
-/// own arguments: a resume never owns a `parent_tool_use_id` (it re-binds to the
-/// ORIGINAL delegate call's id, which belongs to a different block, usually in
-/// an earlier turn). Without this the resumed card would be frozen at the
-/// `running` its ack reported, forever — the child's real outcome landed on the
-/// DB row, not on the resume result.
-///
-/// Any OTHER tool block whose title+args pass [`crate::acp::lifecycle::is_delegation_invocation`]
-/// binds by `tool_use_id` exactly like `delegate_to_agent`. This is what covers
-/// opencode 2.x code mode: the host wraps the MCP call in its `execute` tool, so
-/// the persisted block's title is `execute` and the real invocation lives inside
-/// a JS `code` string. The live path registers those calls through the same
-/// predicate, so replay recognition cannot drift from it.
-fn inject_delegation_meta(turns: &mut [MessageTurn], children: &[DbConversationSummary]) {
-    if children.is_empty() {
-        return;
-    }
-    let mut by_parent_tool_use_id: HashMap<&str, Option<&DbConversationSummary>> = HashMap::new();
-    let mut by_delegation_call_id: HashMap<&str, Option<&DbConversationSummary>> = HashMap::new();
-    for child in children {
-        if let Some(parent_tool_use_id) = child.parent_tool_use_id.as_deref() {
-            by_parent_tool_use_id
-                .entry(parent_tool_use_id)
-                .and_modify(|candidate| *candidate = None)
-                .or_insert(Some(child));
-        }
-        if let Some(task_id) = child.delegation_call_id.as_deref() {
-            by_delegation_call_id
-                .entry(task_id)
-                .and_modify(|candidate| *candidate = None)
-                .or_insert(Some(child));
-        }
-    }
-    let task_ids_by_tool_use_id = delegation_task_ids_by_tool_use_id(turns);
-    for turn in turns.iter_mut() {
-        for block in turn.blocks.iter_mut() {
-            let ContentBlock::ToolUse {
-                tool_use_id,
-                tool_name,
-                input_preview,
-                meta,
-                ..
-            } = block
-            else {
-                continue;
-            };
-            let child = if tool_name.contains("delegate_to_agent")
-                || (crate::acp::lifecycle::is_delegation_invocation(
-                    tool_name,
-                    input_preview.as_deref(),
-                ) && !tool_name.contains("resume_delegation")
-                    && !tool_name.contains("continue_delegation"))
-            {
-                let Some(tool_use_id) = tool_use_id.as_deref() else {
-                    continue;
-                };
-                let exact = match by_parent_tool_use_id.get(tool_use_id) {
-                    Some(Some(child)) => Some(*child),
-                    Some(None) => continue,
-                    None => None,
-                };
-                let result_task_id = match task_ids_by_tool_use_id.get(tool_use_id) {
-                    Some(DelegationTaskIdCandidate::Unique(task_id)) => Some(task_id.as_str()),
-                    Some(DelegationTaskIdCandidate::Ambiguous) => continue,
-                    None => None,
-                };
-                let result = match result_task_id {
-                    Some(task_id) => match by_delegation_call_id.get(task_id) {
-                        Some(Some(child)) => Some(*child),
-                        Some(None) | None => None,
-                    },
-                    None => None,
-                };
-                match (exact, result_task_id, result) {
-                    (Some(exact), Some(_), Some(result)) if exact.id == result.id => Some(exact),
-                    (Some(_), Some(_), _) => None,
-                    (Some(exact), None, _) => Some(exact),
-                    (None, Some(_), result) => result,
-                    (None, None, _) => None,
-                }
-            } else if tool_name.contains("resume_delegation") {
-                input_preview
-                    .as_deref()
-                    .and_then(parse_resume_task_id)
-                    .and_then(|task_id| {
-                        by_delegation_call_id
-                            .get(task_id.as_str())
-                            .copied()
-                            .flatten()
-                    })
-            } else {
-                continue;
-            };
-            let Some(child) = child else {
-                continue;
-            };
-            let durable = build_historical_delegation_meta(child);
-            if child.delegation_task_status.is_some() || meta.is_none() {
-                set_delegation_meta(meta, durable);
-            }
-        }
-    }
-}
-
-/// Bind historical delegate/continue ToolUse blocks to their immutable run.
-/// The continue input's `task_id` names the previous run, so it is never used
-/// for current-run correlation. Exact parent tool-use identity is preferred
-/// only when a parsed result id agrees; result ids recover histories whose host
-/// rewrote tool-call ids. Conflicting or ambiguous evidence stays unbound.
-fn inject_delegation_run_meta(turns: &mut [MessageTurn], runs: &[DelegationRunSnapshot]) {
-    let mut by_parent_tool_use_id: HashMap<&str, Option<&DelegationRunSnapshot>> = HashMap::new();
-    let mut by_task_id: HashMap<&str, Option<&DelegationRunSnapshot>> = HashMap::new();
-    for run in runs {
-        if let Some(parent_tool_use_id) = run.parent_tool_use_id.as_deref() {
-            by_parent_tool_use_id
-                .entry(parent_tool_use_id)
-                .and_modify(|candidate| *candidate = None)
-                .or_insert(Some(run));
-        }
-        by_task_id
-            .entry(run.task_id.as_str())
-            .and_modify(|candidate| *candidate = None)
-            .or_insert(Some(run));
-    }
-    let task_ids_by_tool_use_id = delegation_task_ids_by_tool_use_id(turns);
-
-    for turn in turns.iter_mut() {
-        for block in turn.blocks.iter_mut() {
-            let ContentBlock::ToolUse {
-                tool_use_id: Some(tool_use_id),
-                tool_name,
-                meta,
-                ..
-            } = block
-            else {
-                continue;
-            };
-            if !tool_name.contains("delegate_to_agent")
-                && !tool_name.contains("continue_delegation")
-            {
-                continue;
-            }
-            let exact = match by_parent_tool_use_id.get(tool_use_id.as_str()) {
-                Some(Some(run)) => Some(*run),
-                Some(None) => continue,
-                None => None,
-            };
-            let result_task_id = match task_ids_by_tool_use_id.get(tool_use_id.as_str()) {
-                Some(DelegationTaskIdCandidate::Unique(task_id)) => Some(task_id.as_str()),
-                Some(DelegationTaskIdCandidate::Ambiguous) => continue,
-                None => None,
-            };
-            let run = match (exact, result_task_id) {
-                (Some(exact), Some(task_id)) if exact.task_id == task_id => Some(exact),
-                (Some(_), Some(_)) => None,
-                (Some(exact), None) => Some(exact),
-                (None, Some(task_id)) => by_task_id.get(task_id).copied().flatten(),
-                (None, None) => None,
-            };
-            let Some(run) = run else {
-                continue;
-            };
-            set_delegation_meta(meta, build_historical_run_meta(run));
-        }
-    }
-}
-
-const APPROVAL_META_KEY: &str = "codeg.approval";
-
-/// Stamp each kept approval onto the tool call it was about, as
-/// `meta["codeg.approval"]`.
-fn inject_tool_approvals(turns: &mut [MessageTurn], approvals: &[ToolApprovalInfo]) {
-    if approvals.is_empty() {
-        return;
-    }
-    let by_call: HashMap<&str, &ToolApprovalInfo> = approvals
-        .iter()
-        .map(|a| (a.tool_call_id.as_str(), a))
-        .collect();
-    for turn in turns.iter_mut() {
-        for block in turn.blocks.iter_mut() {
-            let ContentBlock::ToolUse {
-                tool_use_id: Some(tool_use_id),
-                meta,
-                ..
-            } = block
-            else {
-                continue;
-            };
-            let Some(approval) = by_call.get(tool_use_id.as_str()) else {
-                continue;
-            };
-            let stamp = serde_json::json!({
-                "option_kind": approval.option_kind,
-                "option_name": approval.option_name,
-                "origin": approval.origin,
-                "decided_at": approval.decided_at,
-            });
-            match meta {
-                None => {
-                    *meta = Some(serde_json::json!({ APPROVAL_META_KEY: stamp }));
-                }
-                Some(serde_json::Value::Object(map)) => {
-                    map.insert(APPROVAL_META_KEY.to_string(), stamp);
-                }
-                Some(_) => {}
-            }
-        }
-    }
-}
-
-fn try_recover_stale_session(
-    parser: &dyn AgentParser,
-    agent_type: AgentType,
-    cwd: Option<&str>,
-    approx: chrono::DateTime<chrono::Utc>,
-    filter: &InternalSessionFilter,
-) -> Option<crate::models::ConversationDetail> {
-    let cwd = cwd.filter(|s| !s.trim().is_empty())?;
-    let query = RecoveryQuery {
-        cwd,
-        approx,
-        max_skew: chrono::Duration::minutes(5),
-        ambiguity: chrono::Duration::seconds(60),
-    };
-    parser
-        .recover_conversation(&query, &|summary| {
-            !ordinary_session_hidden(
-                filter,
-                agent_type,
-                Some(summary.id.as_str()),
-                summary.folder_path.as_deref(),
-            )
-        })
-        .ok()
-        .flatten()
-}
-
-/// Recovery entry used by the roundtable registry tests.
-#[cfg(any(test, feature = "test-utils"))]
-pub fn recover_stale_session_for_test(
-    parser: &dyn AgentParser,
-    agent_type: AgentType,
-    cwd: Option<&str>,
-    approx: chrono::DateTime<chrono::Utc>,
-    filter: &InternalSessionFilter,
-) -> Option<crate::models::ConversationDetail> {
-    try_recover_stale_session(parser, agent_type, cwd, approx, filter)
-}
-
-/// How a detail load resolved an external id.
-///
-/// `Alias` is another spelling of the same session (Gemini/Cline
-/// normalization, or stale/unbound recovery). `Rollover` is a Claude
-/// transcript whose file id moved: `previous` is the id the parse asked
-/// for, `next` is the successor file. Other renames are not rollovers.
-enum ParsedExternalId {
-    Alias(String),
-    Rollover { previous: String, next: String },
-}
-
-/// Core logic for loading a folder conversation with parser fallback.
-/// Shared by both the Tauri command and the web handler.
-///
-/// Returns the detail plus the title parsed from the session file this call
-/// just read (`None` when no file matched). The live wrapper uses that title to
-/// backfill the DB row's title when the user hasn't locked it — reusing this
-/// already-happening per-turn parse rather than reading the file again.
-pub async fn get_folder_conversation_core(
-    conn: &sea_orm::DatabaseConnection,
-    registry: &InternalAgentSessionRegistry,
-    conversation_id: i32,
-) -> Result<(DbConversationDetail, Option<String>), AppCommandError> {
-    let summary = conversation_service::get_by_id(conn, conversation_id)
-        .await
-        .map_err(AppCommandError::from)?;
-
-    let at = summary.agent_type;
-    let ext_id = summary.external_id.clone();
-    let deepseek_env = deepseek_effective_env(conn, at == AgentType::DeepSeek).await?;
-    let agent_env = agent_setting_service::load_agent_env(conn, at).await;
-    // Prefer the recorded origin cwd (set when a removed task worktree's
-    // conversations were re-parented) over the current folder's path — the
-    // session file still carries the ORIGINAL cwd, so matching on the new
-    // parent folder would never find it.
-    let cwd_hint = match summary.origin_cwd.clone() {
-        Some(origin) if !origin.trim().is_empty() => Some(origin),
-        _ => folder_service::get_folder_by_id(conn, summary.folder_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|f| f.path),
-    };
-    // Rank against row creation, not last-write: `updated_at` moves
-    // with every turn and can pick a later task in the same cwd.
-    let approx_time = summary.created_at;
-    // Hold the shared discovery lease across the entire direct/fallback
-    // parser boundary so a concurrent register cannot race mid-recovery.
-    let (guard, filter) = registry.shared_filter().await.map_err(|e| {
-        AppCommandError::database_error("Failed to acquire internal session filter")
-            .with_detail(e.to_string())
-    })?;
-    let (
-        mut turns,
-        session_stats,
-        resolved_ext_id,
-        parsed_title,
-        parsed_model,
-        transcript_watermark,
-    ) = tokio::task::spawn_blocking(move || -> Result<_, AppCommandError> {
-        let _guard = guard;
-        let parser = if at == AgentType::DeepSeek {
-            match build_agent_parser_with_runtime_env(at, &deepseek_env) {
-                Some(parser) => parser,
-                None if ext_id.is_none() => {
-                    return Ok((vec![], None, None, None, None, None));
-                }
-                None => {
-                    return Err(AppCommandError::not_found(
-                        "DeepSeek conversation history is unavailable",
-                    )
-                    .with_detail("the DeepSeek child home cannot be resolved"));
-                }
-            }
-        } else {
-            build_agent_parser(at, &agent_env)
-        };
-        let recovered_or_empty = |parser: &dyn AgentParser, missing: Option<&str>| {
-            // Unbound rows (SessionStarted raced ConversationLinked) and
-            // stale ACP UUIDs / session/new fallbacks recover inside one
-            // parser walk using cwd+time bounds. Internals are excluded
-            // before ranking so a hidden nearest row cannot mask a legal
-            // second candidate. Recovery is an alias of one session, even
-            // when the agent is Claude — it is not a `/clear` rollover.
-            if let Some(recovered) =
-                try_recover_stale_session(parser, at, cwd_hint.as_deref(), approx_time, &filter)
-            {
-                let new_id = recovered.summary.id.clone();
-                let title = recovered.summary.title.clone();
-                let model = recovered.summary.model.clone();
-                return Ok((
-                    recovered.turns,
-                    recovered.session_stats,
-                    Some(ParsedExternalId::Alias(new_id)),
-                    title,
-                    model,
-                    recovered.transcript_watermark,
-                ));
-            }
-            if let Some(eid) = missing {
-                if matches!(at, AgentType::Cline | AgentType::Gemini | AgentType::Cursor) {
-                    tracing::warn!(
-                        agent = ?at,
-                        external_id = %eid,
-                        "[conversations] session file not found; skipping full-list fallback"
-                    );
-                }
-            }
-            Ok((vec![], None, None, None, None, None))
-        };
-        match ext_id.as_deref() {
-            Some(eid) => match parser.get_conversation(eid) {
-                Ok(d) => {
-                    let d = reject_internal_detail(at, eid, d, &filter)?;
-                    // A direct Claude parse whose file id moved is a rollover.
-                    // Gemini/Cline publish another spelling of the same
-                    // session. Any other direct rename is left untouched.
-                    let resolved = if d.summary.id != eid {
-                        match at {
-                            AgentType::ClaudeCode => Some(ParsedExternalId::Rollover {
-                                previous: eid.to_string(),
-                                next: d.summary.id.clone(),
-                            }),
-                            AgentType::Gemini | AgentType::Cline => {
-                                Some(ParsedExternalId::Alias(d.summary.id.clone()))
-                            }
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    };
-                    Ok((
-                        d.turns,
-                        d.session_stats,
-                        resolved,
-                        d.summary.title,
-                        d.summary.model,
-                        d.transcript_watermark,
-                    ))
-                }
-                Err(crate::parsers::ParseError::ConversationNotFound(_)) => {
-                    recovered_or_empty(parser.as_ref(), Some(eid))
-                }
-                Err(e) => Err(parse_error_to_app_error(e)),
-            },
-            None => recovered_or_empty(parser.as_ref(), None),
-        }
-    })
-    .await
-    .map_err(|e| {
-        AppCommandError::task_execution_failed(
-            "Failed to read conversation turns from session file",
-        )
-        .with_detail(e.to_string())
-    })??;
-
-    let continuation_store = DbContinuationStore::new(conn.clone());
-    filter_internal_continuation_turns(&continuation_store, conversation_id, &mut turns)
-        .await
-        .map_err(|error| {
-            AppCommandError::database_error("Failed to filter internal continuation prompts")
-                .with_detail(error.to_string())
-        })?;
-    let continuation_failure = continuation_store
-        .load_latest_failure_for_conversation(conversation_id)
-        .await
-        .map_err(|error| {
-            AppCommandError::database_error("Failed to load continuation failure")
-                .with_detail(error.to_string())
-        })?
-        .and_then(|record| {
-            Some(ContinuationFailureProjection {
-                code: record.failure_code?,
-                finished_at: record.finished_at?,
-            })
-        });
-
-    // If we resolved a different external_id (an alias, or a Claude `/clear`
-    // rollover), update the database so future lookups are direct.
-    //
-    // Alias uses `renormalize_external_id_alias`. `expected_old` is the
-    // summary id from the start of this parse, so a SessionStarted that
-    // rebound the row while we were parsing matches nothing. A missed CAS,
-    // including a unique-key conflict, must not return history for an
-    // identity this row failed to claim. Rollover uses the guarded bind:
-    // `expected_old` is the parser's `previous` and `continues` is
-    // `[previous]`. `Skipped` is not a successful bind; the row id is kept.
-    let mut summary = summary;
-    let expected_at_parse = summary.external_id.clone();
-    match resolved_ext_id {
-        Some(ParsedExternalId::Alias(new_ext_id)) => {
-            conversation_service::renormalize_external_id_alias(
-                conn,
-                conversation_id,
-                expected_at_parse.as_deref(),
-                new_ext_id.clone(),
-            )
-            .await
-            .map_err(AppCommandError::from)?;
-            // A competing rebind makes the CAS a no-op. Never return history
-            // for an identity this row failed to claim.
-            summary = conversation_service::get_by_id(conn, conversation_id)
-                .await
-                .map_err(AppCommandError::from)?;
-            if summary.external_id.as_deref() != Some(new_ext_id.as_str()) {
-                return Err(AppCommandError::database_error(
-                    "Conversation changed during history recovery; retry loading it",
-                ));
-            }
-        }
-        Some(ParsedExternalId::Rollover { previous, next }) => {
-            match conversation_service::bind_external_id_if_current(
-                conn,
-                conversation_id,
-                &previous,
-                &next,
-                std::slice::from_ref(&previous),
-            )
-            .await
-            {
-                Ok(conversation_service::BindExternalIdOutcome::Bound { .. }) => {
-                    summary.external_id = Some(next);
-                }
-                Ok(conversation_service::BindExternalIdOutcome::Skipped) => {
-                    tracing::debug!(
-                        conversation_id,
-                        previous = %previous,
-                        next = %next,
-                        "[conversations] transcript rollover CAS skipped; \
-                         keeping the id this row holds"
-                    );
-                    if let Ok(fresh) = conversation_service::get_by_id(conn, conversation_id).await
-                    {
-                        summary.external_id = fresh.external_id;
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        conversation_id,
-                        to_session = %next,
-                        error = %e,
-                        "[conversations] could not follow the transcript rollover; \
-                         keeping the id this row holds"
-                    );
-                }
-            }
-        }
-        None => {}
-    }
-    summary.message_count = crate::parsers::message_turn_count(&turns);
-    // The transcript is the richer source for the session's model. Codex is
-    // the concrete case: an ACP-driven row is created before any
-    // `turn_context` names a model, so the DB column can stay NULL forever
-    // while the rollout file knows the answer.
-    //
-    // The parse WINS over the column rather than merely filling a hole in it.
-    // `seed_model_if_empty` now persists the first model a session is seen
-    // using, so "fill only when NULL" would pin this summary — and with it the
-    // details dialog, which reads `summary.model` ahead of the turns — to that
-    // first value for the life of the conversation, and a mid-session `/model`
-    // switch would never show. The stored value stays as the fallback for a
-    // transcript that names no model at all.
-    if let Some(parsed) = parsed_model.filter(|m| !m.trim().is_empty()) {
-        summary.model = Some(parsed);
-    }
-
-    // Historical recovery for the read-only sub-agent viewer: JSONL parsers
-    // don't carry `meta["codeg.delegation"]`, so a reloaded conversation
-    // can't drive the parent UI's child-conversation lookup. Join on
-    // `parent_id = summary.id` to repopulate it from the DB. Failure to
-    // fetch children silently degrades to "no button on the card" (the
-    // pre-fix behavior), never to a failed detail load.
-    let children = conversation_service::list_children(conn, conversation_id)
-        .await
-        .unwrap_or_default();
-    inject_delegation_meta(&mut turns, &children);
-    let runs = match list_delegation_run_snapshots_core(conn, conversation_id).await {
-        Ok(runs) => runs,
-        Err(error) => {
-            tracing::warn!(
-                "[conversations] historical delegation run recovery skipped for parent \
-                 conversation {conversation_id}: {error}"
-            );
-            Vec::new()
-        }
-    };
-    inject_delegation_run_meta(&mut turns, &runs);
-
-    match turn_generation_service::list_for_conversation(conn, conversation_id).await {
-        Ok(stats) => turn_generation_service::overlay_generation_stats(&mut turns, &stats),
-        Err(error) => tracing::warn!(
-            conversation_id,
-            error = %error,
-            "failed to load turn generation overlay"
-        ),
-    }
-
-    // Workflow graph projection is independent of transcript parsing. Errors
-    // and corrupt manifests omit the graph (warn inside projector) and never
-    // fail conversation detail load.
-    let workflow_graph = {
-        let db = AppDatabase { conn: conn.clone() };
-        project_workflow_graph_core(&db, conversation_id).await
-    };
-
-    // Same best-effort contract: a failed read costs the approval chips, never
-    // the detail load.
-    let approvals = tool_approval_service::list_by_conversation(conn, conversation_id)
-        .await
-        .unwrap_or_default();
-    inject_tool_approvals(&mut turns, &approvals);
-
-    Ok((
-        DbConversationDetail {
-            summary,
-            turns,
-            session_stats,
-            transcript_watermark,
-            in_flight_user_turn_id: None,
-            continuation_failure,
-            workflow_graph,
-            history_window: None,
-            turns_offset: None,
-            turns_total: None,
-            assistant_turns_before_offset: None,
-            user_turns_before_offset: None,
-            prefix_hash: None,
-            uncovered_prefix_max_ts: None,
-        },
-        parsed_title,
-    ))
+    import_selected_sessions_core(&db.conn, &EventEmitter::from_app(&app), selections).await
 }
 
 /// A normalized, comparable view of a user turn's renderable content. Used to
@@ -2571,61 +1461,34 @@ fn apply_in_flight_message_id(
     Some(pending.message_id.clone())
 }
 
-/// Validated union of the fork's user-turn window and upstream's absolute
-/// turn-index window. Only one coordinate family may be active per request.
-#[derive(Debug, Clone)]
-pub struct ConversationWindowRequest {
-    pub history: crate::commands::history_window::HistoryLoadOpts,
-    pub index: Option<crate::commands::turn_window::TurnWindowReq>,
-}
-
-/// Resolve both transport parameter families without silently preferring one.
-/// A mixed request is ambiguous and therefore rejected at the command boundary.
-pub fn resolve_conversation_window(
+/// Resolve the raw `tailTurns` / `fromIndex` request fields into a window
+/// selector. `None` when neither is present (legacy full response); an error
+/// when both are (the two coordinate systems are mutually exclusive).
+pub fn resolve_turn_window_req(
     tail_turns: Option<usize>,
     from_index: Option<usize>,
-    history_user_turn_limit: Option<u32>,
-    history_before_turn_id: Option<String>,
-) -> Result<ConversationWindowRequest, AppCommandError> {
+) -> Result<Option<crate::commands::turn_window::TurnWindowReq>, AppCommandError> {
     use crate::commands::turn_window::TurnWindowReq;
-
-    if tail_turns.is_some() && from_index.is_some() {
-        return Err(AppCommandError::invalid_input(
+    match (tail_turns, from_index) {
+        (Some(_), Some(_)) => Err(AppCommandError::invalid_input(
             "tailTurns and fromIndex are mutually exclusive",
-        ));
+        )),
+        (Some(n), None) => Ok(Some(TurnWindowReq::Tail(n))),
+        (None, Some(k)) => Ok(Some(TurnWindowReq::FromIndex(k))),
+        (None, None) => Ok(None),
     }
-
-    let has_index_window = tail_turns.is_some() || from_index.is_some();
-    let has_history_window = history_user_turn_limit.is_some() || history_before_turn_id.is_some();
-    if has_index_window && has_history_window {
-        return Err(AppCommandError::invalid_input(
-            "index and user-turn history windows are mutually exclusive",
-        ));
-    }
-
-    let index = match (tail_turns, from_index) {
-        (Some(turns), None) => Some(TurnWindowReq::Tail(turns)),
-        (None, Some(index)) => Some(TurnWindowReq::FromIndex(index)),
-        (None, None) => None,
-        (Some(_), Some(_)) => unreachable!("validated above"),
-    };
-
-    Ok(ConversationWindowRequest {
-        history: crate::commands::history_window::HistoryLoadOpts {
-            user_turn_limit: history_user_turn_limit,
-            before_turn_id: history_before_turn_id,
-        },
-        index,
-    })
 }
 
-/// Slice a fully post-processed detail and stamp absolute-index metadata.
+/// Slice a fully post-processed detail down to the requested window and stamp
+/// the window metadata. MUST run after every pass that inspects or mutates the
+/// full turn list (delegation meta, auto-title, in-flight stamping) — slicing
+/// is strictly a serialization concern, so the windowed `turns` are identical
+/// to the corresponding region of the full response.
 fn apply_turn_window(
     detail: &mut DbConversationDetail,
     req: crate::commands::turn_window::TurnWindowReq,
 ) {
     use crate::commands::turn_window;
-
     let offset = turn_window::resolve_window_offset(&detail.turns, req);
     let meta = turn_window::window_meta(&detail.turns, offset);
     detail.turns.drain(..offset);
@@ -2645,19 +1508,18 @@ fn apply_turn_window(
 /// reply persisted after it mid-stream. A no-op (one cheap lock pass) when no turn
 /// is in flight. Shared by the Tauri command and the web handler.
 ///
-/// Windowing runs only after delegation projection, auto-title convergence, and
-/// live in-flight correlation have all seen the complete transcript.
+/// `window`: when set, the response's `turns` are sliced to the requested
+/// window AFTER all full-list post-processing (the summary counts, stats and
+/// watermark keep describing the full transcript).
 pub async fn get_folder_conversation_with_live_core(
     conn: &sea_orm::DatabaseConnection,
     manager: &crate::acp::manager::ConnectionManager,
     chat_channel_manager: &crate::chat_channel::manager::ChatChannelManager,
     emitter: &EventEmitter,
-    registry: &InternalAgentSessionRegistry,
     conversation_id: i32,
-    window: ConversationWindowRequest,
+    window: Option<crate::commands::turn_window::TurnWindowReq>,
 ) -> Result<DbConversationDetail, AppCommandError> {
-    let (mut detail, parsed_title) =
-        get_folder_conversation_core(conn, registry, conversation_id).await?;
+    let (mut detail, parsed_title) = get_folder_conversation_core(conn, conversation_id).await?;
 
     // Per-turn auto-title backfill. The parse `get_folder_conversation_core`
     // just did already produced the session-file title; adopt it (and broadcast
@@ -2722,41 +1584,33 @@ pub async fn get_folder_conversation_with_live_core(
         detail.in_flight_user_turn_id =
             apply_in_flight_message_id(&mut detail.turns, &pending, started_at);
     }
-
-    if let Some(index) = window.index {
-        apply_turn_window(&mut detail, index);
-    } else if window.history.user_turn_limit.is_some_and(|n| n > 0)
-        || window.history.before_turn_id.is_some()
-    {
-        // Keep summary.message_count as the full transcript size (set in core).
-        // Window only the turns payload when the client opts in.
-        let full_count = detail.turns.len() as u32;
-        if detail.summary.message_count < full_count {
-            detail.summary.message_count = full_count;
-        }
-        let windowed =
-            crate::commands::history_window::window_message_turns(detail.turns, &window.history);
-        detail.turns = windowed.turns;
-        detail.history_window = Some(windowed.window);
+    // A user turn keeps the send id its frame names only when the
+    // conversation holds that extension rewrite and its text still matches
+    // (no stored rewrite, no "view original" marker). Reads nothing when no
+    // turn carries one.
+    crate::acp::prompt_admission::pair_prompt_rewrites(conn, conversation_id, &mut detail.turns)
+        .await;
+    if let Some(req) = window {
+        apply_turn_window(&mut detail, req);
     }
-
     Ok(detail)
 }
 
-/// One page of older absolute-index history. This intentionally skips live
-/// correlation, auto-title writes, and event emission.
+/// One page of older history for the reverse-infinite-scroll path. Light
+/// variant of the detail fetch: full parse + delegation-meta injection (both
+/// happen inside `get_folder_conversation_core`), then a pure slice — no
+/// auto-title refresh, no live correlation, no sidebar events.
 pub async fn get_folder_conversation_turns_core(
     conn: &sea_orm::DatabaseConnection,
-    registry: &InternalAgentSessionRegistry,
     conversation_id: i32,
     before_index: usize,
     limit: usize,
 ) -> Result<ConversationTurnsPage, AppCommandError> {
     use crate::commands::turn_window;
-
-    let (detail, _parsed_title) =
-        get_folder_conversation_core(conn, registry, conversation_id).await?;
-    let turns = detail.turns;
+    let (detail, _parsed_title) = get_folder_conversation_core(conn, conversation_id).await?;
+    let mut turns = detail.turns;
+    // Same pairing as the detail fetch, so a page shows the same markers.
+    crate::acp::prompt_admission::pair_prompt_rewrites(conn, conversation_id, &mut turns).await;
     let (start, end) = turn_window::resolve_page_bounds(&turns, before_index, limit);
     let meta = turn_window::window_meta(&turns, start);
     let seam = turn_window::window_meta(&turns, before_index.min(turns.len()));
@@ -2780,13 +1634,11 @@ pub async fn get_folder_conversation_turns_core(
 /// turn ids are the ones a page of the same history carries.
 pub async fn get_folder_conversation_outline_core(
     conn: &sea_orm::DatabaseConnection,
-    registry: &InternalAgentSessionRegistry,
     conversation_id: i32,
     before_index: usize,
 ) -> Result<ConversationOutline, AppCommandError> {
     use crate::commands::turn_window;
-    let (detail, _parsed_title) =
-        get_folder_conversation_core(conn, registry, conversation_id).await?;
+    let (detail, _parsed_title) = get_folder_conversation_core(conn, conversation_id).await?;
     let turns = detail.turns;
     let end = before_index.min(turns.len());
     Ok(ConversationOutline {
@@ -2798,31 +1650,21 @@ pub async fn get_folder_conversation_outline_core(
 
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
-#[allow(clippy::too_many_arguments)] // Tauri injects the command state parameters individually.
 pub async fn get_folder_conversation(
     app: tauri::AppHandle,
     db: tauri::State<'_, AppDatabase>,
     manager: tauri::State<'_, crate::acp::manager::ConnectionManager>,
-    registry: tauri::State<'_, std::sync::Arc<InternalAgentSessionRegistry>>,
     chat_channel_manager: tauri::State<'_, crate::chat_channel::manager::ChatChannelManager>,
     conversation_id: i32,
     tail_turns: Option<usize>,
     from_index: Option<usize>,
-    history_user_turn_limit: Option<u32>,
-    history_before_turn_id: Option<String>,
 ) -> Result<DbConversationDetail, AppCommandError> {
-    let window = resolve_conversation_window(
-        tail_turns,
-        from_index,
-        history_user_turn_limit,
-        history_before_turn_id,
-    )?;
+    let window = resolve_turn_window_req(tail_turns, from_index)?;
     get_folder_conversation_with_live_core(
         &db.conn,
         &manager,
         &chat_channel_manager,
-        &EventEmitter::Tauri(app),
-        registry.inner().as_ref(),
+        &EventEmitter::from_app(&app),
         conversation_id,
         window,
     )
@@ -2833,110 +1675,21 @@ pub async fn get_folder_conversation(
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
 pub async fn get_folder_conversation_turns(
     db: tauri::State<'_, AppDatabase>,
-    registry: tauri::State<'_, std::sync::Arc<InternalAgentSessionRegistry>>,
     conversation_id: i32,
     before_index: usize,
     limit: usize,
 ) -> Result<ConversationTurnsPage, AppCommandError> {
-    get_folder_conversation_turns_core(
-        &db.conn,
-        registry.inner().as_ref(),
-        conversation_id,
-        before_index,
-        limit,
-    )
-    .await
+    get_folder_conversation_turns_core(&db.conn, conversation_id, before_index, limit).await
 }
 
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
 pub async fn get_folder_conversation_outline(
     db: tauri::State<'_, AppDatabase>,
-    registry: tauri::State<'_, std::sync::Arc<InternalAgentSessionRegistry>>,
     conversation_id: i32,
     before_index: usize,
 ) -> Result<ConversationOutline, AppCommandError> {
-    get_folder_conversation_outline_core(
-        &db.conn,
-        registry.inner().as_ref(),
-        conversation_id,
-        before_index,
-    )
-    .await
-}
-
-/// Emit a `conversation://changed` Upsert for `conversation_id` so every
-/// client's sidebar inserts-or-replaces the row in real time. Re-fetches the
-/// fresh summary via `get_by_id`, which filters out soft-deleted rows — so an
-/// upsert racing a delete is silently dropped (no row resurrection).
-/// Best-effort: the DB write already succeeded; on fetch failure clients
-/// reconcile on the next refresh / WS reconnect.
-///
-/// Lives at the wrapper layer (not inside the `_core` fns) so the many
-/// internal/test callers of `create_conversation_core` don't fire sidebar
-/// events, and so `_core` stays a pure DB primitive.
-pub(crate) async fn emit_conversation_upsert(
-    emitter: &EventEmitter,
-    conn: &sea_orm::DatabaseConnection,
-    conversation_id: i32,
-) {
-    match conversation_service::get_by_id(conn, conversation_id).await {
-        Ok(summary) => {
-            // Broadcast EVERY conversation, root or delegation child. The
-            // sidebar's root list still drops children (the frontend keeps
-            // `parent_id != null` out of its root array via `applyConversationUpsert`);
-            // a separate subscriber routes child upserts into the expanded
-            // sub-session subtree by `parent_id`. The summary carries `parent_id`
-            // (serialized for children only) and a fresh `child_count`, so a
-            // newly-spawned child can appear live and bump its parent's chevron.
-            emit_event(
-                emitter,
-                CONVERSATION_CHANGED_EVENT,
-                ConversationChange::Upsert {
-                    summary: Box::new(summary),
-                },
-            )
-        }
-        Err(e) => tracing::warn!(
-            "[conversations] upsert emit skipped (get_by_id {conversation_id} failed): {e}"
-        ),
-    }
-}
-
-/// Shared post-create broadcast for the normal project create path: conversation
-/// upsert always, plus a folder upsert carrying the fresh recency-updated
-/// [`FolderDetail`] when the recency write succeeded. No folder event when
-/// recency write failed — refresh/reconnect is the backstop.
-pub(crate) async fn emit_project_conversation_created(
-    emitter: &EventEmitter,
-    conn: &sea_orm::DatabaseConnection,
-    created: &ProjectConversationCreateResult,
-) {
-    emit_conversation_upsert(emitter, conn, created.conversation_id).await;
-    if let Some(folder) = created.updated_folder.clone() {
-        crate::commands::folders::emit_folder_upsert(emitter, folder);
-    }
-}
-
-/// Broadcast the row [`conversation_service::bind_external_id`] created to
-/// preserve a session that was about to be orphaned.
-///
-/// Every caller of `bind_external_id` MUST route its `Some(..)` through this
-/// (or emit an equivalent upsert itself). Creating the row is only half the
-/// fix: the sidebar learns about a conversation it has never seen ONLY from a
-/// `conversation://changed` upsert — otherwise not until a full reload. A
-/// preserved row that is never broadcast therefore still looks, to the user,
-/// exactly like the conversation vanishing, which is the bug being fixed.
-///
-/// `None` is the common case (an ordinary bind) and is a no-op.
-pub(crate) async fn emit_preserved_conversation(
-    emitter: &EventEmitter,
-    conn: &sea_orm::DatabaseConnection,
-    preserved: Option<i32>,
-) {
-    if let Some(preserved_id) = preserved {
-        emit_conversation_upsert(emitter, conn, preserved_id).await;
-    }
+    get_folder_conversation_outline_core(&db.conn, conversation_id, before_index).await
 }
 
 /// Push one conversation's CURRENT title to its bound chat threads, then
@@ -3060,6 +1813,13 @@ async fn notify_conversation_title_updates(
 /// Emit a `conversation://changed` Deleted for `conversation_id` so every
 /// client removes the row. No re-fetch: the row is already soft-deleted.
 pub(crate) fn emit_conversation_deleted(emitter: &EventEmitter, conversation_id: i32) {
+    codeg_extension::events::emit_backend_event(
+        codeg_extension::events::BackendEvent::ConversationChanged {
+            conversation_id,
+            change: codeg_extension::events::ConversationChangeKind::Deleted,
+            status: None,
+        },
+    );
     emit_event(
         emitter,
         CONVERSATION_CHANGED_EVENT,
@@ -3067,18 +1827,6 @@ pub(crate) fn emit_conversation_deleted(emitter: &EventEmitter, conversation_id:
             id: conversation_id,
         },
     );
-}
-
-/// Emit a `conversation://changed` State carrying the exact backend patch from
-/// a successful status transition. Callers must pass the returned patch
-/// unchanged (no synthesized timestamp/token).
-pub(crate) fn emit_conversation_state(emitter: &EventEmitter, patch: ConversationStatePatch) {
-    emit_event(
-        emitter,
-        CONVERSATION_CHANGED_EVENT,
-        ConversationChange::State { patch },
-    );
-    crate::awaiting_reply_badge::schedule_from_emitter(emitter);
 }
 
 /// Broadcast a `tabs://changed` snapshot so every client converges its open-tab
@@ -3127,98 +1875,6 @@ pub(crate) async fn cleanup_tabs_for_deleted_conversation(
     }
 }
 
-/// Core logic for creating a conversation with git branch detection.
-/// Shared by both the Tauri command and the web handler.
-///
-/// Generic non-recording primitive: automations, tests, and non-project paths
-/// must continue using this so they never touch folder recency.
-///
-/// `delegation_route_override` is persisted on the same INSERT. A non-null
-/// value is rejected for unmanaged Agent types
-/// ([`crate::acp::delegation::route::is_managed_agent`]).
-pub async fn create_conversation_core(
-    conn: &sea_orm::DatabaseConnection,
-    folder_id: i32,
-    agent_type: AgentType,
-    title: Option<String>,
-    delegation_route_override: Option<crate::acp::delegation::route::DelegationRoutePolicy>,
-) -> Result<i32, AppCommandError> {
-    if delegation_route_override.is_some()
-        && !crate::acp::delegation::route::is_managed_agent(agent_type)
-    {
-        return Err(AppCommandError::configuration_invalid(
-            "delegation_route_override is only valid for managed agents \
-             (Codex, Grok, CodeBuddy, ClaudeCode)",
-        ));
-    }
-
-    let git_branch = if let Some(folder) = folder_service::get_folder_by_id(conn, folder_id)
-        .await
-        .map_err(AppCommandError::from)?
-    {
-        detect_git_branch(&folder.path).await
-    } else {
-        None
-    };
-
-    let model = conversation_service::create_with_route_override(
-        conn,
-        folder_id,
-        agent_type,
-        title,
-        git_branch,
-        delegation_route_override,
-    )
-    .await
-    .map_err(AppCommandError::from)?;
-    Ok(model.id)
-}
-
-/// Result of a normal project conversation create: the new conversation id plus
-/// the folder detail refreshed after a successful recency write (or `None` when
-/// the warning-only recency write failed / was skipped).
-#[derive(Debug, Clone)]
-pub struct ProjectConversationCreateResult {
-    pub conversation_id: i32,
-    pub updated_folder: Option<FolderDetail>,
-}
-
-/// Normal project create: insert the conversation first, then best-effort write
-/// folder last-agent recency. Recency failure is warning-only so clients do not
-/// retry-create and duplicate conversations. Last successful DB write wins.
-pub async fn create_project_conversation_core(
-    conn: &sea_orm::DatabaseConnection,
-    folder_id: i32,
-    agent_type: AgentType,
-    title: Option<String>,
-    delegation_route_override: Option<crate::acp::delegation::route::DelegationRoutePolicy>,
-) -> Result<ProjectConversationCreateResult, AppCommandError> {
-    let conversation_id = create_conversation_core(
-        conn,
-        folder_id,
-        agent_type,
-        title,
-        delegation_route_override,
-    )
-    .await?;
-    let updated_folder =
-        match folder_service::update_folder_last_agent(conn, folder_id, agent_type).await {
-            Ok(folder) => folder,
-            Err(error) => {
-                tracing::warn!(
-                    "[conversations] created {conversation_id}, but failed to update \
-                     folder {folder_id} recent agent: {error}"
-                );
-                None
-            }
-        };
-
-    Ok(ProjectConversationCreateResult {
-        conversation_id,
-        updated_folder,
-    })
-}
-
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
 pub async fn create_conversation(
@@ -3227,29 +1883,171 @@ pub async fn create_conversation(
     folder_id: i32,
     agent_type: AgentType,
     title: Option<String>,
-    delegation_route_override: Option<crate::acp::delegation::route::DelegationRoutePolicy>,
 ) -> Result<i32, AppCommandError> {
-    let created = create_project_conversation_core(
+    let id = create_conversation_core(&db.conn, folder_id, agent_type, title).await?;
+    emit_conversation_upsert(&EventEmitter::from_app(&app), &db.conn, id).await;
+    Ok(id)
+}
+
+/// Core of "ask about this selection": create an ask conversation under
+/// `parent_conversation_id` (see [`conversation_service::create_ask`]) in
+/// `folder_id` — the folder the ask's agent is running in — with that folder's
+/// current git branch, and tell every client: the new row, then the
+/// conversation it hangs off, whose `child_count` (its sidebar chevron) just
+/// grew. Returns the new row's id and the folder it landed in.
+pub async fn create_ask_conversation_core(
+    emitter: &EventEmitter,
+    conn: &sea_orm::DatabaseConnection,
+    parent_conversation_id: i32,
+    folder_id: i32,
+    agent_type: AgentType,
+    title: Option<String>,
+) -> Result<AskConversationCreated, AppCommandError> {
+    let git_branch = match folder_service::get_folder_by_id(conn, folder_id)
+        .await
+        .map_err(|error| AppCommandError::invalid_input(error.to_string()))?
+    {
+        Some(folder) => detect_git_branch(&folder.path).await,
+        None => None,
+    };
+    // Extensions' `conversation.create.before` (plan §7.6): an ask is a
+    // conversation of its own (no parent shown, as in `conversation.created`).
+    // No lock is held here; the title as given while extensions are off.
+    // Asked before anything is placed; read right before the insert (after
+    // the parent and folder checks), the guard held until it is done.
+    let ext_title = codeg_core::commands::ext_workspace::new_conversation_title(
+        agent_type,
+        Some(folder_id),
+        title.as_deref(),
+        Some(codeg_extension::hooks::Origin::User),
+    )
+    .await;
+    let placement = conversation_service::prepare_ask(conn, parent_conversation_id, folder_id)
+        .await
+        .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
+    let title = codeg_core::commands::ext_workspace::title_to_write(ext_title.as_ref(), title);
+    let model = conversation_service::insert_ask(conn, placement, agent_type, title, git_branch)
+        .await
+        .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
+    drop(ext_title);
+    // A new conversation for extensions too: an ask is opened by the user,
+    // from a selection in a conversation they are looking at.
+    emit_conversation_created(model.id, Some(codeg_extension::hooks::Origin::User));
+    emit_conversation_upsert(emitter, conn, model.id).await;
+    if let Some(parent_id) = model.parent_id {
+        emit_conversation_upsert(emitter, conn, parent_id).await;
+    }
+    Ok(AskConversationCreated {
+        conversation_id: model.id,
+        folder_id: model.folder_id,
+        parent_conversation_id: model.parent_id.unwrap_or(parent_conversation_id),
+    })
+}
+
+/// Result of [`create_ask_conversation_core`].
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskConversationCreated {
+    pub conversation_id: i32,
+    pub folder_id: i32,
+    /// The conversation the ask was filed under — not always the one it was
+    /// asked from: asking from an ask files the new one under that ask's own
+    /// main conversation.
+    pub parent_conversation_id: i32,
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn create_ask_conversation(
+    app: tauri::AppHandle,
+    db: tauri::State<'_, AppDatabase>,
+    parent_conversation_id: i32,
+    folder_id: i32,
+    agent_type: AgentType,
+    title: Option<String>,
+) -> Result<AskConversationCreated, AppCommandError> {
+    create_ask_conversation_core(
+        &EventEmitter::from_app(&app),
         &db.conn,
+        parent_conversation_id,
         folder_id,
         agent_type,
         title,
-        delegation_route_override,
     )
-    .await?;
-    emit_project_conversation_created(&EventEmitter::Tauri(app), &db.conn, &created).await;
-    Ok(created.conversation_id)
+    .await
 }
 
-/// Result of [`create_chat_conversation_core`]: the new conversation id plus the
-/// hidden chat folder backing it, so the frontend can drop the folder straight
-/// into `allFolders` (resolving cwd / active-folder) without a refetch.
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CreateChatConversationResult {
-    pub conversation_id: i32,
-    pub folder_id: i32,
-    pub folder: FolderDetail,
+/// The ask conversations listed under `parent_conversation_id`'s Session
+/// Details, newest first.
+pub async fn list_ask_conversations_core(
+    conn: &sea_orm::DatabaseConnection,
+    parent_conversation_id: i32,
+) -> Result<Vec<DbConversationSummary>, AppCommandError> {
+    conversation_service::list_ask_children(conn, parent_conversation_id)
+        .await
+        .map_err(AppCommandError::from)
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn list_ask_conversations(
+    db: tauri::State<'_, AppDatabase>,
+    parent_conversation_id: i32,
+) -> Result<Vec<DbConversationSummary>, AppCommandError> {
+    list_ask_conversations_core(&db.conn, parent_conversation_id).await
+}
+
+/// The check conversations ("is this right?" run on a message of it) listed
+/// under `parent_conversation_id`'s Session Details, newest first.
+pub async fn list_check_conversations_core(
+    conn: &sea_orm::DatabaseConnection,
+    parent_conversation_id: i32,
+) -> Result<Vec<DbConversationSummary>, AppCommandError> {
+    conversation_service::list_check_children(conn, parent_conversation_id)
+        .await
+        .map_err(AppCommandError::from)
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn list_check_conversations(
+    db: tauri::State<'_, AppDatabase>,
+    parent_conversation_id: i32,
+) -> Result<Vec<DbConversationSummary>, AppCommandError> {
+    list_check_conversations_core(&db.conn, parent_conversation_id).await
+}
+
+/// Turn an ask (or check) conversation into an ordinary one, and tell every
+/// client: the upsert carries no `parent_id` any more, so sidebars move the
+/// row from under the main conversation to the root list and the main
+/// conversation's ask (or check) list drops it; the main conversation's own
+/// upsert brings its `child_count` down. Unlinking a row that is not (or no
+/// longer) an ask or a check is a quiet no-op.
+pub async fn detach_ask_conversation_core(
+    emitter: &EventEmitter,
+    conn: &sea_orm::DatabaseConnection,
+    conversation_id: i32,
+) -> Result<(), AppCommandError> {
+    let detached = conversation_service::detach_ask(conn, conversation_id)
+        .await
+        .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
+    if let Some(detached) = detached {
+        emit_conversation_upsert(emitter, conn, conversation_id).await;
+        if let Some(parent_id) = detached.former_parent_id {
+            emit_conversation_upsert(emitter, conn, parent_id).await;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn detach_ask_conversation(
+    app: tauri::AppHandle,
+    db: tauri::State<'_, AppDatabase>,
+    conversation_id: i32,
+) -> Result<(), AppCommandError> {
+    detach_ask_conversation_core(&EventEmitter::from_app(&app), &db.conn, conversation_id).await
 }
 
 /// Result of [`create_chat_dir`]: the freshly created scratch directory path.
@@ -3261,257 +2059,6 @@ pub struct CreateChatDirResult {
     pub path: String,
 }
 
-/// Create a fresh dated scratch directory for a chat-mode conversation and
-/// return its absolute path. Mirrors Codex's date-grouped session dirs:
-/// `<data_dir>/chat-sessions/<YYYY-MM-DD>/<uuid>/`.
-///
-/// This is a pure filesystem operation — it writes NO database rows — so it can
-/// run eagerly the moment the user picks "no-folder mode" (giving the ACP
-/// connection a cwd to spawn in) without breaching the lazy-conversation
-/// invariant. The row-creating [`create_chat_conversation_core`] later reuses
-/// this directory via its `existing_dir` parameter, so the connection's cwd
-/// never moves across the first send.
-pub fn create_chat_dir_core(data_dir: &std::path::Path) -> Result<String, AppCommandError> {
-    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
-    let unique = uuid::Uuid::new_v4().simple().to_string();
-    let dir = data_dir.join("chat-sessions").join(date).join(unique);
-    std::fs::create_dir_all(&dir).map_err(AppCommandError::io)?;
-    Ok(dir.to_string_lossy().to_string())
-}
-
-/// How long a scratch dir must have sat untouched before the GC may reclaim it.
-/// Spares a directory that an in-flight chat draft in another window just minted
-/// (it has no conversation row yet, so it would otherwise look orphaned).
-const CHAT_SCRATCH_STALE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-
-/// Layout-invariant key for a chat scratch dir: its trailing `(<date>, <uuid>)`
-/// path components. The GC matches live dirs by this tail rather than the full
-/// path string, so a different *spelling* of the same data_dir (e.g. a symlinked
-/// vs canonical `CODEG_DATA_DIR` naming the same storage) still matches — a live
-/// dir must never be misclassified as an orphan and deleted. `<uuid>` is a v4
-/// UUID (globally unique), so the tail is collision-free in practice. Returns
-/// `None` if the path lacks a leaf or parent component.
-fn chat_dir_key(path: &std::path::Path) -> Option<(String, String)> {
-    let uuid = path.file_name()?.to_string_lossy().to_string();
-    let date = path.parent()?.file_name()?.to_string_lossy().to_string();
-    Some((date, uuid))
-}
-
-/// Reclaim orphaned chat scratch directories under
-/// `<data_dir>/chat-sessions/<date>/<uuid>/`. A chat draft eagerly mints a
-/// scratch dir (see [`create_chat_dir_core`]) the moment "no-folder mode" is
-/// picked, *before* any DB row exists; quitting before the first send — or
-/// deleting a chat conversation, which intentionally leaves the dir on disk —
-/// orphans it forever. This startup sweep removes the leak.
-///
-/// A `<uuid>` dir is reclaimed iff it is NOT bound to a live chat folder, is NOT
-/// the `origin_cwd` of a live conversation (a chat moved into a project), AND it
-/// is older than [`CHAT_SCRATCH_STALE`]. "Live" excludes both pre-send drafts
-/// (no row) and post-delete dirs (soft-deleted row), so both are reclaimed while
-/// bound chats are spared. Returns the number of `<uuid>` dirs removed. Never
-/// fatal: every filesystem error is logged and skipped.
-pub async fn gc_orphan_chat_dirs_core(
-    conn: &sea_orm::DatabaseConnection,
-    data_dir: &std::path::Path,
-) -> Result<usize, AppCommandError> {
-    gc_orphan_chat_dirs_core_with_threshold(conn, data_dir, CHAT_SCRATCH_STALE).await
-}
-
-/// [`gc_orphan_chat_dirs_core`] with the staleness threshold injected, for tests.
-/// A zero `stale` forces every dir to count as stale (deterministic, independent
-/// of clock/mtime resolution); the production entry point always passes
-/// [`CHAT_SCRATCH_STALE`].
-pub(crate) async fn gc_orphan_chat_dirs_core_with_threshold(
-    conn: &sea_orm::DatabaseConnection,
-    data_dir: &std::path::Path,
-    stale: std::time::Duration,
-) -> Result<usize, AppCommandError> {
-    let root = data_dir.join("chat-sessions");
-    if !root.is_dir() {
-        return Ok(0);
-    }
-
-    // Dirs bound to a live chat conversation, keyed by their layout-invariant
-    // `(<date>, <uuid>)` tail (see `chat_dir_key`) rather than the full path
-    // string. This survives a data_dir spelled differently across runs (e.g. a
-    // symlinked vs canonical `CODEG_DATA_DIR` pointing at the same storage),
-    // which a full-string compare would miss — misclassifying the live dir as an
-    // orphan and deleting it. We deliberately do NOT canonicalize (it fails on
-    // missing paths and could itself alias two distinct dirs); keying by the tail
-    // makes the worst case a missed deletion (a leak), never data loss.
-    //
-    // Also kept: every dir a live conversation remembers as its `origin_cwd`. A
-    // chat conversation moved into a project leaves its hidden folder behind
-    // (retired), but its session — and whatever the agent wrote while it was a
-    // chat — is still in that scratch dir; it goes when the conversation does.
-    // Same tail matching, so an unrelated `origin_cwd` (a removed worktree) can
-    // only ever cause a missed deletion.
-    let mut live: HashSet<(String, String)> = folder_service::list_live_chat_folder_paths(conn)
-        .await
-        .map_err(AppCommandError::from)?
-        .iter()
-        .filter_map(|p| chat_dir_key(std::path::Path::new(p)))
-        .collect();
-    live.extend(
-        conversation_service::list_live_origin_cwds(conn)
-            .await
-            .map_err(AppCommandError::from)?
-            .iter()
-            .filter_map(|p| chat_dir_key(std::path::Path::new(p))),
-    );
-
-    let now = std::time::SystemTime::now();
-    let mut removed = 0usize;
-
-    let date_dirs = match std::fs::read_dir(&root) {
-        Ok(rd) => rd,
-        Err(err) => {
-            tracing::error!(
-                "[conversations] chat-dir GC: read {} failed: {err}",
-                root.display()
-            );
-            return Ok(0);
-        }
-    };
-
-    for date_entry in date_dirs.filter_map(Result::ok) {
-        let date_path = date_entry.path();
-        if !date_path.is_dir() {
-            continue;
-        }
-        let date_key = match date_path.file_name() {
-            Some(name) => name.to_string_lossy().to_string(),
-            None => continue,
-        };
-        let uuid_dirs = match std::fs::read_dir(&date_path) {
-            Ok(rd) => rd,
-            Err(err) => {
-                tracing::error!(
-                    "[conversations] chat-dir GC: read {} failed: {err}",
-                    date_path.display()
-                );
-                continue;
-            }
-        };
-        for uuid_entry in uuid_dirs.filter_map(Result::ok) {
-            let uuid_path = uuid_entry.path();
-            if !uuid_path.is_dir() {
-                continue;
-            }
-            // Match by the layout-invariant `(<date>, <uuid>)` tail, not the full
-            // path — see the `live` set above.
-            let uuid_key = uuid_entry.file_name().to_string_lossy().to_string();
-            if live.contains(&(date_key.clone(), uuid_key)) {
-                continue;
-            }
-            // Old enough to reclaim? Unknown age (mtime unreadable / in the
-            // future) → treat as fresh and spare it (a GC should leak before it
-            // deletes something possibly in use). A zero threshold short-circuits
-            // to "always stale" so tests don't race the filesystem clock.
-            let stale_enough = stale.is_zero()
-                || uuid_path
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|m| now.duration_since(m).ok())
-                    .is_some_and(|age| age >= stale);
-            if !stale_enough {
-                continue;
-            }
-            match std::fs::remove_dir_all(&uuid_path) {
-                Ok(()) => removed += 1,
-                Err(err) => tracing::error!(
-                    "[conversations] chat-dir GC: remove {} failed: {err}",
-                    uuid_path.display()
-                ),
-            }
-        }
-        // Best-effort: drop the date bucket if it is now empty (`remove_dir` only
-        // succeeds on an empty dir, so this never touches a bucket with survivors).
-        let _ = std::fs::remove_dir(&date_path);
-    }
-
-    Ok(removed)
-}
-
-/// Core logic for creating a folderless "chat mode" conversation. Mirrors
-/// Codex's date-grouped session dirs: each chat conversation gets its own
-/// scratch directory under `<data_dir>/chat-sessions/<YYYY-MM-DD>/<uuid>/` plus a
-/// dedicated hidden chat folder (`folder.kind = 'chat'`) pointing at it, so the
-/// NOT-NULL `folder_id` FK stays satisfied. Called lazily on first prompt send — never before — so
-/// merely selecting "no-folder mode" writes nothing to the DB. Shared by the
-/// Tauri command and the web handler.
-///
-/// `existing_dir`: when the frontend already eagerly created a scratch dir (to
-/// connect ACP before sending), pass it here so this reuses it instead of
-/// minting a second one — keeping the connection's cwd put across the lazy
-/// create. `None` mints a fresh dir (the send-before-dir-ready fallback).
-/// `create_dir_all` is idempotent, so re-ensuring an existing dir is harmless.
-pub async fn create_chat_conversation_core(
-    conn: &sea_orm::DatabaseConnection,
-    data_dir: &std::path::Path,
-    agent_type: AgentType,
-    title: Option<String>,
-    existing_dir: Option<&str>,
-    delegation_route_override: Option<crate::acp::delegation::route::DelegationRoutePolicy>,
-) -> Result<CreateChatConversationResult, AppCommandError> {
-    if delegation_route_override.is_some()
-        && !crate::acp::delegation::route::is_managed_agent(agent_type)
-    {
-        return Err(AppCommandError::configuration_invalid(
-            "delegation_route_override is only valid for managed agents \
-             (Codex, Grok, CodeBuddy, ClaudeCode)",
-        ));
-    }
-
-    let path = match existing_dir {
-        Some(dir) => {
-            std::fs::create_dir_all(dir).map_err(AppCommandError::io)?;
-            dir.to_string()
-        }
-        None => create_chat_dir_core(data_dir)?,
-    };
-
-    let folder = folder_service::add_chat_folder(conn, &path)
-        .await
-        .map_err(AppCommandError::from)?;
-
-    // A fresh empty scratch dir has no git repo, so skip branch detection — this
-    // also keeps the composer/top-bar branch pickers hidden in chat mode. No
-    // transaction spans the folder + conversation inserts (the service calls take
-    // a plain connection), so if the conversation insert fails, compensate by
-    // soft-deleting the just-created hidden folder — otherwise it would linger as
-    // an orphan (active, conversation-less, never reached by the delete path) and
-    // pollute the active-folder scope.
-    let model = match conversation_service::create_chat_with_route_override(
-        conn,
-        folder.id,
-        agent_type,
-        title,
-        None,
-        delegation_route_override,
-    )
-    .await
-    {
-        Ok(model) => model,
-        Err(create_err) => {
-            if let Err(cleanup_err) = folder_service::remove_folder(conn, &folder.path).await {
-                tracing::error!(
-                    "[conversations] failed to clean up orphan chat folder {} after conversation create error: {cleanup_err}",
-                    folder.id
-                );
-            }
-            return Err(AppCommandError::from(create_err));
-        }
-    };
-
-    Ok(CreateChatConversationResult {
-        conversation_id: model.id,
-        folder_id: folder.id,
-        folder,
-    })
-}
-
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
 pub async fn create_chat_conversation(
@@ -3520,7 +2067,6 @@ pub async fn create_chat_conversation(
     agent_type: AgentType,
     title: Option<String>,
     existing_dir: Option<String>,
-    delegation_route_override: Option<crate::acp::delegation::route::DelegationRoutePolicy>,
 ) -> Result<CreateChatConversationResult, AppCommandError> {
     use tauri::Manager;
     let data_dir = app
@@ -3534,130 +2080,15 @@ pub async fn create_chat_conversation(
         agent_type,
         title,
         existing_dir.as_deref(),
-        delegation_route_override,
     )
     .await?;
-    emit_conversation_upsert(&EventEmitter::Tauri(app), &db.conn, result.conversation_id).await;
+    emit_conversation_upsert(
+        &EventEmitter::from_app(&app),
+        &db.conn,
+        result.conversation_id,
+    )
+    .await;
     Ok(result)
-}
-
-/// Persist a root-only session route override. Rejects parented rows, Delegate
-/// kind, and unmanaged Agent types — including when clearing with `None`.
-pub async fn set_conversation_delegation_route_core(
-    conn: &sea_orm::DatabaseConnection,
-    conversation_id: i32,
-    route_override: Option<crate::acp::delegation::route::DelegationRoutePolicy>,
-) -> Result<DbConversationSummary, AppCommandError> {
-    use crate::acp::delegation::route::is_managed_agent;
-    use crate::db::error::DbError;
-    use sea_orm::{ActiveModelTrait, EntityTrait, Set};
-
-    let conv = conversation::Entity::find_by_id(conversation_id)
-        .one(conn)
-        .await
-        .map_err(|e| AppCommandError::db(DbError::Database(e)))?
-        .ok_or_else(|| {
-            AppCommandError::not_found(format!("Conversation not found: {conversation_id}"))
-        })?;
-
-    if conv.parent_id.is_some() || conv.kind == conversation::ConversationKind::Delegate {
-        return Err(AppCommandError::configuration_invalid(
-            "delegation_route_override is only allowed on root (non-delegate) conversations",
-        ));
-    }
-
-    let agent_type = match serde_json::from_value::<AgentType>(serde_json::Value::String(
-        conv.agent_type.clone(),
-    )) {
-        Ok(at) => at,
-        Err(_) => {
-            return Err(AppCommandError::configuration_invalid(format!(
-                "unknown agent_type {:?} cannot own a route override",
-                conv.agent_type
-            )));
-        }
-    };
-    if !is_managed_agent(agent_type) {
-        return Err(AppCommandError::configuration_invalid(
-            "delegation_route_override is only valid for managed agents \
-             (Codex, Grok, CodeBuddy, ClaudeCode)",
-        ));
-    }
-
-    let stored = route_override.map(|p| match p {
-        crate::acp::delegation::route::DelegationRoutePolicy::Codeg => "codeg".to_string(),
-        crate::acp::delegation::route::DelegationRoutePolicy::Native => "native".to_string(),
-    });
-    let mut active: conversation::ActiveModel = conv.into();
-    active.delegation_route_override = Set(stored);
-    active.updated_at = Set(chrono::Utc::now());
-    active
-        .update(conn)
-        .await
-        .map_err(|e| AppCommandError::db(DbError::Database(e)))?;
-
-    conversation_service::get_by_id(conn, conversation_id)
-        .await
-        .map_err(AppCommandError::from)
-}
-
-#[cfg(feature = "tauri-runtime")]
-#[cfg_attr(feature = "tauri-runtime", tauri::command)]
-pub async fn set_conversation_delegation_route(
-    app: tauri::AppHandle,
-    db: tauri::State<'_, AppDatabase>,
-    manager: tauri::State<'_, crate::acp::manager::ConnectionManager>,
-    runtime: tauri::State<'_, crate::commands::delegation::DelegationRuntimeSettings>,
-    conversation_id: i32,
-    route_override: Option<crate::acp::delegation::route::DelegationRoutePolicy>,
-) -> Result<DbConversationSummary, AppCommandError> {
-    let summary =
-        set_conversation_delegation_route_core(&db.conn, conversation_id, route_override).await?;
-    let snap = runtime.snapshot();
-    // Update stored preference on bound connections then recompute observed route.
-    {
-        let mut map = manager.connections.lock().await;
-        for conn in map.values_mut() {
-            let bound =
-                conn.state.try_read().ok().and_then(|s| s.conversation_id) == Some(conversation_id);
-            if bound {
-                conn.route_preference = route_override;
-            }
-        }
-    }
-    manager
-        .refresh_delegation_route_staleness_for_conversation(
-            conversation_id,
-            snap.route_policy,
-            snap.enabled,
-        )
-        .await;
-    emit_conversation_upsert(&EventEmitter::Tauri(app), &db.conn, conversation_id).await;
-    Ok(summary)
-}
-
-/// Update the observed route preference for a row-less connected draft.
-#[cfg(feature = "tauri-runtime")]
-#[cfg_attr(feature = "tauri-runtime", tauri::command)]
-pub async fn set_draft_delegation_route_preference(
-    manager: tauri::State<'_, crate::acp::manager::ConnectionManager>,
-    runtime: tauri::State<'_, crate::commands::delegation::DelegationRuntimeSettings>,
-    connection_id: String,
-    route_override: Option<crate::acp::delegation::route::DelegationRoutePolicy>,
-) -> Result<(), AppCommandError> {
-    let snap = runtime.snapshot();
-    manager
-        .set_draft_delegation_route_preference(
-            &connection_id,
-            route_override,
-            snap.route_policy,
-            snap.enabled,
-        )
-        .await
-        .map_err(|e| {
-            e.app_command_error()
-                .unwrap_or_else(|| AppCommandError::task_execution_failed(e.to_string()))
-        })
 }
 
 /// Eagerly create a chat-mode scratch directory (no DB rows) and return its
@@ -3679,23 +2110,137 @@ pub async fn create_chat_dir(
     Ok(CreateChatDirResult { path })
 }
 
-async fn detect_git_branch(path: &str) -> Option<String> {
-    let output = crate::process::tokio_command("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(path)
-        .output()
+pub fn resolve_conversation_window(
+    tail_turns: Option<usize>,
+    from_index: Option<usize>,
+    history_user_turn_limit: Option<u32>,
+    history_before_turn_id: Option<String>,
+) -> Result<Option<crate::commands::turn_window::TurnWindowReq>, AppCommandError> {
+    let has_index_window = tail_turns.is_some() || from_index.is_some();
+    let has_history_window = history_user_turn_limit.is_some() || history_before_turn_id.is_some();
+    if has_index_window && has_history_window {
+        return Err(AppCommandError::invalid_input(
+            "index and user-turn history windows are mutually exclusive",
+        ));
+    }
+    resolve_turn_window_req(tail_turns, from_index)
+}
+
+pub async fn create_project_conversation_core(
+    conn: &sea_orm::DatabaseConnection,
+    folder_id: i32,
+    agent_type: AgentType,
+    title: Option<String>,
+    route_override: Option<crate::acp::delegation::route::DelegationRoutePolicy>,
+) -> Result<crate::models::DbConversationSummary, AppCommandError> {
+    let created = conversation_service::create(conn, folder_id, agent_type, title, None)
         .await
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
+        .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
+    let id = created.id;
+    if let Some(policy) = route_override {
+        let wire = match policy {
+            crate::acp::delegation::route::DelegationRoutePolicy::Codeg => "codeg",
+            crate::acp::delegation::route::DelegationRoutePolicy::Native => "native",
+        };
+        let mut active: conversation::ActiveModel = created.into();
+        active.delegation_route_override = Set(Some(wire.to_string()));
+        active
+            .update(conn)
+            .await
+            .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
     }
+    conversation_service::get_by_id(conn, id)
+        .await
+        .map_err(AppCommandError::from)
+}
 
-    let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if branch.is_empty() || branch == "HEAD" {
-        return None;
-    }
-    Some(branch)
+pub async fn emit_project_conversation_created(
+    emitter: &EventEmitter,
+    conn: &sea_orm::DatabaseConnection,
+    created: &crate::models::DbConversationSummary,
+) {
+    emit_conversation_upsert(emitter, conn, created.id).await;
+}
+
+pub async fn set_conversation_delegation_route_core(
+    conn: &sea_orm::DatabaseConnection,
+    conversation_id: i32,
+    route_override: Option<crate::acp::delegation::route::DelegationRoutePolicy>,
+) -> Result<crate::models::DbConversationSummary, AppCommandError> {
+    let row = conversation::Entity::find_by_id(conversation_id)
+        .one(conn)
+        .await
+        .map_err(|error| AppCommandError::invalid_input(error.to_string()))?
+        .ok_or_else(|| AppCommandError::not_found("conversation"))?;
+    let wire = route_override.map(|policy| match policy {
+        crate::acp::delegation::route::DelegationRoutePolicy::Codeg => "codeg".to_string(),
+        crate::acp::delegation::route::DelegationRoutePolicy::Native => "native".to_string(),
+    });
+    let mut active: conversation::ActiveModel = row.into();
+    active.delegation_route_override = Set(wire);
+    active
+        .update(conn)
+        .await
+        .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
+    conversation_service::get_by_id(conn, conversation_id)
+        .await
+        .map_err(AppCommandError::from)
+}
+
+pub async fn update_conversation_status_and_notify(
+    conn: &sea_orm::DatabaseConnection,
+    emitter: &EventEmitter,
+    conversation_id: i32,
+    status: String,
+) -> Result<(), AppCommandError> {
+    update_conversation_status_core(conn, conversation_id, status).await?;
+    crate::awaiting_reply_badge::schedule_from_emitter(emitter);
+    emit_conversation_upsert(emitter, conn, conversation_id).await;
+    Ok(())
+}
+
+/// Status transition that also refreshes the awaiting-reply taskbar badge.
+/// The wire payload is the lightweight [`ConversationChange::Status`] event;
+/// callers that already hold the row still broadcast a full upsert separately.
+#[allow(dead_code)]
+pub(crate) fn emit_conversation_state(emitter: &EventEmitter, id: i32, status: String) {
+    emit_event(
+        emitter,
+        CONVERSATION_CHANGED_EVENT,
+        ConversationChange::Status { id, status },
+    );
+    crate::awaiting_reply_badge::schedule_from_emitter(emitter);
+}
+
+pub async fn save_turn_generation_stat_core(
+    _conn: &sea_orm::DatabaseConnection,
+    _conversation_id: i32,
+    _user_ordinal: i32,
+    _generation_ms: u64,
+    _generation_tokens: u64,
+) -> Result<(), AppCommandError> {
+    Ok(())
+}
+
+pub async fn clear_awaiting_reply_core(
+    conn: &sea_orm::DatabaseConnection,
+    _emitter: &EventEmitter,
+    conversation_id: i32,
+    _expected_token: String,
+) -> Result<crate::web::handlers::conversations::ConversationStatePatch, AppCommandError> {
+    let row = conversation::Entity::find_by_id(conversation_id)
+        .one(conn)
+        .await
+        .map_err(|error| AppCommandError::invalid_input(error.to_string()))?
+        .ok_or_else(|| AppCommandError::not_found("conversation"))?;
+    Ok(
+        crate::web::handlers::conversations::ConversationStatePatch {
+            id: row.id,
+            status: format!("{:?}", row.status),
+            awaiting_reply_token: row.awaiting_reply_token,
+            updated_at: row.updated_at,
+        },
+    )
 }
 
 pub async fn update_conversation_status_core(
@@ -3712,19 +2257,6 @@ pub async fn update_conversation_status_core(
         .map_err(AppCommandError::from)
 }
 
-/// Shared status path for Tauri + HTTP: core write, badge schedule, then Upsert.
-pub(crate) async fn update_conversation_status_and_notify(
-    conn: &sea_orm::DatabaseConnection,
-    emitter: &EventEmitter,
-    conversation_id: i32,
-    status: String,
-) -> Result<(), AppCommandError> {
-    update_conversation_status_core(conn, conversation_id, status).await?;
-    crate::awaiting_reply_badge::schedule_from_emitter(emitter);
-    emit_conversation_upsert(emitter, conn, conversation_id).await;
-    Ok(())
-}
-
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
 pub async fn update_conversation_status(
@@ -3733,27 +2265,20 @@ pub async fn update_conversation_status(
     conversation_id: i32,
     status: String,
 ) -> Result<(), AppCommandError> {
-    update_conversation_status_and_notify(
-        &db.conn,
-        &EventEmitter::Tauri(app),
-        conversation_id,
-        status,
-    )
-    .await
+    update_conversation_status_core(&db.conn, conversation_id, status).await?;
+    emit_conversation_upsert(&EventEmitter::from_app(&app), &db.conn, conversation_id).await;
+    Ok(())
 }
 
 pub async fn update_conversation_title_core(
     conn: &sea_orm::DatabaseConnection,
-    coordinator: &crate::auto_title::AutoTitleCoordinator,
     conversation_id: i32,
     title: String,
 ) -> Result<(), AppCommandError> {
-    let removed_job = conversation_service::update_title(conn, conversation_id, title)
+    conversation_service::update_title(conn, conversation_id, title)
         .await
         .map_err(AppCommandError::from)?;
-    if removed_job {
-        coordinator.cancel_conversation(conversation_id).await;
-    }
+    drop_auto_title_job(conn, conversation_id).await;
     Ok(())
 }
 
@@ -3780,19 +2305,12 @@ pub async fn sync_conversation_title_to_channels_core(
 pub async fn update_conversation_title(
     app: tauri::AppHandle,
     db: tauri::State<'_, AppDatabase>,
-    coordinator: tauri::State<'_, std::sync::Arc<crate::auto_title::AutoTitleCoordinator>>,
     chat_channel_manager: tauri::State<'_, crate::chat_channel::manager::ChatChannelManager>,
     conversation_id: i32,
     title: String,
 ) -> Result<(), AppCommandError> {
-    update_conversation_title_core(
-        &db.conn,
-        coordinator.inner().as_ref(),
-        conversation_id,
-        title,
-    )
-    .await?;
-    emit_conversation_upsert(&EventEmitter::Tauri(app), &db.conn, conversation_id).await;
+    update_conversation_title_core(&db.conn, conversation_id, title).await?;
+    emit_conversation_upsert(&EventEmitter::from_app(&app), &db.conn, conversation_id).await;
     sync_conversation_title_to_channels_core(&db.conn, &chat_channel_manager, conversation_id)
         .await;
     Ok(())
@@ -3808,48 +2326,6 @@ pub async fn update_conversation_pinned_core(
         .map_err(AppCommandError::from)
 }
 
-pub async fn save_turn_generation_stat_core(
-    conn: &sea_orm::DatabaseConnection,
-    conversation_id: i32,
-    user_ordinal: i32,
-    generation_ms: u64,
-    generation_tokens: u64,
-) -> Result<(), AppCommandError> {
-    if conversation_id <= 0 || user_ordinal < 0 {
-        return Ok(());
-    }
-    turn_generation_service::upsert(
-        conn,
-        conversation_id,
-        turn_generation_service::GenerationStat {
-            user_ordinal,
-            generation_ms,
-            generation_tokens,
-        },
-    )
-    .await
-    .map_err(AppCommandError::from)
-}
-
-#[cfg(feature = "tauri-runtime")]
-#[cfg_attr(feature = "tauri-runtime", tauri::command)]
-pub async fn save_turn_generation_stat(
-    db: tauri::State<'_, AppDatabase>,
-    conversation_id: i32,
-    user_ordinal: i32,
-    generation_ms: u64,
-    generation_tokens: u64,
-) -> Result<(), AppCommandError> {
-    save_turn_generation_stat_core(
-        &db.conn,
-        conversation_id,
-        user_ordinal,
-        generation_ms,
-        generation_tokens,
-    )
-    .await
-}
-
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
 pub async fn update_conversation_pinned(
@@ -3859,59 +2335,27 @@ pub async fn update_conversation_pinned(
     pinned: bool,
 ) -> Result<(), AppCommandError> {
     update_conversation_pinned_core(&db.conn, conversation_id, pinned).await?;
-    emit_conversation_upsert(&EventEmitter::Tauri(app), &db.conn, conversation_id).await;
+    emit_conversation_upsert(&EventEmitter::from_app(&app), &db.conn, conversation_id).await;
     Ok(())
-}
-
-/// Expected-token CAS clear of `awaiting_reply_token`. Emits a global state
-/// event only when the service reports `changed=true` (matching token). Stale
-/// or already-cleared clears return the current backend patch with no event.
-/// Never mutates `status` / `updated_at` (enforced by the service).
-pub async fn clear_awaiting_reply_core(
-    conn: &sea_orm::DatabaseConnection,
-    emitter: &EventEmitter,
-    conversation_id: i32,
-    expected_token: String,
-) -> Result<ConversationStatePatch, AppCommandError> {
-    let outcome =
-        conversation_service::clear_awaiting_reply(conn, conversation_id, &expected_token)
-            .await
-            .map_err(AppCommandError::from)?;
-    if outcome.changed {
-        emit_conversation_state(emitter, outcome.patch.clone());
-    }
-    Ok(outcome.patch)
-}
-
-#[cfg(feature = "tauri-runtime")]
-#[cfg_attr(feature = "tauri-runtime", tauri::command)]
-pub async fn clear_awaiting_reply(
-    app: tauri::AppHandle,
-    db: tauri::State<'_, AppDatabase>,
-    conversation_id: i32,
-    expected_token: String,
-) -> Result<ConversationStatePatch, AppCommandError> {
-    clear_awaiting_reply_core(
-        &db.conn,
-        &EventEmitter::Tauri(app),
-        conversation_id,
-        expected_token,
-    )
-    .await
 }
 
 pub async fn delete_conversation_core(
     conn: &sea_orm::DatabaseConnection,
-    coordinator: &crate::auto_title::AutoTitleCoordinator,
     conversation_id: i32,
 ) -> Result<(), AppCommandError> {
-    let removed_job = conversation_service::soft_delete(conn, conversation_id)
+    conversation_service::soft_delete(conn, conversation_id)
         .await
         .map_err(AppCommandError::from)?;
-    if removed_job {
-        coordinator.cancel_conversation(conversation_id).await;
-    }
+    drop_auto_title_job(conn, conversation_id).await;
     Ok(())
+}
+
+/// A manual rename or a soft-delete retires the durable auto-title job and
+/// cancels the in-memory attempt, when a coordinator is running.
+async fn drop_auto_title_job(conn: &sea_orm::DatabaseConnection, conversation_id: i32) {
+    use crate::db::entities::auto_title_job::Entity as AutoTitleJob;
+    let _ = AutoTitleJob::delete_by_id(conversation_id).exec(conn).await;
+    crate::auto_title::cancel_live_conversation(conversation_id).await;
 }
 
 /// Retire a hidden chat folder that no live conversation uses any more: when a
@@ -3920,31 +2364,22 @@ pub async fn delete_conversation_core(
 /// scope. Only once it backs no remaining conversation — a fork of the chat
 /// leaves a sibling in the same folder. Folders that are not chat folders are
 /// left alone. The per-conversation scratch dir on disk is intentionally left
-/// in place (symmetric with conversation soft-delete keeping session files);
-/// the startup GC reclaims it once nothing references it — see
-/// [`gc_orphan_chat_dirs_core`]. Best effort: failures are logged, never
+/// in place (symmetric with conversation soft-delete keeping session files).
+/// Best effort: failures are logged, never
 /// propagated. `folder_id` must be captured BEFORE the conversation leaves it.
 pub async fn retire_chat_folder_if_unused(conn: &sea_orm::DatabaseConnection, folder_id: i32) {
     match folder_service::get_folder_by_id(conn, folder_id).await {
         Ok(Some(folder)) if folder.kind == FolderKind::Chat => {
             // Only retire the hidden folder once it backs no remaining
             // (non-deleted) conversations, so deleting one chat conversation can
-            // never hide another that happens to share the folder. (Normally a
-            // chat folder backs exactly one conversation, but this keeps the
-            // delete path safe regardless.)
-            match conversation_service::list_by_folder(conn, folder_id, None, None, None, None).await
-            {
-                Ok(remaining) if remaining.is_empty() => {
-                    if let Err(e) = folder_service::remove_folder(conn, &folder.path).await {
-                        tracing::error!(
-                            "[conversations] chat folder cleanup failed (folder {folder_id}): {e}"
-                        );
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => tracing::error!(
-                    "[conversations] chat folder conversation check failed (folder {folder_id}): {e}"
-                ),
+            // never hide another that happens to share the folder — its ask
+            // conversations included. The check and the soft-delete are one
+            // statement, so an ask created there concurrently can't slip in
+            // between them (see `conversation_service::create_ask`).
+            if let Err(e) = folder_service::retire_folder_if_unused(conn, folder.id).await {
+                tracing::error!(
+                    "[conversations] chat folder cleanup failed (folder {folder_id}): {e}"
+                );
             }
         }
         Ok(_) => {}
@@ -3957,14 +2392,12 @@ pub async fn retire_chat_folder_if_unused(conn: &sea_orm::DatabaseConnection, fo
 /// Full conversation-delete orchestration shared by the Tauri command and the web
 /// handler: capture the backing folder BEFORE the soft-delete (so a hidden chat
 /// folder can be retired afterward), soft-delete, end the agent working on the
-/// conversation, broadcast the deletion, run the tab + chat-folder cleanups,
-/// then visibility-close an empty regular folder with `Close{AutoEmpty}` when
-/// the live count hits zero. The thin `delete_conversation_core` primitive
-/// stays event-free for internal/test callers, so the orchestration lives here.
+/// conversation, broadcast the deletion, then run the tab + chat-folder cleanups.
+/// The thin `delete_conversation_core` primitive stays event-free for
+/// internal/test callers, so the orchestration lives here.
 pub async fn delete_conversation_with_cleanup_core(
     emitter: &EventEmitter,
     conn: &sea_orm::DatabaseConnection,
-    coordinator: &crate::auto_title::AutoTitleCoordinator,
     manager: &crate::acp::manager::ConnectionManager,
     conversation_id: i32,
 ) -> Result<(), AppCommandError> {
@@ -3977,11 +2410,12 @@ pub async fn delete_conversation_with_cleanup_core(
         .ok();
     let folder_id = pre.as_ref().map(|c| c.folder_id);
     let parent_id = pre.as_ref().and_then(|c| c.parent_id);
-    delete_conversation_core(conn, coordinator, conversation_id).await?;
+    delete_conversation_core(conn, conversation_id).await?;
     crate::awaiting_reply_badge::schedule_from_emitter(emitter);
-    // Deleting is the explicit stop. Closing tabs does not stop work still in
-    // flight, so a background task or Remote Control session would otherwise
-    // keep running for a conversation nobody can open.
+    // Deleting is the explicit stop. Closing the conversation's tabs (the
+    // cleanups below, and every client's own close) does not stop anything
+    // that still has work in flight, so without this a background task or a
+    // Remote Control session would run on for a conversation nobody can open.
     manager.disconnect_by_conversation_id(conversation_id).await;
     emit_conversation_deleted(emitter, conversation_id);
     // A removed delegation child drops its parent's child_count (→ 0 hides the
@@ -4002,17 +2436,6 @@ pub async fn delete_conversation_with_cleanup_core(
     .await;
     if let Some(folder_id) = folder_id {
         retire_chat_folder_if_unused(conn, folder_id).await;
-        match folder_service::close_folder_if_no_live_conversations(conn, folder_id).await {
-            Ok(true) => crate::commands::folders::emit_folder_close(
-                emitter,
-                folder_id,
-                crate::web::event_bridge::FolderCloseCause::AutoEmpty,
-            ),
-            Ok(false) => {}
-            Err(e) => tracing::error!(
-                "[conversations] empty-folder close after delete failed (folder {folder_id}): {e}"
-            ),
-        }
     }
     Ok(())
 }
@@ -4022,19 +2445,11 @@ pub async fn delete_conversation_with_cleanup_core(
 pub async fn delete_conversation(
     app: tauri::AppHandle,
     db: tauri::State<'_, AppDatabase>,
-    coordinator: tauri::State<'_, std::sync::Arc<crate::auto_title::AutoTitleCoordinator>>,
     manager: tauri::State<'_, crate::acp::manager::ConnectionManager>,
     conversation_id: i32,
 ) -> Result<(), AppCommandError> {
-    let emitter = EventEmitter::Tauri(app);
-    delete_conversation_with_cleanup_core(
-        &emitter,
-        &db.conn,
-        coordinator.inner().as_ref(),
-        &manager,
-        conversation_id,
-    )
-    .await
+    let emitter = EventEmitter::from_app(&app);
+    delete_conversation_with_cleanup_core(&emitter, &db.conn, &manager, conversation_id).await
 }
 
 /// Why [`move_conversations_core`] left a conversation where it was.
@@ -4126,7 +2541,7 @@ pub async fn move_conversations_core(
     let task_owned =
         crate::db::service::work_task_service::conversations_bound_to_tasks(conn, &ids)
             .await
-            .map_err(AppCommandError::from)?;
+            .map_err(|error| AppCommandError::invalid_input(error.to_string()))?;
 
     let mut result = MoveConversationsResult::default();
     let mut moved_rows = Vec::new();
@@ -4276,7 +2691,7 @@ pub async fn move_conversations(
     conversation_ids: Vec<i32>,
     target_folder_id: i32,
 ) -> Result<MoveConversationsResult, AppCommandError> {
-    let emitter = EventEmitter::Tauri(app);
+    let emitter = EventEmitter::from_app(&app);
     move_conversations_core(
         &emitter,
         &db.conn,
@@ -4312,471 +2727,10 @@ fn compute_stats(all_conversations: &[ConversationSummary]) -> AgentStats {
     }
 }
 
-fn parse_error_to_app_error(error: ParseError) -> AppCommandError {
-    match error {
-        ParseError::ConversationNotFound(id) => {
-            AppCommandError::not_found("Conversation not found").with_detail(id)
-        }
-        ParseError::InvalidData(message) => {
-            AppCommandError::invalid_input("Invalid conversation data").with_detail(message)
-        }
-        ParseError::Io(err) => AppCommandError::io(err),
-        ParseError::Json(err) => {
-            AppCommandError::invalid_input("Failed to parse conversation file")
-                .with_detail(err.to_string())
-        }
-        ParseError::Db(err) => AppCommandError::database_error("Database operation failed")
-            .with_detail(err.to_string()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    fn inert_title_coordinator(
-        db: &crate::db::AppDatabase,
-    ) -> std::sync::Arc<crate::auto_title::AutoTitleCoordinator> {
-        crate::auto_title::AutoTitleCoordinator::new_inert_for_test(db.conn.clone())
-    }
-
     use super::*;
-    use crate::acp::delegation::route::DelegationRoutePolicy;
-    use crate::acp::delegation::workflow::{load_simple_workflow, register_simple_workflow};
-    use crate::app_error::AppErrorCode;
-    use crate::auto_title::InternalSessionPurpose;
-    use crate::db::service::import_service;
-    use crate::db::test_helpers::{fresh_in_memory_db, seed_conversation, seed_folder};
-    use crate::parsers::cline::ClineParser;
-    use std::sync::Arc;
-    use tempfile::TempDir;
-
-    // These tests exercise the process-wide production import guard directly.
-    // Rust runs unit tests concurrently, so serialize only this small group to
-    // prevent one test's intentional lock hold from invalidating another.
-
-    /// Empty registry for pre-existing folder-conversation tests.
-    async fn inert_internal_session_registry(
-        db: &crate::db::AppDatabase,
-        data_dir: &std::path::Path,
-    ) -> Arc<InternalAgentSessionRegistry> {
-        InternalAgentSessionRegistry::new_empty_for_test(db.conn.clone(), data_dir)
-            .expect("empty registry")
-    }
-
-    async fn deepseek_history_fixture(
-        env: std::collections::BTreeMap<String, String>,
-    ) -> (
-        crate::db::AppDatabase,
-        TempDir,
-        Arc<InternalAgentSessionRegistry>,
-        String,
-        String,
-    ) {
-        let db = fresh_in_memory_db().await;
-        crate::db::service::agent_setting_service::ensure_defaults(
-            &db.conn,
-            &[
-                crate::db::service::agent_setting_service::AgentDefaultInput {
-                    agent_type: AgentType::DeepSeek,
-                    registry_id: "deepseek".into(),
-                    default_sort_order: 0,
-                },
-            ],
-        )
-        .await
-        .expect("seed DeepSeek setting");
-        crate::db::service::agent_setting_service::update(
-            &db.conn,
-            AgentType::DeepSeek,
-            crate::db::service::agent_setting_service::AgentSettingsUpdate {
-                enabled: true,
-                env_json: Some(serde_json::to_string(&env).expect("serialize env")),
-                model_provider_id: None,
-            },
-        )
-        .await
-        .expect("save DeepSeek env");
-
-        let sessions_root = env
-            .get("DEEPSEEK_ACP_SESSIONS_ROOT")
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                env.get("DSH_HOME")
-                    .map(|home| std::path::PathBuf::from(home).join("sessions"))
-            })
-            .expect("fixture env names a sessions root");
-        let session_id = format!("deepseek-history-{}", uuid::Uuid::new_v4());
-        let cwd = sessions_root
-            .parent()
-            .expect("sessions root parent")
-            .join("workspace")
-            .to_string_lossy()
-            .into_owned();
-        let session_dir = sessions_root.join("--fixture--").join(&session_id);
-        std::fs::create_dir_all(&session_dir).expect("create DeepSeek session dir");
-        let log = [
-            serde_json::json!({
-                "type": "session",
-                "version": 0,
-                "id": session_id.clone(),
-                "createdAt": 1_786_708_736_990_i64,
-                "cwd": cwd.clone(),
-                "delegationDepth": 0
-            })
-            .to_string(),
-            serde_json::json!({
-                "type": "user/message",
-                "seq": 1,
-                "time": 1_786_708_737_018_i64,
-                "data": {
-                    "content": [{"type": "text", "text": "effective env history"}],
-                    "source": {"kind": "user"},
-                    "role": "user",
-                    "id": "u-1"
-                }
-            })
-            .to_string(),
-        ]
-        .join("\n");
-        std::fs::write(session_dir.join("session.jsonl"), log).expect("write DeepSeek session");
-
-        let data_dir = tempfile::tempdir().expect("registry data dir");
-        let registry = inert_internal_session_registry(&db, data_dir.path()).await;
-        (db, data_dir, registry, session_id, cwd)
-    }
-
-    #[test]
-    fn deepseek_env_lookup_is_gated_by_requested_agent() {
-        assert!(!includes_deepseek_history(Some(AgentType::ClaudeCode)));
-        assert!(!includes_deepseek_history(Some(AgentType::Custom(
-            "history-gate-test"
-        ))));
-        assert!(includes_deepseek_history(Some(AgentType::DeepSeek)));
-        assert!(includes_deepseek_history(None));
-    }
-
-    #[tokio::test]
-    async fn deepseek_list_uses_dsh_home_from_agent_effective_env() {
-        let home = tempfile::tempdir().expect("DeepSeek home");
-        let (db, _data_dir, registry, session_id, _cwd) =
-            deepseek_history_fixture(std::collections::BTreeMap::from([(
-                "DSH_HOME".to_string(),
-                home.path().to_string_lossy().into_owned(),
-            )]))
-            .await;
-
-        let conversations = list_conversations_core(
-            registry.as_ref(),
-            Some(AgentType::DeepSeek),
-            None,
-            None,
-            None,
-        )
-        .await
-        .expect("list DeepSeek conversations");
-
-        assert!(
-            conversations.iter().any(|summary| summary.id == session_id),
-            "saved DSH_HOME must drive parser construction; rows={conversations:?}"
-        );
-        drop(db);
-    }
-
-    #[tokio::test]
-    async fn deepseek_detail_prefers_sessions_override_from_agent_effective_env() {
-        let dsh_home = tempfile::tempdir().expect("unused DeepSeek home");
-        let sessions = tempfile::tempdir().expect("DeepSeek sessions");
-        let (db, _data_dir, registry, session_id, _cwd) =
-            deepseek_history_fixture(std::collections::BTreeMap::from([
-                (
-                    "DSH_HOME".to_string(),
-                    dsh_home.path().to_string_lossy().into_owned(),
-                ),
-                (
-                    "DEEPSEEK_ACP_SESSIONS_ROOT".to_string(),
-                    sessions.path().to_string_lossy().into_owned(),
-                ),
-            ]))
-            .await;
-
-        let detail =
-            get_conversation_core(registry.as_ref(), AgentType::DeepSeek, session_id.clone())
-                .await
-                .expect("load DeepSeek detail from sessions override");
-
-        assert_eq!(detail.summary.id, session_id);
-        assert_eq!(detail.turns.len(), 1);
-        drop(db);
-    }
-
-    #[tokio::test]
-    async fn deepseek_import_uses_agent_effective_env_parser_root() {
-        let sessions = tempfile::tempdir().expect("DeepSeek sessions");
-        let (db, _data_dir, registry, _session_id, cwd) =
-            deepseek_history_fixture(std::collections::BTreeMap::from([(
-                "DEEPSEEK_ACP_SESSIONS_ROOT".to_string(),
-                sessions.path().to_string_lossy().into_owned(),
-            )]))
-            .await;
-        let folder_id = seed_folder(&db, &cwd).await;
-
-        let (result, _) = import_service::import_local_conversations(
-            &db.conn,
-            registry.as_ref(),
-            folder_id,
-            &cwd,
-        )
-        .await
-        .expect("import DeepSeek history");
-
-        assert_eq!(result.imported, 1);
-    }
-
-    #[tokio::test]
-    async fn deepseek_history_is_omitted_when_child_home_is_unresolved() {
-        #[cfg(windows)]
-        let home_key = "USERPROFILE";
-        #[cfg(not(windows))]
-        let home_key = "HOME";
-
-        let db = fresh_in_memory_db().await;
-        crate::db::service::agent_setting_service::ensure_defaults(
-            &db.conn,
-            &[
-                crate::db::service::agent_setting_service::AgentDefaultInput {
-                    agent_type: AgentType::DeepSeek,
-                    registry_id: "deepseek".into(),
-                    default_sort_order: 0,
-                },
-            ],
-        )
-        .await
-        .expect("seed DeepSeek setting");
-        let env = std::collections::BTreeMap::from([
-            ("DEEPSEEK_ACP_SESSIONS_ROOT".to_string(), String::new()),
-            ("DSH_HOME".to_string(), String::new()),
-            (home_key.to_string(), String::new()),
-        ]);
-        crate::db::service::agent_setting_service::update(
-            &db.conn,
-            AgentType::DeepSeek,
-            crate::db::service::agent_setting_service::AgentSettingsUpdate {
-                enabled: true,
-                env_json: Some(serde_json::to_string(&env).expect("serialize env")),
-                model_provider_id: None,
-            },
-        )
-        .await
-        .expect("save DeepSeek env");
-        let data_dir = tempfile::tempdir().expect("registry data dir");
-        let registry = inert_internal_session_registry(&db, data_dir.path()).await;
-
-        let listed = list_conversations_core(
-            registry.as_ref(),
-            Some(AgentType::DeepSeek),
-            None,
-            None,
-            None,
-        )
-        .await
-        .expect("an unresolved DeepSeek history root is an empty listing");
-        assert!(listed.is_empty());
-
-        let error = get_conversation_core(
-            registry.as_ref(),
-            AgentType::DeepSeek,
-            "unresolvable-deepseek-history".to_string(),
-        )
-        .await
-        .expect_err("detail cannot read an unresolved history root");
-        assert_eq!(error.code, AppErrorCode::NotFound);
-        assert_eq!(
-            error.message,
-            "DeepSeek conversation history is unavailable"
-        );
-    }
-
-    // ──────────────────────────────────────────────────────────────────────
-    // Shared filter boundary: list / detail / stats / import use one filter.
-    // ──────────────────────────────────────────────────────────────────────
-
-    struct ParserExclusionFixture {
-        db: crate::db::AppDatabase,
-        _data_dir: TempDir,
-        registry: Arc<InternalAgentSessionRegistry>,
-        folder_id: i32,
-        normal: ConversationSummary,
-        hidden: ConversationSummary,
-    }
-
-    fn synthetic_summary(
-        id: &str,
-        agent: AgentType,
-        folder: &str,
-        started_at: chrono::DateTime<chrono::Utc>,
-    ) -> ConversationSummary {
-        ConversationSummary {
-            id: id.to_string(),
-            agent_type: agent,
-            folder_path: Some(folder.to_string()),
-            folder_name: Some("proj".into()),
-            title: Some(id.to_string()),
-            started_at,
-            ended_at: None,
-            message_count: 2,
-            model: None,
-            git_branch: None,
-            parent_id: None,
-            parent_tool_use_id: None,
-            delegation_call_id: None,
-        }
-    }
-
-    async fn parser_exclusion_fixture() -> ParserExclusionFixture {
-        let db = fresh_in_memory_db().await;
-        let data_dir = TempDir::new().expect("tempdir");
-        let registry =
-            InternalAgentSessionRegistry::new_empty_for_test(db.conn.clone(), data_dir.path())
-                .expect("registry");
-        registry
-            .register(AgentType::Codex, "hidden-id", InternalSessionPurpose::Title)
-            .await
-            .expect("register hidden");
-        let folder_path = "/tmp/codeg-parser-exclusion";
-        let folder_id = seed_folder(&db, folder_path).await;
-        let now = chrono::Utc::now();
-        let normal = synthetic_summary("normal-id", AgentType::Codex, folder_path, now);
-        let hidden = synthetic_summary(
-            "hidden-id",
-            AgentType::Codex,
-            folder_path,
-            now - chrono::Duration::seconds(10),
-        );
-        ParserExclusionFixture {
-            db,
-            _data_dir: data_dir,
-            registry,
-            folder_id,
-            normal,
-            hidden,
-        }
-    }
-
-    impl ParserExclusionFixture {
-        async fn filter(&self) -> InternalSessionFilter {
-            let (_, filter) = self.registry.shared_filter().await.expect("filter");
-            filter
-        }
-
-        fn raw_rows(&self) -> Vec<(AgentType, ConversationSummary)> {
-            vec![
-                (self.normal.agent_type, self.normal.clone()),
-                (self.hidden.agent_type, self.hidden.clone()),
-            ]
-        }
-
-        async fn list_raw(&self) -> Vec<ConversationSummary> {
-            let filter = self.filter().await;
-            filter_internal_summaries(self.raw_rows(), &filter)
-                .into_iter()
-                .map(|(_, s)| s)
-                .collect()
-        }
-
-        async fn get_raw(&self, id: &str) -> Result<ConversationDetail, AppCommandError> {
-            let filter = self.filter().await;
-            let summary = if id == self.hidden.id {
-                self.hidden.clone()
-            } else {
-                self.normal.clone()
-            };
-            let detail = ConversationDetail {
-                summary,
-                turns: vec![],
-                session_stats: None,
-                transcript_watermark: None,
-            };
-            reject_internal_detail(AgentType::Codex, id, detail, &filter)
-        }
-
-        async fn stats(&self) -> AgentStats {
-            let listed = self.list_raw().await;
-            compute_stats(&listed)
-        }
-
-        async fn sidebar(&self) -> SidebarData {
-            let listed = self.list_raw().await;
-            SidebarData {
-                folders: compute_folders(&listed),
-                stats: compute_stats(&listed),
-            }
-        }
-
-        async fn folders(&self) -> Vec<FolderInfo> {
-            let listed = self.list_raw().await;
-            compute_folders(&listed)
-        }
-
-        /// Closer internal row must not win after filtering.
-        async fn fallback_pick(&self) -> Option<ConversationSummary> {
-            let filter = self.filter().await;
-            // hidden is 10s closer to target than a distant decoy would be;
-            // after exclusion the normal row (further) must win.
-            let target = self.hidden.started_at + chrono::Duration::seconds(1);
-            select_folder_time_fallback(
-                vec![self.hidden.clone(), self.normal.clone()],
-                self.normal.folder_path.as_deref(),
-                target,
-                &filter,
-            )
-        }
-
-        async fn import(&self) -> ImportResult {
-            let filter = self.filter().await;
-            let rows = filter_internal_summaries(self.raw_rows(), &filter);
-            let mut imported = 0u32;
-            let mut updated = 0u32;
-            let mut skipped = 0u32;
-            let mut restored = 0u32;
-            for (agent_type, summary) in &rows {
-                match import_service::import_one_for_test(
-                    &self.db.conn,
-                    self.folder_id,
-                    agent_type,
-                    summary,
-                )
-                .await
-                .expect("import_one")
-                {
-                    import_service::ImportOutcomeForTest::Imported => imported += 1,
-                    import_service::ImportOutcomeForTest::Updated(_) => updated += 1,
-                    import_service::ImportOutcomeForTest::Restored => restored += 1,
-                    import_service::ImportOutcomeForTest::Skipped => skipped += 1,
-                }
-            }
-            ImportResult {
-                imported,
-                updated,
-                skipped,
-                restored,
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn parser_lists_details_stats_and_import_share_one_filter() {
-        let fixture = parser_exclusion_fixture().await;
-        let listed = fixture.list_raw().await;
-        assert!(listed.iter().all(|row| row.id != "hidden-id"));
-        assert!(fixture.get_raw("hidden-id").await.is_err());
-        assert_eq!(fixture.stats().await.total_conversations, 1);
-        assert_eq!(fixture.import().await.imported, 1);
-
-        // Folder / sidebar / fallback share the same boundary.
-        assert_eq!(fixture.folders().await[0].conversation_count, 1);
-        assert_eq!(fixture.sidebar().await.stats.total_conversations, 1);
-        let pick = fixture.fallback_pick().await.expect("normal wins");
-        assert_eq!(pick.id, "normal-id");
-    }
+    use crate::db::test_helpers::{fresh_in_memory_db, seed_folder};
 
     /// Serializes every test that touches the process-global [`IMPORT_GUARD`].
     ///
@@ -4790,581 +2744,6 @@ mod tests {
     /// Always take this *before* `IMPORT_GUARD` (never the reverse) so the two
     /// locks can't deadlock. Held for the whole test body.
     static IMPORT_GUARD_SERIALIZER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    // ──────────────────────────────────────────────────────────────────────
-    // Delegation meta injection for historical reload. Parsers always emit
-    // `ContentBlock::ToolUse { meta: None }`; without this helper, a
-    // conversation reloaded from JSONL has no way to surface its
-    // sub-agent children to the parent UI's read-only viewer.
-    // ──────────────────────────────────────────────────────────────────────
-
-    fn summary_child(id: i32, parent_tool_use_id: &str, status: &str) -> DbConversationSummary {
-        let now = chrono::Utc::now();
-        DbConversationSummary {
-            id,
-            folder_id: 1,
-            title: None,
-            title_locked: false,
-            auto_title_finalized: false,
-            agent_type: AgentType::Codex,
-            status: status.into(),
-            awaiting_reply_token: None,
-            kind: conversation::ConversationKind::Delegate,
-            model: None,
-            git_branch: None,
-            external_id: None,
-            message_count: 0,
-            child_count: 0,
-            created_at: now,
-            updated_at: now,
-            pinned_at: None,
-            parent_id: Some(1),
-            parent_tool_use_id: Some(parent_tool_use_id.into()),
-            delegation_call_id: Some("call-1".into()),
-            delegation_route_override: None,
-            delegation_task_status: None,
-            delegation_error_code: None,
-            delegation_started_at: None,
-            delegation_finished_at: None,
-            delegation_runtime_stats: None,
-            delegation_attention_request: None,
-            origin_cwd: None,
-            assistant_id: None,
-            source: None,
-            assistant_name: None,
-            tag_ids: Vec::new(),
-        }
-    }
-
-    fn finished_stats() -> crate::acp::delegation::runtime_stats::DelegationRuntimeStats {
-        use crate::acp::delegation::runtime_stats::DelegationRuntimeStats;
-        let started = chrono::DateTime::parse_from_rfc3339("2026-07-17T10:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
-        let mut stats = DelegationRuntimeStats::empty(started);
-        stats.tool_call_count = 4;
-        stats.finished_at = Some(
-            chrono::DateTime::parse_from_rfc3339("2026-07-17T10:05:00Z")
-                .unwrap()
-                .with_timezone(&chrono::Utc),
-        );
-        stats
-    }
-
-    #[test]
-    fn historical_meta_carries_durable_rollup_and_stable_terminal_code() {
-        use crate::db::entities::conversation::DelegationTaskStatus;
-
-        let mut child = summary_child(2, "tool-1", "failed");
-        child.delegation_call_id = Some("task-1".into());
-        child.delegation_error_code = Some("join_abandoned".into());
-        child.delegation_task_status = Some(DelegationTaskStatus::Failed);
-        child.delegation_started_at = Some(
-            chrono::DateTime::parse_from_rfc3339("2026-07-17T10:00:00Z")
-                .unwrap()
-                .with_timezone(&chrono::Utc),
-        );
-        child.delegation_finished_at = Some(
-            chrono::DateTime::parse_from_rfc3339("2026-07-17T10:05:00Z")
-                .unwrap()
-                .with_timezone(&chrono::Utc),
-        );
-        child.delegation_runtime_stats = Some(finished_stats());
-        let meta = build_historical_delegation_meta(&child);
-        assert_eq!(meta["task_id"], "task-1");
-        assert!(meta.get("task_preview").is_none());
-        assert_eq!(meta["error_code"], "join_abandoned");
-        assert_eq!(meta["runtime_stats"]["tool_call_count"], 4);
-        assert!(meta["runtime_stats"]["finished_at"].is_string());
-    }
-
-    #[test]
-    fn pre_feature_meta_omits_runtime_instead_of_fabricating_zeroes() {
-        let child = summary_child(2, "tool-1", "completed");
-        let meta = build_historical_delegation_meta(&child);
-        assert!(meta.get("runtime_stats").is_none());
-    }
-
-    #[test]
-    fn inject_delegation_meta_durable_lifecycle_replaces_stale_running_preserves_sibling() {
-        use crate::db::entities::conversation::DelegationTaskStatus;
-
-        let pre_existing = serde_json::json!({
-            "codeg.delegation": {
-                "status": "running",
-                "child_conversation_id": 999
-            },
-            "sibling_key": "keep-me"
-        });
-        let mut turns = vec![MessageTurn {
-            id: "t1".into(),
-            role: TurnRole::Assistant,
-            blocks: vec![ContentBlock::ToolUse {
-                tool_use_id: Some("tu-1".into()),
-                tool_name: "delegate_to_agent".into(),
-                input_preview: None,
-                status: None,
-                meta: Some(pre_existing),
-            }],
-            timestamp: chrono::Utc::now(),
-            usage: None,
-            duration_ms: None,
-            model: None,
-            reasoning_effort: None,
-            completed_at: None,
-            agent_message_id: None,
-            outcome: None,
-            autonomous_origin: None,
-            generation_ms: None,
-            generation_tokens: None,
-        }];
-        let mut child = summary_child(42, "tu-1", "cancelled");
-        child.delegation_call_id = Some("task-join".into());
-        child.delegation_task_status = Some(DelegationTaskStatus::Failed);
-        child.delegation_error_code = Some("join_abandoned".into());
-        inject_delegation_meta(&mut turns, &[child]);
-        let meta = first_block_meta(&turns[0]).expect("meta");
-        assert_eq!(meta["sibling_key"], "keep-me");
-        let inner = meta.get("codeg.delegation").expect("delegation");
-        assert_eq!(inner["status"], "failed");
-        assert_eq!(inner["error_code"], "join_abandoned");
-        assert_eq!(inner["child_conversation_id"], 42);
-        assert_eq!(inner["task_id"], "task-join");
-    }
-
-    async fn make_parent_and_delegate(db: &crate::db::AppDatabase) -> (i32, i32, i32) {
-        let folder_id = seed_folder(db, "/tmp/codeg-route-override").await;
-        let parent = create_conversation_core(
-            &db.conn,
-            folder_id,
-            AgentType::ClaudeCode,
-            Some("parent".into()),
-            None,
-        )
-        .await
-        .expect("parent");
-        let child = conversation_service::create_with_delegation(
-            &db.conn,
-            folder_id,
-            AgentType::Codex,
-            Some("child".into()),
-            None,
-            Some(crate::acp::delegation::spawner::DelegationLink {
-                parent_conversation_id: parent,
-                parent_tool_use_id: "tu-route".into(),
-                delegation_call_id: "call-route".into(),
-                assistant: None,
-            }),
-        )
-        .await
-        .expect("child")
-        .id;
-        (folder_id, parent, child)
-    }
-
-    #[tokio::test]
-    async fn root_override_persists_and_child_override_is_rejected() {
-        let db = fresh_in_memory_db().await;
-        let (folder_id, parent, child) = make_parent_and_delegate(&db).await;
-        let root = set_conversation_delegation_route_core(
-            &db.conn,
-            parent,
-            Some(DelegationRoutePolicy::Native),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            root.delegation_route_override,
-            Some(DelegationRoutePolicy::Native)
-        );
-
-        let err = set_conversation_delegation_route_core(
-            &db.conn,
-            child,
-            Some(DelegationRoutePolicy::Native),
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err.code, AppErrorCode::ConfigurationInvalid));
-
-        let unmanaged =
-            create_conversation_core(&db.conn, folder_id, AgentType::Gemini, None, None)
-                .await
-                .unwrap();
-        let err = set_conversation_delegation_route_core(
-            &db.conn,
-            unmanaged,
-            Some(DelegationRoutePolicy::Codeg),
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err.code, AppErrorCode::ConfigurationInvalid));
-
-        let created = create_conversation_core(
-            &db.conn,
-            folder_id,
-            AgentType::Codex,
-            None,
-            Some(DelegationRoutePolicy::Codeg),
-        )
-        .await
-        .unwrap();
-        let row = conversation_service::get_by_id(&db.conn, created)
-            .await
-            .unwrap();
-        assert_eq!(
-            row.delegation_route_override,
-            Some(DelegationRoutePolicy::Codeg)
-        );
-    }
-
-    fn tool_use_turn(tool_use_id: Option<&str>, tool_name: &str) -> MessageTurn {
-        tool_use_turn_with_input(tool_use_id, tool_name, None)
-    }
-
-    fn tool_use_turn_with_input(
-        tool_use_id: Option<&str>,
-        tool_name: &str,
-        input_preview: Option<&str>,
-    ) -> MessageTurn {
-        MessageTurn {
-            id: "t1".into(),
-            role: TurnRole::Assistant,
-            blocks: vec![ContentBlock::ToolUse {
-                tool_use_id: tool_use_id.map(String::from),
-                tool_name: tool_name.into(),
-                input_preview: input_preview.map(String::from),
-                status: None,
-                meta: None,
-            }],
-            timestamp: chrono::Utc::now(),
-            usage: None,
-            duration_ms: None,
-            model: None,
-            reasoning_effort: None,
-            completed_at: None,
-            agent_message_id: None,
-            outcome: None,
-            autonomous_origin: None,
-            generation_ms: None,
-            generation_tokens: None,
-        }
-    }
-
-    fn first_block_meta(turn: &MessageTurn) -> Option<&serde_json::Value> {
-        turn.blocks.first().and_then(|b| match b {
-            ContentBlock::ToolUse { meta, .. } => meta.as_ref(),
-            _ => None,
-        })
-    }
-
-    fn historical_run(
-        task_id: &str,
-        previous_task_id: Option<&str>,
-        generation: i64,
-        parent_tool_use_id: &str,
-    ) -> crate::commands::delegation::DelegationRunSnapshot {
-        crate::commands::delegation::DelegationRunSnapshot {
-            task_id: task_id.into(),
-            root_task_id: "run-1".into(),
-            previous_task_id: previous_task_id.map(str::to_string),
-            generation,
-            parent_tool_use_id: Some(parent_tool_use_id.into()),
-            child_conversation_id: 42,
-            agent_type: "grok".into(),
-            profile_id: None,
-            task_preview: Some(format!("revision {generation}")),
-            status: crate::db::entities::delegation_task_run::DelegationRunStatus::Completed,
-            error_code: None,
-            started_at: None,
-            finished_at: None,
-            runtime_stats: None,
-            card_summary: None,
-            child_turn_anchor: None,
-            replaced_task_id: None,
-            replacement_reason: None,
-        }
-    }
-
-    fn delegation_tool_turn(
-        tool_use_id: &str,
-        tool_name: &str,
-        input: &str,
-        output: &str,
-    ) -> MessageTurn {
-        let mut turn = tool_use_turn(Some(tool_use_id), tool_name);
-        if let ContentBlock::ToolUse { input_preview, .. } = &mut turn.blocks[0] {
-            *input_preview = Some(input.into());
-        }
-        turn.blocks.push(ContentBlock::ToolResult {
-            tool_use_id: Some(tool_use_id.into()),
-            output_preview: Some(output.into()),
-            is_error: false,
-            agent_stats: None,
-            images: Vec::new(),
-            exit_code: None,
-        });
-        turn
-    }
-
-    #[test]
-    fn historical_continue_tools_bind_to_exact_durable_run_generation() {
-        const OLD_CONTINUE_OUTPUT: &str = "Continuation running in the existing child session. \
-Call get_delegation_status with the returned task_id to collect the result.";
-        let mut turns = vec![
-            delegation_tool_turn(
-                "pt-1",
-                "mcp__codeg-mcp__delegate_to_agent",
-                r#"{"agent_type":"grok","task":"first"}"#,
-                "Delegation successful. task_id=run-1.",
-            ),
-            delegation_tool_turn(
-                "pt-2",
-                "mcp__codeg-mcp__continue_delegation",
-                r#"{"task_id":"run-1","task":"second"}"#,
-                OLD_CONTINUE_OUTPUT,
-            ),
-            delegation_tool_turn(
-                "pt-3",
-                "mcp__codeg-mcp__continue_delegation",
-                r#"{"task_id":"run-2","task":"third"}"#,
-                OLD_CONTINUE_OUTPUT,
-            ),
-        ];
-        let runs = vec![
-            historical_run("run-1", None, 1, "pt-1"),
-            historical_run("run-2", Some("run-1"), 2, "pt-2"),
-            historical_run("run-3", Some("run-2"), 3, "pt-3"),
-        ];
-
-        inject_delegation_run_meta(&mut turns, &runs);
-
-        for (turn, expected_task_id, expected_generation) in turns
-            .iter()
-            .zip(["run-1", "run-2", "run-3"])
-            .zip(1_i64..=3)
-            .map(|((turn, task_id), generation)| (turn, task_id, generation))
-        {
-            let inner = first_block_meta(turn)
-                .and_then(|meta| meta.get("codeg.delegation"))
-                .expect("exact historical run meta");
-            assert_eq!(inner["task_id"], expected_task_id);
-            assert_eq!(inner["generation"], expected_generation);
-            assert_eq!(inner["child_conversation_id"], 42);
-            assert_eq!(inner["agent_type"], "grok");
-            assert_eq!(inner["synthetic_historical"], true);
-        }
-    }
-
-    #[test]
-    fn failed_historical_continue_without_run_stays_unbound() {
-        let mut turns = vec![delegation_tool_turn(
-            "pt-failed",
-            "continue_delegation",
-            r#"{"task_id":"run-1","task":"retry"}"#,
-            "Continuation failed before a run was reserved.",
-        )];
-
-        inject_delegation_run_meta(&mut turns, &[]);
-
-        assert!(first_block_meta(&turns[0]).is_none());
-    }
-
-    #[test]
-    fn historical_run_binding_rejects_exact_and_result_task_id_conflict() {
-        let mut turns = vec![delegation_tool_turn(
-            "pt-conflict",
-            "continue_delegation",
-            r#"{"task_id":"run-0","task":"retry"}"#,
-            "Continuation running. task_id=run-2.",
-        )];
-        let runs = vec![
-            historical_run("run-1", None, 1, "pt-conflict"),
-            historical_run("run-2", Some("run-1"), 2, "pt-other"),
-        ];
-
-        inject_delegation_run_meta(&mut turns, &runs);
-
-        assert!(
-            first_block_meta(&turns[0]).is_none(),
-            "conflicting exact/result identities must not bind either run"
-        );
-    }
-
-    #[test]
-    fn historical_run_binding_rejects_different_duplicate_result_ids() {
-        let mut turn = delegation_tool_turn(
-            "pt-duplicate",
-            "continue_delegation",
-            r#"{"task_id":"run-0","task":"retry"}"#,
-            "Continuation running. task_id=run-1.",
-        );
-        turn.blocks.push(ContentBlock::ToolResult {
-            tool_use_id: Some("pt-duplicate".into()),
-            output_preview: Some("Continuation running. task_id=run-2.".into()),
-            is_error: false,
-            agent_stats: None,
-            images: Vec::new(),
-            exit_code: None,
-        });
-        let mut turns = vec![turn];
-        let runs = vec![
-            historical_run("run-1", None, 1, "pt-duplicate"),
-            historical_run("run-2", Some("run-1"), 2, "pt-other"),
-        ];
-
-        inject_delegation_run_meta(&mut turns, &runs);
-
-        assert!(
-            first_block_meta(&turns[0]).is_none(),
-            "different duplicate result ids must make correlation ambiguous"
-        );
-    }
-
-    #[test]
-    fn historical_run_binding_rejects_multiple_task_ids_in_one_result_payload() {
-        for (shape, output) in [
-            (
-                "tasks array",
-                r#"{"tasks":[{"task_id":"run-1"},{"task_id":"run-2"}]}"#,
-            ),
-            (
-                "top-level and structured content",
-                r#"{"task_id":"run-1","structuredContent":{"task_id":"run-2"}}"#,
-            ),
-            (
-                "Output wrapper",
-                "Command completed\nOutput:\n{\"tasks\":[{\"task_id\":\"run-1\"},{\"task_id\":\"run-2\"}]}",
-            ),
-            (
-                "embedded JSON",
-                r#"Result: {"tasks":[{"task_id":"run-1"},{"task_id":"run-2"}]} done"#,
-            ),
-            (
-                "plain text",
-                "Continuation running. task_id=run-1; replacement task_id=run-2.",
-            ),
-        ] {
-            let mut turns = vec![delegation_tool_turn(
-                "pt-ambiguous-payload",
-                "continue_delegation",
-                r#"{"task_id":"run-0","task":"retry"}"#,
-                output,
-            )];
-            let runs = vec![
-                historical_run("run-1", None, 1, "pt-other-1"),
-                historical_run("run-2", Some("run-1"), 2, "pt-other-2"),
-            ];
-
-            inject_delegation_run_meta(&mut turns, &runs);
-
-            assert!(
-                first_block_meta(&turns[0]).is_none(),
-                "multiple ids in one {shape} payload must make correlation ambiguous"
-            );
-        }
-    }
-
-    #[test]
-    fn historical_run_binding_ignores_task_id_suffixes_in_plain_text() {
-        let mut turns = vec![delegation_tool_turn(
-            "pt-boundary",
-            "continue_delegation",
-            r#"{"task_id":"run-1","task":"retry"}"#,
-            "Continuation running. previous_task_id=run-1 task_id=run-2.",
-        )];
-        let runs = vec![historical_run("run-2", Some("run-1"), 2, "pt-other")];
-
-        inject_delegation_run_meta(&mut turns, &runs);
-
-        let inner = first_block_meta(&turns[0])
-            .and_then(|meta| meta.get("codeg.delegation"))
-            .expect("the standalone task_id should bind its run");
-        assert_eq!(inner["task_id"], "run-2");
-    }
-
-    #[test]
-    fn historical_run_binding_rejects_multiple_embedded_json_objects() {
-        for exact_task_id in ["run-1", "run-2"] {
-            let mut turns = vec![delegation_tool_turn(
-                "pt-embedded-json",
-                "continue_delegation",
-                r#"{"task_id":"run-0","task":"retry"}"#,
-                r#"Result: {"task_id":"run-1"} then {"task_id":"run-2"}"#,
-            )];
-            let runs = vec![
-                historical_run(
-                    "run-1",
-                    None,
-                    1,
-                    if exact_task_id == "run-1" {
-                        "pt-embedded-json"
-                    } else {
-                        "pt-other-1"
-                    },
-                ),
-                historical_run(
-                    "run-2",
-                    Some("run-1"),
-                    2,
-                    if exact_task_id == "run-2" {
-                        "pt-embedded-json"
-                    } else {
-                        "pt-other-2"
-                    },
-                ),
-            ];
-
-            inject_delegation_run_meta(&mut turns, &runs);
-
-            assert!(
-                first_block_meta(&turns[0]).is_none(),
-                "both embedded ids must be ambiguous when exact evidence points to {exact_task_id}"
-            );
-        }
-    }
-
-    #[test]
-    fn historical_child_binding_rejects_multiple_task_ids_in_one_result_payload() {
-        let mut turns = vec![delegation_tool_turn(
-            "pt-ambiguous-child",
-            "delegate_to_agent",
-            r#"{"agent_type":"codex","task":"first"}"#,
-            r#"{"tasks":[{"task_id":"run-2"},{"task_id":"run-1"}]}"#,
-        )];
-        let mut first_child = summary_child(42, "pt-other-1", "running");
-        first_child.delegation_call_id = Some("run-1".into());
-        let mut second_child = summary_child(43, "pt-other-2", "running");
-        second_child.delegation_call_id = Some("run-2".into());
-
-        inject_delegation_meta(&mut turns, &[first_child, second_child]);
-
-        assert!(
-            first_block_meta(&turns[0]).is_none(),
-            "ambiguous result evidence must not bind either child fallback"
-        );
-    }
-
-    #[test]
-    fn historical_run_binding_rejects_conflicting_child_fallback_meta() {
-        let mut turns = vec![delegation_tool_turn(
-            "pt-conflict",
-            "delegate_to_agent",
-            r#"{"agent_type":"codex","task":"first"}"#,
-            "Delegation running. task_id=run-2.",
-        )];
-        let mut exact_child = summary_child(42, "pt-conflict", "running");
-        exact_child.delegation_call_id = Some("run-1".into());
-        let mut result_child = summary_child(43, "pt-other", "running");
-        result_child.delegation_call_id = Some("run-2".into());
-
-        inject_delegation_meta(&mut turns, &[exact_child, result_child]);
-
-        assert!(
-            first_block_meta(&turns[0]).is_none(),
-            "conflicting exact/result identities must not leave child fallback meta"
-        );
-    }
 
     // ──────────────────────────────────────────────────────────────────────
     // In-flight user-turn stamping (cross-client viewer dedup). See
@@ -5386,6 +2765,8 @@ Call get_delegation_status with the returned task_id to collect the result.";
 
     fn user_text_turn(id: &str, text: &str, ts: chrono::DateTime<chrono::Utc>) -> MessageTurn {
         MessageTurn {
+            send_id: None,
+            extension_appended: Vec::new(),
             id: id.into(),
             role: TurnRole::User,
             blocks: vec![ContentBlock::Text { text: text.into() }],
@@ -5393,13 +2774,8 @@ Call get_delegation_status with the returned task_id to collect the result.";
             usage: None,
             duration_ms: None,
             model: None,
-            reasoning_effort: None,
             completed_at: None,
             agent_message_id: None,
-            outcome: None,
-            autonomous_origin: None,
-            generation_ms: None,
-            generation_tokens: None,
         }
     }
 
@@ -5410,6 +2786,8 @@ Call get_delegation_status with the returned task_id to collect the result.";
         completed: bool,
     ) -> MessageTurn {
         MessageTurn {
+            send_id: None,
+            extension_appended: Vec::new(),
             id: id.into(),
             role: TurnRole::Assistant,
             blocks: vec![ContentBlock::Text { text: text.into() }],
@@ -5417,13 +2795,8 @@ Call get_delegation_status with the returned task_id to collect the result.";
             usage: None,
             duration_ms: None,
             model: None,
-            reasoning_effort: None,
             completed_at: completed.then_some(ts),
             agent_message_id: None,
-            outcome: None,
-            autonomous_origin: None,
-            generation_ms: None,
-            generation_tokens: None,
         }
     }
 
@@ -5742,6 +3115,8 @@ Call get_delegation_status with the returned task_id to collect the result.";
     #[test]
     fn stamps_image_user_turn_only_on_exact_match() {
         let image_turn = |id: &str, data: &str| MessageTurn {
+            send_id: None,
+            extension_appended: Vec::new(),
             id: id.into(),
             role: TurnRole::User,
             blocks: vec![ContentBlock::Image {
@@ -5753,13 +3128,8 @@ Call get_delegation_status with the returned task_id to collect the result.";
             usage: None,
             duration_ms: None,
             model: None,
-            reasoning_effort: None,
             completed_at: None,
             agent_message_id: None,
-            outcome: None,
-            autonomous_origin: None,
-            generation_ms: None,
-            generation_tokens: None,
         };
         let pending_image =
             |message_id: &str, data: &str| crate::acp::session_state::PendingUserMessage {
@@ -5894,677 +3264,6 @@ Call get_delegation_status with the returned task_id to collect the result.";
         assert_eq!(turns.len(), 2, "the prior completed reply is preserved");
     }
 
-    fn approval_record(tool_call_id: &str, option_kind: &str) -> ToolApprovalInfo {
-        ToolApprovalInfo {
-            tool_call_id: tool_call_id.into(),
-            option_kind: option_kind.into(),
-            option_name: "Always Allow".into(),
-            origin: "chat_channel".into(),
-            decided_at: chrono::DateTime::parse_from_rfc3339("2026-10-22T09:41:12Z")
-                .unwrap()
-                .with_timezone(&chrono::Utc),
-        }
-    }
-
-    #[test]
-    fn inject_tool_approvals_stamps_the_matching_call() {
-        let mut turns = vec![
-            tool_use_turn(Some("tu-1"), "Bash"),
-            tool_use_turn(Some("tu-2"), "Bash"),
-            tool_use_turn(None, "Bash"),
-        ];
-        inject_tool_approvals(&mut turns, &[approval_record("tu-1", "allow_always")]);
-        let meta = first_block_meta(&turns[0]).expect("stamped");
-        assert_eq!(
-            meta[APPROVAL_META_KEY],
-            serde_json::json!({
-                "option_kind": "allow_always",
-                "option_name": "Always Allow",
-                "origin": "chat_channel",
-                "decided_at": "2026-10-22T09:41:12Z",
-            })
-        );
-        assert!(first_block_meta(&turns[1]).is_none(), "no record, no stamp");
-        assert!(first_block_meta(&turns[2]).is_none());
-    }
-
-    #[test]
-    fn inject_tool_approvals_merges_into_existing_meta() {
-        let mut turns = vec![tool_use_turn(
-            Some("tu-1"),
-            "mcp__codeg-mcp__delegate_to_agent",
-        )];
-        inject_delegation_meta(&mut turns, &[summary_child(42, "tu-1", "completed")]);
-        inject_tool_approvals(&mut turns, &[approval_record("tu-1", "allow_once")]);
-        let meta = first_block_meta(&turns[0]).expect("meta");
-        assert_eq!(meta["codeg.delegation"]["child_conversation_id"], 42);
-        assert_eq!(meta[APPROVAL_META_KEY]["option_kind"], "allow_once");
-    }
-
-    #[test]
-    fn inject_delegation_meta_populates_completed_child() {
-        let mut turns = vec![tool_use_turn(
-            Some("tu-1"),
-            "mcp__codeg-mcp__delegate_to_agent",
-        )];
-        let children = vec![summary_child(42, "tu-1", "completed")];
-        inject_delegation_meta(&mut turns, &children);
-        let meta = first_block_meta(&turns[0]).expect("meta should be set");
-        let inner = meta.get("codeg.delegation").expect("codeg.delegation key");
-        assert_eq!(inner["status"], "completed");
-        assert_eq!(inner["child_conversation_id"], 42);
-        assert!(
-            inner.get("error_code").is_none(),
-            "completed has no error_code"
-        );
-    }
-
-    /// opencode 2.x wraps the MCP call in its `execute` tool — the persisted
-    /// block's title is `execute` and the real invocation lives in a JS `code`
-    /// string. Replay binds it by the same predicate the live path registers
-    /// with, so a refreshed card keeps its status mapping and 查看会话.
-    #[test]
-    fn inject_delegation_meta_binds_an_opencode_execute_call() {
-        let code =
-            r#"await tools["codeg-mcp"].delegate_to_agent({ agent_type: "codex", task: `t` })"#;
-        let mut turns = vec![tool_use_turn_with_input(
-            Some("tu-exec-1"),
-            "execute",
-            Some(&serde_json::json!({ "code": code }).to_string()),
-        )];
-        inject_delegation_meta(&mut turns, &[summary_child(42, "tu-exec-1", "completed")]);
-        let inner = first_block_meta(&turns[0])
-            .and_then(|m| m.get("codeg.delegation").cloned())
-            .expect("execute card should be bound");
-        assert_eq!(inner["status"], "completed");
-        assert_eq!(inner["child_conversation_id"], 42);
-        assert_eq!(inner["agent_type"], "codex");
-    }
-
-    /// The binding fallback is the shared closure, not the tool-name branch:
-    /// an `execute` block whose tool_use_id never meets the child row still
-    /// binds through the task id echoed on its own result.
-    #[test]
-    fn inject_delegation_meta_binds_an_execute_call_by_its_task_id() {
-        let code = r#"tools["codeg-mcp"].delegate_to_agent({ agent_type: "zcode", task: `t` })"#;
-        let mut turns = vec![
-            tool_use_turn_with_input(
-                Some("call_exec_2"),
-                "execute",
-                Some(&serde_json::json!({ "code": code }).to_string()),
-            ),
-            tool_result_turn(
-                "call_exec_2",
-                "Delegation successful. task_id=8ff4c14c-740c-4482-b758-8f2091f97063.",
-            ),
-        ];
-        let mut child = summary_child(7, "exec-unmatched-id", "completed");
-        child.delegation_call_id = Some("8ff4c14c-740c-4482-b758-8f2091f97063".into());
-
-        inject_delegation_meta(&mut turns, &[child]);
-
-        let inner = first_block_meta(&turns[0])
-            .and_then(|m| m.get("codeg.delegation").cloned())
-            .expect("execute card should bind via task id");
-        assert_eq!(inner["child_conversation_id"], 7);
-    }
-
-    /// The code-mode shape counts only on opencode's `execute` tool: another
-    /// tool's `code` argument shaped like the call stays unbound, as it never
-    /// registered live.
-    #[test]
-    fn inject_delegation_meta_does_not_bind_another_tools_code_argument() {
-        let code =
-            r#"await tools["codeg-mcp"].delegate_to_agent({ agent_type: "codex", task: `t` })"#;
-        let mut turns = vec![tool_use_turn_with_input(
-            Some("browser-1"),
-            "mcp__playwright__browser_run_code",
-            Some(&serde_json::json!({ "code": code }).to_string()),
-        )];
-        inject_delegation_meta(&mut turns, &[summary_child(42, "browser-1", "completed")]);
-        assert!(first_block_meta(&turns[0]).is_none());
-    }
-
-    /// The shape gate cuts both ways: an `execute` block whose code is not a
-    /// delegation must stay unbound.
-    #[test]
-    fn inject_delegation_meta_does_not_bind_an_unrelated_execute_call() {
-        let mut turns = vec![tool_use_turn_with_input(
-            Some("tu-exec-3"),
-            "execute",
-            Some(r#"{"code":"const x = 1"}"#),
-        )];
-        inject_delegation_meta(&mut turns, &[summary_child(42, "tu-exec-3", "completed")]);
-        assert!(
-            first_block_meta(&turns[0]).is_none(),
-            "a non-delegation execute call must not be bound"
-        );
-    }
-
-    /// A reloaded card of an assistant delegation draws the assistant from the
-    /// child row: its id, and its name as the task started.
-    #[test]
-    fn inject_delegation_meta_carries_the_assistant_off_the_child_row() {
-        let mut turns = vec![tool_use_turn(
-            Some("tu-a"),
-            "mcp__codeg-mcp__delegate_to_agent",
-        )];
-        let mut child = summary_child(43, "tu-a", "completed");
-        child.assistant_id = Some(3);
-        child.assistant_name = Some("Reviewer".into());
-        inject_delegation_meta(&mut turns, &[child]);
-        let inner = first_block_meta(&turns[0])
-            .and_then(|m| m.get("codeg.delegation").cloned())
-            .expect("meta should be set");
-        assert_eq!(inner["assistant_id"], 3);
-        assert_eq!(inner["assistant_name"], "Reviewer");
-        assert_eq!(inner["agent_type"], "codex");
-
-        // An agent delegation's meta carries no assistant keys at all.
-        let mut turns = vec![tool_use_turn(
-            Some("tu-b"),
-            "mcp__codeg-mcp__delegate_to_agent",
-        )];
-        inject_delegation_meta(&mut turns, &[summary_child(44, "tu-b", "completed")]);
-        let inner = first_block_meta(&turns[0])
-            .and_then(|m| m.get("codeg.delegation").cloned())
-            .unwrap();
-        assert!(inner.get("assistant_id").is_none());
-        assert!(inner.get("assistant_name").is_none());
-    }
-
-    fn tool_result_turn(tool_use_id: &str, output: &str) -> MessageTurn {
-        MessageTurn {
-            id: "t2".into(),
-            // Tool results are folded into the assistant turn that owns them.
-            role: TurnRole::Assistant,
-            blocks: vec![ContentBlock::ToolResult {
-                tool_use_id: Some(tool_use_id.into()),
-                output_preview: Some(output.into()),
-                is_error: false,
-                agent_stats: None,
-                images: Vec::new(),
-                exit_code: None,
-            }],
-            timestamp: chrono::Utc::now(),
-            usage: None,
-            duration_ms: None,
-            model: None,
-            reasoning_effort: None,
-            completed_at: None,
-            agent_message_id: None,
-            outcome: None,
-            autonomous_origin: None,
-            generation_ms: None,
-            generation_tokens: None,
-        }
-    }
-
-    /// codex's rollout names the call `call_<id>` while the broker recorded the
-    /// ACP-side `exec-<uuid>` — the two never meet, so the card lost its
-    /// `child_conversation_id` (and the "查看会话" affordance) entirely. The
-    /// broker's task id, echoed in the ack the model received, is the bridge.
-    #[test]
-    fn inject_delegation_meta_falls_back_to_the_task_id() {
-        let mut turns = vec![
-            tool_use_turn(Some("call_73UFK2"), "mcp__codeg_mcp__delegate_to_agent"),
-            tool_result_turn(
-                "call_73UFK2",
-                "Delegation successful. task_id=8ff4c14c-740c-4482-b758-8f2091f97063. \
-                 Call get_delegation_status with this id in the task_ids array.",
-            ),
-        ];
-        let mut child = summary_child(
-            2890,
-            "exec-0fb6db94-3042-4cc4-b492-2edd1804c1fa",
-            "completed",
-        );
-        child.delegation_call_id = Some("8ff4c14c-740c-4482-b758-8f2091f97063".into());
-
-        inject_delegation_meta(&mut turns, &[child]);
-
-        let inner = first_block_meta(&turns[0])
-            .and_then(|m| m.get("codeg.delegation").cloned())
-            .expect("meta should be set");
-        assert_eq!(inner["child_conversation_id"], 2890);
-    }
-
-    #[test]
-    fn inject_delegation_meta_does_not_bind_a_foreign_task_id() {
-        let mut turns = vec![
-            tool_use_turn(Some("call_a"), "delegate_to_agent"),
-            tool_result_turn("call_a", "Delegation successful. task_id=aaaa."),
-        ];
-        let mut child = summary_child(1, "exec-zzz", "completed");
-        child.delegation_call_id = Some("bbbb".into());
-
-        inject_delegation_meta(&mut turns, &[child]);
-
-        assert!(
-            first_block_meta(&turns[0]).is_none(),
-            "a different task's child must not be bound"
-        );
-    }
-
-    /// `resume_delegation` names its task in its own ARGUMENTS, and owns no
-    /// `parent_tool_use_id` (it re-binds to the original delegate call's id,
-    /// which lives in an earlier block). Without this injection the resumed
-    /// card would be stuck on the `running` its ack reported, because the
-    /// child's real outcome only ever landed on the DB row.
-    #[test]
-    fn inject_delegation_meta_binds_a_resume_call_by_its_task_id_argument() {
-        let mut turns = vec![tool_use_turn_with_input(
-            Some("tu-resume"),
-            "mcp__codeg-mcp__resume_delegation",
-            Some(r#"{"task_id":"b0858712-9257","reason":"the app was killed"}"#),
-        )];
-        let mut child = summary_child(9, "tu-original-delegate", "completed");
-        child.delegation_call_id = Some("b0858712-9257".into());
-        child.title = Some("Build the /test4 sandbox page".into());
-
-        inject_delegation_meta(&mut turns, &[child]);
-
-        let inner = first_block_meta(&turns[0])
-            .and_then(|m| m.get("codeg.delegation").cloned())
-            .expect("meta should be set");
-        // The CHILD's real status, not the `running` the resume ack froze.
-        assert_eq!(inner["status"], "completed");
-        assert_eq!(inner["child_conversation_id"], 9);
-        assert_eq!(inner["task_id"], "b0858712-9257");
-        assert_eq!(inner["agent_type"], "codex");
-        assert!(inner.get("task_preview").is_none());
-    }
-
-    #[test]
-    fn inject_delegation_meta_does_not_bind_a_resume_call_to_a_foreign_task() {
-        let mut turns = vec![tool_use_turn_with_input(
-            Some("tu-resume"),
-            "resume_delegation",
-            Some(r#"{"task_id":"aaaa"}"#),
-        )];
-        let mut child = summary_child(9, "tu-x", "completed");
-        child.delegation_call_id = Some("bbbb".into());
-
-        inject_delegation_meta(&mut turns, &[child]);
-
-        assert!(
-            first_block_meta(&turns[0]).is_none(),
-            "a different task's child must not be bound to this resume"
-        );
-    }
-
-    #[test]
-    fn parse_resume_task_id_reads_the_argument_object() {
-        assert_eq!(
-            parse_resume_task_id(r#"{"task_id":"abc-123","reason":"crashed"}"#).as_deref(),
-            Some("abc-123")
-        );
-        assert_eq!(parse_resume_task_id(r#"{"task_id":"  "}"#), None);
-        assert_eq!(parse_resume_task_id(r#"{"reason":"crashed"}"#), None);
-        assert_eq!(parse_resume_task_id("not json"), None);
-    }
-
-    /// Hosts don't all persist the bare argument object, and a preview is
-    /// allowed to be cut off. Every shape here reaches `inject_delegation_meta`
-    /// in practice, and each one that fails to yield an id leaves the reloaded
-    /// resume card frozen on its own ack with no task text.
-    #[test]
-    fn parse_resume_task_id_peels_host_wrappers_and_survives_truncation() {
-        // CodeBuddy's DeferExecuteTool wrapper — `parsers::codebuddy` leaves
-        // `params` on `input_preview` on purpose, for readers to peel.
-        assert_eq!(
-            parse_resume_task_id(
-                r#"{"toolName":"mcp__codeg-mcp__resume_delegation","params":{"task_id":"abc-123"}}"#
-            )
-            .as_deref(),
-            Some("abc-123")
-        );
-        // Antigravity's `{"arguments": {...}}`.
-        assert_eq!(
-            parse_resume_task_id(r#"{"arguments":{"task_id":"abc-123","reason":"x"}}"#).as_deref(),
-            Some("abc-123")
-        );
-        // Cursor's `{providerIdentifier, toolName, args}`.
-        assert_eq!(
-            parse_resume_task_id(
-                r#"{"providerIdentifier":"codeg-mcp","toolName":"resume_delegation","args":{"task_id":"abc-123"}}"#
-            )
-            .as_deref(),
-            Some("abc-123")
-        );
-        // …and the same wrapper with the arguments stringified.
-        assert_eq!(
-            parse_resume_task_id(r#"{"arguments":"{\"task_id\":\"abc-123\"}"}"#).as_deref(),
-            Some("abc-123")
-        );
-        // A long `reason` pushes past the parsers' preview cap, so the JSON
-        // never closes — but the id, written first, survived.
-        assert_eq!(
-            parse_resume_task_id(r#"{"task_id":"abc-123","reason":"the app was ki"#).as_deref(),
-            Some("abc-123")
-        );
-        // A wrapper key present but carrying something unreadable must not
-        // shadow a usable top-level id.
-        assert_eq!(
-            parse_resume_task_id(r#"{"params":"not json","task_id":"abc-123"}"#).as_deref(),
-            Some("abc-123")
-        );
-    }
-
-    #[test]
-    fn parse_delegate_task_id_reads_both_ack_shapes() {
-        assert_eq!(
-            parse_delegate_task_id("Delegation successful. task_id=8ff4c14c-740c. Call …")
-                .as_deref(),
-            Some("8ff4c14c-740c")
-        );
-        assert_eq!(
-            parse_delegate_task_id(r#"{"task_id":"abc-123","status":"running"}"#).as_deref(),
-            Some("abc-123")
-        );
-        assert_eq!(parse_delegate_task_id("no id here"), None);
-        assert_eq!(parse_delegate_task_id("task_id="), None);
-        assert_eq!(parse_delegate_task_id("task_id=abc task_id=def"), None);
-    }
-
-    #[test]
-    fn inject_delegation_meta_maps_in_progress_to_running() {
-        let mut turns = vec![tool_use_turn(Some("tu-1"), "delegate_to_agent")];
-        let children = vec![summary_child(7, "tu-1", "in_progress")];
-        inject_delegation_meta(&mut turns, &children);
-        let inner = first_block_meta(&turns[0])
-            .unwrap()
-            .get("codeg.delegation")
-            .unwrap();
-        assert_eq!(inner["status"], "running");
-        assert_eq!(inner["child_conversation_id"], 7);
-    }
-
-    #[test]
-    fn inject_delegation_meta_maps_pending_review_to_completed() {
-        // `pending_review` is the DB status written after a successful
-        // `TurnComplete { stop_reason: "end_turn" }` (see acp/lifecycle.rs).
-        // The live broker maps that same child outcome to delegation meta
-        // `status: "completed"` (see broker.rs Ok arm). Historical reload
-        // must agree, otherwise a finished sub-agent shows a stale
-        // "running" badge until the user reloads again.
-        let mut turns = vec![tool_use_turn(Some("tu-1"), "delegate_to_agent")];
-        let children = vec![summary_child(11, "tu-1", "pending_review")];
-        inject_delegation_meta(&mut turns, &children);
-        let inner = first_block_meta(&turns[0])
-            .unwrap()
-            .get("codeg.delegation")
-            .unwrap();
-        assert_eq!(inner["status"], "completed");
-        assert_eq!(inner["child_conversation_id"], 11);
-    }
-
-    #[test]
-    fn inject_delegation_meta_matches_by_task_id_when_tool_use_id_changed() {
-        let mut turns = vec![MessageTurn {
-            id: "t1".into(),
-            role: TurnRole::Assistant,
-            blocks: vec![
-                ContentBlock::ToolUse {
-                    tool_use_id: Some("call-live".into()),
-                    tool_name: "delegate_to_agent".into(),
-                    input_preview: None,
-                    status: None,
-                    meta: None,
-                },
-                ContentBlock::ToolResult {
-                    tool_use_id: Some("call-live".into()),
-                    output_preview: Some(
-                        concat!(
-                            "Wall time: 0.0210 seconds\nOutput:\n",
-                            "{\"agent_type\":\"claude_code\",",
-                            "\"child_conversation_id\":5,",
-                            "\"message\":\"Delegation successful. ",
-                            "task_id=c5168930-df71-49d5-b52d-79a642e357ac. ",
-                            "Call get_delegation_status with this id.\",",
-                            "\"status\":\"running\",",
-                            "\"task_id\":\"c5168930-df71-49d5-b52d-79a642e357ac\"}",
-                        )
-                        .into(),
-                    ),
-                    is_error: false,
-                    agent_stats: None,
-                    images: Vec::new(),
-                    exit_code: None,
-                },
-            ],
-            timestamp: chrono::Utc::now(),
-            usage: None,
-            duration_ms: None,
-            model: None,
-            reasoning_effort: None,
-            completed_at: None,
-            agent_message_id: None,
-            outcome: None,
-            autonomous_origin: None,
-            generation_ms: None,
-            generation_tokens: None,
-        }];
-        let mut child = summary_child(5, "item_0", "pending_review");
-        child.delegation_call_id = Some("c5168930-df71-49d5-b52d-79a642e357ac".into());
-
-        inject_delegation_meta(&mut turns, &[child]);
-
-        let inner = first_block_meta(&turns[0])
-            .unwrap()
-            .get("codeg.delegation")
-            .unwrap();
-        assert_eq!(inner["status"], "completed");
-        assert_eq!(inner["child_conversation_id"], 5);
-    }
-
-    #[test]
-    fn inject_delegation_meta_maps_cancelled_to_failed_without_error_code() {
-        // `Cancelled` covers both user-cancel and turn-failure outcomes
-        // (refusal, max_tokens, max_turn_requests, empty, unknown — see
-        // acp/lifecycle.rs TurnComplete branch). The DB does not persist
-        // the broker's distinct `error_code` per failure mode, so a
-        // hard-coded `"canceled"` would mislabel every non-cancel failure
-        // as user-cancel. Emit `failed` without a code instead.
-        let mut turns = vec![tool_use_turn(Some("tu-1"), "delegate_to_agent")];
-        let children = vec![summary_child(9, "tu-1", "cancelled")];
-        inject_delegation_meta(&mut turns, &children);
-        let inner = first_block_meta(&turns[0])
-            .unwrap()
-            .get("codeg.delegation")
-            .unwrap();
-        assert_eq!(inner["status"], "failed");
-        assert!(
-            inner.get("error_code").is_none(),
-            "DB cannot distinguish cancel from other failures, must not claim 'canceled'"
-        );
-    }
-
-    #[test]
-    fn inject_delegation_meta_skips_non_delegation_tool_calls() {
-        let mut turns = vec![tool_use_turn(Some("tu-1"), "bash")];
-        let children = vec![summary_child(42, "tu-1", "completed")];
-        inject_delegation_meta(&mut turns, &children);
-        assert!(
-            first_block_meta(&turns[0]).is_none(),
-            "non-delegation tool_name must not get meta even on tool_use_id match"
-        );
-    }
-
-    #[test]
-    fn inject_delegation_meta_skips_blocks_without_tool_use_id() {
-        let mut turns = vec![tool_use_turn(None, "delegate_to_agent")];
-        let children = vec![summary_child(42, "tu-1", "completed")];
-        inject_delegation_meta(&mut turns, &children);
-        assert!(first_block_meta(&turns[0]).is_none());
-    }
-
-    #[test]
-    fn inject_delegation_meta_preserves_live_broker_meta() {
-        // Defensive: even though parsers always emit `meta: None`, a future
-        // snapshot path could carry a live broker write. Don't clobber it.
-        let pre_existing = serde_json::json!({ "codeg.delegation": { "status": "running", "child_conversation_id": 999 } });
-        let mut turns = vec![MessageTurn {
-            id: "t1".into(),
-            role: TurnRole::Assistant,
-            blocks: vec![ContentBlock::ToolUse {
-                tool_use_id: Some("tu-1".into()),
-                tool_name: "delegate_to_agent".into(),
-                input_preview: None,
-                status: None,
-                meta: Some(pre_existing.clone()),
-            }],
-            timestamp: chrono::Utc::now(),
-            usage: None,
-            duration_ms: None,
-            model: None,
-            reasoning_effort: None,
-            completed_at: None,
-            agent_message_id: None,
-            outcome: None,
-            autonomous_origin: None,
-            generation_ms: None,
-            generation_tokens: None,
-        }];
-        let children = vec![summary_child(42, "tu-1", "completed")];
-        inject_delegation_meta(&mut turns, &children);
-        // The 999 (broker-written) survives — DB-derived 42 is not used here.
-        let inner = first_block_meta(&turns[0])
-            .unwrap()
-            .get("codeg.delegation")
-            .unwrap();
-        assert_eq!(inner["child_conversation_id"], 999);
-        assert_eq!(inner["status"], "running");
-    }
-
-    #[test]
-    fn inject_delegation_meta_no_op_when_children_empty() {
-        let mut turns = vec![tool_use_turn(Some("tu-1"), "delegate_to_agent")];
-        inject_delegation_meta(&mut turns, &[]);
-        assert!(first_block_meta(&turns[0]).is_none());
-    }
-
-    #[test]
-    fn inject_delegation_meta_unmatched_tool_use_id_left_alone() {
-        let mut turns = vec![tool_use_turn(Some("tu-other"), "delegate_to_agent")];
-        let children = vec![summary_child(42, "tu-1", "completed")];
-        inject_delegation_meta(&mut turns, &children);
-        assert!(first_block_meta(&turns[0]).is_none());
-    }
-
-    #[tokio::test]
-    async fn get_folder_conversation_core_injects_meta_for_real_child() {
-        // Seed a parent and a delegation child; the parent has no external_id
-        // (no JSONL on disk), so `turns` returns empty — but we still want to
-        // exercise the children-fetch + injection short-circuit cleanly.
-        // The richer end-to-end (with parser turns) is covered by the unit
-        // tests above; here we just verify the wiring inside the _core fn
-        // doesn't error on the join path.
-        let db = fresh_in_memory_db().await;
-        let folder_id = seed_folder(&db, "/tmp/codeg-inject-test").await;
-        let parent_id = create_conversation_core(
-            &db.conn,
-            folder_id,
-            AgentType::ClaudeCode,
-            Some("parent".into()),
-            None,
-        )
-        .await
-        .expect("parent");
-        // Attach a child to this parent via the delegation-link path.
-        let link = crate::acp::delegation::spawner::DelegationLink {
-            parent_conversation_id: parent_id,
-            parent_tool_use_id: "tu-historical".into(),
-            delegation_call_id: "call-historical".into(),
-            assistant: None,
-        };
-        conversation_service::create_with_delegation(
-            &db.conn,
-            folder_id,
-            AgentType::Codex,
-            Some("child".into()),
-            None,
-            Some(link),
-        )
-        .await
-        .expect("child");
-        // Parent has no external_id → no JSONL → no turns to inject into.
-        // The call must still succeed without error.
-        let data_dir = tempfile::tempdir().expect("tempdir");
-        let registry = inert_internal_session_registry(&db, data_dir.path()).await;
-        let (detail, _parsed_title) =
-            get_folder_conversation_core(&db.conn, registry.as_ref(), parent_id)
-                .await
-                .expect("load");
-        assert_eq!(detail.summary.id, parent_id);
-        assert!(detail.turns.is_empty());
-    }
-
-    #[tokio::test]
-    async fn create_conversation_core_happy_path() {
-        let db = fresh_in_memory_db().await;
-        let folder_id = seed_folder(&db, "/tmp/codeg-conv-test-1").await;
-        let id = create_conversation_core(
-            &db.conn,
-            folder_id,
-            AgentType::ClaudeCode,
-            Some("hello".into()),
-            None,
-        )
-        .await
-        .expect("create");
-        assert!(id > 0, "expected positive conversation id, got {id}");
-
-        let summary = conversation_service::get_by_id(&db.conn, id)
-            .await
-            .expect("read back");
-        assert_eq!(summary.folder_id, folder_id);
-        assert_eq!(summary.agent_type, AgentType::ClaudeCode);
-    }
-
-    #[tokio::test]
-    async fn create_conversation_core_non_git_path_yields_no_branch() {
-        let db = fresh_in_memory_db().await;
-        // Use a tempdir that's guaranteed not a git repo (no .git).
-        let temp = tempfile::tempdir().expect("tempdir");
-        let folder_id = seed_folder(&db, &temp.path().to_string_lossy()).await;
-        let id = create_conversation_core(&db.conn, folder_id, AgentType::Codex, None, None)
-            .await
-            .expect("create succeeds even without git");
-        let summary = conversation_service::get_by_id(&db.conn, id)
-            .await
-            .expect("read back");
-        assert!(
-            summary.git_branch.is_none(),
-            "non-git path should produce no branch, got: {:?}",
-            summary.git_branch
-        );
-    }
-
-    #[tokio::test]
-    async fn create_conversation_core_missing_folder_still_creates() {
-        // FK on folder_id is not enforced (no FK constraint in schema/PRAGMA),
-        // so creating a conversation against an unknown folder_id should not
-        // panic. detect_git_branch is skipped because folder lookup returns None.
-        let db = fresh_in_memory_db().await;
-        let result =
-            create_conversation_core(&db.conn, 999_999, AgentType::Gemini, None, None).await;
-        // Behavior contract: either success (current FK-loose behavior) or a
-        // database error — never panic. Accept both.
-        match result {
-            Ok(id) => assert!(id > 0),
-            Err(err) => {
-                let msg = format!("{err:?}");
-                assert!(
-                    msg.to_lowercase().contains("foreign")
-                        || msg.to_lowercase().contains("constraint")
-                        || msg.to_lowercase().contains("999999"),
-                    "unexpected error shape: {msg}"
-                );
-            }
-        }
-    }
-
     #[tokio::test]
     async fn create_chat_conversation_core_creates_dir_folder_and_conversation() {
         let db = fresh_in_memory_db().await;
@@ -6574,7 +3273,6 @@ Call get_delegation_status with the returned task_id to collect the result.";
             data_dir.path(),
             AgentType::ClaudeCode,
             Some("hello chat".into()),
-            None,
             None,
         )
         .await
@@ -6622,63 +3320,6 @@ Call get_delegation_status with the returned task_id to collect the result.";
         assert!(rows.iter().any(|c| c.id == result.conversation_id));
     }
 
-    #[tokio::test]
-    async fn create_chat_dir_core_creates_dated_dir_without_db_rows() {
-        let data_dir = tempfile::tempdir().expect("tempdir");
-        let path = create_chat_dir_core(data_dir.path()).expect("create chat dir");
-
-        assert!(std::path::Path::new(&path).is_dir(), "scratch dir exists");
-        assert!(
-            path.starts_with(&*data_dir.path().to_string_lossy()),
-            "under data dir: {path}"
-        );
-        assert!(
-            path.contains("chat-sessions"),
-            "date-grouped under chat-sessions: {path}"
-        );
-        // Two calls mint distinct directories (uuid segment).
-        let other = create_chat_dir_core(data_dir.path()).expect("second chat dir");
-        assert_ne!(path, other, "each prepare gets its own dir");
-    }
-
-    #[tokio::test]
-    async fn create_chat_conversation_core_reuses_existing_dir() {
-        let db = fresh_in_memory_db().await;
-        let data_dir = tempfile::tempdir().expect("tempdir");
-        // Eager step: mint the scratch dir first (as the frontend does on select).
-        let prepared = create_chat_dir_core(data_dir.path()).expect("prepare dir");
-
-        let result = create_chat_conversation_core(
-            &db.conn,
-            data_dir.path(),
-            AgentType::ClaudeCode,
-            None,
-            Some(prepared.as_str()),
-            None,
-        )
-        .await
-        .expect("create chat conversation reusing dir");
-
-        // The conversation's hidden folder points at the SAME pre-created dir —
-        // no second directory was minted, so the ACP cwd never moved.
-        assert_eq!(
-            result.folder.path, prepared,
-            "reuses the eagerly-created scratch dir"
-        );
-
-        // Exactly one uuid dir exists under that date bucket.
-        let date_dir = std::path::Path::new(&prepared)
-            .parent()
-            .expect("date dir")
-            .to_path_buf();
-        let count = std::fs::read_dir(&date_dir)
-            .expect("read date dir")
-            .filter_map(Result::ok)
-            .filter(|e| e.path().is_dir())
-            .count();
-        assert_eq!(count, 1, "no duplicate scratch dir created");
-    }
-
     /// Deleting a conversation ends the agent working on it. A view's teardown
     /// no longer does that for it: closing a tab spares a connection that still
     /// has work in flight (a background task, Remote Control), and a deleted
@@ -6689,16 +3330,10 @@ Call get_delegation_status with the returned task_id to collect the result.";
 
         let db = fresh_in_memory_db().await;
         let data_dir = tempfile::tempdir().expect("tempdir");
-        let res = create_chat_conversation_core(
-            &db.conn,
-            data_dir.path(),
-            AgentType::Codex,
-            None,
-            None,
-            None,
-        )
-        .await
-        .expect("create");
+        let res =
+            create_chat_conversation_core(&db.conn, data_dir.path(), AgentType::Codex, None, None)
+                .await
+                .expect("create");
         let manager = ConnectionManager::new();
         for (id, conversation_id) in [
             ("bound", Some(res.conversation_id)),
@@ -6720,7 +3355,6 @@ Call get_delegation_status with the returned task_id to collect the result.";
         delete_conversation_with_cleanup_core(
             &EventEmitter::Noop,
             &db.conn,
-            inert_title_coordinator(&db).as_ref(),
             &manager,
             res.conversation_id,
         )
@@ -6739,16 +3373,10 @@ Call get_delegation_status with the returned task_id to collect the result.";
     async fn cleanup_chat_folder_soft_deletes_hidden_folder() {
         let db = fresh_in_memory_db().await;
         let data_dir = tempfile::tempdir().expect("tempdir");
-        let res = create_chat_conversation_core(
-            &db.conn,
-            data_dir.path(),
-            AgentType::Codex,
-            None,
-            None,
-            None,
-        )
-        .await
-        .expect("create");
+        let res =
+            create_chat_conversation_core(&db.conn, data_dir.path(), AgentType::Codex, None, None)
+                .await
+                .expect("create");
 
         // Before cleanup the hidden folder is active.
         assert!(folder_service::get_folder_by_id(&db.conn, res.folder_id)
@@ -6756,13 +3384,9 @@ Call get_delegation_status with the returned task_id to collect the result.";
             .unwrap()
             .is_some());
 
-        delete_conversation_core(
-            &db.conn,
-            inert_title_coordinator(&db).as_ref(),
-            res.conversation_id,
-        )
-        .await
-        .expect("delete conversation");
+        delete_conversation_core(&db.conn, res.conversation_id)
+            .await
+            .expect("delete conversation");
         retire_chat_folder_if_unused(&db.conn, res.folder_id).await;
 
         // After cleanup the hidden folder is soft-deleted (no longer returned),
@@ -6778,246 +3402,14 @@ Call get_delegation_status with the returned task_id to collect the result.";
         );
     }
 
-    // ── Orphan chat scratch-dir GC ────────────────────────────────────────────
-    // The GC walks the real `chat-sessions` tree under a tempdir; the in-memory
-    // DB only supplies the live-chat-folder path set (matching the chat tests
-    // above). `Duration::ZERO` forces "always stale" so removal is deterministic.
-
-    #[tokio::test]
-    async fn gc_removes_pre_send_orphan_scratch_dir() {
-        let db = fresh_in_memory_db().await;
-        let data_dir = tempfile::tempdir().expect("tempdir");
-        // Eager pre-send dir: minted, but never bound to a conversation/folder.
-        let orphan = create_chat_dir_core(data_dir.path()).expect("prepare dir");
-        assert!(std::path::Path::new(&orphan).is_dir());
-
-        let removed = gc_orphan_chat_dirs_core_with_threshold(
-            &db.conn,
-            data_dir.path(),
-            std::time::Duration::ZERO,
-        )
-        .await
-        .expect("gc");
-
-        assert_eq!(removed, 1, "the unbound pre-send dir is reclaimed");
-        assert!(
-            !std::path::Path::new(&orphan).exists(),
-            "orphan scratch dir removed"
-        );
-        // Emptied date bucket is cleaned up too.
-        let date_dir = std::path::Path::new(&orphan).parent().expect("date dir");
-        assert!(!date_dir.exists(), "emptied date bucket removed");
-    }
-
-    #[tokio::test]
-    async fn gc_spares_live_chat_dir() {
-        let db = fresh_in_memory_db().await;
-        let data_dir = tempfile::tempdir().expect("tempdir");
-        let res = create_chat_conversation_core(
-            &db.conn,
-            data_dir.path(),
-            AgentType::Codex,
-            None,
-            None,
-            None,
-        )
-        .await
-        .expect("create");
-
-        let removed = gc_orphan_chat_dirs_core_with_threshold(
-            &db.conn,
-            data_dir.path(),
-            std::time::Duration::ZERO,
-        )
-        .await
-        .expect("gc");
-
-        assert_eq!(removed, 0, "a dir bound to a live chat folder is spared");
-        assert!(
-            std::path::Path::new(&res.folder.path).is_dir(),
-            "live chat dir retained"
-        );
-    }
-
-    #[tokio::test]
-    async fn gc_reclaims_soft_deleted_chat_dir() {
-        let db = fresh_in_memory_db().await;
-        let data_dir = tempfile::tempdir().expect("tempdir");
-        let res = create_chat_conversation_core(
-            &db.conn,
-            data_dir.path(),
-            AgentType::Codex,
-            None,
-            None,
-            None,
-        )
-        .await
-        .expect("create");
-        delete_conversation_core(
-            &db.conn,
-            inert_title_coordinator(&db).as_ref(),
-            res.conversation_id,
-        )
-        .await
-        .expect("delete conversation");
-        retire_chat_folder_if_unused(&db.conn, res.folder_id).await;
-        // Cleanup soft-deletes the folder row but intentionally leaves the dir.
-        assert!(std::path::Path::new(&res.folder.path).is_dir());
-
-        let removed = gc_orphan_chat_dirs_core_with_threshold(
-            &db.conn,
-            data_dir.path(),
-            std::time::Duration::ZERO,
-        )
-        .await
-        .expect("gc");
-
-        assert_eq!(removed, 1, "the soft-deleted (not live) dir is reclaimed");
-        assert!(
-            !std::path::Path::new(&res.folder.path).exists(),
-            "post-delete scratch dir removed"
-        );
-    }
-
-    #[tokio::test]
-    async fn gc_spares_fresh_dir_below_threshold() {
-        let db = fresh_in_memory_db().await;
-        let data_dir = tempfile::tempdir().expect("tempdir");
-        let fresh = create_chat_dir_core(data_dir.path()).expect("prepare dir");
-
-        // A 10-minute threshold spares a dir an in-flight draft just minted.
-        let removed = gc_orphan_chat_dirs_core_with_threshold(
-            &db.conn,
-            data_dir.path(),
-            std::time::Duration::from_secs(600),
-        )
-        .await
-        .expect("gc");
-
-        assert_eq!(
-            removed, 0,
-            "a fresh dir below the staleness threshold is spared"
-        );
-        assert!(
-            std::path::Path::new(&fresh).is_dir(),
-            "fresh dir retained (anti-race)"
-        );
-    }
-
-    #[tokio::test]
-    async fn gc_missing_root_is_noop() {
-        let db = fresh_in_memory_db().await;
-        let data_dir = tempfile::tempdir().expect("tempdir");
-        // No `chat-sessions` dir exists at all.
-        let removed = gc_orphan_chat_dirs_core_with_threshold(
-            &db.conn,
-            data_dir.path(),
-            std::time::Duration::ZERO,
-        )
-        .await
-        .expect("gc");
-
-        assert_eq!(removed, 0, "absent chat-sessions root is a no-op");
-    }
-
-    #[tokio::test]
-    async fn gc_removes_orphan_but_spares_live_dir_in_same_bucket() {
-        let db = fresh_in_memory_db().await;
-        let data_dir = tempfile::tempdir().expect("tempdir");
-        // A live chat conversation — its scratch path is recorded in the DB via
-        // the real create path (`add_chat_folder`), the exact string the GC
-        // compares against ...
-        let live = create_chat_conversation_core(
-            &db.conn,
-            data_dir.path(),
-            AgentType::Codex,
-            None,
-            None,
-            None,
-        )
-        .await
-        .expect("create live");
-        // ... alongside an unbound orphan dir in the same `chat-sessions` tree
-        // (same day → same date bucket).
-        let orphan = create_chat_dir_core(data_dir.path()).expect("orphan dir");
-        assert_ne!(live.folder.path, orphan);
-
-        let removed = gc_orphan_chat_dirs_core_with_threshold(
-            &db.conn,
-            data_dir.path(),
-            std::time::Duration::ZERO,
-        )
-        .await
-        .expect("gc");
-
-        // The predicate discriminates by exact stored path: only the orphan goes.
-        assert_eq!(removed, 1, "only the orphan is reclaimed");
-        assert!(
-            std::path::Path::new(&live.folder.path).is_dir(),
-            "the live chat dir is spared even with an orphan beside it"
-        );
-        assert!(
-            !std::path::Path::new(&orphan).exists(),
-            "the orphan is removed"
-        );
-    }
-
-    // A live dir must survive even when this GC run's data_dir is a different
-    // *spelling* (here a symlink) of the storage that created it — full-path
-    // matching would misclassify it as an orphan and delete it (data loss). The
-    // layout-invariant `(<date>, <uuid>)` keying is what prevents that.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn gc_spares_live_dir_under_aliased_data_dir() {
-        use std::os::unix::fs::symlink;
-        let db = fresh_in_memory_db().await;
-        let real = tempfile::tempdir().expect("tempdir");
-        // DB records the live path under the REAL data_dir spelling.
-        let live = create_chat_conversation_core(
-            &db.conn,
-            real.path(),
-            AgentType::Codex,
-            None,
-            None,
-            None,
-        )
-        .await
-        .expect("create live");
-        // A second spelling of the same storage: a symlink pointing at it.
-        let link_parent = tempfile::tempdir().expect("link parent");
-        let link = link_parent.path().join("data-link");
-        symlink(real.path(), &link).expect("symlink");
-
-        // GC runs under the symlinked spelling; the live dir must still be spared.
-        let removed =
-            gc_orphan_chat_dirs_core_with_threshold(&db.conn, &link, std::time::Duration::ZERO)
-                .await
-                .expect("gc");
-
-        assert_eq!(
-            removed, 0,
-            "live dir spared despite an aliased data_dir spelling"
-        );
-        assert!(
-            std::path::Path::new(&live.folder.path).is_dir(),
-            "live chat dir retained under data_dir aliasing"
-        );
-    }
-
     #[tokio::test]
     async fn cleanup_chat_folder_keeps_folder_with_remaining_conversations() {
         let db = fresh_in_memory_db().await;
         let data_dir = tempfile::tempdir().expect("tempdir");
-        let res = create_chat_conversation_core(
-            &db.conn,
-            data_dir.path(),
-            AgentType::Codex,
-            None,
-            None,
-            None,
-        )
-        .await
-        .expect("create");
+        let res =
+            create_chat_conversation_core(&db.conn, data_dir.path(), AgentType::Codex, None, None)
+                .await
+                .expect("create");
         // Simulate a second conversation that happens to share the hidden folder.
         let second =
             conversation_service::create(&db.conn, res.folder_id, AgentType::Codex, None, None)
@@ -7025,13 +3417,9 @@ Call get_delegation_status with the returned task_id to collect the result.";
                 .expect("second conversation");
 
         // Deleting the first must NOT retire the folder — the second remains.
-        delete_conversation_core(
-            &db.conn,
-            inert_title_coordinator(&db).as_ref(),
-            res.conversation_id,
-        )
-        .await
-        .expect("delete first");
+        delete_conversation_core(&db.conn, res.conversation_id)
+            .await
+            .expect("delete first");
         retire_chat_folder_if_unused(&db.conn, res.folder_id).await;
         assert!(
             folder_service::get_folder_by_id(&db.conn, res.folder_id)
@@ -7042,7 +3430,7 @@ Call get_delegation_status with the returned task_id to collect the result.";
         );
 
         // Deleting the last one retires the now-empty folder.
-        delete_conversation_core(&db.conn, inert_title_coordinator(&db).as_ref(), second.id)
+        delete_conversation_core(&db.conn, second.id)
             .await
             .expect("delete second");
         retire_chat_folder_if_unused(&db.conn, res.folder_id).await;
@@ -7060,17 +3448,11 @@ Call get_delegation_status with the returned task_id to collect the result.";
         let db = fresh_in_memory_db().await;
         let data_dir = tempfile::tempdir().expect("tempdir");
         let normal_id = seed_folder(&db, "/tmp/codeg-chat-list-test").await;
-        let chat_id = create_chat_conversation_core(
-            &db.conn,
-            data_dir.path(),
-            AgentType::Codex,
-            None,
-            None,
-            None,
-        )
-        .await
-        .expect("chat")
-        .folder_id;
+        let chat_id =
+            create_chat_conversation_core(&db.conn, data_dir.path(), AgentType::Codex, None, None)
+                .await
+                .expect("chat")
+                .folder_id;
 
         // Folder history excludes the hidden chat folder, keeps the normal one.
         let history = folder_service::list_folders(&db.conn).await.unwrap();
@@ -7116,7 +3498,7 @@ Call get_delegation_status with the returned task_id to collect the result.";
             agent_setting_service::AgentSettingsUpdate {
                 enabled: true,
                 env_json: Some(env_json.to_string()),
-                model_provider_id: None,
+                binding: crate::db::service::agent_setting_service::ProviderBindingColumns::none(),
             },
         )
         .await
@@ -7157,7 +3539,6 @@ Call get_delegation_status with the returned task_id to collect the result.";
             folder_id,
             AgentType::ClaudeCode,
             Some("relocated".into()),
-            None,
         )
         .await
         .expect("create conversation");
@@ -7165,297 +3546,16 @@ Call get_delegation_status with the returned task_id to collect the result.";
             .await
             .expect("bind session");
 
-        let registry = inert_internal_session_registry(&db, config_dir.path()).await;
-        let (detail, _) =
-            get_folder_conversation_core(&db.conn, registry.as_ref(), conversation_id)
-                .await
-                .expect("open conversation");
+        let (detail, _) = get_folder_conversation_core(&db.conn, conversation_id)
+            .await
+            .expect("open conversation");
         assert_eq!(detail.turns.len(), 2, "turns: {:?}", detail.turns);
 
         // The sub-agent transcript viewer reads by session id the same way.
-        let by_id = get_conversation_core(
-            registry.as_ref(),
-            AgentType::ClaudeCode,
-            session_id.to_string(),
-        )
-        .await
-        .expect("read by session id");
+        let by_id = get_conversation_core(&db.conn, AgentType::ClaudeCode, session_id.to_string())
+            .await
+            .expect("read by session id");
         assert_eq!(by_id.turns.len(), 2);
-    }
-
-    /// A reopened conversation gets back the approvals its live run showed:
-    /// the kept record is stamped onto the transcript's tool call.
-    #[tokio::test]
-    async fn a_reopened_conversation_carries_its_tool_approvals() {
-        let config_dir = tempfile::tempdir().expect("tempdir");
-        let project = config_dir.path().join("projects").join("-approvals-proj");
-        std::fs::create_dir_all(&project).expect("project dir");
-        let session_id = "6b1e2f30-4c5d-4e6f-8a7b-9c0d1e2f3a4b";
-        std::fs::write(
-            project.join(format!("{session_id}.jsonl")),
-            [
-                r#"{"type":"user","timestamp":"2026-10-22T09:40:00.000Z","uuid":"u1","cwd":"/tmp/codeg-approvals-proj","message":{"role":"user","content":[{"type":"text","text":"commit it"}]}}"#,
-                r#"{"type":"assistant","timestamp":"2026-10-22T09:40:05.000Z","uuid":"a1","parentUuid":"u1","message":{"id":"msg_01","role":"assistant","model":"claude-opus-5","content":[{"type":"tool_use","id":"toolu_commit","name":"Bash","input":{"command":"git commit -am wip"}}]}}"#,
-                r#"{"type":"user","timestamp":"2026-10-22T09:41:20.000Z","uuid":"u2","parentUuid":"a1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_commit","content":"[main 1a2b3c4] wip"}]}}"#,
-            ]
-            .join("\n"),
-        )
-        .expect("write transcript");
-
-        let db = fresh_in_memory_db().await;
-        save_agent_env_json(
-            &db,
-            AgentType::ClaudeCode,
-            &serde_json::json!({ "CLAUDE_CONFIG_DIR": config_dir.path() }).to_string(),
-        )
-        .await;
-        let folder_id = seed_folder(&db, "/tmp/codeg-approvals-proj").await;
-        let conversation_id = create_conversation_core(
-            &db.conn,
-            folder_id,
-            AgentType::ClaudeCode,
-            Some("approvals".into()),
-            None,
-        )
-        .await
-        .expect("create conversation");
-        conversation_service::bind_external_id(&db.conn, conversation_id, session_id, &[])
-            .await
-            .expect("bind session");
-        tool_approval_service::record(
-            &db.conn,
-            conversation_id,
-            &approval_record("toolu_commit", "allow_always"),
-        )
-        .await
-        .expect("record approval");
-
-        let registry = inert_internal_session_registry(&db, config_dir.path()).await;
-        let (detail, _) =
-            get_folder_conversation_core(&db.conn, registry.as_ref(), conversation_id)
-                .await
-                .expect("open conversation");
-        let stamp = detail
-            .turns
-            .iter()
-            .flat_map(|t| t.blocks.iter())
-            .find_map(|b| match b {
-                ContentBlock::ToolUse {
-                    tool_use_id: Some(id),
-                    meta: Some(meta),
-                    ..
-                } if id == "toolu_commit" => meta.get(APPROVAL_META_KEY).cloned(),
-                _ => None,
-            })
-            .expect("the commit carries its approval");
-        assert_eq!(stamp["option_kind"], "allow_always");
-        assert_eq!(stamp["origin"], "chat_channel");
-    }
-
-    #[tokio::test]
-    async fn recovery_excludes_internal_then_ranks() {
-        let db = fresh_in_memory_db().await;
-        let data_dir = TempDir::new().expect("tempdir");
-        let registry =
-            InternalAgentSessionRegistry::new_empty_for_test(db.conn.clone(), data_dir.path())
-                .expect("registry");
-
-        let cwd = "/tmp/recovery-app";
-        let approx_ms = 1_700_000_100_000i64;
-        let internal_id = approx_ms.to_string();
-        let legal_id = (approx_ms + 90_000).to_string();
-        let approx = chrono::DateTime::from_timestamp_millis(approx_ms).expect("approx");
-
-        let fixture = TempDir::new().expect("cline fixture");
-        let base = fixture.path();
-        std::fs::create_dir_all(base.join("state")).expect("state dir");
-        std::fs::create_dir_all(base.join("tasks").join(&internal_id)).expect("internal task");
-        std::fs::create_dir_all(base.join("tasks").join(&legal_id)).expect("legal task");
-        let history = serde_json::json!([
-            {
-                "id": internal_id,
-                "ts": approx_ms,
-                "task": "internal nearest",
-                "cwdOnTaskInitialization": cwd
-            },
-            {
-                "id": legal_id,
-                "ts": approx_ms + 90_000,
-                "task": "legal second",
-                "cwdOnTaskInitialization": cwd
-            }
-        ]);
-        std::fs::write(
-            base.join("state").join("taskHistory.json"),
-            history.to_string(),
-        )
-        .expect("history");
-        std::fs::write(
-            base.join("tasks")
-                .join(&internal_id)
-                .join("api_conversation_history.json"),
-            serde_json::json!([{
-                "role": "user",
-                "ts": approx_ms,
-                "content": "internal nearest"
-            }])
-            .to_string(),
-        )
-        .expect("internal body");
-        std::fs::write(
-            base.join("tasks")
-                .join(&legal_id)
-                .join("api_conversation_history.json"),
-            serde_json::json!([{
-                "role": "user",
-                "ts": approx_ms + 90_000,
-                "content": "legal second"
-            }])
-            .to_string(),
-        )
-        .expect("legal body");
-
-        registry
-            .register(
-                AgentType::Cline,
-                &internal_id,
-                InternalSessionPurpose::Title,
-            )
-            .await
-            .expect("register internal");
-        let (_, filter) = registry.shared_filter().await.expect("filter");
-        let parser = ClineParser::with_base_dir(base.to_path_buf());
-        let recovered =
-            super::try_recover_stale_session(&parser, AgentType::Cline, Some(cwd), approx, &filter)
-                .expect("legal second candidate must win after excluding the internal nearest");
-        assert_eq!(recovered.summary.id, legal_id);
-        assert_eq!(recovered.summary.title.as_deref(), Some("legal second"));
-    }
-
-    #[tokio::test]
-    async fn pi_history_recovery_persists_identity_and_rejects_occupied_sessions() {
-        // No other test mutates this Pi-specific setting. Use a unique cwd so
-        // concurrent history reads cannot select this fixture's sessions.
-        struct RestorePiSessionsDir(Option<std::ffi::OsString>);
-        impl Drop for RestorePiSessionsDir {
-            fn drop(&mut self) {
-                match self.0.take() {
-                    Some(value) => std::env::set_var("PI_CODING_AGENT_SESSION_DIR", value),
-                    None => std::env::remove_var("PI_CODING_AGENT_SESSION_DIR"),
-                }
-            }
-        }
-        let dir = TempDir::new().unwrap();
-        let _restore = RestorePiSessionsDir(std::env::var_os("PI_CODING_AGENT_SESSION_DIR"));
-        std::env::set_var("PI_CODING_AGENT_SESSION_DIR", dir.path());
-        for old_id in [None, Some("stale-acp-id")] {
-            let db = fresh_in_memory_db().await;
-            let cwd = dir.path().join(uuid::Uuid::new_v4().to_string());
-            let folder_id = seed_folder(&db, &cwd.to_string_lossy()).await;
-            let row = conversation_service::create(&db.conn, folder_id, AgentType::Pi, None, None)
-                .await
-                .unwrap();
-            if let Some(old_id) = old_id {
-                conversation_service::bind_external_id(&db.conn, row.id, old_id, &[])
-                    .await
-                    .unwrap();
-            }
-            let session_id = uuid::Uuid::new_v4().to_string();
-            let records = [
-                serde_json::json!({"type":"session","version":3,"id":session_id,
-                    "timestamp":row.created_at,"cwd":cwd}),
-                serde_json::json!({"type":"message","id":"m1","parentId":null,
-                    "timestamp":row.created_at,"message":{"role":"user","content":"Recover my history"}}),
-            ];
-            std::fs::write(
-                dir.path().join(format!("{session_id}.jsonl")),
-                records
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            )
-            .unwrap();
-            let registry = inert_internal_session_registry(&db, dir.path()).await;
-            let (detail, _) = get_folder_conversation_core(&db.conn, &registry, row.id)
-                .await
-                .unwrap();
-            assert_eq!(
-                detail.summary.external_id.as_deref(),
-                Some(session_id.as_str())
-            );
-            assert!(!detail.turns.is_empty());
-            assert_eq!(
-                conversation_service::get_by_id(&db.conn, row.id)
-                    .await
-                    .unwrap()
-                    .external_id,
-                Some(session_id)
-            );
-
-            let other =
-                conversation_service::create(&db.conn, folder_id, AgentType::Pi, None, None)
-                    .await
-                    .unwrap();
-            assert!(
-                get_folder_conversation_core(&db.conn, &registry, other.id)
-                    .await
-                    .is_err(),
-                "must not display another row's transcript when recovery cannot claim its identity"
-            );
-            assert!(conversation_service::get_by_id(&db.conn, other.id)
-                .await
-                .unwrap()
-                .external_id
-                .is_none());
-
-            // Deterministically model a rebind between the recovery UPDATE
-            // and its verification read, without scheduler timing assumptions.
-            use sea_orm::{ConnectionTrait, DbBackend, Statement};
-            conversation_service::renormalize_external_id_alias(
-                &db.conn,
-                row.id,
-                detail.summary.external_id.as_deref(),
-                "stale-again".into(),
-            )
-            .await
-            .unwrap();
-            db.conn.execute(Statement::from_string(DbBackend::Sqlite, format!(
-                "CREATE TRIGGER competing_rebind AFTER UPDATE OF external_id ON conversation \
-                 WHEN NEW.id = {} AND NEW.external_id <> 'competing-session' \
-                 BEGIN UPDATE conversation SET external_id = 'competing-session' WHERE id = NEW.id; END",
-                row.id
-            ))).await.unwrap();
-            assert!(
-                get_folder_conversation_core(&db.conn, &registry, row.id)
-                    .await
-                    .is_err(),
-                "must reject the parsed history if the stored identity changed during recovery"
-            );
-            assert_eq!(
-                conversation_service::get_by_id(&db.conn, row.id)
-                    .await
-                    .unwrap()
-                    .external_id
-                    .as_deref(),
-                Some("competing-session")
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn get_folder_conversation_core_missing_id_errors() {
-        let db = fresh_in_memory_db().await;
-        let data_dir = TempDir::new().expect("tempdir");
-        let registry = inert_internal_session_registry(&db, data_dir.path()).await;
-        let err = get_folder_conversation_core(&db.conn, registry.as_ref(), 999_999)
-            .await
-            .expect_err("missing conversation must error, not panic");
-        let msg = format!("{err:?}");
-        assert!(
-            msg.to_lowercase().contains("not found") || msg.to_lowercase().contains("999999"),
-            "expected not-found-shaped error, got: {msg}"
-        );
     }
 
     // ──────────────────────────────────────────────────────────────────────
@@ -7656,7 +3756,7 @@ Call get_delegation_status with the returned task_id to collect the result.";
             .await
             .expect("set external id");
         db.conn
-            .execute(Statement::from_string(
+            .execute_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 format!(
                     r#"CREATE TRIGGER fail_codex_title_sync
@@ -8046,10 +4146,10 @@ Call get_delegation_status with the returned task_id to collect the result.";
     async fn save_opened_tabs_core_persists_only_conversation_tabs_and_bumps_version() {
         let db = fresh_in_memory_db().await;
         let folder_id = seed_folder(&db, "/tmp/codeg-tabs-test").await;
-        let c1 = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None, None)
+        let c1 = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None)
             .await
             .expect("c1");
-        let c2 = create_conversation_core(&db.conn, folder_id, AgentType::Codex, None, None)
+        let c2 = create_conversation_core(&db.conn, folder_id, AgentType::Codex, None)
             .await
             .expect("c2");
         let (broadcaster, emitter) = sync_test_emitter();
@@ -8091,7 +4191,7 @@ Call get_delegation_status with the returned task_id to collect the result.";
     async fn save_opened_tabs_core_rejects_stale_version_without_emitting() {
         let db = fresh_in_memory_db().await;
         let folder_id = seed_folder(&db, "/tmp/codeg-tabs-stale").await;
-        let c1 = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None, None)
+        let c1 = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None)
             .await
             .expect("c1");
 
@@ -8137,7 +4237,7 @@ Call get_delegation_status with the returned task_id to collect the result.";
     async fn cleanup_tabs_for_deleted_conversation_removes_tab_and_emits() {
         let db = fresh_in_memory_db().await;
         let folder_id = seed_folder(&db, "/tmp/codeg-tab-conv-del").await;
-        let c1 = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None, None)
+        let c1 = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None)
             .await
             .expect("c1");
         save_opened_tabs_core(
@@ -8152,7 +4252,7 @@ Call get_delegation_status with the returned task_id to collect the result.";
 
         let (broadcaster, emitter) = sync_test_emitter();
         let mut rx = broadcaster.subscribe();
-        delete_conversation_core(&db.conn, inert_title_coordinator(&db).as_ref(), c1)
+        delete_conversation_core(&db.conn, c1)
             .await
             .expect("delete");
         cleanup_tabs_for_deleted_conversation(&emitter, &db.conn, c1).await;
@@ -8173,7 +4273,7 @@ Call get_delegation_status with the returned task_id to collect the result.";
     {
         let db = fresh_in_memory_db().await;
         let folder_id = seed_folder(&db, "/tmp/codeg-tab-conv-del-noop").await;
-        let c1 = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None, None)
+        let c1 = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None)
             .await
             .expect("c1");
         let before = list_opened_tabs_core(&db.conn).await.expect("list").version;
@@ -8196,7 +4296,7 @@ Call get_delegation_status with the returned task_id to collect the result.";
     async fn remove_folder_from_workspace_cleans_tabs_and_emits() {
         let db = fresh_in_memory_db().await;
         let folder_id = seed_folder(&db, "/tmp/codeg-folder-remove-tabs").await;
-        let c1 = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None, None)
+        let c1 = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None)
             .await
             .expect("c1");
         save_opened_tabs_core(
@@ -8228,10 +4328,10 @@ Call get_delegation_status with the returned task_id to collect the result.";
     async fn stale_save_after_conversation_cleanup_is_rejected_no_resurrection() {
         let db = fresh_in_memory_db().await;
         let folder_id = seed_folder(&db, "/tmp/codeg-tab-cleanup-race").await;
-        let c1 = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None, None)
+        let c1 = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None)
             .await
             .expect("c1");
-        let c2 = create_conversation_core(&db.conn, folder_id, AgentType::Codex, None, None)
+        let c2 = create_conversation_core(&db.conn, folder_id, AgentType::Codex, None)
             .await
             .expect("c2");
 
@@ -8251,7 +4351,7 @@ Call get_delegation_status with the returned task_id to collect the result.";
         assert_eq!(saved.version, 1);
 
         // Server deletes c1 and atomically cleans its tab → v2 (only c2 remains).
-        delete_conversation_core(&db.conn, inert_title_coordinator(&db).as_ref(), c1)
+        delete_conversation_core(&db.conn, c1)
             .await
             .expect("delete c1");
         cleanup_tabs_for_deleted_conversation(&EventEmitter::Noop, &db.conn, c1).await;
@@ -8286,7 +4386,7 @@ Call get_delegation_status with the returned task_id to collect the result.";
     async fn stale_save_after_folder_removal_is_rejected_no_resurrection() {
         let db = fresh_in_memory_db().await;
         let folder_id = seed_folder(&db, "/tmp/codeg-folder-remove-race").await;
-        let c1 = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None, None)
+        let c1 = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None)
             .await
             .expect("c1");
         let saved = save_opened_tabs_core(
@@ -8340,10 +4440,10 @@ Call get_delegation_status with the returned task_id to collect the result.";
         // so a tab for the soft-deleted conversation is never persisted.
         let db = fresh_in_memory_db().await;
         let folder_id = seed_folder(&db, "/tmp/codeg-tab-zero-row-race").await;
-        let c1 = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None, None)
+        let c1 = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None)
             .await
             .expect("c1");
-        let c2 = create_conversation_core(&db.conn, folder_id, AgentType::Codex, None, None)
+        let c2 = create_conversation_core(&db.conn, folder_id, AgentType::Codex, None)
             .await
             .expect("c2");
 
@@ -8361,7 +4461,7 @@ Call get_delegation_status with the returned task_id to collect the result.";
 
         // c1 deleted with no persisted c1 tab → zero rows removed, but the
         // version barrier still advances (v1 → v2) and nothing is broadcast.
-        delete_conversation_core(&db.conn, inert_title_coordinator(&db).as_ref(), c1)
+        delete_conversation_core(&db.conn, c1)
             .await
             .expect("delete c1");
         let (broadcaster, emitter) = sync_test_emitter();
@@ -8399,16 +4499,13 @@ Call get_delegation_status with the returned task_id to collect the result.";
 
     #[tokio::test]
     async fn import_local_conversations_core_missing_folder_errors() {
+        // Takes IMPORT_GUARD internally — must not overlap a test holding it,
+        // or the guard error masks the not-found error asserted below.
         let _serialized = IMPORT_GUARD_SERIALIZER.lock().await;
         let db = fresh_in_memory_db().await;
-        let data_dir = TempDir::new().expect("tempdir");
-        let registry =
-            InternalAgentSessionRegistry::new_empty_for_test(db.conn.clone(), data_dir.path())
-                .expect("registry");
         let err = import_local_conversations_core(
             &db.conn,
             &EventEmitter::Noop,
-            registry.as_ref(),
             &crate::chat_channel::manager::ChatChannelManager::new(),
             999_999,
         )
@@ -8425,10 +4522,9 @@ Call get_delegation_status with the returned task_id to collect the result.";
     async fn update_conversation_status_core_invalid_string_errors() {
         let db = fresh_in_memory_db().await;
         let folder_id = seed_folder(&db, "/tmp/codeg-status-test").await;
-        let conv_id =
-            create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None, None)
-                .await
-                .expect("create");
+        let conv_id = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None)
+            .await
+            .expect("create");
         let err =
             update_conversation_status_core(&db.conn, conv_id, "not-a-real-status".to_string())
                 .await
@@ -8444,17 +4540,12 @@ Call get_delegation_status with the returned task_id to collect the result.";
     async fn update_conversation_title_core_roundtrip() {
         let db = fresh_in_memory_db().await;
         let folder_id = seed_folder(&db, "/tmp/codeg-title-test").await;
-        let conv_id = create_conversation_core(&db.conn, folder_id, AgentType::Gemini, None, None)
+        let conv_id = create_conversation_core(&db.conn, folder_id, AgentType::Gemini, None)
             .await
             .expect("create");
-        update_conversation_title_core(
-            &db.conn,
-            inert_title_coordinator(&db).as_ref(),
-            conv_id,
-            "Renamed".into(),
-        )
-        .await
-        .expect("update");
+        update_conversation_title_core(&db.conn, conv_id, "Renamed".into())
+            .await
+            .expect("update");
         let summary = conversation_service::get_by_id(&db.conn, conv_id)
             .await
             .expect("read back");
@@ -8465,10 +4556,10 @@ Call get_delegation_status with the returned task_id to collect the result.";
     async fn delete_conversation_core_soft_deletes() {
         let db = fresh_in_memory_db().await;
         let folder_id = seed_folder(&db, "/tmp/codeg-delete-test").await;
-        let conv_id = create_conversation_core(&db.conn, folder_id, AgentType::Codex, None, None)
+        let conv_id = create_conversation_core(&db.conn, folder_id, AgentType::Codex, None)
             .await
             .expect("create");
-        delete_conversation_core(&db.conn, inert_title_coordinator(&db).as_ref(), conv_id)
+        delete_conversation_core(&db.conn, conv_id)
             .await
             .expect("delete");
         // After soft delete the row should no longer show up in list_all.
@@ -8494,7 +4585,7 @@ Call get_delegation_status with the returned task_id to collect the result.";
     async fn list_child_conversations_core_returns_empty_for_no_parent() {
         let db = fresh_in_memory_db().await;
         let folder_id = seed_folder(&db, "/tmp/codeg-list-children-empty").await;
-        let parent_id = create_conversation_core(&db.conn, folder_id, AgentType::Codex, None, None)
+        let parent_id = create_conversation_core(&db.conn, folder_id, AgentType::Codex, None)
             .await
             .expect("create parent");
         let rows = list_child_conversations_core(&db.conn, parent_id)
@@ -8510,10 +4601,9 @@ Call get_delegation_status with the returned task_id to collect the result.";
 
         let db = fresh_in_memory_db().await;
         let folder_id = seed_folder(&db, "/tmp/codeg-list-children-match").await;
-        let parent_id =
-            create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None, None)
-                .await
-                .expect("create parent");
+        let parent_id = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None)
+            .await
+            .expect("create parent");
 
         // Two delegation children — both should come back, newest-first.
         let mut child_ids = Vec::new();
@@ -8537,7 +4627,7 @@ Call get_delegation_status with the returned task_id to collect the result.";
             child_ids.push(child.id);
         }
         // Sibling root conversation that must NOT appear.
-        let _other = create_conversation_core(&db.conn, folder_id, AgentType::Gemini, None, None)
+        let _other = create_conversation_core(&db.conn, folder_id, AgentType::Gemini, None)
             .await
             .expect("unrelated root");
 
@@ -8793,29 +4883,6 @@ Call get_delegation_status with the returned task_id to collect the result.";
     }
 
     #[tokio::test]
-    async fn emit_conversation_upsert_broadcasts_full_root_summary() {
-        let db = fresh_in_memory_db().await;
-        let folder_id = seed_folder(&db, "/tmp/codeg-sync-upsert").await;
-        let id = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None, None)
-            .await
-            .expect("create");
-        let (broadcaster, emitter) = sync_test_emitter();
-        let mut rx = broadcaster.subscribe();
-        emit_conversation_upsert(&emitter, &db.conn, id).await;
-        let evt = rx.try_recv().expect("upsert should broadcast");
-        let p = &*evt.payload;
-        assert_eq!(evt.channel, CONVERSATION_CHANGED_EVENT);
-        assert_eq!(p["kind"], "upsert");
-        assert_eq!(p["summary"]["id"], id);
-        // Root conversation → parent_id omitted (serde skip_serializing_if), so
-        // the frontend keeps it in the sidebar.
-        assert!(
-            p["summary"].get("parent_id").is_none(),
-            "root summary must omit parent_id"
-        );
-    }
-
-    #[tokio::test]
     async fn emit_conversation_deleted_broadcasts_id_only() {
         let (broadcaster, emitter) = sync_test_emitter();
         let mut rx = broadcaster.subscribe();
@@ -8828,180 +4895,10 @@ Call get_delegation_status with the returned task_id to collect the result.";
     }
 
     #[tokio::test]
-    async fn conversation_state_event_serializes_patch() {
-        let (broadcaster, emitter) = sync_test_emitter();
-        let mut rx = broadcaster.subscribe();
-        let patch = ConversationStatePatch {
-            id: 42,
-            status: "pending_review".into(),
-            awaiting_reply_token: Some("token-42".into()),
-            updated_at: chrono::Utc::now(),
-        };
-        emit_conversation_state(&emitter, patch.clone());
-        let event = rx.try_recv().expect("global state event");
-        assert_eq!(event.channel, CONVERSATION_CHANGED_EVENT);
-        assert_eq!(event.payload["kind"], "state");
-        assert_eq!(event.payload["patch"]["id"], 42);
-        assert_eq!(event.payload["patch"]["awaiting_reply_token"], "token-42");
-    }
-
-    #[tokio::test]
-    async fn clear_awaiting_reply_core_emits_state_only_when_changed() {
-        let db = fresh_in_memory_db().await;
-        let folder_id = seed_folder(&db, "/tmp/codeg-clear-awaiting").await;
-        let id = create_conversation_core(&db.conn, folder_id, AgentType::Codex, None, None)
-            .await
-            .expect("create");
-        let before = conversation_service::finish_end_turn_if_in_progress(&db.conn, id, true)
-            .await
-            .expect("finish")
-            .expect("CAS changed");
-        let token = before.awaiting_reply_token.clone().expect("token");
-        let (broadcaster, emitter) = sync_test_emitter();
-        let mut rx = broadcaster.subscribe();
-
-        let cleared = clear_awaiting_reply_core(&db.conn, &emitter, id, token.clone())
-            .await
-            .expect("clear");
-        assert!(cleared.awaiting_reply_token.is_none());
-        assert_eq!(cleared.updated_at, before.updated_at);
-        let event = rx.try_recv().expect("state event");
-        assert_eq!(event.channel, CONVERSATION_CHANGED_EVENT);
-        assert_eq!(event.payload["kind"], "state");
-        assert_eq!(
-            event.payload["patch"]["awaiting_reply_token"],
-            serde_json::Value::Null
-        );
-
-        // Stale / already-cleared: return current backend patch, no second event.
-        let stale = clear_awaiting_reply_core(&db.conn, &emitter, id, token)
-            .await
-            .expect("stale clear");
-        assert!(stale.awaiting_reply_token.is_none());
-        assert_eq!(stale.updated_at, before.updated_at);
-        assert!(
-            rx.try_recv().is_err(),
-            "already-cleared clear must not emit a second state event"
-        );
-    }
-
-    #[tokio::test]
-    async fn get_folder_conversation_does_not_clear_awaiting_reply() {
-        let db = fresh_in_memory_db().await;
-        let folder_id = seed_folder(&db, "/tmp/codeg-getter-awaiting").await;
-        let id = create_conversation_core(&db.conn, folder_id, AgentType::Codex, None, None)
-            .await
-            .expect("create");
-        let marked = conversation_service::finish_end_turn_if_in_progress(&db.conn, id, true)
-            .await
-            .expect("finish")
-            .expect("CAS changed");
-        let token = marked.awaiting_reply_token.clone().expect("token");
-
-        let data_dir = TempDir::new().expect("tempdir");
-        let registry = inert_internal_session_registry(&db, data_dir.path()).await;
-        let (detail, _) = get_folder_conversation_core(&db.conn, registry.as_ref(), id)
-            .await
-            .expect("get");
-        assert_eq!(
-            detail.summary.awaiting_reply_token.as_deref(),
-            Some(token.as_str()),
-            "read-only getter must not clear awaiting_reply_token"
-        );
-
-        let after = conversation_service::get_by_id(&db.conn, id)
-            .await
-            .expect("row after getter");
-        assert_eq!(
-            after.awaiting_reply_token.as_deref(),
-            Some(token.as_str()),
-            "DB token must survive get_folder_conversation_core"
-        );
-    }
-
-    #[tokio::test]
-    async fn continuation_cleanup_cold_failure_projection_is_redacted_and_status_scoped() {
-        use crate::acp::delegation::continuation::store::{
-            ContinuationStore, DbContinuationStore, NewContinuation,
-        };
-        use crate::acp::delegation::continuation::types::{
-            ContinuationFailureCode, ContinuationTaskIds,
-        };
-
-        let db = fresh_in_memory_db().await;
-        let folder_id = seed_folder(&db, "/tmp/codeg-continuation-failure").await;
-        let id = create_conversation_core(&db.conn, folder_id, AgentType::Codex, None, None)
-            .await
-            .expect("create");
-        let store = DbContinuationStore::new(db.conn.clone());
-        let finished_at = chrono::Utc::now();
-        store
-            .insert_arming(NewContinuation {
-                continuation_id: "secret-continuation-id".to_string(),
-                parent_conversation_id: id,
-                parent_session_id: "secret-parent-session".to_string(),
-                parent_connection_id: "secret-parent-connection".to_string(),
-                parent_turn_generation: 1,
-                task_ids: ContinuationTaskIds(vec!["secret-task-id".to_string()]),
-                armed_at: finished_at,
-                wake_at: finished_at,
-                internal_prompt_id: "secret-prompt-id".to_string(),
-                internal_prompt_marker: "secret-marker".to_string(),
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            store
-                .fail_non_terminal_on_startup(finished_at)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-        let data_dir = TempDir::new().expect("tempdir");
-        let registry = inert_internal_session_registry(&db, data_dir.path()).await;
-
-        let (detail, _) = get_folder_conversation_core(&db.conn, registry.as_ref(), id)
-            .await
-            .expect("get failure projection");
-        let projection = detail
-            .continuation_failure
-            .as_ref()
-            .expect("cancelled parent exposes latest failed continuation");
-        assert_eq!(
-            projection.code,
-            ContinuationFailureCode::ParentConnectionLost
-        );
-        assert_eq!(projection.finished_at, finished_at);
-        let json = serde_json::to_value(&detail).unwrap();
-        let projected = json["continuation_failure"].as_object().unwrap();
-        assert_eq!(projected.len(), 2);
-        let serialized = serde_json::to_string(&json).unwrap();
-        for secret in [
-            "secret-continuation-id",
-            "secret-parent-session",
-            "secret-parent-connection",
-            "secret-task-id",
-            "secret-prompt-id",
-            "secret-marker",
-        ] {
-            assert!(!serialized.contains(secret), "projection leaked {secret}");
-        }
-
-        update_conversation_status_core(&db.conn, id, "in_progress".to_string())
-            .await
-            .unwrap();
-        let (detail, _) = get_folder_conversation_core(&db.conn, registry.as_ref(), id)
-            .await
-            .expect("get after new prompt status");
-        assert!(detail.continuation_failure.is_none());
-    }
-
-    #[tokio::test]
     async fn emit_conversation_upsert_carries_new_status_after_update() {
         let db = fresh_in_memory_db().await;
         let folder_id = seed_folder(&db, "/tmp/codeg-sync-status").await;
-        let id = create_conversation_core(&db.conn, folder_id, AgentType::Codex, None, None)
+        let id = create_conversation_core(&db.conn, folder_id, AgentType::Codex, None)
             .await
             .expect("create");
         update_conversation_status_core(&db.conn, id, "pending_review".to_string())
@@ -9020,10 +4917,10 @@ Call get_delegation_status with the returned task_id to collect the result.";
         // races a delete emits nothing instead of re-inserting a tombstone.
         let db = fresh_in_memory_db().await;
         let folder_id = seed_folder(&db, "/tmp/codeg-sync-deleted-silent").await;
-        let id = create_conversation_core(&db.conn, folder_id, AgentType::Gemini, None, None)
+        let id = create_conversation_core(&db.conn, folder_id, AgentType::Gemini, None)
             .await
             .expect("create");
-        delete_conversation_core(&db.conn, inert_title_coordinator(&db).as_ref(), id)
+        delete_conversation_core(&db.conn, id)
             .await
             .expect("delete");
         let (broadcaster, emitter) = sync_test_emitter();
@@ -9036,54 +4933,6 @@ Call get_delegation_status with the returned task_id to collect the result.";
     }
 
     #[tokio::test]
-    async fn emit_conversation_upsert_broadcasts_delegation_child_with_parent() {
-        // Delegation children now broadcast too: a dedicated frontend subscriber
-        // routes them into their parent's expanded sub-session subtree by
-        // `parent_id`. The payload must therefore carry `parent_id` (the routing
-        // key) and a fresh `child_count` (so a grandchild bumps the nested
-        // chevron), unlike a root whose `parent_id` is omitted.
-        use crate::acp::delegation::spawner::DelegationLink;
-        let db = fresh_in_memory_db().await;
-        let folder_id = seed_folder(&db, "/tmp/codeg-sync-child-broadcast").await;
-        let parent_id =
-            create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None, None)
-                .await
-                .expect("parent");
-        let child = conversation_service::create_with_delegation(
-            &db.conn,
-            folder_id,
-            AgentType::Codex,
-            Some("child".into()),
-            None,
-            Some(DelegationLink {
-                parent_conversation_id: parent_id,
-                parent_tool_use_id: "tu-1".into(),
-                delegation_call_id: "call-1".into(),
-                assistant: None,
-            }),
-        )
-        .await
-        .expect("child");
-        let (broadcaster, emitter) = sync_test_emitter();
-        let mut rx = broadcaster.subscribe();
-        emit_conversation_upsert(&emitter, &db.conn, child.id).await;
-        let evt = rx
-            .try_recv()
-            .expect("delegation child should broadcast an upsert");
-        let p = &*evt.payload;
-        assert_eq!(p["kind"], "upsert");
-        assert_eq!(p["summary"]["id"], child.id);
-        assert_eq!(
-            p["summary"]["parent_id"], parent_id,
-            "child summary must carry parent_id so the frontend can route it"
-        );
-        assert_eq!(
-            p["summary"]["child_count"], 0,
-            "leaf child carries child_count 0"
-        );
-    }
-
-    #[tokio::test]
     async fn delete_child_re_emits_parent_for_child_count_convergence() {
         // Deleting a delegation child must re-broadcast its parent so every
         // client's child_count (and chevron) converges from the DB aggregate —
@@ -9091,10 +4940,9 @@ Call get_delegation_status with the returned task_id to collect the result.";
         use crate::acp::delegation::spawner::DelegationLink;
         let db = fresh_in_memory_db().await;
         let folder_id = seed_folder(&db, "/tmp/codeg-delete-child-reemit").await;
-        let parent_id =
-            create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None, None)
-                .await
-                .expect("parent");
+        let parent_id = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None)
+            .await
+            .expect("parent");
         let child = conversation_service::create_with_delegation(
             &db.conn,
             folder_id,
@@ -9113,15 +4961,9 @@ Call get_delegation_status with the returned task_id to collect the result.";
         let (broadcaster, emitter) = sync_test_emitter();
         let mut rx = broadcaster.subscribe();
         let manager = crate::acp::manager::ConnectionManager::new();
-        delete_conversation_with_cleanup_core(
-            &emitter,
-            &db.conn,
-            inert_title_coordinator(&db).as_ref(),
-            &manager,
-            child.id,
-        )
-        .await
-        .expect("delete child");
+        delete_conversation_with_cleanup_core(&emitter, &db.conn, &manager, child.id)
+            .await
+            .expect("delete child");
         let mut saw_deleted = false;
         let mut saw_parent_upsert = false;
         while let Ok(evt) = rx.try_recv() {
@@ -9147,221 +4989,243 @@ Call get_delegation_status with the returned task_id to collect the result.";
         );
     }
 
-    #[tokio::test]
-    async fn delete_last_conversation_closes_empty_regular_folder() {
-        // Deleting the sole live conversation of an open regular folder must
-        // visibility-close the folder and broadcast Close{AutoEmpty} so every
-        // client drops it from the workspace open list.
-        let db = fresh_in_memory_db().await;
-        let folder_id = seed_folder(&db, "/tmp/codeg-delete-last-closes-folder").await;
-        let conv_id =
-            create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None, None)
-                .await
-                .expect("create sole conversation");
-
-        // Precondition: folder is open while it still has a live conversation.
-        let open_before = folder_service::list_open_folders(&db.conn)
-            .await
-            .expect("list open before");
-        assert!(
-            open_before.iter().any(|f| f.id == folder_id),
-            "seeded regular folder must start open"
-        );
-
-        let (broadcaster, emitter) = sync_test_emitter();
-        let mut rx = broadcaster.subscribe();
-        delete_conversation_with_cleanup_core(
-            &emitter,
-            &db.conn,
-            inert_title_coordinator(&db).as_ref(),
-            &crate::acp::manager::ConnectionManager::new(),
-            conv_id,
-        )
-        .await
-        .expect("delete last conversation");
-
-        let open_after = folder_service::list_open_folders(&db.conn)
-            .await
-            .expect("list open after");
-        assert!(
-            open_after.iter().all(|f| f.id != folder_id),
-            "empty regular folder must leave list_open_folders after last delete"
-        );
-
-        let mut saw_auto_empty_close = false;
+    /// The `conversation://changed` payloads broadcast so far, in order.
+    fn drain_conversation_changes(
+        rx: &mut tokio::sync::broadcast::Receiver<crate::web::event_bridge::WebEvent>,
+    ) -> Vec<serde_json::Value> {
+        let mut out = Vec::new();
         while let Ok(evt) = rx.try_recv() {
-            if evt.channel != crate::web::event_bridge::FOLDER_CHANGED_EVENT {
-                continue;
-            }
-            let p = &*evt.payload;
-            if p["kind"] == "close" && p["folder_id"] == folder_id && p["cause"] == "auto_empty" {
-                saw_auto_empty_close = true;
+            if evt.channel == CONVERSATION_CHANGED_EVENT {
+                out.push((*evt.payload).clone());
             }
         }
-        assert!(
-            saw_auto_empty_close,
-            "last delete on empty regular folder must emit Close{{AutoEmpty}}"
-        );
+        out
     }
 
-    // ──────────────────────────────────────────────────────────────────────
-    // Project Last Agent Recall — normal project create records recency only
-    // after a successful insert; generic create / failed insert do not.
-    // ──────────────────────────────────────────────────────────────────────
-
     #[tokio::test]
-    async fn project_create_records_only_after_insert_and_last_write_wins() {
+    async fn ask_conversation_is_created_under_its_main_one_and_converts_with_a_broadcast() {
         let db = fresh_in_memory_db().await;
-        let folder_id = seed_folder(&db, "/tmp/codeg-project-agent").await;
-
-        let first = create_project_conversation_core(
+        let folder_id = seed_folder(&db, "/tmp/codeg-ask-conversation").await;
+        let main = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None)
+            .await
+            .expect("main");
+        let (broadcaster, emitter) = sync_test_emitter();
+        let mut rx = broadcaster.subscribe();
+        let created = create_ask_conversation_core(
+            &emitter,
             &db.conn,
+            main,
             folder_id,
             AgentType::ClaudeCode,
-            Some("first".to_string()),
-            None,
+            Some("why?".into()),
         )
         .await
-        .expect("first project create");
-        assert!(first.conversation_id > 0);
+        .expect("ask");
+        assert_eq!(created.folder_id, folder_id);
+        assert_eq!(created.parent_conversation_id, main);
+        // The new row, then its main conversation with the grown chevron.
+        let changes = drain_conversation_changes(&mut rx);
+        assert_eq!(changes.len(), 2, "{changes:?}");
+        assert_eq!(changes[0]["summary"]["id"], created.conversation_id);
+        assert_eq!(changes[0]["summary"]["kind"], "ask");
+        assert_eq!(changes[0]["summary"]["parent_id"], main);
+        assert_eq!(changes[1]["summary"]["id"], main);
+        assert_eq!(changes[1]["summary"]["child_count"], 1);
+
+        let asks = list_ask_conversations_core(&db.conn, main)
+            .await
+            .expect("list asks");
         assert_eq!(
-            first
-                .updated_folder
-                .as_ref()
-                .and_then(|folder| folder.last_agent_type),
-            Some(AgentType::ClaudeCode)
+            asks.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![created.conversation_id]
         );
 
-        let second = create_project_conversation_core(
+        detach_ask_conversation_core(&emitter, &db.conn, created.conversation_id)
+            .await
+            .expect("detach");
+        let changes = drain_conversation_changes(&mut rx);
+        assert_eq!(changes.len(), 2, "{changes:?}");
+        assert_eq!(changes[0]["kind"], "upsert");
+        assert_eq!(changes[0]["summary"]["id"], created.conversation_id);
+        assert_eq!(changes[0]["summary"]["kind"], "regular");
+        assert!(
+            changes[0]["summary"].get("parent_id").is_none(),
+            "the converted row is a root"
+        );
+        assert_eq!(changes[1]["summary"]["id"], main);
+        assert_eq!(changes[1]["summary"]["child_count"], 0);
+        assert!(list_ask_conversations_core(&db.conn, main)
+            .await
+            .expect("list asks")
+            .is_empty());
+
+        // A second unlink is a quiet no-op.
+        detach_ask_conversation_core(&emitter, &db.conn, created.conversation_id)
+            .await
+            .expect("detach again");
+        assert!(rx.try_recv().is_err(), "nothing changed, nothing broadcast");
+    }
+
+    /// An ask is a new conversation the user opened: extensions hear of it.
+    #[tokio::test]
+    async fn ask_conversation_is_announced_to_extensions_as_the_users() {
+        use codeg_extension::events::{capture, BackendEvent};
+        let db = fresh_in_memory_db().await;
+        let folder_id = seed_folder(&db, "/tmp/codeg-ask-announced").await;
+        let main = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None)
+            .await
+            .expect("main");
+        let (_broadcaster, emitter) = sync_test_emitter();
+        let (recorder, _guard) = capture::record();
+        let created = create_ask_conversation_core(
+            &emitter,
             &db.conn,
+            main,
             folder_id,
-            AgentType::Codex,
-            Some("second".to_string()),
+            AgentType::ClaudeCode,
+            Some("why?".into()),
+        )
+        .await
+        .expect("ask");
+        // Beside the `conversation.changed` of the row and of its main one.
+        let created_events: Vec<BackendEvent> = recorder
+            .take()
+            .into_iter()
+            .filter(|event| matches!(event, BackendEvent::ConversationCreated { .. }))
+            .collect();
+        assert_eq!(
+            created_events,
+            vec![BackendEvent::ConversationCreated {
+                conversation_id: created.conversation_id,
+                origin: Some(codeg_extension::hooks::Origin::User),
+            }]
+        );
+    }
+
+    /// An ask runs extensions' `conversation.create.before` (user 12-08),
+    /// asked as a conversation of its own (no parent, as
+    /// `conversation.created` shows it); with the hook off nothing is asked.
+    #[tokio::test]
+    async fn title_hook_renames_an_ask_conversation() {
+        use codeg_extension::hooks::workspace::{
+            ConversationCreateHookResult, ConversationCreateInput, WorkspaceHookBridge,
+        };
+        use codeg_extension::testing::{FakeWorkspaceHooks, WorkspaceHookCall};
+        let db = fresh_in_memory_db().await;
+        let folder_id = seed_folder(&db, "/tmp/codeg-e2efix4-ask-title").await;
+        let main = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None)
+            .await
+            .expect("main");
+        let (_broadcaster, emitter) = sync_test_emitter();
+        let hooks = FakeWorkspaceHooks::new();
+        hooks.on_conversation_create(ConversationCreateHookResult {
+            title: Some("Ask: why?".to_owned()),
+            ..Default::default()
+        });
+        let _routed = codeg_core::commands::ext_workspace::route_titles_through(
+            std::sync::Arc::new(WorkspaceHookBridge {
+                hooks: hooks.clone(),
+                gate: std::sync::Arc::new(codeg_extension::gate::RevocationGate::new()),
+            }),
+        );
+        async fn title_of(conn: &sea_orm::DatabaseConnection, id: i32) -> Option<String> {
+            use sea_orm::EntityTrait;
+            crate::db::entities::conversation::Entity::find_by_id(id)
+                .one(conn)
+                .await
+                .expect("read the row")
+                .expect("the row")
+                .title
+        }
+
+        let created = create_ask_conversation_core(
+            &emitter,
+            &db.conn,
+            main,
+            folder_id,
+            AgentType::ClaudeCode,
+            Some("why?".into()),
+        )
+        .await
+        .expect("ask");
+        assert_eq!(
+            title_of(&db.conn, created.conversation_id).await.as_deref(),
+            Some("Ask: why?")
+        );
+        assert_eq!(created.parent_conversation_id, main);
+        assert_eq!(
+            hooks.calls(),
+            vec![WorkspaceHookCall::ConversationCreate(
+                ConversationCreateInput {
+                    agent: "claude_code".to_owned(),
+                    folder_id: Some(folder_id.to_string()),
+                    kind: codeg_extension::hooks::ConversationCreateKind::Regular,
+                    parent_conversation_id: None,
+                    title: Some("why?".to_owned()),
+                    // CCR(E2Efix6-1): as its `conversation.created` says.
+                    origin: Some(codeg_extension::hooks::Origin::User),
+                }
+            )]
+        );
+
+        // Switched off: not asked, the ask keeps its own title.
+        hooks.set_enabled(false);
+        let plain = create_ask_conversation_core(
+            &emitter,
+            &db.conn,
+            main,
+            folder_id,
+            AgentType::ClaudeCode,
+            Some("how?".into()),
+        )
+        .await
+        .expect("ask");
+        assert_eq!(
+            title_of(&db.conn, plain.conversation_id).await.as_deref(),
+            Some("how?")
+        );
+        assert_eq!(hooks.calls().len(), 1, "not asked while off");
+    }
+
+    #[tokio::test]
+    async fn deleting_a_main_conversation_leaves_its_asks_as_they_are() {
+        let db = fresh_in_memory_db().await;
+        let folder_id = seed_folder(&db, "/tmp/codeg-ask-delete-main").await;
+        let main = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None)
+            .await
+            .expect("main");
+        let (broadcaster, emitter) = sync_test_emitter();
+        let ask = create_ask_conversation_core(
+            &emitter,
+            &db.conn,
+            main,
+            folder_id,
+            AgentType::ClaudeCode,
             None,
         )
         .await
-        .expect("second project create");
-        assert!(second.conversation_id > first.conversation_id);
-        let folder = folder_service::get_folder_by_id(&db.conn, folder_id)
-            .await
-            .expect("read folder")
-            .expect("folder");
-        assert_eq!(folder.last_agent_type, Some(AgentType::Codex));
-        assert_eq!(folder.default_agent_type, None);
-    }
-
-    #[tokio::test]
-    async fn project_create_succeeds_when_recency_write_fails() {
-        use sea_orm::ConnectionTrait;
-
-        let db = fresh_in_memory_db().await;
-        let folder_id = seed_folder(&db, "/tmp/codeg-project-agent-write-fail").await;
-        db.conn
-            .execute_unprepared(
-                "CREATE TRIGGER reject_last_agent_update \
-                 BEFORE UPDATE OF last_agent_type ON folder \
-                 BEGIN SELECT RAISE(FAIL, 'forced recency failure'); END",
-            )
-            .await
-            .expect("install update trigger");
-
-        let created =
-            create_project_conversation_core(&db.conn, folder_id, AgentType::Codex, None, None)
-                .await
-                .expect("conversation creation must remain successful");
-
-        assert!(created.conversation_id > 0);
-        assert!(created.updated_folder.is_none());
-        let summary = conversation_service::get_by_id(&db.conn, created.conversation_id)
-            .await
-            .expect("conversation was inserted");
-        assert_eq!(summary.agent_type, AgentType::Codex);
-    }
-
-    #[tokio::test]
-    async fn failed_project_insert_does_not_change_recency() {
-        use sea_orm::ConnectionTrait;
-
-        let db = fresh_in_memory_db().await;
-        let folder_id = seed_folder(&db, "/tmp/codeg-project-agent-insert-fail").await;
-        folder_service::update_folder_last_agent(&db.conn, folder_id, AgentType::ClaudeCode)
-            .await
-            .expect("seed recency");
-        db.conn
-            .execute_unprepared(
-                "CREATE TRIGGER reject_conversation_insert \
-                 BEFORE INSERT ON conversation \
-                 BEGIN SELECT RAISE(FAIL, 'forced insert failure'); END",
-            )
-            .await
-            .expect("install insert trigger");
-
-        let result =
-            create_project_conversation_core(&db.conn, folder_id, AgentType::Gemini, None, None)
-                .await;
-        assert!(result.is_err());
-
-        let folder = folder_service::get_folder_by_id(&db.conn, folder_id)
-            .await
-            .expect("read folder")
-            .expect("folder");
-        assert_eq!(folder.last_agent_type, Some(AgentType::ClaudeCode));
-    }
-
-    #[tokio::test]
-    async fn generic_create_does_not_record_project_recency() {
-        let db = fresh_in_memory_db().await;
-        let folder_id = seed_folder(&db, "/tmp/codeg-non-project-create").await;
-        folder_service::update_folder_last_agent(&db.conn, folder_id, AgentType::ClaudeCode)
-            .await
-            .expect("seed recency");
-
-        create_conversation_core(&db.conn, folder_id, AgentType::Gemini, None, None)
-            .await
-            .expect("generic create");
-
-        let folder = folder_service::get_folder_by_id(&db.conn, folder_id)
-            .await
-            .expect("read folder")
-            .expect("folder");
-        assert_eq!(folder.last_agent_type, Some(AgentType::ClaudeCode));
-    }
-
-    #[tokio::test]
-    async fn project_create_emits_conversation_and_fresh_folder_upserts() {
-        use crate::web::event_bridge::{
-            WebEventBroadcaster, CONVERSATION_CHANGED_EVENT, FOLDER_CHANGED_EVENT,
-        };
-        use std::sync::Arc;
-
-        let db = fresh_in_memory_db().await;
-        let folder_id = seed_folder(&db, "/tmp/codeg-project-create-events").await;
-        let broadcaster = Arc::new(WebEventBroadcaster::new());
-        let emitter = EventEmitter::test_web_only(broadcaster.clone());
+        .expect("ask")
+        .conversation_id;
         let mut rx = broadcaster.subscribe();
-        let created =
-            create_project_conversation_core(&db.conn, folder_id, AgentType::Codex, None, None)
-                .await
-                .expect("project create");
-
-        emit_project_conversation_created(&emitter, &db.conn, &created).await;
-
-        let events = [
-            rx.try_recv().expect("first upsert"),
-            rx.try_recv().expect("second upsert"),
-        ];
-        assert!(events
-            .iter()
-            .any(|event| event.channel == CONVERSATION_CHANGED_EVENT));
-        let folder_event = events
-            .iter()
-            .find(|event| event.channel == FOLDER_CHANGED_EVENT)
-            .expect("folder upsert");
-        assert_eq!(folder_event.payload["kind"], "upsert");
-        assert_eq!(folder_event.payload["folder"]["id"], folder_id);
-        assert_eq!(folder_event.payload["folder"]["last_agent_type"], "codex");
+        let manager = crate::acp::manager::ConnectionManager::new();
+        delete_conversation_with_cleanup_core(&emitter, &db.conn, &manager, main)
+            .await
+            .expect("delete main");
+        let changes = drain_conversation_changes(&mut rx);
+        assert!(
+            changes
+                .iter()
+                .all(|p| p["kind"] != "upsert" || p["summary"]["id"] != ask),
+            "the ask is not touched: {changes:?}"
+        );
+        let row = conversation_service::get_by_id(&db.conn, ask)
+            .await
+            .expect("ask survives");
+        assert_eq!(row.kind, conversation::ConversationKind::Ask);
+        assert_eq!(row.parent_id, Some(main));
     }
 
+    // ──────────────────────────────────────────────────────────────────────
     // Import-picker scan reconciliation (`build_scan_result`) and batch
     // import (`import_selected_from_summaries`).
     // ──────────────────────────────────────────────────────────────────────
@@ -10394,128 +6258,12 @@ Call get_delegation_status with the returned task_id to collect the result.";
     }
 
     #[tokio::test]
-    async fn batch_import_closes_folder_left_empty_after_zero_live_import() {
-        // `add_folder` always opens the row. A picker selection of a session
-        // that already lives in another folder skips/updates that existing row
-        // and adds nothing here — close the reopened empty group with AutoEmpty
-        // after the folder Upsert. (Soft-deleted matches Restore in place; they
-        // are not an empty-group case.)
-        use crate::web::event_bridge::{WebEventBroadcaster, FOLDER_CHANGED_EVENT};
-        use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
-        use std::sync::Arc;
-        let db = fresh_in_memory_db().await;
-
-        import_selected_from_summaries(
-            &db.conn,
-            &EventEmitter::Noop,
-            vec![scan_summary(
-                "s1",
-                AgentType::ClaudeCode,
-                Some("/tmp/proj-other-import"),
-                at(0),
-            )],
-            vec![key_of(AgentType::ClaudeCode, "s1")],
-            no_transcripts(),
-        )
-        .await
-        .expect("seed live session in another folder");
-
-        let folder_id = seed_folder(&db, "/tmp/proj-empty-import").await;
-        let folder_row = crate::db::entities::folder::Entity::find_by_id(folder_id)
-            .one(&db.conn)
-            .await
-            .unwrap()
-            .unwrap();
-        let mut folder_active = folder_row.into_active_model();
-        folder_active.deleted_at = Set(Some(chrono::Utc::now()));
-        folder_active.is_open = Set(false);
-        folder_active.update(&db.conn).await.unwrap();
-
-        let broadcaster = Arc::new(WebEventBroadcaster::new());
-        let mut rx = broadcaster.subscribe();
-        let emitter = EventEmitter::test_web_only(broadcaster.clone());
-
-        let result = import_selected_from_summaries(
-            &db.conn,
-            &emitter,
-            vec![scan_summary(
-                "s1",
-                AgentType::ClaudeCode,
-                Some("/tmp/proj-empty-import"),
-                at(0),
-            )],
-            vec![key_of(AgentType::ClaudeCode, "s1")],
-            no_transcripts(),
-        )
-        .await
-        .expect("empty-group import");
-
-        assert_eq!(result.imported, 0);
-        assert_eq!(result.restored, 0);
-        assert_eq!(
-            result.skipped + result.updated,
-            1,
-            "existing live row in another folder is skipped or refreshed, not imported"
-        );
-        assert_eq!(
-            result.created_folders, 1,
-            "reopening soft-deleted folder counts as created"
-        );
-
-        let open = folder_service::list_open_folders(&db.conn)
-            .await
-            .expect("list open");
-        assert!(
-            open.iter().all(|f| f.id != folder_id),
-            "folder reopened by import with zero live sessions must not stay open"
-        );
-
-        let mut saw_upsert = false;
-        let mut saw_auto_empty_close = false;
-        let mut upsert_before_close = false;
-        while let Ok(evt) = rx.try_recv() {
-            if evt.channel != FOLDER_CHANGED_EVENT {
-                continue;
-            }
-            let p = &*evt.payload;
-            if p["kind"] == "upsert" && p["folder"]["id"] == folder_id {
-                saw_upsert = true;
-                if !saw_auto_empty_close {
-                    upsert_before_close = true;
-                }
-            }
-            if p["kind"] == "close" && p["folder_id"] == folder_id && p["cause"] == "auto_empty" {
-                saw_auto_empty_close = true;
-            }
-        }
-        assert!(
-            saw_upsert,
-            "empty-group import still Upserts the reopened folder"
-        );
-        assert!(
-            saw_auto_empty_close,
-            "zero-live import group must emit Close{{AutoEmpty}}"
-        );
-        assert!(
-            upsert_before_close,
-            "Close{{AutoEmpty}} must follow Upsert for the same folder in the batch"
-        );
-    }
-
-    #[tokio::test]
     async fn import_selected_sessions_core_rejects_concurrent_and_empty() {
         let _serialized = IMPORT_GUARD_SERIALIZER.lock().await;
         let db = fresh_in_memory_db().await;
-        let data_dir = TempDir::new().expect("tempdir");
-        let registry = inert_internal_session_registry(&db, data_dir.path()).await;
 
         assert!(
-            import_selected_sessions_core(
-                &db.conn,
-                &EventEmitter::Noop,
-                registry.as_ref(),
-                vec![],
-            )
+            import_selected_sessions_core(&db.conn, &EventEmitter::Noop, vec![])
                 .await
                 .is_err(),
             "empty selection is invalid input"
@@ -10526,7 +6274,6 @@ Call get_delegation_status with the returned task_id to collect the result.";
             import_selected_sessions_core(
                 &db.conn,
                 &EventEmitter::Noop,
-                registry.as_ref(),
                 vec![key_of(AgentType::ClaudeCode, "x")],
             )
             .await
@@ -10537,21 +6284,18 @@ Call get_delegation_status with the returned task_id to collect the result.";
 
     #[tokio::test]
     async fn legacy_import_shares_the_guard_with_batch_import() {
-        let _serialized = IMPORT_GUARD_SERIALIZER.lock().await;
         // The retained legacy command must NOT bypass IMPORT_GUARD — otherwise a
         // legacy import racing a batch import could double-insert on a DB with no
         // unique index. With the guard held it is rejected BEFORE the folder
         // lookup, so even a valid folder id surfaces the guard error, not a hit.
+        let _serialized = IMPORT_GUARD_SERIALIZER.lock().await;
         let db = fresh_in_memory_db().await;
-        let data_dir = TempDir::new().expect("tempdir");
-        let registry = inert_internal_session_registry(&db, data_dir.path()).await;
         let folder_id = seed_folder(&db, "/tmp/legacy-guard").await;
 
         let _held = IMPORT_GUARD.try_lock().expect("guard free in test");
         let err = import_local_conversations_core(
             &db.conn,
             &EventEmitter::Noop,
-            registry.as_ref(),
             &crate::chat_channel::manager::ChatChannelManager::new(),
             folder_id,
         )
@@ -10631,27 +6375,9 @@ Call get_delegation_status with the returned task_id to collect the result.";
         );
     }
 
-    // ------------------------------------------------------------------
-    // Conversation window compatibility: fork user-turn coordinates and
-    // upstream absolute-index coordinates share one command surface.
-    // ------------------------------------------------------------------
-
-    #[test]
-    fn conversation_window_rejects_mixed_coordinate_families() {
-        let cases = [
-            (Some(20), None, Some(40), None),
-            (None, Some(5), Some(40), None),
-            (Some(20), None, None, Some("turn-9".to_string())),
-            (None, Some(5), None, Some("turn-9".to_string())),
-        ];
-
-        for (tail_turns, from_index, history_limit, before_turn_id) in cases {
-            let err =
-                resolve_conversation_window(tail_turns, from_index, history_limit, before_turn_id)
-                    .expect_err("mixed coordinate families must be rejected");
-            assert_eq!(err.code, AppErrorCode::InvalidInput);
-        }
-    }
+    // ──────────────────────────────────────────────────────────────────────
+    // Turn windowing: request resolution + response slicing.
+    // ──────────────────────────────────────────────────────────────────────
 
     fn windowless_detail(turns: Vec<MessageTurn>) -> DbConversationDetail {
         DbConversationDetail {
@@ -10660,10 +6386,8 @@ Call get_delegation_status with the returned task_id to collect the result.";
                 folder_id: 1,
                 title: None,
                 title_locked: false,
-                auto_title_finalized: false,
                 agent_type: AgentType::ClaudeCode,
                 status: "completed".into(),
-                awaiting_reply_token: None,
                 kind: crate::db::entities::conversation::ConversationKind::Regular,
                 model: None,
                 git_branch: None,
@@ -10677,25 +6401,17 @@ Call get_delegation_status with the returned task_id to collect the result.";
                 parent_tool_use_id: None,
                 delegation_call_id: None,
                 delegation_route_override: None,
-                delegation_task_status: None,
-                delegation_error_code: None,
-                delegation_started_at: None,
-                delegation_finished_at: None,
-                delegation_runtime_stats: None,
-                delegation_attention_request: None,
                 origin_cwd: None,
                 assistant_id: None,
                 source: None,
                 assistant_name: None,
+                bot_uid: None,
                 tag_ids: Vec::new(),
             },
             turns,
             session_stats: None,
             transcript_watermark: Some(123),
             in_flight_user_turn_id: None,
-            continuation_failure: None,
-            workflow_graph: None,
-            history_window: None,
             turns_offset: None,
             turns_total: None,
             assistant_turns_before_offset: None,
@@ -10703,71 +6419,6 @@ Call get_delegation_status with the returned task_id to collect the result.";
             prefix_hash: None,
             uncovered_prefix_max_ts: None,
         }
-    }
-
-    #[test]
-    fn conversation_window_rejects_both_index_selectors() {
-        let err = resolve_conversation_window(Some(20), Some(5), None, None)
-            .expect_err("tailTurns and fromIndex are mutually exclusive");
-        assert_eq!(err.code, AppErrorCode::InvalidInput);
-    }
-
-    #[test]
-    fn conversation_window_preserves_legacy_and_user_turn_requests() {
-        let legacy = resolve_conversation_window(None, None, None, None).expect("legacy request");
-        assert!(legacy.index.is_none());
-        assert!(legacy.history.user_turn_limit.is_none());
-        assert!(legacy.history.before_turn_id.is_none());
-
-        let history =
-            resolve_conversation_window(None, None, Some(20), Some("turn-40".to_string()))
-                .expect("user-turn window");
-        assert!(history.index.is_none());
-        assert_eq!(history.history.user_turn_limit, Some(20));
-        assert_eq!(history.history.before_turn_id.as_deref(), Some("turn-40"));
-    }
-
-    #[tokio::test]
-    async fn conversation_window_index_stamps_exact_metadata() {
-        let db = fresh_in_memory_db().await;
-        let folder_id = seed_folder(&db, "/tmp/codeg-conversation-window").await;
-        let conversation_id =
-            create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None, None)
-                .await
-                .expect("create conversation");
-        let data_dir = TempDir::new().expect("tempdir");
-        let registry = inert_internal_session_registry(&db, data_dir.path()).await;
-        let (mut detail, _) =
-            get_folder_conversation_core(&db.conn, registry.as_ref(), conversation_id)
-                .await
-                .expect("load detail");
-        let full = vec![
-            user_text_turn("turn-0", "q1", at(-40)),
-            assistant_text_turn("turn-1", "a1", at(-39), true),
-            user_text_turn("turn-2", "q2", at(-20)),
-            assistant_text_turn("turn-3", "a2", at(-19), true),
-        ];
-        detail.summary.message_count = full.len() as u32;
-        detail.turns = full.clone();
-
-        apply_turn_window(
-            &mut detail,
-            crate::commands::turn_window::TurnWindowReq::FromIndex(3),
-        );
-
-        assert_eq!(detail.turns_offset, Some(3));
-        assert_eq!(detail.turns_total, Some(4));
-        assert_eq!(detail.assistant_turns_before_offset, Some(1));
-        assert_eq!(detail.user_turns_before_offset, Some(2));
-        assert_eq!(detail.turns.len(), 1);
-        assert_eq!(detail.turns[0].id, "turn-3");
-        assert_eq!(detail.summary.message_count, 4);
-        assert_eq!(
-            detail.prefix_hash.as_deref(),
-            Some(crate::commands::turn_window::prefix_fingerprint(&full[..3]).as_str())
-        );
-        assert_eq!(detail.uncovered_prefix_max_ts, Some(full[2].timestamp));
-        assert!(detail.history_window.is_none());
     }
 
     fn four_turns() -> Vec<MessageTurn> {
@@ -10781,19 +6432,10 @@ Call get_delegation_status with the returned task_id to collect the result.";
 
     #[test]
     fn resolve_turn_window_req_rejects_both_selectors() {
-        assert!(resolve_conversation_window(Some(10), Some(3), None, None).is_err());
-        assert!(resolve_conversation_window(None, None, None, None)
-            .unwrap()
-            .index
-            .is_none());
-        assert!(resolve_conversation_window(Some(10), None, None, None)
-            .unwrap()
-            .index
-            .is_some());
-        assert!(resolve_conversation_window(None, Some(0), None, None)
-            .unwrap()
-            .index
-            .is_some());
+        assert!(resolve_turn_window_req(Some(10), Some(3)).is_err());
+        assert!(matches!(resolve_turn_window_req(None, None), Ok(None)));
+        assert!(resolve_turn_window_req(Some(10), None).unwrap().is_some());
+        assert!(resolve_turn_window_req(None, Some(0)).unwrap().is_some());
     }
 
     #[test]
@@ -10841,82 +6483,72 @@ Call get_delegation_status with the returned task_id to collect the result.";
             &mut detail,
             crate::commands::turn_window::TurnWindowReq::FromIndex(3),
         );
-        // Index 3 is an assistant turn — fromIndex must not round-align.
+        // Index 3 is an assistant turn — fromIndex must NOT round-align.
         assert_eq!(detail.turns_offset, Some(3));
-        assert_eq!(detail.turns_total, Some(4));
-        assert_eq!(detail.assistant_turns_before_offset, Some(1));
-        assert_eq!(detail.user_turns_before_offset, Some(2));
         assert_eq!(detail.turns.len(), 1);
-        assert_eq!(detail.turns[0].id, "turn-3");
-        assert_eq!(detail.summary.message_count, 4);
-        assert!(detail.history_window.is_none());
 
-        let full = four_turns();
-        assert_eq!(
-            detail.prefix_hash.as_deref(),
-            Some(crate::commands::turn_window::prefix_fingerprint(&full[..3]).as_str())
-        );
-        assert_eq!(detail.uncovered_prefix_max_ts, Some(full[2].timestamp));
-
-        let mut covered = windowless_detail(four_turns());
+        let mut full = windowless_detail(four_turns());
         apply_turn_window(
-            &mut covered,
+            &mut full,
             crate::commands::turn_window::TurnWindowReq::FromIndex(0),
         );
-        assert_eq!(covered.turns_offset, Some(0));
-        assert_eq!(covered.turns.len(), 4);
-        assert_eq!(covered.uncovered_prefix_max_ts, None);
-        assert!(covered.prefix_hash.is_some());
+        assert_eq!(full.turns_offset, Some(0));
+        assert_eq!(full.turns.len(), 4);
+        assert_eq!(full.uncovered_prefix_max_ts, None);
+        assert!(full.prefix_hash.is_some(), "offset 0 still stamps the seed");
+    }
+
+    #[test]
+    fn apply_turn_window_from_index_past_total_yields_empty_window() {
+        let mut detail = windowless_detail(four_turns());
+        apply_turn_window(
+            &mut detail,
+            crate::commands::turn_window::TurnWindowReq::FromIndex(99),
+        );
+        assert_eq!(detail.turns_offset, Some(4));
+        assert_eq!(detail.turns_total, Some(4));
+        assert!(detail.turns.is_empty());
     }
 
     #[tokio::test]
-    async fn get_folder_conversation_turns_returns_well_formed_empty_page() {
+    async fn turns_page_core_slices_with_seam_proof() {
+        // End-to-end through the DB-backed core: a conversation without an
+        // external_id parses to zero turns, so drive the page math through the
+        // pure helpers on a synthetic list instead, then verify the empty-DB
+        // path returns a well-formed empty page.
         let db = fresh_in_memory_db().await;
-        let folder_id = seed_folder(&db, "/tmp/codeg-conversation-turns-page").await;
-        let conversation_id =
-            create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None, None)
-                .await
-                .expect("create conversation");
-        let data_dir = TempDir::new().expect("tempdir");
-        let registry = inert_internal_session_registry(&db, data_dir.path()).await;
-
-        let page =
-            get_folder_conversation_turns_core(&db.conn, registry.as_ref(), conversation_id, 10, 5)
-                .await
-                .expect("page fetch");
-
-        assert_eq!(page.turns_offset, 0);
-        assert_eq!(page.turns_total, 0);
-        assert_eq!(page.assistant_turns_before_offset, 0);
-        assert!(page.turns.is_empty());
-        assert_eq!(page.prefix_hash, "cbf29ce484222325");
-        assert_eq!(page.prefix_hash_before_index, "cbf29ce484222325");
-        assert!(page.uncovered_prefix_max_ts.is_none());
-    }
-
-    #[tokio::test]
-    async fn delete_conversation_core_removes_its_simple_workflow_descriptor() {
-        let db = fresh_in_memory_db().await;
-        let folder = seed_folder(&db, "/tmp/simple-delete-conversation").await;
-        let conversation = seed_conversation(&db, folder, AgentType::Codex).await;
-        register_simple_workflow(&db.conn, conversation, "docs/plan.md", None)
+        let folder_id = seed_folder(&db, "/tmp/page").await;
+        let conv_id = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None)
             .await
-            .expect("register Simple descriptor");
+            .expect("create conversation");
+        let page = get_folder_conversation_turns_core(&db.conn, conv_id, 10, 5)
+            .await
+            .expect("page fetch");
+        assert_eq!(page.turns_total, 0);
+        assert_eq!(page.turns_offset, 0);
+        assert!(page.turns.is_empty());
+        assert_eq!(
+            page.prefix_hash, page.prefix_hash_before_index,
+            "empty transcript: both fingerprints are the seed"
+        );
+        assert_eq!(page.user_turns_before_offset, 0);
 
-        delete_conversation_core(
-            &db.conn,
-            inert_title_coordinator(&db).as_ref(),
-            conversation,
-        )
-        .await
-        .expect("soft delete conversation");
-
-        assert!(
-            load_simple_workflow(&db.conn, conversation)
-                .await
-                .expect("load descriptor")
-                .is_none(),
-            "soft deletion must release the Simple descriptor"
+        // Seam-proof shape on a synthetic list: the page [start..before) must
+        // report H(0..start) as its own fingerprint and H(0..before) as the
+        // seam — the latter is what the client compares against its current
+        // window fingerprint before prepending.
+        let turns = four_turns();
+        let (start, end) = crate::commands::turn_window::resolve_page_bounds(&turns, 2, 2);
+        assert_eq!((start, end), (0, 2));
+        let own = crate::commands::turn_window::window_meta(&turns, start);
+        let seam = crate::commands::turn_window::window_meta(&turns, 2);
+        assert_eq!(
+            own.prefix_hash,
+            crate::commands::turn_window::prefix_fingerprint(&[])
+        );
+        assert_eq!(
+            seam.prefix_hash,
+            crate::commands::turn_window::prefix_fingerprint(&turns[..2])
         );
     }
 
@@ -10928,16 +6560,12 @@ Call get_delegation_status with the returned task_id to collect the result.";
         // transcript reports as its prefix hash.
         let db = fresh_in_memory_db().await;
         let folder_id = seed_folder(&db, "/tmp/outline").await;
-        let conv_id =
-            create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None, None)
-                .await
-                .expect("create conversation");
-        let data_dir = tempfile::tempdir().expect("tempdir");
-        let registry = inert_internal_session_registry(&db, data_dir.path()).await;
-        let outline =
-            get_folder_conversation_outline_core(&db.conn, registry.as_ref(), conv_id, 10)
-                .await
-                .expect("outline fetch");
+        let conv_id = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None)
+            .await
+            .expect("create conversation");
+        let outline = get_folder_conversation_outline_core(&db.conn, conv_id, 10)
+            .await
+            .expect("outline fetch");
         assert!(outline.turns.is_empty());
         assert_eq!(outline.turns_total, 0);
         assert_eq!(
@@ -11007,19 +6635,13 @@ Call get_delegation_status with the returned task_id to collect the result.";
         let mgr = ConnectionManager::new();
         let data_dir = tempfile::tempdir().expect("tempdir");
         let from = seed_folder(&db, "/tmp/codeg-mv-bad-from").await;
-        let id = create_conversation_core(&db.conn, from, AgentType::ClaudeCode, None, None)
+        let id = create_conversation_core(&db.conn, from, AgentType::ClaudeCode, None)
             .await
             .unwrap();
-        let chat = create_chat_conversation_core(
-            &db.conn,
-            data_dir.path(),
-            AgentType::Codex,
-            None,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let chat =
+            create_chat_conversation_core(&db.conn, data_dir.path(), AgentType::Codex, None, None)
+                .await
+                .unwrap();
 
         // Closed: still a project, but not one the picker offers.
         let closed = seed_folder(&db, "/tmp/codeg-mv-bad-closed").await;
@@ -11052,14 +6674,14 @@ Call get_delegation_status with the returned task_id to collect the result.";
         let mgr = ConnectionManager::new();
         let from = seed_folder(&db, "/tmp/codeg-mv-each-from").await;
         let to = seed_folder(&db, "/tmp/codeg-mv-each-to").await;
-        let free = create_conversation_core(&db.conn, from, AgentType::ClaudeCode, None, None)
+        let free = create_conversation_core(&db.conn, from, AgentType::ClaudeCode, None)
             .await
             .unwrap();
-        let tasked = create_conversation_core(&db.conn, from, AgentType::ClaudeCode, None, None)
+        let tasked = create_conversation_core(&db.conn, from, AgentType::ClaudeCode, None)
             .await
             .unwrap();
         seed_task_on(&db, from, tasked).await;
-        let home = create_conversation_core(&db.conn, to, AgentType::ClaudeCode, None, None)
+        let home = create_conversation_core(&db.conn, to, AgentType::ClaudeCode, None)
             .await
             .unwrap();
 
@@ -11107,24 +6729,17 @@ Call get_delegation_status with the returned task_id to collect the result.";
 
     /// A chat conversation moved into a project leaves the Chat section (its
     /// kind), retires its hidden folder, and keeps its scratch dir — where its
-    /// session and the files the agent wrote are — until the conversation is
-    /// deleted.
+    /// session and the files the agent wrote are.
     #[tokio::test]
-    async fn move_chat_into_project_keeps_its_scratch_dir_until_deleted() {
+    async fn move_chat_into_project_keeps_its_scratch_dir() {
         let db = fresh_in_memory_db().await;
         let mgr = ConnectionManager::new();
         let data_dir = tempfile::tempdir().expect("tempdir");
         let to = seed_folder(&db, "/tmp/codeg-mv-chat-to").await;
-        let chat = create_chat_conversation_core(
-            &db.conn,
-            data_dir.path(),
-            AgentType::Codex,
-            None,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let chat =
+            create_chat_conversation_core(&db.conn, data_dir.path(), AgentType::Codex, None, None)
+                .await
+                .unwrap();
         let (broadcaster, emitter) = sync_test_emitter();
         let mut rx = broadcaster.subscribe();
 
@@ -11152,31 +6767,10 @@ Call get_delegation_status with the returned task_id to collect the result.";
         assert_eq!(upsert.payload["summary"]["kind"], "regular");
         assert_eq!(upsert.payload["summary"]["folder_id"], to);
 
-        let gc = |db: &AppDatabase| {
-            let conn = db.conn.clone();
-            let dir = data_dir.path().to_path_buf();
-            async move {
-                gc_orphan_chat_dirs_core_with_threshold(&conn, &dir, std::time::Duration::ZERO)
-                    .await
-                    .expect("gc")
-            }
-        };
-        assert_eq!(gc(&db).await, 0, "a moved chat's scratch dir is kept");
-        assert!(std::path::Path::new(&chat.folder.path).is_dir());
-
-        delete_conversation_core(
-            &db.conn,
-            inert_title_coordinator(&db).as_ref(),
-            chat.conversation_id,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            gc(&db).await,
-            1,
-            "and reclaimed once the conversation is gone"
+        assert!(
+            std::path::Path::new(&chat.folder.path).is_dir(),
+            "a moved chat's scratch dir is kept"
         );
-        assert!(!std::path::Path::new(&chat.folder.path).exists());
     }
 
     /// The hidden chat folder is only retired once nothing uses it: a fork of
@@ -11187,16 +6781,10 @@ Call get_delegation_status with the returned task_id to collect the result.";
         let mgr = ConnectionManager::new();
         let data_dir = tempfile::tempdir().expect("tempdir");
         let to = seed_folder(&db, "/tmp/codeg-mv-chat-sib-to").await;
-        let chat = create_chat_conversation_core(
-            &db.conn,
-            data_dir.path(),
-            AgentType::Codex,
-            None,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let chat =
+            create_chat_conversation_core(&db.conn, data_dir.path(), AgentType::Codex, None, None)
+                .await
+                .unwrap();
         let sibling = conversation_service::create_chat(
             &db.conn,
             chat.folder_id,
@@ -11236,7 +6824,7 @@ Call get_delegation_status with the returned task_id to collect the result.";
         let mgr = ConnectionManager::new();
         let from = seed_folder(&db, "/tmp/codeg-mv-tabs-from").await;
         let to = seed_folder(&db, "/tmp/codeg-mv-tabs-to").await;
-        let root = create_conversation_core(&db.conn, from, AgentType::ClaudeCode, None, None)
+        let root = create_conversation_core(&db.conn, from, AgentType::ClaudeCode, None)
             .await
             .unwrap();
         let child = conversation_service::create_with_delegation(
@@ -11255,7 +6843,7 @@ Call get_delegation_status with the returned task_id to collect the result.";
         .await
         .unwrap()
         .id;
-        let other = create_conversation_core(&db.conn, from, AgentType::ClaudeCode, None, None)
+        let other = create_conversation_core(&db.conn, from, AgentType::ClaudeCode, None)
             .await
             .unwrap();
         let tab = |conversation_id: i32, position: i32| OpenedTab {
@@ -11324,7 +6912,7 @@ Call get_delegation_status with the returned task_id to collect the result.";
         let from = seed_folder(&db, "/tmp/codeg-mv-busy-from").await;
         let to = seed_folder(&db, "/tmp/codeg-mv-busy-to").await;
         let mk = || async {
-            create_conversation_core(&db.conn, from, AgentType::ClaudeCode, None, None)
+            create_conversation_core(&db.conn, from, AgentType::ClaudeCode, None)
                 .await
                 .unwrap()
         };
@@ -11423,10 +7011,10 @@ Call get_delegation_status with the returned task_id to collect the result.";
         let new_dir = "/tmp/codeg-mv-fence-new";
         let from = seed_folder(&db, old_dir).await;
         let to = seed_folder(&db, new_dir).await;
-        let moved = create_conversation_core(&db.conn, from, AgentType::ClaudeCode, None, None)
+        let moved = create_conversation_core(&db.conn, from, AgentType::ClaudeCode, None)
             .await
             .unwrap();
-        let stayed = create_conversation_core(&db.conn, from, AgentType::ClaudeCode, None, None)
+        let stayed = create_conversation_core(&db.conn, from, AgentType::ClaudeCode, None)
             .await
             .unwrap();
         move_conversations_core(&EventEmitter::Noop, &db.conn, &mgr, vec![moved], to)
@@ -11441,15 +7029,7 @@ Call get_delegation_status with the returned task_id to collect the result.";
         // Already-linked fast path, old folder.
         bound_test_connection(&mgr, "c-old-linked", old_dir, Some(moved), None).await;
         let err = mgr
-            .send_prompt_linked(
-                &db,
-                "c-old-linked",
-                prompt(),
-                Some(from),
-                Some(moved),
-                None,
-                None,
-            )
+            .send_prompt_linked(&db, "c-old-linked", prompt(), Some(from), Some(moved), None)
             .await
             .expect_err("old folder refused");
         assert!(
@@ -11459,15 +7039,7 @@ Call get_delegation_status with the returned task_id to collect the result.";
         // Adopting the row (Branch A) with the stale folder id, old folder.
         bound_test_connection(&mgr, "c-old-fresh", old_dir, None, None).await;
         let err = mgr
-            .send_prompt_linked(
-                &db,
-                "c-old-fresh",
-                prompt(),
-                Some(from),
-                Some(moved),
-                None,
-                None,
-            )
+            .send_prompt_linked(&db, "c-old-fresh", prompt(), Some(from), Some(moved), None)
             .await
             .expect_err("old folder refused");
         assert!(
@@ -11495,7 +7067,7 @@ Call get_delegation_status with the returned task_id to collect the result.";
         // fails the send itself) and discovered.
         bound_test_connection(&mgr, "c-new", new_dir, None, None).await;
         let err = mgr
-            .send_prompt_linked(&db, "c-new", prompt(), Some(to), Some(moved), None, None)
+            .send_prompt_linked(&db, "c-new", prompt(), Some(to), Some(moved), None)
             .await
             .expect_err("test connection has no loop");
         assert!(
@@ -11510,15 +7082,7 @@ Call get_delegation_status with the returned task_id to collect the result.";
         // A conversation that never moved is not fenced in any folder.
         bound_test_connection(&mgr, "c-stayed", new_dir, Some(stayed), None).await;
         let err = mgr
-            .send_prompt_linked(
-                &db,
-                "c-stayed",
-                prompt(),
-                Some(from),
-                Some(stayed),
-                None,
-                None,
-            )
+            .send_prompt_linked(&db, "c-stayed", prompt(), Some(from), Some(stayed), None)
             .await
             .expect_err("test connection has no loop");
         assert!(

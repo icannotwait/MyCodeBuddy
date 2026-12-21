@@ -50,6 +50,8 @@ export type ParsedInput = {
   /** The assistant the call names (`assistant_id`). When set, the call's
    *  `agent_type` is not evidence of anything: the backend ignores it. */
   assistantId: number | null
+  /** The owner's assistant the call names (`bot`, its uid) — likewise. */
+  botUid: string | null
   task: string | null
   workingDir: string | null
   workUnitKey: string | null
@@ -99,6 +101,16 @@ function coerceAssistantName(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value : null
 }
 
+/**
+ * Narrow an untrusted wire value to an owner's assistant uid, or `null`: the
+ * shape the backend accepts for `bot` (`delegation_target_from_args`).
+ */
+export function coerceBotUid(value: unknown): string | null {
+  if (typeof value !== "string") return null
+  const uid = value.trim()
+  return /^[0-9a-z_-]{1,64}$/.test(uid) ? uid : null
+}
+
 // Derived from the canonical `ALL_AGENT_TYPES` so a newly added agent is
 // recognized here automatically. A hand-maintained duplicate previously drifted
 // (it omitted `grok` and `cursor`), so their delegation cards resolved
@@ -136,6 +148,9 @@ export type ParsedMeta = {
   /** The assistant the task ran as, and its name when it started. */
   assistantId: number | null
   assistantName: string | null
+  /** The owner's assistant it ran as (its uid); with it, `assistantId` is
+   *  that assistant's row, not a collaboration settings' assistant. */
+  botUid: string | null
   startedAt: string | null
   finishedAt: string | null
   /** Wire snake_case object when shape is valid; never throws on bad input. */
@@ -150,10 +165,6 @@ export type ParsedMeta = {
 
 function readOptionalString(value: unknown): string | null {
   return typeof value === "string" ? value : null
-}
-
-function readNonEmptyString(value: unknown): string | null {
-  return typeof value === "string" && value.length > 0 ? value : null
 }
 
 /** Optional string|null field. Missing → omit; wrong type → invalid. */
@@ -334,6 +345,7 @@ export function parseDelegationMeta(
     errorCode: typeof error_code === "string" ? error_code : null,
     assistantId: coerceAssistantId(obj["assistant_id"]),
     assistantName: coerceAssistantName(obj["assistant_name"]),
+    botUid: coerceBotUid(obj["bot_uid"]),
     startedAt: readOptionalString(obj["started_at"]),
     finishedAt: readOptionalString(obj["finished_at"]),
     runtimeStats: parseRuntimeStats(obj["runtime_stats"]),
@@ -353,6 +365,7 @@ const EMPTY_PARSED_INPUT: ParsedInput = {
   agentType: null,
   profileLabel: null,
   assistantId: null,
+  botUid: null,
   task: null,
   workingDir: null,
   workUnitKey: null,
@@ -401,10 +414,8 @@ function findDelegationArgs(
     typeof obj.agent_type === "string" ||
     typeof obj.profile_label === "string" ||
     typeof obj.working_dir === "string" ||
-    typeof obj.work_unit_key === "string" ||
-    typeof obj.task_id === "string" ||
-    typeof obj.replaces_task_id === "string" ||
-    coerceAssistantId(obj.assistant_id) !== null
+    coerceAssistantId(obj.assistant_id) !== null ||
+    coerceBotUid(obj.bot) !== null
   ) {
     return obj
   }
@@ -1078,7 +1089,13 @@ function codeModeCallOf(parsed: unknown): {
  *  SHORTHAND property (or a variable in value position) — either way its
  *  value is a runtime value, and a shorthand after an explicit spelling
  *  overrides it. */
-const CODE_MODE_ARG_KEYS = ["agent_type", "task", "working_dir", "assistant_id"]
+const CODE_MODE_ARG_KEYS = [
+  "agent_type",
+  "task",
+  "working_dir",
+  "assistant_id",
+  "bot",
+]
 
 /** Conservative pre-pass over the argument region: `false` when the region
  *  contains syntax whose effect the scanner cannot evaluate. Spread
@@ -1181,18 +1198,24 @@ function parseCodeModeInput(parsed: unknown): ParsedInput | null {
     return EMPTY_PARSED_INPUT
   }
   const assistantAt = codeModeFindKey(code, start, close, "assistant_id")
+  const botAt = codeModeFindKey(code, start, close, "bot")
   const agentAt = codeModeFindKey(code, start, close, "agent_type")
   const workingAt = codeModeFindKey(code, start, close, "working_dir")
   const taskAt = codeModeFindKey(code, start, close, "task")
+  // A `bot` wins over `assistant_id` and `agent_type`, as on the backend
+  // (`delegation_target_from_args`) — even one that cannot be read, which
+  // the backend refuses: never drawn as whoever the others name.
   return {
     agentType:
-      agentAt !== null
+      agentAt !== null && botAt === null
         ? coerceAgentType(objectStringValue(code, agentAt))
         : null,
     assistantId:
-      assistantAt !== null
+      assistantAt !== null && botAt === null
         ? coerceAssistantId(readAssistantIdValue(code, assistantAt))
         : null,
+    botUid:
+      botAt !== null ? coerceBotUid(objectStringValue(code, botAt)) : null,
     task: taskAt !== null ? objectTaskValue(code, taskAt) : null,
     workingDir: workingAt !== null ? objectStringValue(code, workingAt) : null,
     profileLabel: null,
@@ -1313,11 +1336,15 @@ export function parseInput(raw: string | null | undefined): ParsedInput {
     }
     return EMPTY_PARSED_INPUT
   }
+  // A `bot` wins over `assistant_id` and `agent_type`, as on the backend
+  // (`delegation_target_from_args`) — even one that cannot be read, which
+  // the backend refuses: never drawn as whoever the others name.
+  const namesBot = obj.bot !== undefined && obj.bot !== null
   return {
-    agentType: coerceAgentType(obj.agent_type),
-    profileLabel:
-      typeof obj.profile_label === "string" ? obj.profile_label : null,
-    assistantId: coerceAssistantId(obj.assistant_id),
+    agentType: namesBot ? null : coerceAgentType(obj.agent_type),
+    profileLabel: readNonEmptyString(obj.profile_label),
+    assistantId: namesBot ? null : coerceAssistantId(obj.assistant_id),
+    botUid: coerceBotUid(obj.bot),
     task: typeof obj.task === "string" ? obj.task : null,
     workingDir: typeof obj.working_dir === "string" ? obj.working_dir : null,
     workUnitKey: readNonEmptyString(obj.work_unit_key),
@@ -1331,7 +1358,14 @@ export function parseCancelDelegationReason(
 ): string | null {
   if (!raw || typeof raw !== "string") return null
   try {
-    const obj = findDelegationArgs(JSON.parse(raw))
+    const parsed: unknown = JSON.parse(raw)
+    // A cancel payload is often just `{ task_id, reason }`, which is not a
+    // delegation-args object (`findDelegationArgs` looks for task/agent fields).
+    const obj =
+      findDelegationArgs(parsed) ??
+      (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null)
     return obj ? readNonEmptyString(obj.reason) : null
   } catch {
     return null
@@ -1384,6 +1418,8 @@ export type ParsedToolOutput =
 type ReportedAssistant = {
   assistantId?: number | null
   assistantName?: string | null
+  /** `DelegationTaskReport.bot`: the owner's assistant it runs as. */
+  botUid?: string | null
 }
 
 /**
@@ -1527,6 +1563,10 @@ function parseResumeResult(
   )
 }
 
+function readNonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null
+}
+
 function readChildConversationId(obj: Record<string, unknown>): number | null {
   return typeof obj.child_conversation_id === "number"
     ? obj.child_conversation_id
@@ -1595,6 +1635,7 @@ function interpretReport(
   const assistant: ReportedAssistant = {
     assistantId: coerceAssistantId(obj.assistant_id),
     assistantName: coerceAssistantName(obj.assistant_name),
+    botUid: coerceBotUid(obj.bot),
   }
   // Carried on EVERY variant, not just the failed ones: a refused resume pairs
   // `not_resumable` with the task's real status, so the code is the only thing

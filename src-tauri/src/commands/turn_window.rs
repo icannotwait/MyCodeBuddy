@@ -214,6 +214,8 @@ fn nav_outline_turn(turn: &MessageTurn) -> MessageTurn {
         TurnRole::System => Vec::new(),
     };
     MessageTurn {
+        send_id: None,
+        extension_appended: Vec::new(),
         id: turn.id.clone(),
         role: turn.role.clone(),
         blocks,
@@ -221,13 +223,8 @@ fn nav_outline_turn(turn: &MessageTurn) -> MessageTurn {
         usage: None,
         duration_ms: None,
         model: None,
-        reasoning_effort: None,
         completed_at: None,
         agent_message_id: None,
-        outcome: None,
-        autonomous_origin: None,
-        generation_ms: None,
-        generation_tokens: None,
     }
 }
 
@@ -281,6 +278,8 @@ mod tests {
 
     fn turn(role: TurnRole, secs: i64) -> MessageTurn {
         MessageTurn {
+            send_id: None,
+            extension_appended: Vec::new(),
             id: format!("turn-{secs}"),
             role,
             blocks: vec![],
@@ -288,13 +287,8 @@ mod tests {
             usage: None,
             duration_ms: None,
             model: None,
-            reasoning_effort: None,
             completed_at: None,
             agent_message_id: None,
-            outcome: None,
-            autonomous_origin: None,
-            generation_ms: None,
-            generation_tokens: None,
         }
     }
 

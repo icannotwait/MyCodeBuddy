@@ -70,6 +70,9 @@ function bindingOf(overrides: Partial<DelegationBinding>): DelegationBinding {
     status: "running",
     task: null,
     taskId: "task-1",
+    assistantId: null,
+    assistantName: null,
+    botUid: null,
     startedAt: "2026-07-19T00:00:00.000Z",
     runtimeStats: {
       started_at: "2026-07-19T00:00:00.000Z",

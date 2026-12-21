@@ -1,6 +1,14 @@
 "use client"
 
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
 import {
@@ -112,8 +120,11 @@ import {
   type MessageTurn,
   type PlanApprovalAnswer,
   type PromptDraft,
+  type PromptInputBlock,
+  type PromptReroute,
   type QuestionAnswer,
 } from "@/lib/types"
+import { draftFromDisplayCopy } from "@/lib/extensions/acp-compat"
 import { getAgentLabel } from "@/lib/custom-agents"
 import type { ConnectionIntent } from "@/contexts/acp-connections-context"
 import { useDelegateAccess } from "@/hooks/use-delegate-access"
@@ -773,7 +784,9 @@ export const ConversationSessionSurface = memo(
     })
     const interactionLocked = delegatePolicy.interactionLocked
     const interactionLockedRef = useRef(interactionLocked)
-    interactionLockedRef.current = interactionLocked
+    useLayoutEffect(() => {
+      interactionLockedRef.current = interactionLocked
+    }, [interactionLocked])
     // Root workspace list excludes child rows — fall back to detail summary
     // so auto-connect / latch policy still sees a durable status.
     const summaryForSessionPolicy = resolveSurfacePersistedSummary(
@@ -900,8 +913,10 @@ export const ConversationSessionSurface = memo(
         refreshDelegateAccess,
       ]
     )
-    handleDelegateViewerOnlyRejectionRef.current =
-      handleDelegateViewerOnlyRejection
+    useLayoutEffect(() => {
+      handleDelegateViewerOnlyRejectionRef.current =
+        handleDelegateViewerOnlyRejection
+    }, [handleDelegateViewerOnlyRejection])
     const connStatusRef = useRef(connStatus)
     useEffect(() => {
       connStatusRef.current = connStatus
@@ -943,7 +958,9 @@ export const ConversationSessionSurface = memo(
       selectedAgent
     )
     const connectionReadyRef = useRef(connectionReady)
-    connectionReadyRef.current = connectionReady
+    useLayoutEffect(() => {
+      connectionReadyRef.current = connectionReady
+    }, [connectionReady])
     const promptAdmissionReady =
       connectionReady ||
       (conn.sharedSession != null &&
@@ -984,7 +1001,9 @@ export const ConversationSessionSurface = memo(
       return effectiveModes?.current_mode_id ?? connectionModes[0]?.id ?? null
     }, [effectiveModes, connectionModes, modeId])
     const selectedModeIdRef = useRef(selectedModeId)
-    selectedModeIdRef.current = selectedModeId
+    useLayoutEffect(() => {
+      selectedModeIdRef.current = selectedModeId
+    }, [selectedModeId])
 
     // The single blocking message shown in the composer's inline banner (clicking
     // it opens Agent Settings). The not-installed prompt takes priority: it's the
@@ -2144,8 +2163,13 @@ export const ConversationSessionSurface = memo(
     // backend orphan.
     const handleAgentSelect = useCallback(
       (nextAgentType: AgentType) => {
-        if (nextAgentType === selectedAgentRef.current) return
         if (dbConvIdRef.current) return
+        if (nextAgentType === selectedAgentRef.current) {
+          // A click on the agent already shown is still a pick: it clears
+          // the provisional flag so TabProvider's correction leaves it.
+          confirmDraftAgent(tabId, nextAgentType)
+          return
+        }
 
         setDraftAgentType(nextAgentType)
         setModeId(getSavedModeId(nextAgentType))
@@ -2464,6 +2488,22 @@ export const ConversationSessionSurface = memo(
       ]
     )
 
+    const renderAskComposer = useCallback(
+      (selected: string, close: () => void) => {
+        if (askFolderId == null || workingDirForConnection == null) return null
+        return (
+          <ParkedAskForm
+            onClose={close}
+            onSubmit={(question) => {
+              handleAskSelection(selected, question)
+              close()
+            }}
+          />
+        )
+      },
+      [askFolderId, handleAskSelection, workingDirForConnection]
+    )
+
     useEffect(() => {
       const drain = () => {
         const prompts = consumeAskSelectionPrompts(tabId, {
@@ -2667,7 +2707,11 @@ export const ConversationSessionSurface = memo(
       const waiting = conn.waitingForSubagents
       if (!waiting) return null
       const armedAtMs = Date.parse(waiting.armed_at)
-      return Number.isFinite(armedAtMs) ? armedAtMs : Date.now()
+      if (Number.isFinite(armedAtMs)) return armedAtMs
+      // A missing server timestamp still has to start the wait clock. The
+      // value is only a fallback for an unusable `armed_at`.
+      // eslint-disable-next-line react-hooks/purity
+      return Date.now()
     })()
 
     const handleResumeRoot = useCallback(() => {
@@ -2747,7 +2791,7 @@ export const ConversationSessionSurface = memo(
           waitingForSubagentsArmedAtMs={waitingForSubagentsArmedAtMs}
           onResumeRoot={handleResumeRoot}
           onOpenRootConversation={handleOpenRootConversation}
-          onAskSelection={canAskSelection ? handleAskSelection : undefined}
+          renderAskComposer={canAskSelection ? renderAskComposer : undefined}
           onForkFromTurn={
             !interactionLocked &&
             !conn.sharedSession &&
@@ -2773,10 +2817,17 @@ export const ConversationSessionSurface = memo(
     // the user's note is never lost.
     const feedbackEnabled = useFeedbackEnabled()
     const resendFeedbackAsPrompt = useCallback(
-      (text: string) => {
+      (resend: PromptReroute, blocks?: PromptInputBlock[]) => {
         if (interactionLocked) return
+        if (resend.handle) {
+          mqEnqueue(draftFromDisplayCopy(resend.display), selectedModeId, {
+            promptHandle: resend.handle,
+          })
+          return
+        }
+        const text = resend.display.text
         mqEnqueue(
-          { blocks: [{ type: "text", text }], displayText: text },
+          { blocks: blocks ?? [{ type: "text", text }], displayText: text },
           selectedModeId
         )
       },
@@ -3145,3 +3196,35 @@ export const ConversationSessionSurface = memo(
     )
   }
 )
+
+function ParkedAskForm({
+  onSubmit,
+  onClose,
+}: {
+  onSubmit: (question: string) => void
+  onClose: () => void
+}) {
+  const [question, setQuestion] = useState("")
+  return (
+    <form
+      className="flex min-w-48 items-center gap-1"
+      onSubmit={(event) => {
+        event.preventDefault()
+        const text = question.trim()
+        if (!text) return
+        onSubmit(text)
+      }}
+    >
+      <input
+        autoFocus
+        value={question}
+        onChange={(event) => setQuestion(event.target.value)}
+        aria-label="Ask"
+        className="min-w-0 flex-1 bg-transparent text-xs outline-none"
+      />
+      <button type="button" onClick={onClose} aria-label="Cancel">
+        Cancel
+      </button>
+    </form>
+  )
+}

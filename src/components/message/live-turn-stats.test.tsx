@@ -605,4 +605,33 @@ describe("LiveTurnStats composer row", () => {
     expect(row.textContent).toBe("1m 5s")
     view.unmount()
   })
+
+  it("suspends the elapsed timer while paused and catches up on resume", () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(10_000)
+    const message = msg([textBlock("Working on it")])
+
+    const view = render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <LiveTurnStats message={message} paused />
+      </NextIntlClientProvider>
+    )
+    expect(view.container.textContent).toBe("10s")
+
+    act(() => {
+      vi.advanceTimersByTime(15_000)
+    })
+    expect(view.container.textContent).toBe("10s")
+
+    view.rerender(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <LiveTurnStats message={message} paused={false} />
+      </NextIntlClientProvider>
+    )
+    act(() => {
+      vi.advanceTimersByTime(0)
+    })
+    expect(view.container.textContent).toBe("25s")
+    view.unmount()
+  })
 })

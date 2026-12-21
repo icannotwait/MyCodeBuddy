@@ -29,13 +29,27 @@ type DelegationStatusValue =
 function StatusIcon({ status }: { status: DelegationStatusValue }) {
   switch (status) {
     case "starting":
-      return <CircleDashed className="animate-spin text-muted-foreground" />
+      return (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none inline-flex size-3 shrink-0 animate-spin text-muted-foreground"
+        >
+          <CircleDashed className="size-full" />
+        </span>
+      )
     case "waiting":
     case "waiting_input":
       return <ShieldAlert className="text-tone-warning" />
     case "active":
     case "running":
-      return <Loader2 className="animate-spin" />
+      return (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none inline-flex size-3 shrink-0 animate-spin"
+        >
+          <Loader2 className="size-full" />
+        </span>
+      )
     case "stalled":
       return <Clock className="text-tone-warning" />
     case "checked":

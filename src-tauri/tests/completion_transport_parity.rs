@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use axum_test::TestServer;
 use chrono::Utc;
-use codeg_lib::acp::delegation::companion::TOOL_SCHEMA_JSON;
 use codeg_lib::acp::delegation::run_store::{ReservingRunInsert, RunStore};
 use codeg_lib::acp::delegation::transport::BrokerSettleWorkflowRequest;
 use codeg_lib::acp::delegation::types::{
@@ -34,6 +33,7 @@ use codeg_lib::web::auth::COMPLETION_CONTEXT_HEADER;
 use codeg_lib::web::event_bridge::EventEmitter;
 use codeg_lib::web::router::build_router;
 use codeg_lib::web::shutdown::ShutdownSignal;
+use codeg_mcp::companion::{render_status_result, TOOL_SCHEMA_JSON};
 use sea_orm::{ActiveModelTrait, EntityTrait, Set, TransactionTrait};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -462,7 +462,7 @@ async fn completion_projection_is_identical_across_graph_http_and_mcp_surfaces()
         .unwrap();
     assert_eq!(graph_completion, &completion);
 
-    let rendered = codeg_lib::acp::delegation::companion::render_status_result(&json!({
+    let rendered = render_status_result(&json!({
         "tasks": [{
             "task_id": fixture.cas.task_id,
             "status": "completed",
@@ -739,27 +739,40 @@ fn legacy_restart_surface_is_absent() {
         ("tool schema", TOOL_SCHEMA_JSON),
         (
             "companion",
-            include_str!("../src/acp/delegation/companion.rs"),
+            include_str!("../apps/codeg-mcp/src/companion.rs"),
+        ),
+        (
+            "companion launch",
+            include_str!("../crates/codeg-acp/src/acp/delegation/companion.rs"),
         ),
         (
             "transport",
-            include_str!("../src/acp/delegation/transport.rs"),
+            include_str!("../crates/codeg-protocol/src/acp/delegation/transport.rs"),
         ),
         (
             "listener",
-            include_str!("../src/acp/delegation/listener.rs"),
+            include_str!("../crates/codeg-acp/src/acp/delegation/listener.rs"),
         ),
-        ("broker", include_str!("../src/acp/delegation/broker.rs")),
+        (
+            "broker",
+            include_str!("../crates/codeg-acp/src/acp/delegation/broker.rs"),
+        ),
         (
             "workflow types",
-            include_str!("../src/acp/delegation/workflow/types.rs"),
+            include_str!("../crates/codeg-acp/src/acp/delegation/workflow/types.rs"),
         ),
         (
             "workflow errors",
-            include_str!("../src/acp/delegation/workflow/error.rs"),
+            include_str!("../crates/codeg-acp/src/acp/delegation/workflow/error.rs"),
         ),
-        ("ACP errors", include_str!("../src/acp/error.rs")),
-        ("app errors", include_str!("../src/app_error.rs")),
+        (
+            "ACP errors",
+            include_str!("../crates/codeg-core/src/acp/error.rs"),
+        ),
+        (
+            "app errors",
+            include_str!("../crates/codeg-core/src/app_error.rs"),
+        ),
         (
             "commands",
             include_str!("../src/commands/workflow_completion.rs"),

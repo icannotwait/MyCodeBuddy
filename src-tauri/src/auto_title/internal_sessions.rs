@@ -641,7 +641,7 @@ mod tests {
         fixture
             .db
             .conn
-            .execute(Statement::from_string(
+            .execute_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
                 "DROP TABLE internal_agent_sessions".to_owned(),
             ))

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 
 import {
   acpErrorNotifiesDesktop,
+  cursorUntrustedFolder,
   isFailedTurnVerdict,
   isTurnFailureCode,
   rejectedPromptText,
@@ -70,6 +71,18 @@ describe("routeAcpError", () => {
       opensAgentSettings: true,
     })
     expect(routeAcpError("process_exited").opensAgentSettings).toBeFalsy()
+  })
+
+  it("carries the agent's account of an empty turn as the second line", () => {
+    // The localized line only says the turn stopped; what the agent said (a
+    // hook that blocked the prompt, …) would otherwise be lost.
+    const route = routeAcpError("turn_failed_empty_hook")
+    expect(route).toEqual({
+      kind: "session",
+      level: "error",
+      rawAsDetail: true,
+    })
+    expect(acpErrorNotifiesDesktop(route)).toBe(true)
   })
 
   it("keeps a session restored as new as an amber session state", () => {
@@ -145,6 +158,7 @@ describe("isFailedTurnVerdict", () => {
       "turn_failed_empty",
       "turn_failed_empty_protocol",
       "turn_failed_empty_metadata",
+      "turn_failed_empty_hook",
       "turn_failed_unknown",
     ]) {
       expect(isFailedTurnVerdict(code)).toBe(true)
@@ -174,5 +188,30 @@ describe("rejectedPromptText", () => {
 
   it("leaves any other message as it is", () => {
     expect(rejectedPromptText("API key expired.")).toBe("API key expired.")
+  })
+})
+
+describe("cursorUntrustedFolder", () => {
+  it("reads the folder back verbatim after the backend's fixed prefix", () => {
+    for (const path of [
+      "/Users/me/my proj",
+      "C:\\Users\\me\\a: b",
+      "/tmp/Cursor workspace trust required: x",
+    ]) {
+      expect(
+        cursorUntrustedFolder(`Cursor workspace trust required: ${path}`)
+      ).toBe(path)
+    }
+  })
+
+  it("is null for any other message", () => {
+    expect(cursorUntrustedFolder("Cursor workspace trust required: ")).toBe(
+      null
+    )
+    expect(
+      cursorUntrustedFolder(
+        "Invalid request: Workspace Trust Required: /p is not trusted."
+      )
+    ).toBe(null)
   })
 })

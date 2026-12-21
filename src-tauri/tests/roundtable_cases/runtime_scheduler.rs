@@ -976,7 +976,7 @@ fn hanging_executor(launch_block_ms: u64) -> Arc<HangingExecutor> {
 /// Consecutive `active` ledger samples since the run began, as charged deltas.
 async fn active_sample_deltas(conn: &sea_orm::DatabaseConnection) -> Vec<i64> {
     let rows = conn
-        .query_all(sea_orm::Statement::from_string(
+        .query_all_raw(sea_orm::Statement::from_string(
             sea_orm::DbBackend::Sqlite,
             "SELECT sampled_active_ms FROM rt_measurements WHERE kind='active' ORDER BY ledger_seq",
         ))

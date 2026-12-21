@@ -10,6 +10,7 @@ import type {
   ContinuationWaitingProjection,
   PromptCapabilitiesInfo,
   PromptDraft,
+  PromptHandle,
   PromptInputBlock,
   SessionConfigOptionInfo,
   SessionModeInfo,
@@ -40,6 +41,8 @@ interface ChatInputProps {
   ) => void | Promise<unknown>
   sendClearMode?: "immediate" | "after-admission"
   onCancel: () => void
+  /** Pass-through: see `MessageInput.isAdmitting`. */
+  admitting?: boolean
   modes?: SessionModeInfo[]
   configOptions?: SessionConfigOptionInfo[]
   modeLoading?: boolean
@@ -66,7 +69,13 @@ interface ChatInputProps {
   sharedQueue?: SharedQueuedPrompt[]
   onSharedQueueCancel?: (queueItemId: string) => Promise<void>
   onSharedQueueFailedDismiss?: (queueItemId: string) => void
-  onEnqueue?: (draft: PromptDraft, modeId: string | null) => void
+  /** Pass-through: see `MessageInput.onEnqueue` (the third argument carries
+   *  the handle of a prompt the backend holds). */
+  onEnqueue?: (
+    draft: PromptDraft,
+    modeId: string | null,
+    opts?: { promptHandle?: PromptHandle | null }
+  ) => void
   onQueueReorder?: (items: QueuedMessage[]) => void
   onQueueEdit?: (id: string) => void
   onQueueDelete?: (id: string) => void
@@ -116,6 +125,8 @@ interface ChatInputProps {
   draftRestore?: PromptDraftRestore | null
   injectContent?: ComposerInjectContent | null
   onInjectConsumed?: () => void
+  /** Pass-through: see `MessageInput.conversationId`. */
+  conversationId?: number | null
   /** Drop the input's own horizontal padding when an ancestor already supplies
    *  the gutter (the welcome column wraps this in its own `px-4`). */
   flush?: boolean
@@ -151,6 +162,7 @@ export const ChatInput = memo(function ChatInput({
   onSend,
   sendClearMode = "immediate",
   onCancel,
+  admitting = false,
   modes,
   configOptions,
   modeLoading = false,
@@ -193,6 +205,7 @@ export const ChatInput = memo(function ChatInput({
   draftRestore = null,
   injectContent,
   onInjectConsumed,
+  conversationId,
   flush = false,
   tall = false,
   showReconnect = false,
@@ -307,6 +320,7 @@ export const ChatInput = memo(function ChatInput({
         isPrompting={isPrompting && !isWaitingForSubagents}
         deliverWhilePrompting={deliverWhilePrompting}
         showCancel={showCancel}
+        isAdmitting={admitting}
         onCancel={onCancel}
         modes={modes}
         configOptions={configOptions}
@@ -344,6 +358,7 @@ export const ChatInput = memo(function ChatInput({
         draftRestore={draftRestore}
         injectContent={injectContent}
         onInjectConsumed={onInjectConsumed}
+        conversationId={conversationId}
         placeholder={
           isWaitingForSubagents
             ? t("waitingForSubagents")

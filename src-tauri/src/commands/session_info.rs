@@ -126,7 +126,8 @@ impl SessionInfoAccess for DbSessionInfoLookup {
             created_at: Some(summary.created_at),
             updated_at: Some(summary.updated_at),
             parent_id: summary.parent_id,
-            is_delegation_child: summary.parent_id.is_some(),
+            is_delegation_child: summary.kind
+                == crate::db::entities::conversation::ConversationKind::Delegate,
             stats: None,
             messages: None,
             note: None,
@@ -142,10 +143,7 @@ impl SessionInfoAccess for DbSessionInfoLookup {
         // degrade to metadata-only with an explanatory note rather than failing the
         // whole tool call.
         let conn_owned = self.db.conn.clone();
-        let registry = self.registry.clone();
-        let parse = async move {
-            get_folder_conversation_core(&conn_owned, registry.as_ref(), session_id).await
-        };
+        let parse = async move { get_folder_conversation_core(&conn_owned, session_id).await };
         match bounded_parse(self.parse_limit.clone(), PARSE_TIMEOUT, parse).await {
             ParseSlot::Ready(Ok((detail, parsed_title))) => {
                 if info.title.is_none() {
@@ -427,7 +425,7 @@ pub async fn set_session_info_settings(
 ) -> Result<SessionInfoSettings, AppCommandError> {
     #[cfg(feature = "tauri-runtime")]
     {
-        let emitter = EventEmitter::Tauri(app);
+        let emitter = EventEmitter::from_app(&app);
         set_session_info_settings_core(&db.conn, &config, &emitter, settings).await
     }
     #[cfg(not(feature = "tauri-runtime"))]
@@ -445,6 +443,8 @@ mod tests {
 
     fn turn(role: TurnRole, blocks: Vec<ContentBlock>) -> MessageTurn {
         MessageTurn {
+            send_id: None,
+            extension_appended: Vec::new(),
             id: "t".into(),
             role,
             blocks,
@@ -452,13 +452,8 @@ mod tests {
             usage: None,
             duration_ms: None,
             model: None,
-            reasoning_effort: None,
             completed_at: None,
             agent_message_id: None,
-            outcome: None,
-            autonomous_origin: None,
-            generation_ms: None,
-            generation_tokens: None,
         }
     }
 

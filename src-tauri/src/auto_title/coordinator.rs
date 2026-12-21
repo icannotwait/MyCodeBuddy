@@ -64,6 +64,18 @@ fn register_live_coordinator(this: &Arc<AutoTitleCoordinator>) {
     }
 }
 
+/// Cancel the in-memory attempt for `conversation_id` when a coordinator is running.
+pub async fn cancel_live_conversation(conversation_id: i32) {
+    let Some(coord) = live_slot()
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().and_then(|weak| weak.upgrade()))
+    else {
+        return;
+    };
+    coord.cancel_conversation(conversation_id).await;
+}
+
 /// Wake the process-local title coordinator if one is running.
 pub fn notify_live_coordinator_ready() {
     let Some(coord) = live_slot()
@@ -74,6 +86,59 @@ pub fn notify_live_coordinator_ready() {
         return;
     };
     coord.notify_ready();
+}
+
+/// Apply completion sidecars carried beside `TurnComplete`.
+///
+/// `subscribe()` runs before the future is returned, matching the lifecycle
+/// subscriber, so a completion sent after this call is not dropped.
+pub fn title_completion_subscriber_task(
+    db: sea_orm::DatabaseConnection,
+    bus: Arc<crate::acp::InternalEventBus>,
+) -> impl std::future::Future<Output = ()> + Send + 'static {
+    use sea_orm::TransactionTrait;
+
+    let mut rx = bus.subscribe();
+    async move {
+        loop {
+            match rx.recv().await {
+                Ok(envelope) => {
+                    let crate::acp::types::AcpEvent::TurnComplete { stop_reason, .. } =
+                        &envelope.payload
+                    else {
+                        continue;
+                    };
+                    let Some(snapshot) = bus.take_completion(&envelope.connection_id, envelope.seq)
+                    else {
+                        continue;
+                    };
+                    let applied = async {
+                        let txn = db.begin().await?;
+                        crate::auto_title::apply_usable_completion(
+                            &txn,
+                            snapshot.as_ref(),
+                            stop_reason,
+                        )
+                        .await?;
+                        txn.commit().await?;
+                        Ok::<(), crate::db::error::DbError>(())
+                    }
+                    .await;
+                    match applied {
+                        Ok(()) => notify_live_coordinator_ready(),
+                        Err(error) => tracing::warn!(
+                            connection_id = %envelope.connection_id,
+                            conversation_id = snapshot.conversation_id,
+                            error = %error,
+                            "auto-title completion was not applied"
+                        ),
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }
 }
 
 /// Per-conversation active attempt registration (claim-scoped cancel).
@@ -1456,13 +1521,16 @@ mod tests {
         }
 
         async fn manual_rename(&self, conversation_id: i32, title: &str) {
-            let removed =
-                conversation_service::update_title(&self.db.conn, conversation_id, title.into())
-                    .await
-                    .expect("rename");
-            if removed {
-                self.coordinator.cancel_conversation(conversation_id).await;
-            }
+            conversation_service::update_title(&self.db.conn, conversation_id, title.into())
+                .await
+                .expect("rename");
+            // Production rename (`update_conversation_title_core`) retires the
+            // durable job and then cancels the in-flight attempt. `update_title`
+            // only locks the row.
+            let _ = auto_title_job::Entity::delete_by_id(conversation_id)
+                .exec(&self.db.conn)
+                .await;
+            self.coordinator.cancel_conversation(conversation_id).await;
         }
 
         async fn conversation_title(&self, conversation_id: i32) -> Option<String> {
@@ -1774,7 +1842,6 @@ mod tests {
         // Committed rename deletes the job before active registration.
         crate::commands::conversations::update_conversation_title_core(
             &fixture.db.conn,
-            fixture.coordinator.as_ref(),
             cid,
             "Manual".into(),
         )
@@ -1884,7 +1951,6 @@ mod tests {
         fixture.wait_for_runner_calls(1).await;
         crate::commands::conversations::update_conversation_title_core(
             &fixture.db.conn,
-            fixture.coordinator.as_ref(),
             cid,
             "Manual Win".into(),
         )
@@ -2086,13 +2152,9 @@ mod tests {
         seed_job(&fixture.db, cid, AutoTitleJobState::Ready, 0, 0, 1).await;
         fixture.coordinator.notify_ready();
         fixture.wait_for_runner_calls(1).await;
-        crate::commands::conversations::delete_conversation_core(
-            &fixture.db.conn,
-            fixture.coordinator.as_ref(),
-            cid,
-        )
-        .await
-        .expect("soft delete");
+        crate::commands::conversations::delete_conversation_core(&fixture.db.conn, cid)
+            .await
+            .expect("soft delete");
         timeout(TokioDuration::from_secs(2), async {
             loop {
                 if fixture.runner.attempt_was_cancelled(1).await {

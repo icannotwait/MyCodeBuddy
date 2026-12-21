@@ -66,7 +66,7 @@ pub async fn get_available_terminal_shells(
 ) -> Result<Json<AvailableTerminalShells>, AppCommandError> {
     let settings = settings_commands::load_system_terminal_settings(&state.db.conn).await?;
     Ok(Json(settings_commands::build_available_terminal_shells(
-        &settings,
+        settings.default_shell.as_deref(),
     )))
 }
 
@@ -135,6 +135,9 @@ pub async fn update_system_language_settings(
         LANGUAGE_SETTINGS_UPDATED_EVENT,
         settings.clone(),
     );
+    // The extensions' interface language: the model tool descriptions, and
+    // `locale/changed` to the running processes.
+    state.extensions.refresh_interface_locale().await;
 
     Ok(Json(settings))
 }

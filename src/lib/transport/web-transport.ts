@@ -237,6 +237,11 @@ export class WebTransport implements Transport {
     args?: Record<string, unknown>,
     options?: CallOptions
   ): Promise<T> {
+    // Cancelled before it was sent: nothing is sent.
+    const cancel = options?.signal
+    if (cancel?.aborted) {
+      throw cancel.reason ?? new DOMException("Aborted", "AbortError")
+    }
     const token = getToken()
     // Normalize an already-aborted caller signal before any network work so
     // the controller treats it as silent cancellation, not a timeout.
@@ -267,7 +272,10 @@ export class WebTransport implements Transport {
     if (callerSignal?.aborted) {
       window.clearTimeout(timeout)
       callerSignal.removeEventListener("abort", onCallerAbort)
-      throw new DOMException("The operation was aborted.", "AbortError")
+      throw (
+        callerSignal.reason ??
+        new DOMException("The operation was aborted.", "AbortError")
+      )
     }
 
     const headers: Record<string, string> = {
@@ -291,6 +299,12 @@ export class WebTransport implements Transport {
       if (err instanceof DOMException && err.name === "AbortError") {
         if (timedOut) {
           throw new Error("Request timed out")
+        }
+        if (callerSignal?.aborted) {
+          throw (
+            callerSignal.reason ??
+            new DOMException("The operation was aborted.", "AbortError")
+          )
         }
         throw new DOMException("The operation was aborted.", "AbortError")
       }

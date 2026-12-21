@@ -166,7 +166,7 @@ fn incarnation_for(lease: u64, index: u32) -> IncarnationId {
 /// balloon) shorter than this never pause a room. A longer stall revokes
 /// first; worst-case overspend per stall is one slice, bounded by
 /// `remaining_active_ms` and recorded as `cleanup_overrun`.
-pub const PREPAID_SLICE_MS: u64 = 10_000;
+pub use codeg_db_schema::db::roundtable_schema::PREPAID_SLICE_MS;
 
 /// Local execution permission. It expires without waiting for SQLite.
 pub struct ExecutionLease {

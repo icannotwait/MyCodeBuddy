@@ -9,7 +9,9 @@ import type { GrokSessionImageScopeValue } from "@/components/ai-elements/grok-s
 
 const mocks = vi.hoisted(() => ({
   isLocalDesktop: vi.fn(() => true),
+  openLocalFile: vi.fn(async () => {}),
   revealItemInDir: vi.fn(async () => {}),
+  getHomeDirectory: vi.fn(async () => "/home/me"),
   copyTextFromMenu: vi.fn(async () => true),
   toastSuccess: vi.fn(),
   toastError: vi.fn(),
@@ -30,6 +32,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/lib/platform", () => ({
   isLocalDesktop: mocks.isLocalDesktop,
+  openLocalFile: mocks.openLocalFile,
   revealItemInDir: mocks.revealItemInDir,
 }))
 
@@ -37,6 +40,7 @@ vi.mock("@/lib/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/api")>()
   return {
     ...actual,
+    getHomeDirectory: mocks.getHomeDirectory,
     isWorkspaceFileApiAvailable: mocks.isWorkspaceFileApiAvailable,
     downloadWorkspaceFile: mocks.downloadWorkspaceFile,
     resolveGrokSessionImage: mocks.resolveGrokSessionImage,
@@ -59,6 +63,7 @@ vi.mock("@/lib/utils", async (importOriginal) => {
   return { ...actual, copyTextFromMenu: mocks.copyTextFromMenu }
 })
 
+import { resetHomeDirCacheForTests } from "@/lib/file-open-target"
 import {
   FileReferenceActions,
   resolveFileReferenceTarget,
@@ -68,6 +73,7 @@ import {
   GrokConversationProvider,
   GrokSessionImageScope,
 } from "@/components/ai-elements/grok-session-image-context"
+import { MarkdownImageProvider } from "@/components/ai-elements/markdown-local-image"
 
 type MenuLayoutSnapshot = {
   target: string
@@ -150,10 +156,22 @@ function actionsTree(
 
 function renderActions(
   target: string,
-  scope: GrokSessionImageScopeValue | null = null,
+  scopeOrRoot: GrokSessionImageScopeValue | string | null = null,
   onMenuLayout?: (snapshot: MenuLayoutSnapshot) => void
 ) {
-  return render(actionsTree(target, scope, onMenuLayout))
+  const scope = typeof scopeOrRoot === "string" ? null : scopeOrRoot
+  const transcriptRoot =
+    typeof scopeOrRoot === "string" ? scopeOrRoot : undefined
+  const tree = actionsTree(target, scope, onMenuLayout)
+  return render(
+    transcriptRoot ? (
+      <MarkdownImageProvider rootPath={transcriptRoot}>
+        {tree}
+      </MarkdownImageProvider>
+    ) : (
+      tree
+    )
+  )
 }
 
 function deferred<T>() {
@@ -266,7 +284,12 @@ describe("systemFileManagerLabelKey", () => {
 describe("FileReferenceActions", () => {
   beforeEach(() => {
     mocks.isLocalDesktop.mockReturnValue(true)
+    mocks.openLocalFile.mockReset()
+    mocks.openLocalFile.mockResolvedValue(undefined)
     mocks.revealItemInDir.mockResolvedValue(undefined)
+    mocks.getHomeDirectory.mockReset()
+    mocks.getHomeDirectory.mockResolvedValue("/home/me")
+    resetHomeDirCacheForTests()
     mocks.copyTextFromMenu.mockResolvedValue(true)
     mocks.copyTextFromMenu.mockClear()
     mocks.revealItemInDir.mockClear()
@@ -325,6 +348,59 @@ describe("FileReferenceActions", () => {
     expect(mocks.ancestorContextMenu).not.toHaveBeenCalled()
   })
 
+  it.each([
+    ["file:///repo/src/app.ts#L10-25", "/repo/src/app.ts"],
+    ["./src/../notes/方案.md:12", "/repo/notes/方案.md"],
+    ["/F:/github/codeg/docs/方案.md#L10", "F:/github/codeg/docs/方案.md"],
+    ["file:///elsewhere/a.pdf", "/elsewhere/a.pdf"],
+  ])("opens %s with the default application", async (target, absolute) => {
+    renderActions(target)
+    openMenu()
+
+    fireEvent.click(item("Open with default app"))
+    await waitFor(() => {
+      expect(mocks.openLocalFile).toHaveBeenCalledWith(absolute)
+    })
+    expect(mocks.revealItemInDir).not.toHaveBeenCalled()
+  })
+
+  it("expands the home directory before opening with the default app", async () => {
+    renderActions("~/notes/方案.md:12")
+    openMenu()
+
+    fireEvent.click(item("Open with default app"))
+    await waitFor(() => {
+      expect(mocks.openLocalFile).toHaveBeenCalledWith("/home/me/notes/方案.md")
+    })
+  })
+
+  it("reports a default-application failure", async () => {
+    mocks.openLocalFile.mockRejectedValue(
+      new Error("No associated application")
+    )
+    renderActions("file:///repo/src/app.ts")
+    openMenu()
+
+    fireEvent.click(item("Open with default app"))
+    await waitFor(() => {
+      expect(mocks.toastError).toHaveBeenCalledWith(
+        "Failed to open local file",
+        { description: "No associated application" }
+      )
+    })
+  })
+
+  it("disables system opening when a relative path cannot be resolved", () => {
+    mocks.folderPath = undefined
+    renderActions("./src/app.ts")
+    openMenu()
+
+    expect(item("Open with default app")).toHaveAttribute("data-disabled")
+    expect(screen.getByRole("menuitem", { name: /^Open in/ })).toHaveAttribute(
+      "data-disabled"
+    )
+  })
+
   it("reveals the absolute path in the file manager", async () => {
     renderActions("file:///repo/src/app.ts#L10-25")
     openMenu()
@@ -333,6 +409,7 @@ describe("FileReferenceActions", () => {
     await waitFor(() => {
       expect(mocks.revealItemInDir).toHaveBeenCalledWith("/repo/src/app.ts")
     })
+    expect(mocks.openLocalFile).not.toHaveBeenCalled()
   })
 
   it("copies the relative and the absolute path", async () => {
@@ -372,12 +449,17 @@ describe("FileReferenceActions", () => {
     expect(item("Copy absolute path")).not.toHaveAttribute("data-disabled")
   })
 
-  it("hides the reveal row when the file manager is unreachable (web / remote)", () => {
+  /** In web / remote-desktop mode both system rows would be dead: the file is
+   * on a host this window cannot reach. */
+  it("hides the system rows when the file is on another host (web / remote)", () => {
     mocks.isLocalDesktop.mockReturnValue(false)
     renderActions("file:///repo/src/app.ts")
     openMenu()
 
     expect(screen.queryByRole("menuitem", { name: /^Open in/ })).toBeNull()
+    expect(
+      screen.queryByRole("menuitem", { name: "Open with default app" })
+    ).toBeNull()
     expect(item("Copy absolute path")).toBeInTheDocument()
   })
 
@@ -760,6 +842,44 @@ describe("FileReferenceActions", () => {
       )
     })
     expect(mocks.downloadWorkspaceFile).toHaveBeenCalledTimes(1)
+  })
+
+  it("resolves a relative path against the transcript's root, as a click opens it", async () => {
+    // An assistant's reply names files in its working directory, not in the
+    // folder active in the workspace (`/repo`).
+    renderActions("./notes/a.md", "/home/me/assistant")
+    openMenu()
+
+    fireEvent.click(item("Copy absolute path"))
+    await waitFor(() => {
+      expect(mocks.copyTextFromMenu).toHaveBeenCalledWith(
+        "/home/me/assistant/notes/a.md"
+      )
+    })
+
+    openMenu()
+    fireEvent.click(item("Download file"))
+    await waitFor(() => {
+      expect(mocks.downloadWorkspaceFile).toHaveBeenCalledWith(
+        "/home/me/assistant",
+        "notes/a.md",
+        "a.md"
+      )
+    })
+  })
+
+  it("keeps an absolute link into the active folder downloadable under another transcript root", async () => {
+    renderActions("file:///repo/src/app.ts", "/home/me/assistant")
+    openMenu()
+
+    fireEvent.click(item("Download file"))
+    await waitFor(() => {
+      expect(mocks.downloadWorkspaceFile).toHaveBeenCalledWith(
+        "/repo",
+        "src/app.ts",
+        "app.ts"
+      )
+    })
   })
 
   it("offers no relative path or download for a `../` file outside the folder", () => {

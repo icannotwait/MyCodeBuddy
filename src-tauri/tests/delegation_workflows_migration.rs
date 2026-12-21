@@ -33,7 +33,9 @@ fn sql(text: impl Into<String>) -> Statement {
 
 async fn open_db() -> DatabaseConnection {
     let db = Database::connect("sqlite::memory:").await.unwrap();
-    db.execute(sql("PRAGMA foreign_keys=ON;")).await.unwrap();
+    db.execute_raw(sql("PRAGMA foreign_keys=ON;"))
+        .await
+        .unwrap();
     db
 }
 
@@ -43,7 +45,7 @@ async fn migrate_all(db: &DatabaseConnection) {
 
 async fn table_names(db: &DatabaseConnection) -> Vec<String> {
     let rows = db
-        .query_all(sql("SELECT name FROM sqlite_master \
+        .query_all_raw(sql("SELECT name FROM sqlite_master \
              WHERE type='table' \
                AND name IN ( \
                  'delegation_workflows', \
@@ -62,7 +64,7 @@ async fn table_names(db: &DatabaseConnection) -> Vec<String> {
 
 async fn index_exists(db: &DatabaseConnection, name: &str) -> bool {
     let row = db
-        .query_one(sql(format!(
+        .query_one_raw(sql(format!(
             "SELECT name FROM sqlite_master WHERE type='index' AND name='{name}'"
         )))
         .await
@@ -71,14 +73,14 @@ async fn index_exists(db: &DatabaseConnection, name: &str) -> bool {
 }
 
 async fn seed_folder_and_parent(db: &DatabaseConnection) {
-    db.execute(sql(
+    db.execute_raw(sql(
         "INSERT INTO folder \
          (id,name,path,last_opened_at,created_at,updated_at,is_open,sort_order,color,kind) \
          VALUES (1,'repo','/tmp/wf-mig','2026-07-01','2026-07-01','2026-07-01',1,1,'inherit','regular')",
     ))
     .await
     .expect("seed folder");
-    db.execute(sql(
+    db.execute_raw(sql(
         "INSERT INTO conversation \
          (id,folder_id,agent_type,status,kind,message_count,title_locked,auto_title_finalized, \
           created_at,updated_at) \
@@ -90,7 +92,7 @@ async fn seed_folder_and_parent(db: &DatabaseConnection) {
 
 async fn count_table(db: &DatabaseConnection, table: &str) -> i64 {
     let row = db
-        .query_one(sql(format!("SELECT COUNT(*) AS c FROM {table}")))
+        .query_one_raw(sql(format!("SELECT COUNT(*) AS c FROM {table}")))
         .await
         .unwrap()
         .unwrap();
@@ -98,7 +100,7 @@ async fn count_table(db: &DatabaseConnection, table: &str) -> i64 {
 }
 
 async fn table_columns(db: &DatabaseConnection, table: &str) -> Vec<(String, Option<String>)> {
-    db.query_all(sql(format!("PRAGMA table_info({table})")))
+    db.query_all_raw(sql(format!("PRAGMA table_info({table})")))
         .await
         .unwrap()
         .into_iter()
@@ -149,7 +151,7 @@ async fn delete_workflow_cascades_to_child_tables() {
     migrate_all(&db).await;
     seed_folder_and_parent(&db).await;
 
-    db.execute(sql("INSERT INTO delegation_workflows ( \
+    db.execute_raw(sql("INSERT INTO delegation_workflows ( \
            workflow_id, parent_conversation_id, workflow_kind, schema_version, \
            active_manifest_revision, graph_revision, workflow_state, capability_version, \
            publication_token, supersedes_approved_revision, structural_revision, \
@@ -165,7 +167,7 @@ async fn delete_workflow_cascades_to_child_tables() {
         .await
         .expect("insert workflow header");
 
-    db.execute(sql(
+    db.execute_raw(sql(
         "INSERT INTO delegation_workflow_manifest_revisions ( \
            workflow_id, manifest_revision, manifest_state, document_json, document_digest, created_at \
          ) VALUES ( \
@@ -175,7 +177,7 @@ async fn delete_workflow_cascades_to_child_tables() {
     .await
     .expect("insert manifest revision");
 
-    db.execute(sql("INSERT INTO delegation_workflow_node_bindings ( \
+    db.execute_raw(sql("INSERT INTO delegation_workflow_node_bindings ( \
            workflow_id, node_id, work_unit_key, role, agent_type, profile_id, phase_id, \
            task_index, introduced_revision, retired_revision, is_observed, retained_observed, \
            cohort_frozen, node_outcome, created_at, updated_at \
@@ -187,7 +189,7 @@ async fn delete_workflow_cascades_to_child_tables() {
         .await
         .expect("insert node binding");
 
-    db.execute(sql("INSERT INTO delegation_workflow_gate_settlements ( \
+    db.execute_raw(sql("INSERT INTO delegation_workflow_gate_settlements ( \
            workflow_id, gate_id, gate_cycle, manifest_revision, outcome, \
            critical_count, important_count, minor_count, summary, \
            graph_revision_at_settle, created_at \
@@ -199,7 +201,7 @@ async fn delete_workflow_cascades_to_child_tables() {
         .await
         .expect("insert gate settlement");
 
-    db.execute(sql("INSERT INTO delegation_workflow_run_bindings ( \
+    db.execute_raw(sql("INSERT INTO delegation_workflow_run_bindings ( \
            task_id, workflow_id, node_id, gate_id, gate_cycle, manifest_revision, \
            artifact_digest, reviewed_task_id, reviewed_implementer_generation, \
            lineage_ordinal, summary_validated, created_at, updated_at \
@@ -229,7 +231,7 @@ async fn delete_workflow_cascades_to_child_tables() {
         1
     );
 
-    db.execute(sql(
+    db.execute_raw(sql(
         "DELETE FROM delegation_workflows WHERE workflow_id = 'wf-1'",
     ))
     .await
@@ -266,7 +268,7 @@ async fn manifest_v2_migration_preserves_freeze_and_adds_plan_evidence() {
         .unwrap();
     seed_folder_and_parent(&db).await;
 
-    db.execute(sql("INSERT INTO delegation_workflows ( \
+    db.execute_raw(sql("INSERT INTO delegation_workflows ( \
            workflow_id, parent_conversation_id, workflow_kind, schema_version, \
            active_manifest_revision, graph_revision, workflow_state, capability_version, \
            publication_token, created_at, updated_at \
@@ -277,7 +279,7 @@ async fn manifest_v2_migration_preserves_freeze_and_adds_plan_evidence() {
          )"))
         .await
         .unwrap();
-    db.execute(sql("INSERT INTO delegation_workflow_node_bindings ( \
+    db.execute_raw(sql("INSERT INTO delegation_workflow_node_bindings ( \
            workflow_id, node_id, work_unit_key, role, agent_type, phase_id, \
            introduced_revision, is_observed, retained_observed, pair_frozen, \
            created_at, updated_at \
@@ -288,7 +290,7 @@ async fn manifest_v2_migration_preserves_freeze_and_adds_plan_evidence() {
          )"))
         .await
         .unwrap();
-    db.execute(sql("INSERT INTO delegation_workflow_gate_settlements ( \
+    db.execute_raw(sql("INSERT INTO delegation_workflow_gate_settlements ( \
            workflow_id, gate_id, gate_cycle, manifest_revision, structural_revision, \
            content_fingerprint, outcome, critical_count, important_count, minor_count, \
            summary, graph_revision_at_settle, created_at \
@@ -309,7 +311,7 @@ async fn manifest_v2_migration_preserves_freeze_and_adds_plan_evidence() {
         .iter()
         .any(|(name, _)| name == "pair_frozen"));
     let row = db
-        .query_one(sql(
+        .query_one_raw(sql(
             "SELECT cohort_frozen FROM delegation_workflow_node_bindings \
              WHERE workflow_id = 'wf-v2-migration' AND node_id = 'task-1-impl'",
         ))
@@ -341,16 +343,16 @@ async fn manifest_v2_migration_preserves_freeze_and_adds_plan_evidence() {
         assert_eq!(actual.1.as_deref(), default, "default for {name}");
     }
 
-    let row =
-        db.query_one(sql("SELECT review_scope, revision_kind, scope_reason, \
+    let row = db
+        .query_one_raw(sql("SELECT review_scope, revision_kind, scope_reason, \
                     required_reviewer_node_ids_json, covered_author_task_id, \
                     covered_plan_digest, finding_ledger_json, net_improvement, \
                     stagnation_count, rewrite_used, next_action, report_files_json \
              FROM delegation_workflow_gate_settlements \
              WHERE workflow_id = 'wf-v2-migration' AND gate_id = 'design_gate'"))
-            .await
-            .unwrap()
-            .unwrap();
+        .await
+        .unwrap()
+        .unwrap();
     for name in [
         "review_scope",
         "revision_kind",
@@ -378,7 +380,7 @@ async fn manifest_v2_migration_preserves_freeze_and_adds_plan_evidence() {
     ];
     for (index, (column, invalid_value)) in invalid_check_values.into_iter().enumerate() {
         let update = db
-            .execute(sql(format!(
+            .execute_raw(sql(format!(
                 "UPDATE delegation_workflow_gate_settlements \
                  SET {column} = {invalid_value} \
                  WHERE workflow_id = 'wf-v2-migration' AND gate_id = 'design_gate'"
@@ -391,7 +393,7 @@ async fn manifest_v2_migration_preserves_freeze_and_adds_plan_evidence() {
         );
 
         let insert = db
-            .execute(sql(format!(
+            .execute_raw(sql(format!(
                 "INSERT INTO delegation_workflow_gate_settlements ( \
                    workflow_id, gate_id, gate_cycle, manifest_revision, structural_revision, \
                    content_fingerprint, outcome, critical_count, important_count, minor_count, \
@@ -427,7 +429,7 @@ async fn unique_parent_kind_and_publication_token() {
     migrate_all(&db).await;
     seed_folder_and_parent(&db).await;
 
-    db.execute(sql("INSERT INTO delegation_workflows ( \
+    db.execute_raw(sql("INSERT INTO delegation_workflows ( \
            workflow_id, parent_conversation_id, workflow_kind, schema_version, \
            active_manifest_revision, graph_revision, workflow_state, capability_version, \
            publication_token, completion_protocol_version, completion_protocol_mode, \
@@ -442,7 +444,7 @@ async fn unique_parent_kind_and_publication_token() {
         .expect("first workflow");
 
     let dup_kind = db
-        .execute(sql("INSERT INTO delegation_workflows ( \
+        .execute_raw(sql("INSERT INTO delegation_workflows ( \
                workflow_id, parent_conversation_id, workflow_kind, schema_version, \
                active_manifest_revision, graph_revision, workflow_state, capability_version, \
                publication_token, completion_protocol_version, completion_protocol_mode, \
@@ -460,7 +462,7 @@ async fn unique_parent_kind_and_publication_token() {
     );
 
     let dup_token = db
-        .execute(sql("INSERT INTO delegation_workflows ( \
+        .execute_raw(sql("INSERT INTO delegation_workflows ( \
                workflow_id, parent_conversation_id, workflow_kind, schema_version, \
                active_manifest_revision, graph_revision, workflow_state, capability_version, \
                publication_token, completion_protocol_version, completion_protocol_mode, \

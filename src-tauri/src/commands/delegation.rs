@@ -103,25 +103,7 @@ fn default_stalled_after_seconds() -> u32 {
 #[derive(Clone)]
 pub struct DelegationSocketPath(pub PathBuf);
 
-/// Live subset of delegation settings consumed by route resolution and the
-/// soft-watchdog supervisor. Updated only after a successful DB commit (or a
-/// single clamped load at startup) so consumers never see a half-applied write.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DelegationRuntimeSnapshot {
-    pub enabled: bool,
-    pub route_policy: DelegationRoutePolicy,
-    pub stalled_after_seconds: u32,
-}
-
-impl Default for DelegationRuntimeSnapshot {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            route_policy: default_route_policy(),
-            stalled_after_seconds: DEFAULT_STALLED_AFTER_SECONDS,
-        }
-    }
-}
+pub use crate::acp::delegation::route::DelegationRuntimeSnapshot;
 
 /// Shared watch-backed handle for [`DelegationRuntimeSnapshot`]. Cloned into
 /// `AppState` and managed Tauri state so desktop/server/test paths share one
@@ -352,8 +334,6 @@ pub async fn apply_persisted_config(
     let settings = load_delegation_settings(conn).await;
     runtime.set(settings.to_runtime_snapshot());
     let mut config = settings.into_broker_config();
-    // Preserve currently-live profiles unless a replacement loads cleanly.
-    config.profiles = broker.config_snapshot().await.profiles;
     match load_delegation_profiles(conn).await {
         Ok(document) => {
             config.profiles = document
@@ -363,7 +343,12 @@ pub async fn apply_persisted_config(
                 .collect();
         }
         Err(error) => {
-            eprintln!("[Delegation] failed to load profiles; keeping live map: {error}");
+            tracing::warn!(
+                target: "codeg_lib::commands::delegation",
+                error = %error,
+                "delegation profile load failed; keeping the live profile map"
+            );
+            config.profiles = broker.config_snapshot().await.profiles;
         }
     }
     broker.set_config(config).await;
@@ -503,14 +488,14 @@ async fn advance_catalog_revision_in_txn(
             .do_nothing()
             .to_owned(),
     )
-    .do_nothing()
+    .try_insert()
     .exec(txn)
     .await
     .map_err(|error| AppCommandError::from(DbError::from(error)))?;
 
     let updated_at = now.to_rfc3339();
     let result = txn
-        .execute(Statement::from_sql_and_values(
+        .execute_raw(Statement::from_sql_and_values(
             DbBackend::Sqlite,
             r#"
 UPDATE app_metadata
@@ -898,6 +883,7 @@ fn delegation_run_snapshot_from_row(row: delegation_task_run::Model) -> Delegati
 /// Load every immutable run owned by a parent conversation in generation
 /// order. Historical transcript reconstruction uses this one query to bind
 /// each delegation ToolUse to its exact durable round.
+#[allow(dead_code)]
 pub(crate) async fn list_delegation_run_snapshots_core(
     conn: &DatabaseConnection,
     parent_conversation_id: i32,
@@ -993,7 +979,7 @@ pub async fn set_delegation_settings(
             settings,
         )
         .await?;
-        let emitter = EventEmitter::Tauri(app);
+        let emitter = EventEmitter::from_app(&app);
         emit_event(
             &emitter,
             DELEGATION_PROFILE_CATALOG_CHANGED_EVENT,
@@ -1048,7 +1034,7 @@ pub async fn set_delegation_profiles(
     {
         let mutation = set_delegation_profiles_core(&db.conn, broker.inner(), document).await?;
         emit_event(
-            &EventEmitter::Tauri(app),
+            &EventEmitter::from_app(&app),
             DELEGATION_PROFILE_CATALOG_CHANGED_EVENT,
             mutation.catalog,
         );
@@ -1083,7 +1069,7 @@ pub async fn set_delegation_bundle(
             bundle,
         )
         .await?;
-        let emitter = EventEmitter::Tauri(app);
+        let emitter = EventEmitter::from_app(&app);
         emit_event(
             &emitter,
             DELEGATION_PROFILE_CATALOG_CHANGED_EVENT,

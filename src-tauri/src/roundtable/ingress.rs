@@ -110,6 +110,7 @@ fn classify(event: &AcpEvent) -> IngressKind {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn is_roundtable_purpose(purpose: ConnectionPurpose) -> bool {
     purpose == ConnectionPurpose::Roundtable
 }
@@ -121,6 +122,18 @@ pub(crate) fn route_attribution(connection_id: &str) -> Option<(Fence, u64)> {
         .map(|route| (route.fence.clone(), route.turn_generation))
 }
 
+fn divert_roundtable_event(
+    connection_id: &str,
+    turn_generation: Option<u64>,
+    event: crate::acp::AcpEvent,
+) {
+    let _ = deliver_private(PrivateRawEmit {
+        connection_id: connection_id.to_string(),
+        turn_generation,
+        event,
+    });
+}
+
 /// Bind one incarnation's ordered ACP ingress. Replacing a connection keeps
 /// the incarnation's existing sequence.
 pub fn bind_private_ingress(
@@ -129,6 +142,7 @@ pub fn bind_private_ingress(
     fence: Fence,
     turn_generation: u64,
 ) {
+    crate::acp::emit::install_roundtable_divert(divert_roundtable_event);
     let mut routes = routes().lock().unwrap_or_else(|err| err.into_inner());
     routes.insert(
         connection_id.into(),
@@ -171,6 +185,7 @@ pub(crate) fn deliver_private(raw: PrivateRawEmit) -> RtResult<()> {
 }
 
 /// `None` means the event was taken by the private sink and must not be published.
+#[allow(dead_code)]
 pub(crate) async fn divert_if_roundtable(
     state: &Arc<tokio::sync::RwLock<crate::acp::SessionState>>,
     event: AcpEvent,
@@ -190,12 +205,14 @@ pub(crate) async fn divert_if_roundtable(
     None
 }
 
+#[allow(dead_code)]
 pub(crate) async fn is_roundtable_session(
     state: &Arc<tokio::sync::RwLock<crate::acp::SessionState>>,
 ) -> bool {
     is_roundtable_purpose(state.read().await.purpose)
 }
 
+#[allow(dead_code)]
 pub(crate) async fn deliver_from_state(
     state: &Arc<tokio::sync::RwLock<crate::acp::SessionState>>,
     event: AcpEvent,

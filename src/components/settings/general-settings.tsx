@@ -48,6 +48,7 @@ import { DesktopNotificationSettingsSection } from "@/components/settings/deskto
 import { MentionPanelSettingsSection } from "@/components/settings/mention-panel-settings"
 import { NotificationSoundSettingsSection } from "@/components/settings/notification-sound-settings"
 import { WindowAttentionSettingsSection } from "@/components/settings/window-attention-settings"
+import { ExperimentalSettingsSection } from "@/components/extensions/experimental-settings-section"
 
 const TERMINAL_SHELL_OPTION_SYSTEM = "system"
 const TERMINAL_SHELL_OPTION_CUSTOM = "custom"
@@ -179,6 +180,7 @@ export function GeneralSettings() {
   }, [renderingSettingsLoadable])
 
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- initial settings fetch
     loadSettings().catch((err) => {
       console.error("[Settings] load general settings failed:", err)
     })
@@ -531,6 +533,9 @@ export function GeneralSettings() {
         <WindowAttentionSettingsSection />
 
         <NotificationSoundSettingsSection />
+
+        {/* Last on the page: features still settling. */}
+        <ExperimentalSettingsSection />
       </div>
     </ScrollArea>
   )

@@ -829,13 +829,13 @@ async fn product_create_selected_files_freezes_only_registered_workspace_evidenc
     std::fs::create_dir(&workspace).unwrap();
     std::fs::write(workspace.join("selected.txt"), "approved bytes\n").unwrap();
     std::fs::write(workspace.join("private.txt"), "never selected").unwrap();
-    conn.execute(Statement::from_string(
+    conn.execute_raw(Statement::from_string(
         DbBackend::Sqlite,
         "CREATE TABLE folder(id INTEGER PRIMARY KEY,path TEXT,deleted_at TEXT,kind TEXT)",
     ))
     .await
     .unwrap();
-    conn.execute(Statement::from_sql_and_values(
+    conn.execute_raw(Statement::from_sql_and_values(
         DbBackend::Sqlite,
         "INSERT INTO folder(id,path,kind) VALUES(7,?,'regular')",
         vec![workspace.to_string_lossy().to_string().into()],
@@ -1071,7 +1071,7 @@ async fn product_resume_rejects_changed_recipient_or_certificate_after_confirmat
         )
         .await
         .unwrap();
-    conn.execute(Statement::from_string(
+    conn.execute_raw(Statement::from_string(
         DbBackend::Sqlite,
         "UPDATE rt_rooms SET status='paused'",
     ))
@@ -1227,20 +1227,20 @@ async fn product_failed_create_retains_objects_and_respects_remaining_storage_qu
     let workspace = dir.path().canonicalize().unwrap().join("workspace");
     std::fs::create_dir(&workspace).unwrap();
     std::fs::write(workspace.join("selected.txt"), "retained after DB rollback").unwrap();
-    conn.execute(Statement::from_string(
+    conn.execute_raw(Statement::from_string(
         DbBackend::Sqlite,
         "CREATE TABLE folder(id INTEGER PRIMARY KEY,path TEXT,deleted_at TEXT,kind TEXT)",
     ))
     .await
     .unwrap();
-    conn.execute(Statement::from_sql_and_values(
+    conn.execute_raw(Statement::from_sql_and_values(
         DbBackend::Sqlite,
         "INSERT INTO folder(id,path,kind) VALUES(7,?,'regular')",
         vec![workspace.to_string_lossy().to_string().into()],
     ))
     .await
     .unwrap();
-    conn.execute(Statement::from_string(DbBackend::Sqlite,"CREATE TRIGGER fail_room BEFORE INSERT ON rt_rooms BEGIN SELECT RAISE(ABORT,'fixture failure'); END")).await.unwrap();
+    conn.execute_raw(Statement::from_string(DbBackend::Sqlite,"CREATE TRIGGER fail_room BEFORE INSERT ON rt_rooms BEGIN SELECT RAISE(ABORT,'fixture failure'); END")).await.unwrap();
     let service = RoundtableService::open(
         ServiceConfig {
             data_dir: dir.path().into(),
@@ -1277,7 +1277,7 @@ async fn product_failed_create_retains_objects_and_respects_remaining_storage_qu
         std::fs::read(&retained[0]).unwrap(),
         b"retained after DB rollback"
     );
-    conn.execute(Statement::from_string(
+    conn.execute_raw(Statement::from_string(
         DbBackend::Sqlite,
         "DROP TRIGGER fail_room",
     ))

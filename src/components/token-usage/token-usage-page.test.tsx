@@ -1,14 +1,19 @@
 import { render, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { NextIntlClientProvider } from "next-intl"
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { act } from "react"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import en from "@/i18n/messages/en.json"
-import type { TokenUsageReport } from "@/lib/types"
+import type { OpenCodeCatalogProvider, TokenUsageReport } from "@/lib/types"
 import { TokenUsagePage } from "./token-usage-page"
 
 const h = vi.hoisted(() => ({
   report: vi.fn(),
   facets: vi.fn(),
+  sync: vi.fn(),
+  catalog: [] as OpenCodeCatalogProvider[],
+  staleConversations: 0,
+  handlers: new Map<string, (payload: unknown) => void>(),
   agents: [] as { agent_type: string; name: string; enabled: boolean }[],
 }))
 
@@ -18,18 +23,25 @@ vi.mock("@/lib/api", () => ({
   tokenUsageStatus: async () => ({
     total_conversations: 3,
     synced_conversations: 3,
-    stale_conversations: 0,
+    stale_conversations: h.staleConversations,
     fact_rows: 1,
     last_synced_at: null,
     running: false,
   }),
-  tokenUsageSync: vi.fn(),
-  opencodeProviderCatalog: async () => [],
+  tokenUsageSync: h.sync,
+  opencodeProviderCatalog: async () => h.catalog,
 }))
 vi.mock("@/hooks/use-acp-agents", () => ({
   useAcpAgents: () => ({ agents: h.agents, fresh: true, refresh: vi.fn() }),
 }))
-vi.mock("@/lib/platform", () => ({ subscribe: async () => () => {} }))
+vi.mock("@/lib/platform", () => ({
+  subscribe: async (event: string, handler: (payload: unknown) => void) => {
+    h.handlers.set(event, handler)
+    return () => {
+      if (h.handlers.get(event) === handler) h.handlers.delete(event)
+    }
+  },
+}))
 vi.mock("./charts", async () => ({
   ...(await vi.importActual<typeof import("./charts")>("./charts")),
   ActivityHeatmap: () => null,
@@ -203,5 +215,206 @@ describe("Token Usage agent filter", () => {
         expect.objectContaining({ agentTypes: ["custom:claude-code-3"] })
       )
     )
+  })
+})
+
+describe("Token Usage time range", () => {
+  const syncResult = { scanned: 1, synced: 1, skipped: 0, failed: 0, lost: 0 }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    h.handlers.clear()
+    h.agents = []
+    h.staleConversations = 0
+    h.report.mockResolvedValue(report)
+    h.facets.mockResolvedValue({
+      folders: [],
+      agents: [],
+      models: [],
+      data_start: null,
+      data_end: null,
+    })
+    // Only the clock is faked — timers stay real so testing-library's
+    // polling and the mocked promises run normally.
+    vi.useFakeTimers({ toFake: ["Date"] })
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it("opens on the last 24 hours, charted by the hour", async () => {
+    vi.setSystemTime(new Date(2026, 7, 3, 13, 20))
+    render(page())
+    await waitFor(() =>
+      expect(h.report).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          start: new Date(2026, 7, 2, 14).toISOString(),
+          end: new Date(2026, 7, 3, 14).toISOString(),
+          bucket: "hour",
+        })
+      )
+    )
+  })
+
+  it("keeps the advanced window when a sync finishes after the hour rolls", async () => {
+    // A sync broadcast that lands past the hour must move the window — and the
+    // sync command resolving afterwards must not pull it back.
+    h.staleConversations = 1
+    let finishSync!: (r: typeof syncResult) => void
+    h.sync.mockImplementation(
+      () => new Promise((resolve) => (finishSync = resolve))
+    )
+    vi.setSystemTime(new Date(2026, 7, 3, 13, 59))
+    render(page())
+    // The page auto-syncs because the status reports stale conversations.
+    await waitFor(() => expect(h.sync).toHaveBeenCalledTimes(1))
+    await waitFor(() =>
+      expect(h.handlers.has("token-usage-sync://progress")).toBe(true)
+    )
+
+    vi.setSystemTime(new Date(2026, 7, 3, 14, 1))
+    act(() => {
+      h.handlers.get("token-usage-sync://progress")!({
+        done: 1,
+        total: 1,
+        current_title: null,
+        result: syncResult,
+      })
+    })
+    const advanced = expect.objectContaining({
+      end: new Date(2026, 7, 3, 15).toISOString(),
+    })
+    await waitFor(() => expect(h.report).toHaveBeenLastCalledWith(advanced))
+
+    await act(async () => {
+      finishSync(syncResult)
+    })
+    await waitFor(() => expect(h.sync).toHaveBeenCalledTimes(1))
+    // Every request issued after the clock moved targets the new window.
+    const calls: string[] = h.report.mock.calls.map((c) => c[0].end)
+    const last = calls[calls.length - 1]
+    expect(last).toBe(new Date(2026, 7, 3, 15).toISOString())
+    expect(calls).not.toContain(undefined)
+    const afterAdvance = calls.slice(
+      calls.indexOf(new Date(2026, 7, 3, 15).toISOString())
+    )
+    expect(afterAdvance.every((e) => e === last)).toBe(true)
+  })
+})
+
+describe("Token Usage API list estimate", () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    h.handlers.clear()
+    h.staleConversations = 0
+    h.agents = [
+      { agent_type: "antigravity", name: "Antigravity", enabled: true },
+    ]
+    h.catalog = [
+      {
+        id: "google",
+        name: "Google",
+        npm: null,
+        env: [],
+        doc: null,
+        auth_kind: "api",
+        models: [
+          {
+            id: "gemini-4-neon",
+            name: "Gemini 4 Neon",
+            reasoning: true,
+            tool_call: true,
+            context: 1_000_000,
+            cost_in: 3,
+            cost_out: 15,
+            cost_cache_read: 0.15,
+            cost_cache_write: null,
+          },
+        ],
+      },
+      {
+        id: "anthropic",
+        name: "Anthropic",
+        npm: null,
+        env: [],
+        doc: null,
+        auth_kind: "api",
+        models: [
+          {
+            id: "claude-opus-5-5",
+            name: "Claude Opus 5.5",
+            reasoning: true,
+            tool_call: true,
+            context: 1_000_000,
+            cost_in: 4,
+            cost_out: 20,
+            cost_cache_read: 0.2,
+            cost_cache_write: 5,
+          },
+        ],
+      },
+    ]
+    h.facets.mockResolvedValue({
+      folders: [],
+      agents: ["antigravity"],
+      models: ["gemini-4-neon-xhigh", "claude-opus-5-5-medium"],
+      data_start: null,
+      data_end: null,
+    })
+    h.report.mockResolvedValue({
+      ...report,
+      totals: {
+        ...report.totals,
+        input_tokens: 2_000_000,
+        output_tokens: 200_000,
+        cache_creation_tokens: 0,
+        cache_read_tokens: 10_000_000,
+        total_tokens: 12_200_000,
+        conversation_count: 2,
+      },
+      by_model: [
+        {
+          key: "gemini-4-neon-xhigh",
+          label: "gemini-4-neon-xhigh",
+          input_tokens: 1_000_000,
+          output_tokens: 100_000,
+          cache_creation_tokens: 0,
+          cache_read_tokens: 10_000_000,
+          total_tokens: 11_100_000,
+          turn_count: 5,
+          conversation_count: 1,
+        },
+        {
+          key: "claude-opus-5-5-medium",
+          label: "claude-opus-5-5-medium",
+          input_tokens: 1_000_000,
+          output_tokens: 100_000,
+          cache_creation_tokens: 0,
+          cache_read_tokens: 0,
+          total_tokens: 1_100_000,
+          turn_count: 2,
+          conversation_count: 1,
+        },
+      ],
+    })
+  })
+
+  afterEach(() => {
+    h.catalog = []
+  })
+
+  it("prices Antigravity effort-suffixed models in both hero and breakdown", async () => {
+    const user = userEvent.setup()
+    render(page())
+    // gemini-4-neon: $3 + $1.50 + $1.50 = $6.00; claude-opus-5-5: $4 + $2 = $6.00 -> $12.00 total
+    expect(await screen.findByText("≈ $12.00 API list")).toBeInTheDocument()
+
+    await user.click(
+      screen.getByRole("button", { name: en.TokenUsage.byModelTitle })
+    )
+    expect(screen.getByText("gemini-4-neon-xhigh")).toBeInTheDocument()
+    expect(screen.getByText("claude-opus-5-5-medium")).toBeInTheDocument()
+    expect(screen.getAllByText(/≈ \$6\.00 API list/)).toHaveLength(2)
   })
 })

@@ -5,7 +5,6 @@ import { createRef, useState } from "react"
 import { describe, expect, it, vi } from "vitest"
 
 import enMessages from "@/i18n/messages/en.json"
-import type { ReferenceSearch } from "@/components/chat/composer/suggestion/types"
 import type {
   AgentSkillItem,
   AgentType,
@@ -55,6 +54,8 @@ vi.mock("@/hooks/use-built-in-science", () => ({ useBuiltInScience: () => [] }))
 vi.mock("@/hooks/use-enabled-skill-ids", () => ({
   useEnabledSkillIds: () => ({
     enabledIds: new Set<string>(),
+    providers: new Map(),
+    providersKnown: true,
     ready: true,
     supported: true,
   }),

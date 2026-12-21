@@ -27,7 +27,8 @@ pub use title_settings::{
 };
 
 pub use coordinator::{
-    build_production_coordinator, notify_live_coordinator_ready, AutoTitleCoordinator,
+    build_production_coordinator, cancel_live_conversation, notify_live_coordinator_ready,
+    title_completion_subscriber_task, AutoTitleCoordinator,
 };
 pub use internal_sessions::{
     InternalAgentSessionRegistry, InternalSessionFilter, InternalSessionPurpose,

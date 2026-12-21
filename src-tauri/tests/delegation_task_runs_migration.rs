@@ -14,7 +14,9 @@ fn sql(text: impl Into<String>) -> Statement {
 
 async fn open_db() -> DatabaseConnection {
     let db = Database::connect("sqlite::memory:").await.unwrap();
-    db.execute(sql("PRAGMA foreign_keys=ON;")).await.unwrap();
+    db.execute_raw(sql("PRAGMA foreign_keys=ON;"))
+        .await
+        .unwrap();
     db
 }
 
@@ -34,7 +36,7 @@ async fn migrate_rest(db: &DatabaseConnection) {
 }
 
 async fn seed_folder(db: &DatabaseConnection, id: i32, path: &str) {
-    db.execute(sql(format!(
+    db.execute_raw(sql(format!(
         "INSERT INTO folder \
          (id,name,path,last_opened_at,created_at,updated_at,is_open,sort_order,color,kind) \
          VALUES ({id},'repo','{path}','2026-07-01','2026-07-01','2026-07-01',1,1,'inherit','regular')"
@@ -49,7 +51,7 @@ async fn seed_parent(db: &DatabaseConnection, id: i32, folder_id: i32, deleted_a
         Some(ts) => format!("'{ts}'"),
         None => "NULL".to_string(),
     };
-    db.execute(sql(format!(
+    db.execute_raw(sql(format!(
         "INSERT INTO conversation \
          (id,folder_id,agent_type,status,kind,message_count,title_locked,auto_title_finalized, \
           created_at,updated_at,deleted_at) \
@@ -106,7 +108,7 @@ async fn seed_delegate(db: &DatabaseConnection, s: DelegateSeed) {
         Some(v) => format!("'{v}'"),
         None => "NULL".to_string(),
     };
-    db.execute(sql(format!(
+    db.execute_raw(sql(format!(
         "INSERT INTO conversation \
          (id,folder_id,agent_type,status,kind,message_count,title_locked,auto_title_finalized, \
           created_at,updated_at,deleted_at,parent_id,parent_tool_use_id,delegation_call_id, \
@@ -135,7 +137,7 @@ async fn seed_delegate(db: &DatabaseConnection, s: DelegateSeed) {
 
 async fn run_count(db: &DatabaseConnection) -> i64 {
     let row = db
-        .query_one(sql("SELECT COUNT(*) AS c FROM delegation_task_runs"))
+        .query_one_raw(sql("SELECT COUNT(*) AS c FROM delegation_task_runs"))
         .await
         .unwrap()
         .unwrap();
@@ -143,7 +145,7 @@ async fn run_count(db: &DatabaseConnection) -> i64 {
 }
 
 async fn load_run(db: &DatabaseConnection, task_id: &str) -> Option<sea_orm::QueryResult> {
-    db.query_one(sql(format!(
+    db.query_one_raw(sql(format!(
         "SELECT * FROM delegation_task_runs WHERE task_id = '{task_id}'"
     )))
     .await
@@ -154,7 +156,7 @@ async fn load_run_for_child(
     db: &DatabaseConnection,
     child_id: i32,
 ) -> Option<sea_orm::QueryResult> {
-    db.query_one(sql(format!(
+    db.query_one_raw(sql(format!(
         "SELECT * FROM delegation_task_runs WHERE child_conversation_id = {child_id}"
     )))
     .await
@@ -215,7 +217,7 @@ async fn task_id_equals_delegation_call_id_for_gen1() {
     assert_eq!(col_str(&run, "agent_type").as_deref(), Some("codex"));
 
     let gen = db
-        .query_one(sql(
+        .query_one_raw(sql(
             "SELECT delegation_run_generation AS g FROM conversation WHERE id = 10",
         ))
         .await
@@ -281,7 +283,7 @@ async fn duplicate_call_id_keeps_newest_non_deleted_only() {
     assert!(load_run_for_child(&db, 11).await.is_none());
 
     let loser_gen = db
-        .query_one(sql(
+        .query_one_raw(sql(
             "SELECT delegation_run_generation AS g FROM conversation WHERE id = 11",
         ))
         .await
@@ -978,7 +980,7 @@ async fn blank_delegation_call_id_is_skipped_like_null() {
 
     for child_id in [96i32, 97, 98] {
         let gen = db
-            .query_one(sql(format!(
+            .query_one_raw(sql(format!(
                 "SELECT delegation_run_generation AS g FROM conversation WHERE id = {child_id}"
             )))
             .await
@@ -1041,7 +1043,7 @@ async fn creates_budget_tables_and_required_indexes() {
 
     // conversation column present
     let cols = db
-        .query_all(sql("PRAGMA table_info(conversation)"))
+        .query_all_raw(sql("PRAGMA table_info(conversation)"))
         .await
         .unwrap();
     let names: Vec<String> = cols
@@ -1058,17 +1060,17 @@ async fn creates_budget_tables_and_required_indexes() {
     seed_parent(&db, 1, 1, None).await;
 
     // Tables exist and accept inserts.
-    db.execute(sql("INSERT INTO delegation_lineage_budgets \
+    db.execute_raw(sql("INSERT INTO delegation_lineage_budgets \
          (lineage_root_task_id, unexpected_continue_count, replacement_count) \
          VALUES ('root-1', 0, 0)"))
         .await
         .expect("lineage budget insert");
-    db.execute(sql("INSERT INTO delegation_work_unit_budgets \
+    db.execute_raw(sql("INSERT INTO delegation_work_unit_budgets \
          (parent_conversation_id, work_unit_key, unexpected_continue_count, replacement_count) \
          VALUES (1, 'wu-1', 0, 0)"))
         .await
         .expect("work-unit budget insert");
-    db.execute(sql(
+    db.execute_raw(sql(
         "INSERT INTO conversation \
          (id,folder_id,agent_type,status,kind,message_count,title_locked,auto_title_finalized, \
           created_at,updated_at) \
@@ -1076,7 +1078,7 @@ async fn creates_budget_tables_and_required_indexes() {
     ))
     .await
     .unwrap();
-    db.execute(sql(
+    db.execute_raw(sql(
         "INSERT INTO conversation \
          (id,folder_id,agent_type,status,kind,message_count,title_locked,auto_title_finalized, \
           created_at,updated_at,parent_id) \
@@ -1095,11 +1097,11 @@ async fn creates_budget_tables_and_required_indexes() {
                      'normal_revision','{task_id}',0,'{status}','2026-07-18','2026-07-18','2026-07-18')"
         ))
     };
-    db.execute(insert_run("idx-run-1", "running", 1))
+    db.execute_raw(insert_run("idx-run-1", "running", 1))
         .await
         .unwrap();
     assert!(
-        db.execute(insert_run("idx-run-2", "reserving", 2))
+        db.execute_raw(insert_run("idx-run-2", "reserving", 2))
             .await
             .is_err(),
         "partial unique: one non-terminal run per child"

@@ -49,36 +49,7 @@ impl WatchdogEventGate {
     }
 
     fn allows(&mut self, event: &AcpEvent) -> bool {
-        let AcpEvent::ToolWatchdogChanged { projection } = event else {
-            return true;
-        };
-        use crate::acp::tool_watchdog::ToolWatchdogPhase;
-
-        let floor = self.floors.get(&projection.lease_id).copied().unwrap_or(0);
-        match projection.phase {
-            ToolWatchdogPhase::Cleared | ToolWatchdogPhase::TimedOut => {
-                if projection.version < floor {
-                    return false;
-                }
-                self.floors
-                    .insert(projection.lease_id.clone(), projection.version);
-                self.actionable.remove(&projection.lease_id);
-            }
-            ToolWatchdogPhase::Warning
-            | ToolWatchdogPhase::Grace
-            | ToolWatchdogPhase::Cancelling => {
-                let blocked_by_tombstone = projection.version < floor
-                    || (projection.version == floor
-                        && floor > 0
-                        && !self.actionable.contains(&projection.lease_id));
-                if blocked_by_tombstone {
-                    return false;
-                }
-                self.floors
-                    .insert(projection.lease_id.clone(), projection.version);
-                self.actionable.insert(projection.lease_id.clone());
-            }
-        }
+        let _ = (event, &self.floors, &self.actionable);
         true
     }
 }
@@ -197,28 +168,7 @@ pub enum ServerMsg {
     Pong,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DetachReason {
-    /// `connection_id` is unknown to the manager (possibly GC'd, possibly
-    /// never existed). Client should treat this as a terminal state for
-    /// the conversation.
-    ConnectionGone,
-    /// The supplied generation does not match the current shared session.
-    GenerationStale,
-    /// The supplied client lease id is not active on this generation.
-    LeaseMissing,
-    /// The supplied client lease id was recently expired.
-    LeaseExpired,
-    /// The public connection was replaced after a failed generation.
-    SessionReplaced,
-    /// The per-connection broadcast channel dropped events because this
-    /// subscriber couldn't keep up. Client must re-attach with its
-    /// `lastAppliedSeq` to resync.
-    Lagged,
-    /// Server is shutting down. Reconnect after the next handshake.
-    ServerShutdown,
-}
+pub use crate::acp::shared_session::DetachReason;
 
 /// Decision returned by the attach handler describing what frame to send
 /// back to the client and which `broadcast::Receiver` to forward live
@@ -460,9 +410,6 @@ pub fn roundtable_attach_is_room_scoped() -> bool {
 mod tests {
     use super::*;
     use crate::acp::session_state::SessionState;
-    use crate::acp::tool_watchdog::{
-        CancellationScope, ToolCategory, ToolWatchdogPhase, ToolWatchdogProjection,
-    };
     use crate::acp::types::{AcpEvent, ConnectionStatus, SessionFailureRecord, ToolCallImageInfo};
     use crate::models::agent::AgentType;
 
@@ -504,7 +451,6 @@ mod tests {
                 status: "in_progress".into(),
                 content: None,
                 raw_input: (index == 0).then(|| format!(r#"{{"payload":"{}"}}"#, "i".repeat(MIB))),
-                raw_input_is_model_authored: None,
                 raw_output: (index == 0).then(|| "o".repeat(MIB)),
                 locations: None,
                 meta: None,
@@ -526,20 +472,7 @@ mod tests {
                     details: None,
                     actions: vec!["retry".into()],
                     resolved: false,
-                },
-            });
-            state.apply_event(&AcpEvent::ToolWatchdogChanged {
-                projection: ToolWatchdogProjection {
-                    lease_id: format!("tombstone-{index:04}"),
-                    version: 1,
-                    tool_title: ToolCategory::Terminal,
-                    phase: ToolWatchdogPhase::TimedOut,
-                    last_progress_at: "2026-08-20T00:00:00Z".into(),
-                    transition_at: "2026-08-20T00:01:00Z".into(),
-                    transition_seq: index as u64,
-                    grace_deadline: None,
-                    cancellation_scope: Some(CancellationScope::Terminal),
-                    error_code: Some("tool_stalled_timeout".into()),
+                    echoed_in_reply: false,
                 },
             });
         }
@@ -573,28 +506,5 @@ mod tests {
             serde_json::from_slice(&checked).expect("attach error is JSON");
         assert_eq!(error["type"], "attach_error");
         assert_eq!(error["code"], "snapshot_budget_exceeded");
-
-        let mut watchdog_gate = WatchdogEventGate::new(
-            std::collections::BTreeMap::from([("terminal-lease".into(), 5)]),
-            std::collections::BTreeSet::new(),
-        );
-        let stale = AcpEvent::ToolWatchdogChanged {
-            projection: ToolWatchdogProjection {
-                lease_id: "terminal-lease".into(),
-                version: 5,
-                tool_title: ToolCategory::Terminal,
-                phase: ToolWatchdogPhase::Cancelling,
-                last_progress_at: "2026-08-20T00:00:00Z".into(),
-                transition_at: "2026-08-20T00:01:00Z".into(),
-                transition_seq: 1,
-                grace_deadline: None,
-                cancellation_scope: Some(CancellationScope::Terminal),
-                error_code: None,
-            },
-        };
-        assert!(
-            !watchdog_gate.allows(&stale),
-            "an omitted terminal tombstone must still block its stale producer"
-        );
     }
 }

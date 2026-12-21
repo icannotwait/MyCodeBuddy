@@ -145,6 +145,7 @@ function emptySession(
     loadingOlderTurns: false,
     pendingOutOfTurnContent: false,
     olderTurnsPrependEpoch: 0,
+    pendingCancelledTurnReports: null,
     pendingCleanup: false,
     delegateSyncError: null,
     pendingCancel: null,

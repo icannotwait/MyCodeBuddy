@@ -66,6 +66,8 @@ interface LiveTurnStatsProps {
   statusMode?: LiveTurnStatusMode
   /** Drawn after the figures — the "N running" chip. */
   trailing?: ReactNode
+  /** Suspend the elapsed clock while the surface is hidden. */
+  paused?: boolean
 }
 
 interface LineChangeStats {
@@ -538,6 +540,7 @@ export function LiveTurnStats({
   isStreaming = true,
   statusMode = "auto",
   trailing = null,
+  paused = false,
 }: LiveTurnStatsProps) {
   const locale = useLocale()
   const t = useTranslations("Folder.chat.liveTurnStats")
@@ -601,11 +604,17 @@ export function LiveTurnStats({
   )
 
   useEffect(() => {
-    const timer = setInterval(() => {
-      setElapsed(Date.now() - startedAt)
-    }, 1_000)
-    return () => clearInterval(timer)
-  }, [startedAt])
+    if (paused) return
+    const tick = () => {
+      setElapsed(message ? Date.now() - startedAt : 0)
+    }
+    const resumeTimer = setTimeout(tick, 0)
+    const timer = setInterval(tick, 1_000)
+    return () => {
+      clearTimeout(resumeTimer)
+      clearInterval(timer)
+    }
+  }, [message, paused, startedAt])
 
   const hasThinkingBlock =
     message?.content.some((b) => b.type === "thinking") ?? false

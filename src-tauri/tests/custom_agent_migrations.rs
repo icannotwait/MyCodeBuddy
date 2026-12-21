@@ -48,7 +48,7 @@ async fn open_db() -> DatabaseConnection {
 }
 
 async fn table_exists(db: &DatabaseConnection, table: &str) -> bool {
-    db.query_one(sql(format!(
+    db.query_one_raw(sql(format!(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name = '{table}'"
     )))
     .await
@@ -57,7 +57,7 @@ async fn table_exists(db: &DatabaseConnection, table: &str) -> bool {
 }
 
 async fn table_columns(db: &DatabaseConnection, table: &str) -> BTreeSet<String> {
-    db.query_all(sql(format!("PRAGMA table_info({table})")))
+    db.query_all_raw(sql(format!("PRAGMA table_info({table})")))
         .await
         .unwrap()
         .into_iter()
@@ -66,7 +66,7 @@ async fn table_columns(db: &DatabaseConnection, table: &str) -> BTreeSet<String>
 }
 
 async fn migration_versions(db: &DatabaseConnection) -> Vec<String> {
-    db.query_all(sql("SELECT version FROM seaql_migrations ORDER BY version"))
+    db.query_all_raw(sql("SELECT version FROM seaql_migrations ORDER BY version"))
         .await
         .unwrap()
         .into_iter()

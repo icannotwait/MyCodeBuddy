@@ -1,90 +1,25 @@
-//! Assistants: create, edit, delete and order them. See
-//! `db::service::assistant_service` for the row rules.
+//! The collaboration settings' assistants: each became one of the owner's
+//! personal assistants (the `m20261125` migration). The table stays for what
+//! still names a row of it — a delegation child from before, an old
+//! `codeg://assistant/<id>` link — and the writes below stay for config sync,
+//! tests, and the desktop invoke list. See `db::service::assistant_service`
+//! for the row rules.
 //!
 //! Every write goes out to every window and WebSocket client on
 //! `assistant://changed`, always carrying whole rows (never a partial update),
 //! so a client that keeps the higher revision of each row converges no matter
 //! which broadcasts it missed or in which order they arrived.
 
-use std::collections::BTreeMap;
-
 #[cfg(feature = "tauri-runtime")]
-use tauri::State;
+use tauri::{AppHandle, State};
 
 use crate::app_error::AppCommandError;
-use crate::db::service::assistant_service::{self, AssistantError};
+use crate::db::service::assistant_service;
 use crate::db::AppDatabase;
 use crate::models::{AssistantDraft, AssistantInfo, AssistantPatch};
 use crate::web::event_bridge::{
     emit_event, AssistantChange, EventEmitter, ASSISTANT_CHANGED_EVENT,
 };
-
-/// i18n keys the frontend resolves under its
-/// `AcpAgentSettings.multiAgent.assistants` namespace, so a refusal reads in
-/// the user's language instead of the English `message`.
-const I18N_EMPTY_NAME: &str = "errors.emptyName";
-const I18N_NAME_TOO_LONG: &str = "errors.nameTooLong";
-const I18N_DUPLICATE_NAME: &str = "errors.duplicateName";
-const I18N_DESCRIPTION_TOO_LONG: &str = "errors.descriptionTooLong";
-const I18N_INSTRUCTIONS_TOO_LONG: &str = "errors.instructionsTooLong";
-const I18N_INVALID_AVATAR: &str = "errors.invalidAvatar";
-const I18N_AVATAR_TOO_LARGE: &str = "errors.avatarTooLarge";
-const I18N_INVALID_AGENT_OPTIONS: &str = "errors.invalidAgentOptions";
-const I18N_NOT_FOUND: &str = "errors.notFound";
-
-fn no_params() -> BTreeMap<String, String> {
-    BTreeMap::new()
-}
-
-impl From<AssistantError> for AppCommandError {
-    fn from(err: AssistantError) -> Self {
-        let message = err.to_string();
-        match err {
-            AssistantError::Db(db) => AppCommandError::from(db),
-            AssistantError::EmptyName => {
-                AppCommandError::invalid_input(message).with_i18n(I18N_EMPTY_NAME, no_params())
-            }
-            AssistantError::NameTooLong => AppCommandError::invalid_input(message).with_i18n(
-                I18N_NAME_TOO_LONG,
-                BTreeMap::from([(
-                    "max".to_string(),
-                    assistant_service::MAX_NAME_CHARS.to_string(),
-                )]),
-            ),
-            AssistantError::DuplicateName(name) => AppCommandError::already_exists(message)
-                .with_i18n(
-                    I18N_DUPLICATE_NAME,
-                    BTreeMap::from([("name".to_string(), name)]),
-                ),
-            AssistantError::DescriptionTooLong => AppCommandError::invalid_input(message)
-                .with_i18n(
-                    I18N_DESCRIPTION_TOO_LONG,
-                    BTreeMap::from([(
-                        "max".to_string(),
-                        assistant_service::MAX_DESCRIPTION_CHARS.to_string(),
-                    )]),
-                ),
-            AssistantError::InstructionsTooLong => AppCommandError::invalid_input(message)
-                .with_i18n(
-                    I18N_INSTRUCTIONS_TOO_LONG,
-                    BTreeMap::from([(
-                        "max".to_string(),
-                        assistant_service::MAX_INSTRUCTIONS_CHARS.to_string(),
-                    )]),
-                ),
-            AssistantError::InvalidAvatar(_) => {
-                AppCommandError::invalid_input(message).with_i18n(I18N_INVALID_AVATAR, no_params())
-            }
-            AssistantError::AvatarTooLarge => AppCommandError::invalid_input(message)
-                .with_i18n(I18N_AVATAR_TOO_LARGE, no_params()),
-            AssistantError::InvalidAgentConfig(_) => AppCommandError::invalid_input(message)
-                .with_i18n(I18N_INVALID_AGENT_OPTIONS, no_params()),
-            AssistantError::NotFound(_) => {
-                AppCommandError::not_found(message).with_i18n(I18N_NOT_FOUND, no_params())
-            }
-        }
-    }
-}
 
 /// Writes run one at a time, from the database write through its broadcast,
 /// so broadcasts go out in commit order. Clients already keep the higher
@@ -109,8 +44,18 @@ pub async fn assistant_create_core(
     db: &AppDatabase,
     draft: AssistantDraft,
 ) -> Result<AssistantInfo, AppCommandError> {
+    assistant_create_as_core(emitter, db, draft, uuid::Uuid::new_v4().to_string()).await
+}
+
+/// [`assistant_create_core`] under a uid chosen beforehand.
+pub async fn assistant_create_as_core(
+    emitter: &EventEmitter,
+    db: &AppDatabase,
+    draft: AssistantDraft,
+    uid: String,
+) -> Result<AssistantInfo, AppCommandError> {
     let _one_at_a_time = ASSISTANT_WRITE_LOCK.lock().await;
-    let assistant = assistant_service::create(&db.conn, &draft).await?;
+    let assistant = assistant_service::create_as(&db.conn, &draft, &uid).await?;
     emit_change(
         emitter,
         AssistantChange::Upsert {
@@ -187,42 +132,42 @@ pub async fn assistant_list(
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
 pub async fn assistant_create(
-    app: tauri::AppHandle,
+    app: AppHandle,
     db: State<'_, AppDatabase>,
     draft: AssistantDraft,
 ) -> Result<AssistantInfo, AppCommandError> {
-    assistant_create_core(&EventEmitter::Tauri(app), &db, draft).await
+    assistant_create_core(&EventEmitter::from_app(&app), &db, draft).await
 }
 
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
 pub async fn assistant_update(
-    app: tauri::AppHandle,
+    app: AppHandle,
     db: State<'_, AppDatabase>,
     id: i32,
     patch: AssistantPatch,
 ) -> Result<AssistantInfo, AppCommandError> {
-    assistant_update_core(&EventEmitter::Tauri(app), &db, id, patch).await
+    assistant_update_core(&EventEmitter::from_app(&app), &db, id, patch).await
 }
 
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
 pub async fn assistant_delete(
-    app: tauri::AppHandle,
+    app: AppHandle,
     db: State<'_, AppDatabase>,
     id: i32,
 ) -> Result<AssistantInfo, AppCommandError> {
-    assistant_delete_core(&EventEmitter::Tauri(app), &db, id).await
+    assistant_delete_core(&EventEmitter::from_app(&app), &db, id).await
 }
 
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
 pub async fn assistant_reorder(
-    app: tauri::AppHandle,
+    app: AppHandle,
     db: State<'_, AppDatabase>,
     ids: Vec<i32>,
 ) -> Result<Vec<AssistantInfo>, AppCommandError> {
-    assistant_reorder_core(&EventEmitter::Tauri(app), &db, ids).await
+    assistant_reorder_core(&EventEmitter::from_app(&app), &db, ids).await
 }
 
 #[cfg(test)]
@@ -372,24 +317,5 @@ mod tests {
         let evt = rx.try_recv().expect("broadcast once its turn came");
         assert_eq!(evt.payload["assistant"]["id"], saved.id);
         assert_eq!(assistant_list_core(&db).await.expect("list"), vec![saved]);
-    }
-
-    #[test]
-    fn refusals_carry_their_i18n_keys() {
-        let err: AppCommandError = AssistantError::DuplicateName("Reviewer".to_string()).into();
-        let json = serde_json::to_value(&err).unwrap();
-        assert_eq!(json["i18n_key"], "errors.duplicateName");
-        assert_eq!(json["i18n_params"]["name"], "Reviewer");
-
-        let err: AppCommandError = AssistantError::NameTooLong.into();
-        let json = serde_json::to_value(&err).unwrap();
-        assert_eq!(json["i18n_key"], "errors.nameTooLong");
-        assert_eq!(json["i18n_params"]["max"], "40");
-
-        let err: AppCommandError = AssistantError::NotFound(3).into();
-        assert_eq!(
-            serde_json::to_value(&err).unwrap()["i18n_key"],
-            "errors.notFound"
-        );
     }
 }

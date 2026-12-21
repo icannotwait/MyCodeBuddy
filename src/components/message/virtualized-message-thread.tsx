@@ -214,6 +214,13 @@ interface VirtualizedMessageThreadProps<T> {
    * a fling costs a lookup per frame at most; omit it and nothing is measured.
    */
   onViewportTopChange?: (top: ViewportTop) => void
+  /**
+   * Keeps the last item mounted wherever the view is (virtua
+   * `keepMounted`): a row that is costly to mount again — one that reads
+   * its content on mount and boots iframes — is not dropped when the view
+   * scrolls a screen away from it.
+   */
+  keepLastMounted?: boolean
 }
 
 /**
@@ -256,6 +263,7 @@ function VirtualizedMessageThreadImpl<T>({
   prependEpoch = 0,
   prependScopeKey,
   onViewportTopChange,
+  keepLastMounted = false,
 }: VirtualizedMessageThreadProps<T>) {
   const { scrollRef, scrollToBottom, stopScroll, isAtBottom } =
     useStickToBottomContext()
@@ -263,12 +271,15 @@ function VirtualizedMessageThreadImpl<T>({
   const footerShellRef = useRef<HTMLDivElement | null>(null)
   const scrollToBottomRef = useRef(scrollToBottom)
   const stopScrollRef = useRef(stopScroll)
+  // eslint-disable-next-line react-hooks/refs -- latest scroll callbacks for handlers that run after commit
   scrollToBottomRef.current = scrollToBottom
+  // eslint-disable-next-line react-hooks/refs -- latest scroll callbacks for handlers that run after commit
   stopScrollRef.current = stopScroll
   const hasFooter = footer != null
   // Seed follow intent once when footer appears (not on every re-render).
   const initialFollowRef = useRef(true)
   if (!hasFooter) {
+    // eslint-disable-next-line react-hooks/refs -- re-arm follow intent when the live footer leaves the thread
     initialFollowRef.current = true
   }
 
@@ -328,13 +339,17 @@ function VirtualizedMessageThreadImpl<T>({
   // isAtBottom churn does not recreate the coordinator every frame.
   const footerCoordinator = useMemo<LiveFooterScrollCoordinator | null>(() => {
     if (!hasFooter) return null
+    // eslint-disable-next-line react-hooks/refs -- seed the coordinator from the committed scroller; scroll runs after commit
     const el = scrollRef.current
-    const initiallyFollowing =
-      typeof isAtBottom === "boolean"
-        ? isAtBottom
-        : el
-          ? isAtBottomElement(el)
-          : initialFollowRef.current
+    let initiallyFollowing = false
+    if (typeof isAtBottom === "boolean") {
+      initiallyFollowing = isAtBottom
+    } else if (el) {
+      initiallyFollowing = isAtBottomElement(el)
+    } else {
+      // eslint-disable-next-line react-hooks/refs -- follow intent captured for this committed frame
+      initiallyFollowing = initialFollowRef.current
+    }
     return createLiveFooterScrollCoordinator({
       scrollToBottom: (opts) => {
         void scrollToBottomRef.current(opts)
@@ -539,10 +554,13 @@ function VirtualizedMessageThreadImpl<T>({
 
   // The first item `keepMounted` holds (see `rowsKeptNearEnd`), by key: an
   // index would point elsewhere once history is paged in above it, or another
-  // conversation's items replace these.
+  // conversation's items replace these. With `keepLastMounted`, the last
+  // item is held too (the rows kept near the end include it already).
   const [keepFromKey, setKeepFromKey] = useState<string | null>(null)
   const keepMounted = useMemo(() => {
-    if (keepFromKey === null) return undefined
+    const last =
+      keepLastMounted && items.length > 0 ? [items.length - 1 + rowOffset] : []
+    if (keepFromKey === null) return last.length > 0 ? last : undefined
     for (let index = items.length - 1; index >= 0; index--) {
       if (getItemKey(items[index]!, index) !== keepFromKey) continue
       const rows: number[] = []
@@ -551,8 +569,8 @@ function VirtualizedMessageThreadImpl<T>({
       }
       return rows
     }
-    return undefined
-  }, [keepFromKey, items, getItemKey, rowOffset])
+    return last.length > 0 ? last : undefined
+  }, [keepFromKey, items, getItemKey, rowOffset, keepLastMounted])
 
   // Where the kept rows start with the view at `offset`.
   const updateKeptRows = useCallback(
@@ -717,7 +735,9 @@ function VirtualizedMessageThreadImpl<T>({
             >
               {isLoadingOlder ? (
                 <>
-                  <Loader2 className="h-3 w-3 animate-spin" />
+                  <span aria-hidden="true" className="inline-flex animate-spin">
+                    <Loader2 className="h-3 w-3" />
+                  </span>
                   {loadingOlderLabel}
                 </>
               ) : (

@@ -269,7 +269,7 @@ async fn fixture_with_discovery(
 }
 
 async fn execute_sql(conn: &DatabaseConnection, sql: &str, values: Vec<sea_orm::Value>) {
-    conn.execute(Statement::from_sql_and_values(
+    conn.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
         sql,
         values,

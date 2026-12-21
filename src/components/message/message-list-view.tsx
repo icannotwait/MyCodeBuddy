@@ -10,6 +10,7 @@ import {
   useRef,
   useState,
   type ComponentProps,
+  type ReactNode,
 } from "react"
 import {
   isLiveTurnId,
@@ -32,6 +33,10 @@ import type {
   LiveMessage,
 } from "@/contexts/acp-connections-context"
 import { useAgentThinkingVisibility } from "@/hooks/use-acp-agents"
+import { useOverlayHostHidden } from "@/components/ui/overlay-host-hidden"
+import { useOptionalAuxPanelContext } from "@/contexts/aux-panel-context"
+import { useOptionalWorkbenchRoute } from "@/contexts/workbench-route-context"
+import { useDocumentVisible } from "@/lib/document-visibility"
 import { isWindowedDetail } from "@/lib/turn-window"
 import { GrokConversationProvider } from "@/components/ai-elements/grok-session-image-context"
 import { ContentPartsRendererOptionsProvider } from "./content-parts-renderer"
@@ -63,10 +68,18 @@ import { LiveTurnStats } from "./live-turn-stats"
 import { LiveRunsChip, type LiveRunsList } from "./live-runs-chip"
 import { SlideSlot } from "./slide-slot"
 import { ModelLabelProvider } from "./model-label-context"
+import { TurnAgentProvider } from "./turn-agent-context"
 import { KnownInvocationsProvider } from "./known-invocations-context"
+import { RunningBackgroundAgentsProvider } from "./running-background-agents-context"
 import { DelegationStatusIndexProvider } from "./delegation-status-index-context"
 import { useTranscriptKnownInvocations } from "./use-transcript-known-invocations"
 import { ReplyArtifacts } from "./reply-artifacts"
+import {
+  CheckMarks,
+  MessageChecksProvider,
+  useMessageChecks,
+  type CheckAsk,
+} from "./message-checks"
 import { UserResourceLinks } from "./user-resource-links"
 import { UserImageAttachments } from "./user-image-attachments"
 import {
@@ -79,6 +92,11 @@ import {
   normalizeToolName,
 } from "@/lib/tool-call-normalization"
 import { SessionViewerHost } from "@/components/message/session-viewer-host"
+import {
+  ExtensionSurfaceVisibleProvider,
+  ExtensionTimelineItems,
+} from "@/components/extensions/mounts/timeline-items"
+import { useExtensionUiEnabled } from "@/components/extensions/use-extension-ui"
 import { parseResumeTaskId } from "@/lib/codeg-mcp-tool"
 import {
   isCodeModeDelegationCall,
@@ -119,12 +137,14 @@ import {
   CopyIcon,
   History,
   Loader2,
+  PencilIcon,
   Plus,
   RefreshCw,
   ListTodo,
 } from "lucide-react"
 import { useCreateTaskFromMessage } from "./use-create-task-from-message"
 import { Button } from "@/components/ui/button"
+import { Textarea } from "@/components/ui/textarea"
 import { useTranslations } from "next-intl"
 import {
   buildPlanKey,
@@ -198,6 +218,8 @@ interface MessageListViewProps {
   workspaceRootPath?: string | null
   connStatus?: ConnectionStatus | null
   isActive?: boolean
+  /** Whether the mounted transcript is shown, including unfocused tiles. */
+  isVisible?: boolean
   sendSignal?: number
   detailLoading?: boolean
   detailError?: string | null
@@ -250,6 +272,12 @@ interface MessageListViewProps {
    */
   userTurnHeader?: ((group: ResolvedMessageGroup) => string | null) | null
   /**
+   * Optional content under a user turn (extension traces: "rewritten by … ·
+   * View original", text an extension appended). Called at render time per
+   * user-role turn; MUST be pure — the thread is virtualized. `null` = nothing.
+   */
+  userTurnFooter?: ((group: ResolvedMessageGroup) => ReactNode) | null
+  /**
    * Quote a text selection made in this transcript into the conversation
    * composer. Enables the "quote" entry on the selection bubble; omitted on
    * read-only surfaces (sub-agent dialog, task transcripts), which then offer
@@ -257,12 +285,19 @@ interface MessageListViewProps {
    */
   onQuoteSelection?: (text: string) => void
   /**
-   * Ask a question about a text selection made in this transcript: the host
-   * opens a new conversation on the same agent and sends the quoted selection
-   * followed by the question. Enables the "ask" entry on the selection bubble,
-   * on the same terms as `onQuoteSelection`. MUST be referentially stable.
+   * Ask a question about a text selection made in this transcript: the
+   * selection bubble's "ask" entry opens what this returns — the host's ask
+   * composer, holding the selection — in place of its buttons (see
+   * `SelectionActionBubble.renderAskComposer`). Enables the entry on the same
+   * terms as `onQuoteSelection`. MUST be referentially stable.
    */
-  onAskSelection?: (selection: string, question: string) => void
+  renderAskComposer?: (selection: string, close: () => void) => ReactNode
+  /**
+   * This surface sits beside the ask conversation drawer (the conversation
+   * page mounts it): a check's "how it was checked" opens the check's
+   * conversation there. Elsewhere it opens in a tab of its own.
+   */
+  checksOpenInDrawer?: boolean
   /**
    * Keep a text selection from this transcript as a note next to it. Only the
    * canvas has a board to put one on, so every other surface omits it and the
@@ -280,6 +315,16 @@ interface MessageListViewProps {
    * (see `forkBusy`) rather than making every reply's footer flicker.
    */
   onForkFromTurn?: (turnId: string) => void
+  /**
+   * Edit one of the user's sent messages and send it again in its place
+   * ("edit and resend": the session is cut back to just before it, see
+   * `PromptRewindTarget`). Resolves whether it went through, so the inline editor
+   * knows to close. Undefined hides the affordance — pass it only where the
+   * connection can rewind (`supportsRewind`).
+   *
+   * Like fork, a turn in flight greys the button out rather than hiding it.
+   */
+  onEditUserTurn?: (turnId: string, text: string) => Promise<boolean>
   /**
    * The connection's work that can outlive a turn, for the "N running" chip
    * on the live activity row above the composer (see `LiveRunsChip`). Every
@@ -400,6 +445,9 @@ export type ThreadRenderItem =
       showStats: boolean
       isRoleTransition: boolean
       previousUserIndex: number | null
+      /** The owner's message this reply answers (the closest user turn
+       *  before it): what a check of the reply is handed (10.3). */
+      previousUserGroup: ResolvedMessageGroup | null
       /** The newest assistant reply in the thread. Together with the view's
        *  `armed` flag this is what makes a run "the current round" — see the
        *  fold state below. */
@@ -442,6 +490,16 @@ export type ThreadRenderItem =
       /** The compaction call's id — the event's own name wherever the live
        *  and history channels agree on one (see `dedupeCompactionItems`). */
       callId?: string
+    }
+  | {
+      // The extensions' items of the conversation (plan §8.5
+      // `timelineItems`), one block after everything else. Appended last,
+      // after the thread's own flags are computed, and only while extensions
+      // are on: it is never a turn, never the tail, never a navigation
+      // target.
+      key: string
+      kind: "extension-timeline"
+      conversationId: number
     }
 
 /**
@@ -1493,6 +1551,8 @@ const UserMessageTaskButton = memo(function UserMessageTaskButton({
 export function markThreadTail(items: ThreadRenderItem[]): void {
   for (let idx = items.length - 1; idx >= 0; idx--) {
     const item = items[idx]
+    // The extensions' block renders after the thread, not in it.
+    if (item.kind === "extension-timeline") continue
     if (item.kind === "turn" && isEmptyTurnItem(item)) continue
     // Nor is a failed round's closing line where a fork lands: a tail fork
     // keeps everything up to the reply before it — the failure is nothing the
@@ -1501,6 +1561,126 @@ export function markThreadTail(items: ThreadRenderItem[]): void {
     if (item.kind === "turn") item.isThreadTail = true
     break
   }
+}
+
+/**
+ * Whether a user message can be edited and resent in place. The agent names a
+ * rewind point by the message's own record, which the parser puts on the turn
+ * as `agent_message_id`; a message this session sent gets it from the
+ * post-turn reparse (`computeTurnMetadataPatches`), so its edit appears once
+ * the transcript has caught up with it. The first message has nothing before
+ * it to rewind to — both adapters refuse it. Exported for tests.
+ */
+export function isEditableUserTurn(
+  turn: MessageTurn | null | undefined,
+  firstUserTurnId: string | null
+): boolean {
+  if (!turn || turn.role !== "user") return false
+  if (turn.id === firstUserTurnId) return false
+  return !!turn.agent_message_id
+}
+
+const UserMessageEditButton = memo(function UserMessageEditButton({
+  disabled,
+  onClick,
+}: {
+  disabled: boolean
+  onClick: () => void
+}) {
+  const t = useTranslations("Folder.chat.messageList")
+  return (
+    <MessageAction
+      tooltip={disabled ? t("editMessageBusy") : t("editMessage")}
+      className="opacity-0 group-hover/user-msg:opacity-100 transition-opacity self-end"
+      onClick={disabled ? undefined : onClick}
+      aria-disabled={disabled || undefined}
+      size="icon-xs"
+    >
+      <PencilIcon size={12} />
+    </MessageAction>
+  )
+})
+
+/**
+ * The inline editor a sent message turns into. Enter sends (Shift+Enter is a
+ * new line, and an IME composition is never cut short), Escape cancels. The
+ * send stays pending until the rewind answered, and the editor stays open when
+ * it did not go through, so nothing the user typed is lost.
+ */
+function UserMessageEditor({
+  initialText,
+  disabled,
+  onCancel,
+  onSubmit,
+}: {
+  initialText: string
+  disabled: boolean
+  onCancel: () => void
+  onSubmit: (text: string) => Promise<void>
+}) {
+  const t = useTranslations("Folder.chat.messageList")
+  const [text, setText] = useState(initialText)
+  const [pending, setPending] = useState(false)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
+  useEffect(() => {
+    const el = textareaRef.current
+    if (!el) return
+    el.focus()
+    el.setSelectionRange(el.value.length, el.value.length)
+  }, [])
+  const canSend = !disabled && !pending && text.trim().length > 0
+  const submit = async () => {
+    if (!canSend) return
+    setPending(true)
+    try {
+      await onSubmit(text)
+    } finally {
+      setPending(false)
+    }
+  }
+  return (
+    <div className="ml-auto flex w-full max-w-[min(100%,42rem)] flex-col gap-2">
+      <Textarea
+        ref={textareaRef}
+        value={text}
+        aria-label={t("editMessage")}
+        className="max-h-80 overflow-y-auto"
+        onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") {
+            e.preventDefault()
+            onCancel()
+            return
+          }
+          if (
+            e.key === "Enter" &&
+            !e.shiftKey &&
+            !e.nativeEvent.isComposing &&
+            e.keyCode !== 229
+          ) {
+            e.preventDefault()
+            void submit()
+          }
+        }}
+      />
+      <div className="flex items-center justify-end gap-2">
+        <span className="mr-auto text-xs text-muted-foreground">
+          {t("editMessageHint")}
+        </span>
+        <Button variant="ghost" size="sm" onClick={onCancel} disabled={pending}>
+          {t("editMessageCancel")}
+        </Button>
+        <Button size="sm" onClick={() => void submit()} disabled={!canSend}>
+          {pending ? (
+            <span aria-hidden="true" className="inline-flex animate-spin">
+              <Loader2 className="size-3.5" />
+            </span>
+          ) : null}
+          {t("editMessageSend")}
+        </Button>
+      </div>
+    </div>
+  )
 }
 
 /**
@@ -1519,8 +1699,8 @@ export function markThreadTail(items: ThreadRenderItem[]): void {
  * The exception is therefore the thread TAIL, not the newest assistant reply:
  * steer at the very end of a turn and the promotion is assistant + user message
  * with nothing after it, which leaves the newest reply one message short of the
- * tail — and the parse ending on a user turn means `source_turn_id` never
- * arrives to correct it (see `computeTurnMetadataPatches`). Exported for tests.
+ * tail until the transcript holds that message, which is what names the reply
+ * (see `computeTurnMetadataPatches`). Exported for tests.
  */
 export function isForkPointUnnamed(
   forkPoint: MessageTurn | null,
@@ -1548,6 +1728,11 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
   onForkFromTurn,
   forkDisabled = false,
   isThreadTail = false,
+  previousUserGroup = null,
+  checkKey,
+  onEditUserTurn,
+  editable = false,
+  editDisabled = false,
 }: {
   group: ResolvedMessageGroup
   parentConversationId?: number | null
@@ -1568,6 +1753,17 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
   /** Whether nothing follows this group in the thread — the one position where
    *  a turn the backend cannot name still forks where the user pointed. */
   isThreadTail?: boolean
+  /** The owner's message this reply answers (10.3). */
+  previousUserGroup?: ResolvedMessageGroup | null
+  /** The reply's key in the thread: a selection in it is checked as a
+   *  sentence of it (10.3). */
+  checkKey?: string
+  /** See `MessageListViewProps.onEditUserTurn`. */
+  onEditUserTurn?: (turnId: string, text: string) => Promise<boolean>
+  /** Whether this user message can be edited (`isEditableUserTurn`). */
+  editable?: boolean
+  /** A turn is in flight: the edit button greys out. */
+  editDisabled?: boolean
 }) {
   streamingPerfRecorder.countRender(renderKind)
   const t = useTranslations("Folder.chat.messageList")
@@ -1575,6 +1771,8 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
   // it mounts on its way (`dimmed`): the virtual list bringing a stored one
   // back never replays it.
   const [risesIn] = useState(dimmed && group.role === "user")
+  const [editing, setEditing] = useState(false)
+  const checks = useMessageChecks()
   if (group.role === "system") {
     // A failed turn's line is the agent's account of the failure, not a
     // message the system sent: it closes the round in place, unboxed.
@@ -1599,6 +1797,16 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
     ? sourceTurns[sourceTurns.length - 1]
     : null
   const forkPointUnnamed = isForkPointUnnamed(forkPoint, isThreadTail)
+  const replyText =
+    group.role === "assistant" && isResponseComplete
+      ? extractTextFromParts(group.parts)
+      : ""
+  const askedOf = () =>
+    previousUserGroup ? askedTextOf(previousUserGroup) : null
+  // A user group is one turn; it is what "edit" names.
+  const editTurn =
+    group.role === "user" && sourceTurns?.length ? sourceTurns[0] : null
+  const canEdit = !!onEditUserTurn && editable && !dimmed && editTurn !== null
 
   return (
     <div
@@ -1618,13 +1826,35 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
         <Message
           from={group.role}
           className={risesIn ? "chat-enter-rise" : undefined}
+          data-check-key={
+            checks && group.role === "assistant" && isResponseComplete
+              ? checkKey
+              : undefined
+          }
         >
           {group.role === "user" && group.images.length > 0 ? (
             <UserImageAttachments images={group.images} className="self-end" />
           ) : null}
-          {group.role === "user" ? (
+          {group.role === "user" && editing && editTurn && onEditUserTurn ? (
+            <UserMessageEditor
+              initialText={unescapeComposerText(
+                extractTextFromParts(group.parts)
+              )}
+              disabled={editDisabled}
+              onCancel={() => setEditing(false)}
+              onSubmit={async (text) => {
+                if (await onEditUserTurn(editTurn.id, text)) setEditing(false)
+              }}
+            />
+          ) : group.role === "user" ? (
             <div className="group/user-msg flex w-fit ml-auto max-w-full items-start gap-1">
               <UserMessageTaskButton parts={group.parts} />
+              {canEdit ? (
+                <UserMessageEditButton
+                  disabled={editDisabled}
+                  onClick={() => setEditing(true)}
+                />
+              ) : null}
               <UserMessageCopyButton parts={group.parts} />
               <MessageContent>
                 <CollapsibleUserMessage
@@ -1667,6 +1897,9 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
           ) : null}
         </Message>
       ) : null}
+      {checks && replyText ? (
+        <CheckMarks text={replyText} askedOf={askedOf} />
+      ) : null}
       {showInterruptedFooter ? (
         <div
           data-testid="response-interrupted-footer"
@@ -1697,7 +1930,7 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
           isResponseComplete={isResponseComplete}
           // The row shows nothing until the reply is done; joining all of a
           // long reply's prose on every batch while it streams bought nothing.
-          copyText={isResponseComplete ? extractTextFromParts(group.parts) : ""}
+          copyText={replyText}
           completedAt={group.completed_at}
           forkDisabled={forkDisabled || forkPointUnnamed}
           forkDisabledReason={forkPointUnnamed ? "unnamed" : "busy"}
@@ -1718,11 +1951,27 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
                 }
               : undefined
           }
+          onCheck={
+            checks && replyText
+              ? () =>
+                  checks.check({
+                    message: replyText,
+                    asked: askedOf(),
+                    quote: null,
+                  })
+              : undefined
+          }
         />
       )}
     </div>
   )
 })
+
+/** The owner's message, as it reads (its composer escaping undone). */
+function askedTextOf(group: ResolvedMessageGroup): string | null {
+  const text = unescapeComposerText(extractTextFromParts(group.parts)).trim()
+  return text || null
+}
 
 /** No parts yet: the reply the pending one stands for has said nothing. */
 const NO_PARTS: AdaptedContentPart[] = []
@@ -1757,50 +2006,36 @@ function waitingPlaceholderLiveMessage(startedAtMs: number): LiveMessage {
   }
 }
 
-type LiveStatsMessage = ComponentProps<typeof LiveTurnStats>["message"]
-
-interface LiveActivityContent {
-  /** The running turn, `null` when none runs. */
-  message: LiveStatsMessage
-  runs: LiveRunsList
-}
-
 /**
  * The live activity row above the composer: the running turn's figures and the
- * "N running" chip. While it shows (`show`) it draws what is live — so a turn
- * that ends with work still running leaves the chip alone on the row. While it
- * slides away it keeps its last content, so that leaves with the row instead
- * of blanking it first. Mounted only while the row is, so a new turn starts
- * from its own.
+ * "N running" chip — what is live, so a turn that ends with work still running
+ * leaves the chip alone on the row. Mounted only while the row is, so a new
+ * turn starts from its own.
  */
-function HeldLiveActivityBar({
-  show,
+function LiveActivityBar({
   message,
   runs,
   onStopAsyncTask,
   agentName,
-}: LiveActivityContent & {
-  show: boolean
+  paused,
+}: {
+  /** The running turn, `null` when none runs. */
+  message: ComponentProps<typeof LiveTurnStats>["message"]
+  runs: LiveRunsList
   onStopAsyncTask?: (taskId: string) => Promise<boolean>
   agentName?: string
+  paused?: boolean
 }) {
-  const [held, setHeld] = useState<LiveActivityContent>(() => ({
-    message,
-    runs,
-  }))
-  if (show && (held.message !== message || held.runs !== runs)) {
-    setHeld({ message, runs })
-  }
-  const shown = show ? { message, runs } : held
-  if (!shown.message && shown.runs.count === 0) return <div className="h-8" />
+  if (!message && runs.count === 0) return <div className="h-8" />
   return (
     <LiveTurnStats
-      message={shown.message}
+      message={message}
+      paused={paused}
       trailing={
-        shown.runs.count > 0 ? (
+        runs.count > 0 ? (
           <LiveRunsChip
-            runs={shown.runs}
-            interactive={show}
+            runs={runs}
+            interactive
             onStopAsyncTask={onStopAsyncTask}
             agentName={agentName}
           />
@@ -1915,6 +2150,22 @@ function extractLiveDelegationSources(
 }
 
 const EMPTY_ACTIVITIES: DelegationActivityView[] = []
+
+type RuntimeStoreState = ReturnType<typeof useConversationRuntimeStore.getState>
+
+/** Subscribe to the runtime store only while this transcript is live. */
+function usePausedConversationRuntimeStore<T>(
+  live: boolean,
+  selector: (state: RuntimeStoreState) => T
+): T {
+  const heldRef = useRef<{ value: T } | null>(null)
+  return useConversationRuntimeStore((state) => {
+    if (!live && heldRef.current) return heldRef.current.value
+    const value = selector(state)
+    heldRef.current = { value }
+    return value
+  })
+}
 
 /**
  * Bottom live-turn banner. While streaming, tracks the live transcript.
@@ -2168,6 +2419,7 @@ export function MessageListView({
   workspaceRootPath = null,
   connStatus,
   isActive = true,
+  isVisible = true,
   sendSignal = 0,
   detailLoading = false,
   detailError = null,
@@ -2185,10 +2437,13 @@ export function MessageListView({
   onOpenRootConversation,
   insightsInSidebar = false,
   userTurnHeader = null,
+  userTurnFooter = null,
   onQuoteSelection,
-  onAskSelection,
+  renderAskComposer,
+  checksOpenInDrawer = false,
   onSaveNoteSelection,
   onForkFromTurn,
+  onEditUserTurn,
   liveRuns = null,
 }: MessageListViewProps) {
   const isWaitingForSubagents =
@@ -2197,10 +2452,49 @@ export function MessageListView({
   const t = useTranslations("Folder.chat.messageList")
   const sharedT = useTranslations("Folder.chat.shared")
   const pageHandoffName = usePageHandoffName()
+  // Pause runtime store subscriptions while this transcript is off screen
+  // (inactive tab, covered workspace route, or minimized window) so background
+  // streaming sessions do not re-render hidden DOM trees. Keep feeding the
+  // store when this is the active tab and the visible Session Details side
+  // panel is displaying its live plan/navigator (e.g. while files are
+  // maximized beside the aux panel).
+  const hostHidden = useOverlayHostHidden()
+  const documentVisible = useDocumentVisible()
+  const auxPanel = useOptionalAuxPanelContext()
+  // `isOpen` is the user's choice, kept while a full-page route (tasks,
+  // automations) collapses the panel; it is only on screen on the
+  // conversations route.
+  const workbenchRoute = useOptionalWorkbenchRoute()
+  const sessionDetailsShowing =
+    insightsInSidebar &&
+    isActive &&
+    auxPanel !== null &&
+    auxPanel.isOpen &&
+    auxPanel.activeTab === "session_details" &&
+    (workbenchRoute === null || workbenchRoute.isConversations)
+  const surfaceVisible = documentVisible && isVisible && !hostHidden
+  const runtimeLive =
+    surfaceVisible || (documentVisible && isVisible && sessionDetailsShowing)
+  // A tab that opened as a draft keeps its virtual (negative) id after the
+  // row exists; the backend files a session's rejections under the row's.
+  const dbConversationId = usePausedConversationRuntimeStore(
+    runtimeLive,
+    (s) => s.byConversationId.get(conversationId)?.dbConversationId ?? null
+  )
+  const turnAgent = useMemo(
+    () => ({
+      agentType,
+      conversationId:
+        dbConversationId ?? (conversationId > 0 ? conversationId : null),
+    }),
+    [agentType, conversationId, dbConversationId]
+  )
   // Resolved once for the whole thread rather than per reply: the labels are a
   // property of the agent, not of any one turn.
   const modelLabel = useModelLabels(agentType)
-  const durableConversationId = useConversationRuntimeStore(
+  const durableConversationId = usePausedConversationRuntimeStore(
+    runtimeLive,
+
     useCallback(
       (s) =>
         s.byConversationId.get(conversationId)?.dbConversationId ??
@@ -2208,7 +2502,9 @@ export function MessageListView({
       [conversationId]
     )
   )
-  const persistedAgentType = useConversationRuntimeStore(
+  const persistedAgentType = usePausedConversationRuntimeStore(
+    runtimeLive,
+
     useCallback(
       (s) =>
         s.byConversationId.get(conversationId)?.detail?.summary.agent_type ??
@@ -2228,7 +2524,9 @@ export function MessageListView({
   const useIncrementalLive = useStreamingPerformanceFlag(
     "incremental_live_transcript"
   )
-  const snapshotOmittedToolCalls = useConversationRuntimeStore(
+  const snapshotOmittedToolCalls = usePausedConversationRuntimeStore(
+    runtimeLive,
+
     useCallback(
       (s) => {
         const live = s.byConversationId.get(conversationId)?.liveMessage
@@ -2241,20 +2539,26 @@ export function MessageListView({
     )
   )
   const showThinking = useAgentThinkingVisibility(agentType)
-  const historyWindow = useConversationRuntimeStore(
+  const historyWindow = usePausedConversationRuntimeStore(
+    runtimeLive,
+
     useCallback(
       (s) =>
         s.byConversationId.get(conversationId)?.detail?.history_window ?? null,
       [conversationId]
     )
   )
-  const detail = useConversationRuntimeStore(
+  const detail = usePausedConversationRuntimeStore(
+    runtimeLive,
+
     useCallback(
       (s) => s.byConversationId.get(conversationId)?.detail ?? null,
       [conversationId]
     )
   )
-  const detailHistoryLoadingOlder = useConversationRuntimeStore(
+  const detailHistoryLoadingOlder = usePausedConversationRuntimeStore(
+    runtimeLive,
+
     useCallback(
       (s) =>
         s.byConversationId.get(conversationId)?.detailHistoryLoadingOlder ??
@@ -2262,18 +2566,40 @@ export function MessageListView({
       [conversationId]
     )
   )
-  const loadOlderHistory = useConversationRuntimeStore(
+  const loadOlderHistory = usePausedConversationRuntimeStore(
+    runtimeLive,
+
     (s) => s.actions.loadOlderHistory
   )
   const onLoadOlderHistory = useCallback(() => {
     loadOlderHistory(conversationId)
   }, [conversationId, loadOlderHistory])
-  const imageFolderId = useConversationRuntimeStore(
+  const imageFolderId = usePausedConversationRuntimeStore(
+    runtimeLive,
+
     useCallback(
       (s) => s.byConversationId.get(conversationId)?.detail?.summary.folder_id,
       [conversationId]
     )
   )
+  // A held transcript takes everything that streamed meanwhile in the render
+  // that reveals it. Snap the thread down to that growth instead of springing
+  // through it on screen (it used to land, and the spring run, out of sight).
+  // Released two frames on, after the reveal's own layout and the row
+  // measurements that follow it.
+  const [snapOnReveal, setSnapOnReveal] = useState(false)
+  if (!runtimeLive && !snapOnReveal) setSnapOnReveal(true)
+  useEffect(() => {
+    if (!runtimeLive || !snapOnReveal) return
+    let inner = 0
+    const outer = requestAnimationFrame(() => {
+      inner = requestAnimationFrame(() => setSnapOnReveal(false))
+    })
+    return () => {
+      cancelAnimationFrame(outer)
+      cancelAnimationFrame(inner)
+    }
+  }, [runtimeLive, snapOnReveal])
   const storedImageRoot = useAppWorkspaceStore(
     (s) =>
       s.allFolders.find((folder) => folder.id === imageFolderId)?.path ?? null
@@ -2293,7 +2619,9 @@ export function MessageListView({
     useConversationRuntimeActions()
   // Narrow selectors: the whole session object changes on live tokens, and
   // subscribing to it would re-render the historical thread during streaming.
-  const olderTurnsPrependEpoch = useConversationRuntimeStore(
+  const olderTurnsPrependEpoch = usePausedConversationRuntimeStore(
+    runtimeLive,
+
     (s) => s.byConversationId.get(conversationId)?.olderTurnsPrependEpoch ?? 0
   )
   // The agent ran a turn on its own and the wire content was dropped unrendered
@@ -2304,21 +2632,27 @@ export function MessageListView({
   // lands far outside that window. `preserveLive` so a turn the user started in
   // the meantime keeps streaming underneath. The flag clears on the response,
   // so the pill doubles as its own progress indicator via `detailLoading`.
-  const pendingOutOfTurnContent = useConversationRuntimeStore(
+  const pendingOutOfTurnContent = usePausedConversationRuntimeStore(
+    runtimeLive,
+
     (s) =>
       s.byConversationId.get(conversationId)?.pendingOutOfTurnContent ?? false
   )
   const handleLoadOutOfTurnContent = useCallback(() => {
     refetchDetail(conversationId, { preserveLive: true })
   }, [refetchDetail, conversationId])
-  const sessionLoadingOlderTurns = useConversationRuntimeStore((s) =>
-    Boolean(s.byConversationId.get(conversationId)?.loadingOlderTurns)
+  const sessionLoadingOlderTurns = usePausedConversationRuntimeStore(
+    runtimeLive,
+    (s) => Boolean(s.byConversationId.get(conversationId)?.loadingOlderTurns)
   )
-  const sessionTurnsOffset = useConversationRuntimeStore((s) => {
-    const detail = s.byConversationId.get(conversationId)?.detail ?? null
-    if (!isWindowedDetail(detail)) return 0
-    return detail.turns_offset ?? 0
-  })
+  const sessionTurnsOffset = usePausedConversationRuntimeStore(
+    runtimeLive,
+    (s) => {
+      const detail = s.byConversationId.get(conversationId)?.detail ?? null
+      if (!isWindowedDetail(detail)) return 0
+      return detail.turns_offset ?? 0
+    }
+  )
   const hasOlderTurns =
     Boolean(historyWindow?.has_more_before) || sessionTurnsOffset > 0
   const loadingOlderTurns =
@@ -2375,7 +2709,9 @@ export function MessageListView({
   // When incremental live is on: historical timeline only (reference-stable
   // across live content updates) + narrow syncState. Compatibility path keeps
   // the full timeline (incl. streaming phase) and liveMessage for overlays.
-  const timelineTurns = useConversationRuntimeStore(
+  const timelineTurns = usePausedConversationRuntimeStore(
+    runtimeLive,
+
     useCallback(
       (s) => {
         if (useIncrementalLive) {
@@ -2405,13 +2741,17 @@ export function MessageListView({
       [conversationId, useIncrementalLive]
     )
   )
-  const sessionSyncState = useConversationRuntimeStore(
+  const sessionSyncState = usePausedConversationRuntimeStore(
+    runtimeLive,
+
     useCallback(
       (s) => s.byConversationId.get(conversationId)?.syncState ?? "idle",
       [conversationId]
     )
   )
-  const compatibilityLiveMessage = useConversationRuntimeStore(
+  const compatibilityLiveMessage = usePausedConversationRuntimeStore(
+    runtimeLive,
+
     useCallback(
       (s) =>
         useIncrementalLive
@@ -2421,7 +2761,7 @@ export function MessageListView({
     )
   )
   const hasLiveTranscript = useHasLiveTranscript(
-    useIncrementalLive ? conversationId : null
+    runtimeLive && useIncrementalLive ? conversationId : null
   )
   // Compatibility path only: incremental mode never reads session.liveMessage
   // so content-only SET_LIVE_MESSAGE updates cannot re-render this list.
@@ -2565,6 +2905,7 @@ export function MessageListView({
         showStats: false,
         isRoleTransition: false,
         previousUserIndex: null,
+        previousUserGroup: null,
         isLastAssistantRun: false,
         isThreadTail: false,
         sourceTurns: singletonSourceTurns(allTurns[i]),
@@ -2585,6 +2926,7 @@ export function MessageListView({
     // previousUserIndex points at the closest preceding user turn (used by the
     // post-stream stats row's "jump to previous user message" button).
     let lastUserIdx: number | null = null
+    let lastUserGroup: ResolvedMessageGroup | null = null
     let lastAssistantItem: AssistantTurnItem | null = null
     for (let idx = 0; idx < items.length; idx++) {
       const item = items[idx]
@@ -2595,6 +2937,7 @@ export function MessageListView({
       item.showStats = false
       item.isRoleTransition = false
       item.previousUserIndex = null
+      item.previousUserGroup = null
       item.isLastAssistantRun = false
       item.isThreadTail = false
 
@@ -2608,11 +2951,13 @@ export function MessageListView({
 
       if (item.group.role === "user") {
         lastUserIdx = idx
+        lastUserGroup = item.group
       }
 
       // showStats: only on the last assistant turn before a non-assistant or end
       if (item.group.role === "assistant") {
         lastAssistantItem = item
+        item.previousUserGroup = lastUserGroup
         const next = items[idx + 1]
         if (!next || next.kind !== "turn" || next.group.role !== "assistant") {
           item.showStats = true
@@ -2696,6 +3041,34 @@ export function MessageListView({
     delegationRunRecords,
     delegationIdentityIndex,
   ])
+  // What the virtualized thread draws: the thread, then — while extensions
+  // are on, for a saved conversation with something in it — the extensions'
+  // timeline items (an empty thread shows them under its empty state,
+  // `renderedEmptyState`). Everything else (tail, navigation, checks, jumps)
+  // reads `threadItems`, whose indexes this leaves as they are.
+  const extensionsShown = useExtensionUiEnabled()
+  const extensionTimelineId =
+    dbConversationId ?? (conversationId > 0 ? conversationId : null)
+  const renderedThreadItems = useMemo<ThreadRenderItem[]>(
+    () =>
+      extensionsShown && extensionTimelineId !== null && threadItems.length > 0
+        ? [
+            ...threadItems,
+            {
+              key: "extension-timeline",
+              kind: "extension-timeline",
+              conversationId: extensionTimelineId,
+            },
+          ]
+        : threadItems,
+    [extensionsShown, extensionTimelineId, threadItems]
+  )
+  // The extensions' timeline block stays mounted however far the view
+  // scrolls from it: mounted again, it would read its items afresh, draw
+  // nothing until they came, and boot every frame item over (their state
+  // lost).
+  const extensionTimelineRendered =
+    renderedThreadItems.length > threadItems.length
   // See `ReplyFoldState`. Derived during render rather than in an effect so a
   // send and the fold it causes land in the same commit — an effect would paint
   // one frame of the previous reply still expanded under the new message.
@@ -2733,6 +3106,16 @@ export function MessageListView({
   // its gate in `conversation-session-surface`), and every reply's footer says
   // "not right now" instead of dropping its button and shifting the icon row.
   const forkBusy = connStatus === "prompting"
+  // The conversation's first user message is the one no rewind can reach.
+  // Only knowable while the window starts at the top: a paged window's first
+  // user turn is not the conversation's.
+  const firstUserTurnId = useMemo(() => {
+    if (!onEditUserTurn) return null
+    if (isWindowedDetail(detail) && detail.turns_offset > 0) return null
+    return (
+      timelineTurns.find((entry) => entry.turn.role === "user")?.turn.id ?? null
+    )
+  }, [onEditUserTurn, detail, timelineTurns])
 
   const renderThreadItem = useCallback(
     (item: ThreadRenderItem) => {
@@ -2774,7 +3157,18 @@ export function MessageListView({
                 onForkFromTurn={onForkFromTurn}
                 forkDisabled={forkBusy}
                 isThreadTail={item.isThreadTail}
+                previousUserGroup={item.previousUserGroup}
+                checkKey={item.key}
+                onEditUserTurn={onEditUserTurn}
+                editable={
+                  item.group.role === "user" &&
+                  isEditableUserTurn(item.sourceTurns?.[0], firstUserTurnId)
+                }
+                editDisabled={forkBusy}
               />
+              {item.group.role === "user" && userTurnFooter
+                ? userTurnFooter(item.group)
+                : null}
             </div>
           )
         }
@@ -2797,6 +3191,8 @@ export function MessageListView({
               />
             </div>
           )
+        case "extension-timeline":
+          return <ExtensionTimelineItems conversationId={item.conversationId} />
         default:
           return null
       }
@@ -2806,12 +3202,15 @@ export function MessageListView({
       durableConversationId,
       userTurnHeader,
       agentType,
+      userTurnFooter,
       fold.armed,
       fold.roundOpen,
       fold.epoch,
       handleRoundOpenChange,
       onForkFromTurn,
       forkBusy,
+      onEditUserTurn,
+      firstUserTurnId,
     ]
   )
 
@@ -2825,6 +3224,18 @@ export function MessageListView({
         </div>
       ),
     [hideEmptyState, t]
+  )
+  const renderedEmptyState = useMemo(
+    () =>
+      extensionsShown && extensionTimelineId !== null ? (
+        <>
+          {emptyState}
+          <ExtensionTimelineItems conversationId={extensionTimelineId} />
+        </>
+      ) : (
+        emptyState
+      ),
+    [emptyState, extensionsShown, extensionTimelineId]
   )
 
   // Namespaced with `plan-` so this key can never equal `subAgentOverlayKey`
@@ -2857,11 +3268,13 @@ export function MessageListView({
     )
     return merged.length > 0 ? merged : EMPTY_DELEGATIONS
   }, [durableDelegationSources, transcriptDelegations])
-  const workflowGraph = useConversationRuntimeStore(
+  const workflowGraph = usePausedConversationRuntimeStore(
+    runtimeLive,
+
     (s) => s.byConversationId.get(conversationId)?.detail?.workflow_graph
   )
 
-  const storeActivities = useConversationRuntimeStore((s) =>
+  const storeActivities = usePausedConversationRuntimeStore(runtimeLive, (s) =>
     selectDelegationActivities(s, conversationId)
   )
   // Full-session walk of adapted parts — including background-task-group polls
@@ -2954,6 +3367,34 @@ export function MessageListView({
   // (non-scrolling) frame, so the bubble is clipped to the message area and
   // never overlaps the composer or the tab strip.
   const selectionBoxRef = useRef<HTMLDivElement | null>(null)
+  // The thread as last rendered, for a selection checked as a sentence of
+  // its reply (10.3): read at the click, not on every render.
+  const threadItemsRef = useRef(threadItems)
+  useEffect(() => {
+    threadItemsRef.current = threadItems
+  }, [threadItems])
+  const resolveCheck = useCallback(
+    (key: string): Omit<CheckAsk, "quote"> | null => {
+      const item = threadItemsRef.current.find((i) => i.key === key)
+      if (
+        !item ||
+        item.kind !== "turn" ||
+        item.group.role !== "assistant" ||
+        !item.isResponseComplete
+      ) {
+        return null
+      }
+      const message = extractTextFromParts(item.group.parts)
+      if (!message.trim()) return null
+      return {
+        message,
+        asked: item.previousUserGroup
+          ? askedTextOf(item.previousUserGroup)
+          : null,
+      }
+    },
+    []
+  )
 
   // The loaded user messages: how many, and where each renders. Cheap — no
   // diff parsing — so the message count and the jumps can use it while
@@ -3057,6 +3498,7 @@ export function MessageListView({
     scrollApiRef,
     smooth: chatAnimations,
     loadOlderTurnsThrough,
+    held: !runtimeLive,
   })
 
   // --- Session Details side panel ---------------------------------------------
@@ -3092,7 +3534,6 @@ export function MessageListView({
   // from the end, cheap enough for every batch; the store keeps the value
   // while it is unchanged.
   const roundRunning = replyStreaming || lastAssistantRunning
-  const liveStartedAt = liveMessage?.startedAt ?? null
   const runningUserTurn = useMemo(() => {
     if (!insightsInSidebar || !roundRunning) return null
     for (let i = timelineTurns.length - 1; i >= 0; i--) {
@@ -3101,16 +3542,10 @@ export function MessageListView({
     }
     return null
   }, [insightsInSidebar, roundRunning, timelineTurns])
-  const runningRound = useMemo<TranscriptRunningRound | null>(() => {
-    if (!runningUserTurn) return null
-    const sentAt = Date.parse(runningUserTurn.timestamp)
-    return {
-      turnId: runningUserTurn.id,
-      // The composer's live timer counts from the live reply's start; agree
-      // with it while one is streaming.
-      startedAt: liveStartedAt ?? (Number.isNaN(sentAt) ? null : sentAt),
-    }
-  }, [runningUserTurn, liveStartedAt])
+  const runningRound = useMemo<TranscriptRunningRound | null>(
+    () => (runningUserTurn ? { turnId: runningUserTurn.id } : null),
+    [runningUserTurn]
+  )
   const transcriptInsights = useMemo<TranscriptInsights | null>(
     () =>
       insightsInSidebar
@@ -3181,6 +3616,15 @@ export function MessageListView({
     [delegation, runsConnectionId]
   )
   const backgroundTasks = liveRuns?.backgroundTasks ?? EMPTY_BACKGROUND_TASKS
+  const runningBackgroundAgents = useMemo<ReadonlySet<string>>(
+    () =>
+      new Set(
+        backgroundTasks.flatMap((task) =>
+          task.kind === "agent" && task.tool_use_id ? [task.tool_use_id] : []
+        )
+      ),
+    [backgroundTasks]
+  )
   // A background sub-agent's row takes its title from its launch card. The
   // thread is only searched while there is one, so the list is not rebuilt on
   // every streaming batch for nothing.
@@ -3193,6 +3637,7 @@ export function MessageListView({
         asyncTasks: liveRuns?.asyncTasks ?? EMPTY_ASYNC_TASKS,
         foregroundAgents,
         backgroundTasks,
+        nativeShellTasks: agentType === "antigravity",
         findLaunchCard: (toolCallId) => {
           if (!cardThread) return null
           for (let i = cardThread.length - 1; i >= 0; i -= 1) {
@@ -3208,6 +3653,7 @@ export function MessageListView({
         delegationBindings,
       }),
     [
+      agentType,
       liveRuns?.asyncTasks,
       liveRuns?.delegatedChildren,
       foregroundAgents,
@@ -3218,18 +3664,21 @@ export function MessageListView({
   )
   const activityShown = turnLive || liveRunList.count > 0
   // Slides in over the composer as a turn starts or work starts running past
-  // one, and out once neither is left, so the transcript above eases up and
-  // back instead of jumping. Drawn under the loading and load-error states
-  // too: what runs is the connection's, not the transcript's, and its stop
-  // must not wait on the history loading.
+  // one, so the transcript above eases up instead of jumping. Goes at once
+  // when neither is left, in the same commit the composer turns idle: a slide
+  // shut is drawn and timed on the main thread, so whatever stalls that thread
+  // as a turn ends left the row and its figures up over a composer that had
+  // already finished. Drawn under the loading and load-error states too:
+  // what runs is the connection's, not the transcript's, and its stop must not
+  // wait on the history loading.
   const activityRow = (
-    <SlideSlot className="shrink-0" show={activityShown}>
-      <HeldLiveActivityBar
-        show={activityShown}
+    <SlideSlot className="shrink-0" show={activityShown} closeAtOnce>
+      <LiveActivityBar
         message={turnLive ? liveMessage : null}
         runs={liveRunList}
         onStopAsyncTask={liveRuns?.onStopAsyncTask}
         agentName={liveRuns?.agentName}
+        paused={!surfaceVisible}
       />
     </SlideSlot>
   )
@@ -3272,7 +3721,9 @@ export function MessageListView({
         <div className="flex h-full min-h-0 flex-col">
           <div className="flex min-h-0 flex-1 items-center justify-center">
             <div className="flex items-center gap-2 text-sm text-muted-foreground">
-              <Loader2 className="h-4 w-4 animate-spin" />
+              <span aria-hidden="true" className="inline-flex animate-spin">
+                <Loader2 className="h-4 w-4" />
+              </span>
               <span>{t("loading")}</span>
             </div>
           </div>
@@ -3326,10 +3777,12 @@ export function MessageListView({
                       aria-busy={reloading}
                     >
                       {reloading ? (
-                        <Loader2
+                        <span
                           aria-hidden="true"
-                          className="me-1.5 h-4 w-4 animate-spin"
-                        />
+                          className="me-1.5 inline-flex animate-spin"
+                        >
+                          <Loader2 className="h-4 w-4" />
+                        </span>
                       ) : (
                         <RefreshCw
                           aria-hidden="true"
@@ -3380,7 +3833,10 @@ export function MessageListView({
           <MessageThread
             className="flex-1 min-h-0"
             resize={
-              !chatAnimations || hasLiveTranscript || initialHistoryScrollActive
+              !chatAnimations ||
+              hasLiveTranscript ||
+              initialHistoryScrollActive ||
+              snapOnReveal
                 ? "instant"
                 : "smooth"
             }
@@ -3393,10 +3849,10 @@ export function MessageListView({
             />
             <AutoScrollOnSend signal={sendSignal} />
             <VirtualizedMessageThread
-              items={threadItems}
+              items={renderedThreadItems}
               getItemKey={getThreadItemKey}
               renderItem={renderThreadItem}
-              emptyState={emptyState}
+              emptyState={renderedEmptyState}
               header={
                 historyWindow?.has_more_before ? (
                   <div className="flex justify-center pb-2">
@@ -3432,6 +3888,7 @@ export function MessageListView({
               prependEpoch={olderTurnsPrependEpoch}
               prependScopeKey={conversationId}
               onViewportTopChange={navDemanded ? setViewportTop : undefined}
+              keepLastMounted={extensionTimelineRendered}
             />
             <MessageThreadScrollButton
               className={pendingOutOfTurnContent ? "bottom-16" : undefined}
@@ -3523,11 +3980,13 @@ export function MessageListView({
               )}
             </div>
           )}
-          <SelectionActionBubble
+          <CheckableSelectionBubble
             containerRef={selectionBoxRef}
+            isVisible={isVisible}
             onQuote={onQuoteSelection}
-            onAsk={onAskSelection}
+            renderAskComposer={renderAskComposer}
             onSaveAsNote={onSaveNoteSelection}
+            resolveCheck={resolveCheck}
           />
         </div>
       </SessionViewerHost>
@@ -3538,11 +3997,46 @@ export function MessageListView({
     <MarkdownImageProvider rootPath={resolvedImageRoot}>
       <ModelLabelProvider value={modelLabel}>
         <DelegationStatusIndexProvider value={delegationStatusIndex}>
-          <KnownInvocationsProvider value={knownInvocations}>
-            {thread}
-          </KnownInvocationsProvider>
+          <MessageChecksProvider
+            conversationId={conversationId}
+            openInDrawer={checksOpenInDrawer}
+          >
+            <RunningBackgroundAgentsProvider value={runningBackgroundAgents}>
+              <TurnAgentProvider value={turnAgent}>
+                <KnownInvocationsProvider value={knownInvocations}>
+                  <ExtensionSurfaceVisibleProvider visible={surfaceVisible}>
+                    {thread}
+                  </ExtensionSurfaceVisibleProvider>
+                </KnownInvocationsProvider>
+              </TurnAgentProvider>
+            </RunningBackgroundAgentsProvider>
+          </MessageChecksProvider>
         </DelegationStatusIndexProvider>
       </ModelLabelProvider>
     </MarkdownImageProvider>
   )
+}
+
+/** The selection bubble, with "Check" for a sentence of a reply where the
+ *  conversation's checks are offered (10.3). */
+function CheckableSelectionBubble({
+  resolveCheck,
+  ...props
+}: ComponentProps<typeof SelectionActionBubble> & {
+  resolveCheck: (key: string) => Omit<CheckAsk, "quote"> | null
+}) {
+  const checks = useMessageChecks()
+  const check = checks?.check
+  const onCheck = useMemo(
+    () =>
+      check
+        ? (text: string, from: Element) => {
+            const key = from.getAttribute("data-check-key")
+            const ask = key ? resolveCheck(key) : null
+            if (ask) check({ ...ask, quote: text })
+          }
+        : undefined,
+    [check, resolveCheck]
+  )
+  return <SelectionActionBubble {...props} onCheck={onCheck} />
 }

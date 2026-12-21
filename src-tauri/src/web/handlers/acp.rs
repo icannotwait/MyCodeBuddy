@@ -1,10 +1,8 @@
-use crate::acp::temp_reclaim as codeg_temp_reclaim;
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use axum::{extract::Extension, Json};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::acp::error::AcpError;
 use crate::acp::opencode_plugins::PluginList;
@@ -14,7 +12,6 @@ use crate::acp::shared_session::{
     SharedMutationGuard, SharedPromptRequest, SharedRouteCapability, SharedSessionBroker,
     SharedSessionError, SharedSessionKey, SharedSessionPhase, SharedStopRequest,
 };
-use crate::acp::termination::AcpDisconnectOrigin;
 use crate::acp::types::{
     AcpAgentInfo, AcpAgentStatus, AgentDiagnosticsReport, AgentSkillContent, AgentSkillItem,
     AgentSkillLayout, AgentSkillScope, AgentSkillsListResult, ConnectionInfo, ForkResultInfo,
@@ -22,211 +19,140 @@ use crate::acp::types::{
 use crate::app_error::{AppCommandError, AppErrorCode};
 use crate::app_state::AppState;
 use crate::commands::acp as acp_commands;
+use crate::commands::agent_skills as agent_skill_commands;
 use crate::commands::custom_agents as custom_agent_commands;
 use crate::commands::deepseek_settings as deepseek_settings_commands;
 use crate::models::agent::AgentType;
 
-pub async fn acp_get_shared_session_diagnostics(
-    Extension(state): Extension<Arc<AppState>>,
-) -> Result<Json<Vec<crate::acp::shared_session::SharedSessionDiagnostic>>, AppCommandError> {
-    Ok(Json(
-        acp_commands::acp_get_shared_session_diagnostics_core(&state.connection_manager).await,
-    ))
+pub(crate) fn delegate_access_error(error: AcpError) -> AppCommandError {
+    match error {
+        AcpError::DelegateViewerOnly { reason } => AppCommandError::new(
+            AppErrorCode::DelegateViewerOnly,
+            "Delegated conversation is read-only",
+        )
+        .with_detail(reason.as_str()),
+        other => AppCommandError::task_execution_failed(other.to_string()),
+    }
 }
 
-/// Constructs a process-free registered shared root for HTTP integration
-/// tests. The feature gate keeps the fake driver surface out of production
-/// builds while allowing `tests/shared_session_http.rs` to exercise the real
-/// router and manager registration path.
-#[cfg(any(test, feature = "test-utils"))]
-pub async fn registered_shared_spawn_attempt_for_http_test(
-    connection_id: String,
-    connection_incarnation: String,
-    launch: crate::acp::manager::SharedConnectLaunch,
-    existing_public_state: Option<
-        Arc<tokio::sync::RwLock<crate::acp::session_state::SessionState>>,
-    >,
-    route_bootstrap_rx: tokio::sync::oneshot::Receiver<
-        crate::acp::connection::RouteBootstrapOutcome,
-    >,
-    agent_stderr: Option<String>,
-) -> crate::acp::connection::RegisteredSpawnAttempt {
-    let state = match existing_public_state {
-        Some(state) => {
-            let mut replacement = crate::acp::session_state::SessionState::new(
-                connection_id.clone(),
-                launch.agent_type,
-                launch.working_dir.clone().map(std::path::PathBuf::from),
-                "shared-server".into(),
-                launch.folder_id,
-            );
-            replacement.connection_incarnation = connection_incarnation.clone();
-            replacement.set_route_plan_snapshot(&launch.launch_inputs.route_plan);
-            state
-                .write()
-                .await
-                .prepare_registered_replacement(replacement);
-            state
+fn map_acp_error(error: crate::acp::error::AcpError) -> AppCommandError {
+    if matches!(error, AcpError::DelegateViewerOnly { .. }) {
+        return delegate_access_error(error);
+    }
+    let message = error.to_string();
+    let code = match error.code() {
+        Some("shared_session_config_conflict") => AppErrorCode::SharedSessionConfigConflict,
+        Some("shared_session_protocol_required") => AppErrorCode::SharedSessionProtocolRequired,
+        Some("shared_session_generation_stale") => AppErrorCode::SharedSessionGenerationStale,
+        Some("shared_session_closing") => AppErrorCode::SharedSessionClosing,
+        Some("shared_session_cleanup_in_progress") => AppErrorCode::SharedSessionCleanupInProgress,
+        Some("client_lease_missing") => AppErrorCode::ClientLeaseMissing,
+        Some("client_lease_expired") => AppErrorCode::ClientLeaseExpired,
+        Some("client_lease_capacity_exceeded") => AppErrorCode::ClientLeaseCapacityExceeded,
+        Some("connect_idempotency_capacity_exceeded") => {
+            AppErrorCode::ConnectIdempotencyCapacityExceeded
         }
-        None => {
-            let mut state = crate::acp::session_state::SessionState::new(
-                connection_id.clone(),
-                launch.agent_type,
-                launch.working_dir.clone().map(std::path::PathBuf::from),
-                "shared-server".into(),
-                launch.folder_id,
-            );
-            state.connection_incarnation = connection_incarnation.clone();
-            state.set_route_plan_snapshot(&launch.launch_inputs.route_plan);
-            Arc::new(tokio::sync::RwLock::new(state))
+        Some("prompt_idempotency_capacity_exceeded") => {
+            AppErrorCode::PromptIdempotencyCapacityExceeded
         }
+        Some("prompt_queue_full") => AppErrorCode::PromptQueueFull,
+        Some("idempotency_key_conflict") => AppErrorCode::IdempotencyKeyConflict,
+        Some("queue_item_not_found") => AppErrorCode::QueueItemNotFound,
+        Some("queue_item_already_dispatching") => AppErrorCode::QueueItemAlreadyDispatching,
+        Some("interaction_already_resolved") => AppErrorCode::InteractionAlreadyResolved,
+        Some("stale_turn") => AppErrorCode::StaleTurn,
+        Some("session_unavailable") => AppErrorCode::SessionUnavailable,
+        Some("companion_initialization_failed") => AppErrorCode::CompanionInitializationFailed,
+        Some("shared_session_conversation_key_conflict") => {
+            AppErrorCode::SharedSessionConversationKeyConflict
+        }
+        Some("invalid_shared_session_field") => AppErrorCode::InvalidSharedSessionField,
+        Some("server_shutting_down") => AppErrorCode::ServerShuttingDown,
+        Some("route_unavailable") => AppErrorCode::RouteUnavailable,
+        Some("turn_in_progress") => AppErrorCode::TurnInProgress,
+        Some("delegate_viewer_only") => AppErrorCode::DelegateViewerOnly,
+        Some("legacy_completion_protocol_read_only") => {
+            AppErrorCode::LegacyCompletionProtocolReadOnly
+        }
+        Some("unsupported_completion_protocol") => AppErrorCode::UnsupportedCompletionProtocol,
+        Some("workflow_v2_retired") => AppErrorCode::WorkflowV2Retired,
+        Some("workflow_identity_corrupt") => AppErrorCode::WorkflowIdentityCorrupt,
+        _ => return AppCommandError::task_execution_failed(message),
     };
-    if let Some(agent_stderr) = agent_stderr {
-        state
-            .write()
-            .await
-            .apply_event(&crate::acp::types::AcpEvent::Error {
-                message: agent_stderr,
-                agent_type: launch.agent_type.as_wire().into_owned(),
-                code: Some("agent_stderr".into()),
-                details: None,
-                terminal: false,
-            });
+    AppCommandError::new(code, message)
+}
+
+fn invalid_shared_field(field: &'static str) -> AppCommandError {
+    map_acp_error(SharedSessionError::InvalidField { field }.into())
+}
+
+fn shared_mutation_guard(
+    connection_id: &str,
+    generation: Option<u64>,
+    lease_id: Option<String>,
+) -> Result<SharedMutationGuard, AppCommandError> {
+    let (Some(generation), Some(lease_id)) = (generation, lease_id) else {
+        return Err(map_acp_error(SharedSessionError::ProtocolRequired.into()));
+    };
+    Ok(SharedMutationGuard {
+        connection_id: connection_id.to_string(),
+        generation,
+        lease_id,
+    })
+}
+
+async fn validate_shared_mutation_if_managed(
+    manager: &crate::acp::manager::ConnectionManager,
+    connection_id: &str,
+    generation: Option<u64>,
+    lease_id: Option<String>,
+) -> Result<(), AppCommandError> {
+    if !manager.is_broker_managed_connection(connection_id).await {
+        return Ok(());
     }
-    let (_session_started_tx, session_started_rx) = tokio::sync::oneshot::channel();
-    crate::acp::connection::RegisteredSpawnAttempt {
-        connection_id,
-        connection_incarnation,
-        state,
-        emitter: crate::web::event_bridge::EventEmitter::Noop,
-        handshake: crate::acp::connection::SpawnHandshake {
-            session_started_rx,
-            route_bootstrap_rx,
-        },
-        route_plan: launch.launch_inputs.route_plan,
-        driver_start_tx: None,
-        child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentTypeParams {
-    pub agent_type: AgentType,
-}
-
-pub async fn acp_get_agent_status(
-    Extension(state): Extension<Arc<AppState>>,
-    Json(params): Json<AgentTypeParams>,
-) -> Result<Json<AcpAgentStatus>, AppCommandError> {
-    let db = &state.db;
-    let result = acp_commands::acp_get_agent_status_core(params.agent_type, db)
+    let guard = shared_mutation_guard(connection_id, generation, lease_id)?;
+    manager
+        .shared_session_broker()
+        .validate_guard(&guard)
         .await
-        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
-    Ok(Json(result))
+        .map_err(|error| map_acp_error(error.into()))
 }
 
-pub async fn acp_list_agents(
-    Extension(state): Extension<Arc<AppState>>,
-) -> Result<Json<Vec<AcpAgentInfo>>, AppCommandError> {
-    let db = &state.db;
-    let result = acp_commands::acp_list_agents_core(db)
-        .await
-        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
-    Ok(Json(result))
+async fn interaction_is_broker_managed(
+    manager: &crate::acp::manager::ConnectionManager,
+    supplied_connection_id: &str,
+    authoritative_owner: Option<String>,
+) -> Result<bool, AppCommandError> {
+    let routing_connection_id = match authoritative_owner {
+        Some(owner) if owner != supplied_connection_id => {
+            if manager.is_broker_managed_connection(&owner).await
+                || manager
+                    .is_broker_managed_connection(supplied_connection_id)
+                    .await
+            {
+                return Err(map_acp_error(
+                    SharedSessionError::InteractionAlreadyResolved.into(),
+                ));
+            }
+            owner
+        }
+        Some(owner) => owner,
+        None => supplied_connection_id.to_string(),
+    };
+    Ok(manager
+        .is_broker_managed_connection(&routing_connection_id)
+        .await)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AcpEnvDiagnosticsParams {
-    #[serde(default)]
-    pub agent_type: Option<AgentType>,
-}
-
-pub async fn acp_env_diagnostics(
-    Extension(state): Extension<Arc<AppState>>,
-    Json(params): Json<AcpEnvDiagnosticsParams>,
-) -> Result<Json<AgentDiagnosticsReport>, AppCommandError> {
-    let db = &state.db;
-    let result = acp_commands::acp_env_diagnostics_core(db, params.agent_type)
-        .await
-        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
-    Ok(Json(result))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AcpConnectParams {
-    pub agent_type: AgentType,
-    pub working_dir: Option<String>,
-    pub session_id: Option<String>,
-    #[serde(default)]
-    pub conversation_id: Option<i32>,
-    #[serde(default)]
-    pub delegation_route_override: Option<crate::acp::delegation::route::DelegationRoutePolicy>,
-    #[serde(default)]
-    pub preferred_mode_id: Option<String>,
-    #[serde(default)]
-    pub preferred_config_values: Option<BTreeMap<String, String>>,
-    /// Detached pop-out incarnation (desktop cold connect). Web keeps None.
-    #[serde(default)]
-    pub owner_operation_id: Option<String>,
-}
-
-pub async fn acp_connect(
-    Extension(_state): Extension<Arc<AppState>>,
-    Json(_params): Json<AcpConnectParams>,
-) -> Result<Json<String>, AppCommandError> {
-    Err(map_acp_error(crate::acp::error::AcpError::Shared(
-        SharedSessionError::ProtocolRequired,
-    )))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AcpConnectOrAttachRequest {
-    pub conversation_id: Option<i32>,
-    pub agent_type: AgentType,
-    pub working_dir: Option<String>,
-    pub external_session_id: Option<String>,
-    pub delegation_route_override: Option<crate::acp::delegation::route::DelegationRoutePolicy>,
-    pub preferred_mode_id: Option<String>,
-    #[serde(default)]
-    pub preferred_config_values: BTreeMap<String, String>,
-    pub device_id: String,
-    pub client_instance_id: String,
-    pub request_id: String,
-    pub retry_failed_generation: Option<u64>,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum SharedPublicPhase {
-    Bootstrapping,
-    Ready,
-    Failed,
-    Closing,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct AcpConnectOrAttachFailure {
-    pub code: String,
-    pub retryable: bool,
-    pub cleanup_complete: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AcpConnectOrAttachResponse {
-    pub connection_id: String,
-    pub generation: u64,
-    pub lease_id: String,
-    pub lease_expires_at: chrono::DateTime<chrono::Utc>,
-    pub disposition: SharedDisposition,
-    pub phase: SharedPublicPhase,
-    pub event_seq: u64,
-    pub error: Option<AcpConnectOrAttachFailure>,
+fn shared_prompt_capture(
+    visible_text: Option<String>,
+    locale: Option<String>,
+) -> Option<crate::acp::connection_purpose::PromptCaptureContext> {
+    let capture = crate::auto_title::prompt_capture_from_wire(visible_text, locale)?;
+    Some(crate::acp::connection_purpose::PromptCaptureContext::new(
+        capture.visible_text,
+        capture.locale,
+    ))
 }
 
 struct SharedConnectTarget {
@@ -235,41 +161,6 @@ struct SharedConnectTarget {
     folder_id: Option<i32>,
     working_dir: Option<String>,
     external_session_id: Option<String>,
-}
-
-impl SharedSessionBroker {
-    pub fn ephemeral_key(
-        device_id: &str,
-        client_instance_id: &str,
-        request_id: &str,
-    ) -> Result<SharedSessionKey, SharedSessionError> {
-        crate::acp::shared_session::validate_client_label("device_id", device_id)?;
-        crate::acp::shared_session::validate_client_label(
-            "client_instance_id",
-            client_instance_id,
-        )?;
-        crate::acp::shared_session::validate_client_label("request_id", request_id)?;
-
-        static STARTUP_NONCE: OnceLock<[u8; 16]> = OnceLock::new();
-        let startup_nonce = STARTUP_NONCE.get_or_init(|| *uuid::Uuid::new_v4().as_bytes());
-        let mut digest = Sha256::new();
-        digest.update(startup_nonce);
-        for label in [device_id, client_instance_id, request_id] {
-            let bytes = label.as_bytes();
-            digest.update((bytes.len() as u64).to_be_bytes());
-            digest.update(bytes);
-        }
-        Ok(SharedSessionKey::Ephemeral(format!(
-            "{:x}",
-            digest.finalize()
-        )))
-    }
-}
-
-fn invalid_shared_field(field: &'static str) -> AppCommandError {
-    map_acp_error(crate::acp::error::AcpError::Shared(
-        SharedSessionError::InvalidField { field },
-    ))
 }
 
 async fn resolve_shared_connect_target(
@@ -289,8 +180,6 @@ async fn resolve_shared_connect_target(
         return Err(invalid_shared_field("conversation_id"));
     }
 
-    // Identity fields must 400 before viewer-lock. A missing conversation
-    // fails closed as delegate_viewer_only/state_unknown inside the lock.
     let conversation_target = if let Some(conversation_id) = params.conversation_id {
         let conversation =
             crate::db::service::conversation_service::get_by_id(&state.db.conn, conversation_id)
@@ -391,223 +280,6 @@ async fn resolve_shared_connect_target(
     })
 }
 
-fn public_shared_phase(
-    phase: &SharedSessionPhase,
-) -> Result<(SharedPublicPhase, Option<AcpConnectOrAttachFailure>), AppCommandError> {
-    match phase {
-        SharedSessionPhase::Reserved => {
-            Err(map_acp_error(SharedSessionError::SessionUnavailable.into()))
-        }
-        SharedSessionPhase::Bootstrapping => Ok((SharedPublicPhase::Bootstrapping, None)),
-        SharedSessionPhase::Ready => Ok((SharedPublicPhase::Ready, None)),
-        SharedSessionPhase::Closing => Ok((SharedPublicPhase::Closing, None)),
-        SharedSessionPhase::Failed {
-            error_code,
-            cleanup_complete,
-        } => Ok((
-            SharedPublicPhase::Failed,
-            Some(AcpConnectOrAttachFailure {
-                code: error_code.clone(),
-                retryable: *cleanup_complete
-                    && matches!(
-                        error_code.as_str(),
-                        "companion_initialization_failed" | "session_unavailable"
-                    ),
-                cleanup_complete: *cleanup_complete,
-            }),
-        )),
-    }
-}
-
-fn select_shared_connect_response_state(
-    attachment_generation: u64,
-    attachment_phase: &SharedSessionPhase,
-    authoritative_snapshot: Option<(u64, &SharedSessionPhase, u64)>,
-) -> (SharedSessionPhase, u64) {
-    match authoritative_snapshot {
-        Some((generation, phase, event_seq)) if generation == attachment_generation => {
-            (phase.clone(), event_seq)
-        }
-        _ => (attachment_phase.clone(), 0),
-    }
-}
-
-pub async fn acp_connect_or_attach(
-    Extension(state): Extension<Arc<AppState>>,
-    Json(params): Json<AcpConnectOrAttachRequest>,
-) -> Result<Json<AcpConnectOrAttachResponse>, AppCommandError> {
-    let target = resolve_shared_connect_target(&state, &params).await?;
-    let runtime = state.delegation_runtime_settings.snapshot();
-    let launch_inputs = crate::acp::terminal_context::build_acp_launch_inputs(
-        &state.db,
-        params.agent_type,
-        target.external_session_id.as_deref(),
-        &state.data_dir,
-        crate::acp::terminal_context::AcpRouteRequest::root(
-            target.conversation_id,
-            params.delegation_route_override,
-        ),
-        &runtime,
-    )
-    .await
-    .map_err(map_acp_error)?;
-    let launch_identity = SharedLaunchIdentity {
-        agent_type: params.agent_type,
-        working_dir_fingerprint: crate::parsers::normalize_path_for_matching(
-            target.working_dir.as_deref().unwrap_or_default(),
-        ),
-        external_session_id: target.external_session_id.clone(),
-        attach_mode: crate::acp::session_attach::SessionAttachMode::Default,
-        route_fingerprint: launch_inputs.route_plan.fingerprint.clone(),
-        route_capability: SharedRouteCapability::from_route_plan(&launch_inputs.route_plan),
-        terminal_shell_fingerprint: crate::terminal::shell::terminal_shell_selection_key(
-            &launch_inputs.terminal_settings,
-        ),
-        purpose: crate::auto_title::ConnectionPurpose::User,
-    };
-    let launch_context = crate::auto_title::user_launch_context_from_db(&state.db.conn).await;
-    let attachment = state
-        .connection_manager
-        .connect_or_attach_shared(crate::acp::manager::SharedConnectLaunch {
-            database: state.db.conn.clone(),
-            key: target.key,
-            conversation_id: target.conversation_id,
-            folder_id: target.folder_id,
-            launch_identity,
-            agent_type: params.agent_type,
-            working_dir: target.working_dir,
-            external_session_id: target.external_session_id,
-            launch_inputs,
-            emitter: state.emitter.clone(),
-            preferred_mode_id: params.preferred_mode_id,
-            preferred_config_values: params.preferred_config_values,
-            launch_context,
-            session_attach_mode: crate::acp::session_attach::SessionAttachMode::Default,
-            device_id: params.device_id,
-            client_instance_id: params.client_instance_id,
-            request_id: params.request_id,
-            retry_failed_generation: params.retry_failed_generation,
-        })
-        .await
-        .map_err(map_acp_error)?;
-
-    // Registration is the response latency boundary. One cooperative yield
-    // lets already-resolved bootstrap failures settle without delaying a live
-    // bootstrap that is still waiting on its companion handshake.
-    tokio::task::yield_now().await;
-    let snapshot = state
-        .connection_manager
-        .shared_session_broker()
-        .authoritative_snapshot(&attachment.connection_id)
-        .await
-        .ok();
-    let (phase, event_seq) = select_shared_connect_response_state(
-        attachment.generation,
-        &attachment.phase,
-        snapshot
-            .as_ref()
-            .map(|snapshot| (snapshot.generation, &snapshot.phase, snapshot.event_seq)),
-    );
-    let (phase, error) = public_shared_phase(&phase)?;
-    Ok(Json(AcpConnectOrAttachResponse {
-        connection_id: attachment.connection_id,
-        generation: attachment.generation,
-        lease_id: attachment.lease_id,
-        lease_expires_at: attachment.lease_expires_at,
-        disposition: attachment.disposition,
-        phase,
-        event_seq,
-        error,
-    }))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AcpDisconnectParams {
-    pub connection_id: String,
-    pub origin: AcpDisconnectOrigin,
-    #[serde(default)]
-    pub expected_owner_window: Option<String>,
-    #[serde(default)]
-    pub expected_operation_id: Option<String>,
-    #[serde(default)]
-    pub expected_ownership_generation: Option<u64>,
-}
-
-pub async fn acp_disconnect(
-    Extension(state): Extension<Arc<AppState>>,
-    Json(params): Json<AcpDisconnectParams>,
-) -> Result<Json<()>, AppCommandError> {
-    let manager = &state.connection_manager;
-    if manager
-        .is_broker_managed_connection(&params.connection_id)
-        .await
-    {
-        return Err(map_acp_error(crate::acp::error::AcpError::Shared(
-            SharedSessionError::ProtocolRequired,
-        )));
-    }
-    manager
-        .disconnect_if_owner(
-            &params.connection_id,
-            params.expected_owner_window.as_deref(),
-            params.expected_operation_id.as_deref(),
-            params.expected_ownership_generation,
-            params.origin,
-        )
-        .await
-        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
-    Ok(Json(()))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AcpTouchConnectionParams {
-    pub connection_id: String,
-}
-
-pub async fn acp_touch_connection(
-    Extension(state): Extension<Arc<AppState>>,
-    Json(params): Json<AcpTouchConnectionParams>,
-) -> Result<Json<bool>, AppCommandError> {
-    let touched = state.connection_manager.touch(&params.connection_id).await;
-    Ok(Json(touched))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AcpPromptParams {
-    pub connection_id: String,
-    pub blocks: Vec<crate::acp::types::PromptInputBlock>,
-    pub folder_id: Option<i32>,
-    pub conversation_id: Option<i32>,
-    #[serde(default)]
-    pub generation: Option<u64>,
-    #[serde(default)]
-    pub lease_id: Option<String>,
-    #[serde(default)]
-    pub client_instance_id: Option<String>,
-    #[serde(default)]
-    pub client_request_id: Option<String>,
-    #[serde(default)]
-    pub client_message_id: Option<String>,
-    /// Optional composer-visible text for title capture. `Some("")` is
-    /// authoritative; absent falls back to ACP block projection.
-    #[serde(default)]
-    pub visible_text: Option<String>,
-    /// Optional wire locale (`en`, `zh_cn`, …). Deserialized as `String` so
-    /// unknown older-client values are accepted; lossy parse falls back.
-    #[serde(default)]
-    pub locale: Option<String>,
-}
-
-#[derive(Serialize)]
-#[serde(untagged)]
-pub enum AcpPromptResponse {
-    Shared(PromptEnqueueResult),
-    Legacy(()),
-}
-
 async fn validate_and_bind_shared_prompt_target(
     state: &AppState,
     guard: &SharedMutationGuard,
@@ -680,120 +352,156 @@ async fn validate_and_bind_shared_prompt_target(
     Ok(())
 }
 
-pub async fn acp_prompt(
-    Extension(state): Extension<Arc<AppState>>,
-    Json(mut params): Json<AcpPromptParams>,
-) -> Result<Json<AcpPromptResponse>, AppCommandError> {
-    crate::commands::delegate_access::ensure_web_shared_or_delegate_interactive(
-        &state.db,
-        &state.connection_manager,
-        &params.connection_id,
-        params.conversation_id,
-    )
-    .await
-    .map_err(|error| {
-        error
-            .app_command_error()
-            .unwrap_or_else(|| AppCommandError::task_execution_failed(error.to_string()))
-    })?;
-    if state
-        .connection_manager
-        .is_broker_managed_connection(&params.connection_id)
-        .await
-    {
-        let guard = shared_mutation_guard(
-            &params.connection_id,
-            params.generation,
-            params.lease_id.take(),
-        )?;
-        let client_instance_id = params
-            .client_instance_id
-            .take()
-            .ok_or_else(|| map_acp_error(SharedSessionError::ProtocolRequired.into()))?;
-        let client_request_id = params
-            .client_request_id
-            .take()
-            .ok_or_else(|| map_acp_error(SharedSessionError::ProtocolRequired.into()))?;
-        let client_message_id = params
-            .client_message_id
-            .take()
-            .ok_or_else(|| map_acp_error(SharedSessionError::ProtocolRequired.into()))?;
-        for (field, value) in [
-            ("client_instance_id", client_instance_id.as_str()),
-            ("client_request_id", client_request_id.as_str()),
-        ] {
-            crate::acp::shared_session::validate_client_label(field, value)
-                .map_err(|error| map_acp_error(error.into()))?;
+fn public_shared_phase(
+    phase: &SharedSessionPhase,
+) -> Result<(SharedPublicPhase, Option<AcpConnectOrAttachFailure>), AppCommandError> {
+    match phase {
+        SharedSessionPhase::Reserved => {
+            Err(map_acp_error(SharedSessionError::SessionUnavailable.into()))
         }
-        if client_message_id.is_empty() {
-            return Err(invalid_shared_field("client_message_id"));
-        }
-        if params.blocks.is_empty() {
-            return Err(invalid_shared_field("blocks"));
-        }
-        crate::acp::prompt_hydration::hydrate_prompt_blocks(
-            &mut params.blocks,
-            &crate::paths::codeg_uploads_root(),
-        )
-        .await
-        .map_err(map_acp_error)?;
-        validate_and_bind_shared_prompt_target(
-            &state,
-            &guard,
-            params.conversation_id,
-            params.folder_id,
-        )
-        .await?;
-        let capture =
-            crate::auto_title::prompt_capture_from_wire(params.visible_text, params.locale);
-        let result = state
-            .connection_manager
-            .enqueue_shared_prompt(SharedPromptRequest {
-                guard,
-                client_instance_id,
-                client_request_id,
-                blocks: params.blocks,
-                folder_id: params.folder_id,
-                conversation_id: params.conversation_id,
-                client_message_id,
-                capture,
-                submitted_at: chrono::Utc::now(),
-            })
-            .await
-            .map_err(map_acp_error)?;
-        return Ok(Json(AcpPromptResponse::Shared(result)));
+        SharedSessionPhase::Bootstrapping => Ok((SharedPublicPhase::Bootstrapping, None)),
+        SharedSessionPhase::Ready => Ok((SharedPublicPhase::Ready, None)),
+        SharedSessionPhase::Closing => Ok((SharedPublicPhase::Closing, None)),
+        SharedSessionPhase::Failed {
+            error_code,
+            cleanup_complete,
+        } => Ok((
+            SharedPublicPhase::Failed,
+            Some(AcpConnectOrAttachFailure {
+                code: error_code.clone(),
+                retryable: *cleanup_complete
+                    && matches!(
+                        error_code.as_str(),
+                        "companion_initialization_failed" | "session_unavailable"
+                    ),
+                cleanup_complete: *cleanup_complete,
+            }),
+        )),
     }
-    let capture = crate::auto_title::prompt_capture_from_wire(params.visible_text, params.locale);
-    state
+}
+
+fn select_shared_connect_response_state(
+    attachment_generation: u64,
+    attachment_phase: &SharedSessionPhase,
+    authoritative_snapshot: Option<(u64, &SharedSessionPhase, u64)>,
+) -> (SharedSessionPhase, u64) {
+    match authoritative_snapshot {
+        Some((generation, phase, event_seq)) if generation == attachment_generation => {
+            (phase.clone(), event_seq)
+        }
+        _ => (attachment_phase.clone(), 0),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentTypeParams {
+    pub agent_type: AgentType,
+}
+
+pub async fn acp_get_agent_status(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AgentTypeParams>,
+) -> Result<Json<AcpAgentStatus>, AppCommandError> {
+    let db = &state.db;
+    let result = acp_commands::acp_get_agent_status_core(params.agent_type, db)
+        .await
+        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    Ok(Json(result))
+}
+
+pub async fn acp_list_agents(
+    Extension(state): Extension<Arc<AppState>>,
+) -> Result<Json<Vec<AcpAgentInfo>>, AppCommandError> {
+    let db = &state.db;
+    let result = acp_commands::acp_list_agents_core(db)
+        .await
+        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    Ok(Json(result))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpEnvDiagnosticsParams {
+    #[serde(default)]
+    pub agent_type: Option<AgentType>,
+}
+
+pub async fn acp_env_diagnostics(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AcpEnvDiagnosticsParams>,
+) -> Result<Json<AgentDiagnosticsReport>, AppCommandError> {
+    let db = &state.db;
+    let result = acp_commands::acp_env_diagnostics_core(db, params.agent_type)
+        .await
+        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    Ok(Json(result))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpConnectParams {
+    pub agent_type: AgentType,
+    pub working_dir: Option<String>,
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub preferred_mode_id: Option<String>,
+    #[serde(default)]
+    pub preferred_config_values: Option<BTreeMap<String, String>>,
+    /// The conversation this connect opens, when it is an existing one: its
+    /// stored selection wins over the client's default (codeg#1179). Older
+    /// clients omit it and fall back to the session-id lookup.
+    #[serde(default)]
+    pub conversation_id: Option<i32>,
+}
+
+pub async fn acp_connect(
+    Extension(_state): Extension<Arc<AppState>>,
+    Json(_params): Json<AcpConnectParams>,
+) -> Result<Json<String>, AppCommandError> {
+    Err(map_acp_error(SharedSessionError::ProtocolRequired.into()))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpSetComposerModeParams {
+    pub connection_id: String,
+    #[serde(default)]
+    pub mode_id: Option<String>,
+    #[serde(default)]
+    pub initial: Option<bool>,
+}
+
+pub async fn acp_set_composer_mode(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AcpSetComposerModeParams>,
+) -> Result<Json<bool>, AppCommandError> {
+    let applied = state
         .connection_manager
-        .send_prompt_linked_with_message_id(
-            &state.db,
+        .set_composer_mode(
             &params.connection_id,
-            params.blocks,
-            params.folder_id,
-            params.conversation_id,
-            None,
-            params.client_message_id,
-            capture,
+            params.mode_id,
+            params.initial.unwrap_or(false),
         )
         .await
-        .map_err(|error| {
-            if let Some(mapped) = error.app_command_error() {
-                return mapped;
-            }
-            let message = error.to_string();
-            // A concurrent send while a turn is in flight is an expected,
-            // recoverable condition (409), not a server fault (500). The
-            // frontend re-queues the draft. Moving a conversation is expected
-            // too: the client re-points its tab. Other errors stay 500.
-            match error {
-                AcpError::ConversationMoved { .. } => {
-                    AppCommandError::new(AppErrorCode::InvalidInput, message)
-                }
-                _ => AppCommandError::task_execution_failed(message),
-            }
-        })?;
-    Ok(Json(AcpPromptResponse::Legacy(())))
+        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    Ok(Json(applied))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpDisconnectParams {
+    pub connection_id: String,
+    #[serde(default)]
+    pub only_if_idle: bool,
+}
+
+pub async fn acp_get_shared_session_diagnostics(
+    Extension(state): Extension<Arc<AppState>>,
+) -> Result<Json<Vec<crate::acp::shared_session::SharedSessionDiagnostic>>, AppCommandError> {
+    Ok(Json(
+        state.connection_manager.shared_session_diagnostics().await,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -892,6 +600,261 @@ pub async fn acp_terminate_shared_session(
     Ok(Json(()))
 }
 
+pub async fn acp_disconnect(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AcpDisconnectParams>,
+) -> Result<Json<Option<bool>>, AppCommandError> {
+    let manager = &state.connection_manager;
+    if manager
+        .is_broker_managed_connection(&params.connection_id)
+        .await
+    {
+        return Err(map_acp_error(SharedSessionError::ProtocolRequired.into()));
+    }
+    let result = if params.only_if_idle {
+        manager
+            .release_idle(&params.connection_id, chrono::Utc::now())
+            .await
+            .map(Some)
+    } else {
+        manager
+            .disconnect(&params.connection_id)
+            .await
+            .map(|()| None)
+    };
+    result
+        .map(Json)
+        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpTouchConnectionParams {
+    pub connection_id: String,
+}
+
+pub async fn acp_touch_connection(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AcpTouchConnectionParams>,
+) -> Result<Json<bool>, AppCommandError> {
+    let touched = state.connection_manager.touch(&params.connection_id).await;
+    Ok(Json(touched))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpPromptParams {
+    pub connection_id: String,
+    pub blocks: Vec<crate::acp::types::PromptInputBlock>,
+    pub folder_id: Option<i32>,
+    pub conversation_id: Option<i32>,
+    #[serde(default)]
+    pub generation: Option<u64>,
+    #[serde(default)]
+    pub lease_id: Option<String>,
+    #[serde(default)]
+    pub client_instance_id: Option<String>,
+    #[serde(default)]
+    pub client_request_id: Option<String>,
+    #[serde(default)]
+    pub client_message_id: Option<String>,
+    #[serde(default)]
+    pub visible_text: Option<String>,
+    #[serde(default)]
+    pub locale: Option<String>,
+    /// An edited message's rewind (see the Tauri command of the same name).
+    #[serde(default)]
+    pub rewind: Option<crate::acp::rewind::RewindTarget>,
+    /// A queued prompt sent by the one-shot handle its admission left (plan
+    /// §7.3); `blocks` is then ignored (see the Tauri command).
+    #[serde(default)]
+    pub prompt_handle: Option<crate::acp::types::PromptHandle>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum AcpPromptHttpResponse {
+    Shared(PromptEnqueueResult),
+    Outcome(crate::acp::types::PromptSendOutcome),
+}
+
+pub async fn acp_prompt(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(mut params): Json<AcpPromptParams>,
+) -> Result<Json<AcpPromptHttpResponse>, AppCommandError> {
+    let manager = &state.connection_manager;
+    crate::commands::delegate_access::ensure_web_shared_or_delegate_interactive(
+        &state.db,
+        manager,
+        &params.connection_id,
+        params.conversation_id,
+    )
+    .await
+    .map_err(map_acp_error)?;
+    if manager
+        .is_broker_managed_connection(&params.connection_id)
+        .await
+    {
+        let guard = shared_mutation_guard(
+            &params.connection_id,
+            params.generation,
+            params.lease_id.take(),
+        )?;
+        let client_instance_id = params
+            .client_instance_id
+            .take()
+            .ok_or_else(|| map_acp_error(SharedSessionError::ProtocolRequired.into()))?;
+        let client_request_id = params
+            .client_request_id
+            .take()
+            .ok_or_else(|| map_acp_error(SharedSessionError::ProtocolRequired.into()))?;
+        let client_message_id = params
+            .client_message_id
+            .take()
+            .ok_or_else(|| map_acp_error(SharedSessionError::ProtocolRequired.into()))?;
+        for (field, value) in [
+            ("client_instance_id", client_instance_id.as_str()),
+            ("client_request_id", client_request_id.as_str()),
+        ] {
+            crate::acp::shared_session::validate_client_label(field, value)
+                .map_err(|error| map_acp_error(error.into()))?;
+        }
+        if client_message_id.is_empty() {
+            return Err(invalid_shared_field("client_message_id"));
+        }
+        if params.blocks.is_empty() {
+            return Err(invalid_shared_field("blocks"));
+        }
+        crate::acp::prompt_hydration::hydrate_prompt_blocks(
+            &mut params.blocks,
+            &crate::paths::codeg_uploads_root(),
+        )
+        .await
+        .map_err(map_acp_error)?;
+        validate_and_bind_shared_prompt_target(
+            &state,
+            &guard,
+            params.conversation_id,
+            params.folder_id,
+        )
+        .await?;
+        let capture = shared_prompt_capture(params.visible_text, params.locale);
+        let result = manager
+            .enqueue_shared_prompt(SharedPromptRequest {
+                guard,
+                client_instance_id,
+                client_request_id,
+                blocks: params.blocks,
+                folder_id: params.folder_id,
+                conversation_id: params.conversation_id,
+                client_message_id,
+                capture,
+                submitted_at: chrono::Utc::now(),
+            })
+            .await
+            .map_err(map_acp_error)?;
+        return Ok(Json(AcpPromptHttpResponse::Shared(result)));
+    }
+    let sent = match (params.rewind, params.prompt_handle) {
+        (Some(_), Some(_)) => Err(AcpError::protocol(
+            "a prompt handle cannot carry an edited message's rewind".to_string(),
+        )),
+        (Some(rewind), None) => {
+            manager
+                .send_prompt_linked_rewinding(
+                    &state.db,
+                    &params.connection_id,
+                    params.blocks,
+                    params.folder_id,
+                    params.conversation_id,
+                    params.client_message_id,
+                    rewind,
+                )
+                .await
+        }
+        (None, Some(handle)) => {
+            manager
+                .send_prompt_by_handle(
+                    &state.db,
+                    &params.connection_id,
+                    handle,
+                    params.folder_id,
+                    params.conversation_id,
+                    params.client_message_id,
+                )
+                .await
+        }
+        (None, None) => {
+            manager
+                .send_prompt_linked_with_message_id(
+                    &state.db,
+                    &params.connection_id,
+                    params.blocks,
+                    params.folder_id,
+                    params.conversation_id,
+                    None,
+                    params.client_message_id,
+                    crate::acp::prompt_admission::PromptSource::user(),
+                )
+                .await
+        }
+    };
+    let outcome = sent.map_err(|e| {
+        let message = e.to_string();
+        // A concurrent send while a turn is in flight is an expected,
+        // recoverable condition (409), not a server fault (500). The
+        // frontend re-queues the draft. Other errors stay 500.
+        match e {
+            AcpError::TurnInProgress => AppCommandError::new(AppErrorCode::TurnInProgress, message),
+            // An edited message's rewind was declined: expected, nothing
+            // changed, and the client keeps its editor open.
+            AcpError::RewindRefused(_) => AppCommandError::new(AppErrorCode::InvalidInput, message),
+            // The conversation was moved to another folder: expected, and
+            // the client recovers by re-pointing its tab — not a fault.
+            AcpError::ConversationMoved { .. } => {
+                AppCommandError::new(AppErrorCode::InvalidInput, message)
+            }
+            // A stale or foreign queued handle: expected, nothing was sent.
+            AcpError::PromptHandleRejected(_) => {
+                AppCommandError::new(AppErrorCode::InvalidInput, message)
+            }
+            _ => AppCommandError::task_execution_failed(message),
+        }
+    })?;
+    // A person typed this in a codeg window: a dispatch they write in is
+    // theirs from now on — once it went out.
+    if matches!(
+        outcome,
+        crate::acp::types::PromptSendOutcome::Admitted { .. }
+    ) {
+        crate::personal_agent::note_owner_prompt(&params.connection_id, params.conversation_id);
+    }
+    Ok(Json(AcpPromptHttpResponse::Outcome(outcome)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpGetPromptOriginalParams {
+    pub conversation_id: i32,
+    pub send_id: String,
+}
+
+/// "View original" for a prompt an extension rewrote (the Tauri command of
+/// the same name): `null` when the send id names nothing in the conversation.
+pub async fn acp_get_prompt_original(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AcpGetPromptOriginalParams>,
+) -> Result<Json<Option<crate::acp::types::PromptOriginal>>, AppCommandError> {
+    let original = acp_commands::acp_get_prompt_original_core(
+        &state.db,
+        params.conversation_id,
+        &params.send_id,
+    )
+    .await
+    .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    Ok(Json(original))
+}
+
 // --- Pattern A: Pure function handlers ---
 
 #[derive(Deserialize)]
@@ -921,42 +884,26 @@ pub async fn acp_clear_binary_cache(
     Ok(Json(()))
 }
 
-pub async fn acp_scan_leaked_temp(
-) -> Result<Json<codeg_temp_reclaim::LeakedTempScan>, AppCommandError> {
-    let result = acp_commands::acp_scan_leaked_temp()
-        .await
-        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
-    Ok(Json(result))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AcpReclaimLeakedTempParams {
-    pub paths: Vec<String>,
-}
-
-pub async fn acp_reclaim_leaked_temp(
-    Json(params): Json<AcpReclaimLeakedTempParams>,
-) -> Result<Json<codeg_temp_reclaim::LeakedTempReclaim>, AppCommandError> {
-    let result = acp_commands::acp_reclaim_leaked_temp(params.paths)
-        .await
-        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
-    Ok(Json(result))
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpListAgentSkillsParams {
     pub agent_type: AgentType,
     pub workspace_path: Option<String>,
+    /// List dangling links under a skill's name too (owner `broken`).
+    #[serde(default)]
+    pub include_broken: Option<bool>,
 }
 
 pub async fn acp_list_agent_skills(
     Json(params): Json<AcpListAgentSkillsParams>,
 ) -> Result<Json<AgentSkillsListResult>, AppCommandError> {
-    let result = acp_commands::acp_list_agent_skills(params.agent_type, params.workspace_path)
-        .await
-        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    let result = agent_skill_commands::acp_list_agent_skills_with(
+        params.agent_type,
+        params.workspace_path,
+        params.include_broken.unwrap_or(false),
+    )
+    .await
+    .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
     Ok(Json(result))
 }
 
@@ -964,7 +911,7 @@ pub async fn acp_list_agent_runtime_skills(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpListAgentSkillsParams>,
 ) -> Result<Json<AgentSkillsListResult>, AppCommandError> {
-    let result = acp_commands::acp_list_agent_runtime_skills_core(
+    let result = agent_skill_commands::acp_list_agent_runtime_skills_core(
         params.agent_type,
         params.workspace_path,
         &state.db,
@@ -986,7 +933,7 @@ pub struct AcpReadAgentSkillParams {
 pub async fn acp_read_agent_skill(
     Json(params): Json<AcpReadAgentSkillParams>,
 ) -> Result<Json<AgentSkillContent>, AppCommandError> {
-    let result = acp_commands::acp_read_agent_skill(
+    let result = agent_skill_commands::acp_read_agent_skill(
         params.agent_type,
         params.scope,
         params.skill_id,
@@ -1006,21 +953,26 @@ pub struct AcpSaveAgentSkillParams {
     pub content: String,
     pub workspace_path: Option<String>,
     pub layout: Option<AgentSkillLayout>,
+    /// A new skill: refused when the id is already used (`id_taken`).
+    #[serde(default)]
+    pub create: Option<bool>,
 }
 
 pub async fn acp_save_agent_skill(
+    Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpSaveAgentSkillParams>,
 ) -> Result<Json<AgentSkillItem>, AppCommandError> {
-    let skill = acp_commands::acp_save_agent_skill(
+    let skill = agent_skill_commands::acp_save_agent_skill_core(
+        &state.emitter,
         params.agent_type,
         params.scope,
         params.skill_id,
         params.content,
         params.workspace_path,
         params.layout,
+        params.create.unwrap_or(false),
     )
-    .await
-    .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    .await?;
     Ok(Json(skill))
 }
 
@@ -1031,20 +983,32 @@ pub struct AcpDeleteAgentSkillParams {
     pub scope: AgentSkillScope,
     pub skill_id: String,
     pub workspace_path: Option<String>,
+    /// Say what the delete would do (who else loses the skill), do nothing.
+    #[serde(default)]
+    pub preflight: Option<bool>,
+    /// The `ack` the preflight returned, for a delete in a folder other
+    /// agents read.
+    #[serde(default)]
+    pub ack: Option<String>,
 }
 
 pub async fn acp_delete_agent_skill(
+    Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpDeleteAgentSkillParams>,
-) -> Result<Json<()>, AppCommandError> {
-    acp_commands::acp_delete_agent_skill(
+) -> Result<Json<agent_skill_commands::SkillPageDeleteResult>, AppCommandError> {
+    let result = agent_skill_commands::acp_delete_agent_skill_core(
+        &state.emitter,
         params.agent_type,
         params.scope,
         params.skill_id,
         params.workspace_path,
+        agent_skill_commands::SkillPageDeleteConfirm {
+            preflight: params.preflight.unwrap_or(false),
+            ack: params.ack,
+        },
     )
-    .await
-    .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
-    Ok(Json(()))
+    .await?;
+    Ok(Json(result))
 }
 
 // --- Pattern C: ConnectionManager handlers ---
@@ -1059,77 +1023,6 @@ pub struct AcpConnectionIdParams {
     pub lease_id: Option<String>,
     #[serde(default)]
     pub turn_id: Option<String>,
-}
-
-fn shared_mutation_guard(
-    connection_id: &str,
-    generation: Option<u64>,
-    lease_id: Option<String>,
-) -> Result<SharedMutationGuard, AppCommandError> {
-    let (Some(generation), Some(lease_id)) = (generation, lease_id) else {
-        let error = crate::acp::error::AcpError::Shared(SharedSessionError::ProtocolRequired);
-        return Err(error
-            .app_command_error()
-            .expect("shared protocol errors have structured mappings"));
-    };
-    Ok(SharedMutationGuard {
-        connection_id: connection_id.to_string(),
-        generation,
-        lease_id,
-    })
-}
-
-async fn validate_shared_mutation_if_managed(
-    manager: &crate::acp::manager::ConnectionManager,
-    connection_id: &str,
-    generation: Option<u64>,
-    lease_id: Option<String>,
-) -> Result<(), AppCommandError> {
-    if !manager.is_broker_managed_connection(connection_id).await {
-        return Ok(());
-    }
-    let guard = shared_mutation_guard(connection_id, generation, lease_id)?;
-    manager
-        .shared_session_broker()
-        .validate_guard(&guard)
-        .await
-        .map_err(|error| map_acp_error(error.into()))
-}
-
-fn map_acp_error(error: crate::acp::error::AcpError) -> AppCommandError {
-    error
-        .app_command_error()
-        .unwrap_or_else(|| AppCommandError::task_execution_failed(error.to_string()))
-}
-
-async fn interaction_is_broker_managed(
-    manager: &crate::acp::manager::ConnectionManager,
-    supplied_connection_id: &str,
-    authoritative_owner: Option<String>,
-) -> Result<bool, AppCommandError> {
-    let routing_connection_id = match authoritative_owner {
-        Some(owner) if owner != supplied_connection_id => {
-            // Broker-owned interactions treat a mismatched caller as already
-            // resolved so a local spoof cannot fence the lease. Legacy
-            // delegated children keep routing through the owner so viewer-only
-            // admission can reject without consuming the pending card.
-            if manager.is_broker_managed_connection(&owner).await
-                || manager
-                    .is_broker_managed_connection(supplied_connection_id)
-                    .await
-            {
-                return Err(map_acp_error(crate::acp::error::AcpError::Shared(
-                    SharedSessionError::InteractionAlreadyResolved,
-                )));
-            }
-            owner
-        }
-        Some(owner) => owner,
-        None => supplied_connection_id.to_string(),
-    };
-    Ok(manager
-        .is_broker_managed_connection(&routing_connection_id)
-        .await)
 }
 
 #[derive(Deserialize)]
@@ -1171,11 +1064,7 @@ pub async fn acp_set_mode(
         &params.connection_id,
     )
     .await
-    .map_err(|error| {
-        error
-            .app_command_error()
-            .unwrap_or_else(|| AppCommandError::task_execution_failed(error.to_string()))
-    })?;
+    .map_err(delegate_access_error)?;
     let manager = &state.connection_manager;
     validate_shared_mutation_if_managed(
         manager,
@@ -1187,11 +1076,7 @@ pub async fn acp_set_mode(
     manager
         .set_mode(&params.connection_id, params.mode_id)
         .await
-        .map_err(|error| {
-            error
-                .app_command_error()
-                .unwrap_or_else(|| AppCommandError::task_execution_failed(error.to_string()))
-        })?;
+        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
     Ok(Json(()))
 }
 
@@ -1217,11 +1102,7 @@ pub async fn acp_set_config_option(
         &params.connection_id,
     )
     .await
-    .map_err(|error| {
-        error
-            .app_command_error()
-            .unwrap_or_else(|| AppCommandError::task_execution_failed(error.to_string()))
-    })?;
+    .map_err(delegate_access_error)?;
     let manager = &state.connection_manager;
     validate_shared_mutation_if_managed(
         manager,
@@ -1233,11 +1114,7 @@ pub async fn acp_set_config_option(
     manager
         .set_config_option(&params.connection_id, params.config_id, params.value_id)
         .await
-        .map_err(|error| {
-            error
-                .app_command_error()
-                .unwrap_or_else(|| AppCommandError::task_execution_failed(error.to_string()))
-        })?;
+        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
     Ok(Json(()))
 }
 
@@ -1287,14 +1164,12 @@ pub async fn acp_describe_agent_options(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpDescribeAgentOptionsParams>,
 ) -> Result<Json<crate::acp::types::AgentOptionsSnapshot>, AppCommandError> {
-    let runtime = state.delegation_runtime_settings.snapshot();
     let snapshot = crate::commands::acp::acp_describe_agent_options_core(
         &state.connection_manager,
         &state.db,
         &state.data_dir,
         params.agent_type,
         params.working_dir,
-        &runtime,
         params.config_values.unwrap_or_default(),
     )
     .await
@@ -1306,26 +1181,36 @@ pub async fn acp_cancel(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpConnectionIdParams>,
 ) -> Result<Json<()>, AppCommandError> {
-    let manager = &state.connection_manager;
     crate::commands::delegate_access::ensure_web_shared_or_delegate_interactive(
         &state.db,
-        manager,
+        &state.connection_manager,
         &params.connection_id,
         None,
     )
     .await
-    .map_err(map_acp_error)?;
+    .map_err(delegate_access_error)?;
+    // A personal agent's handed-out work: the owner stopping it (D2),
+    // through to its end even if this request is dropped.
+    let conn = params.connection_id.clone();
+    let stopped = crate::commands::personal_agent::on_own_task(async move {
+        crate::personal_agent::stop::note_owner_cancel(&conn)
+            .await
+            .map_err(AppCommandError::task_execution_failed)
+    })
+    .await?;
+    if stopped {
+        return Ok(Json(()));
+    }
+    let manager = &state.connection_manager;
     if manager
         .is_broker_managed_connection(&params.connection_id)
         .await
     {
         let guard =
             shared_mutation_guard(&params.connection_id, params.generation, params.lease_id)?;
-        let turn_id = params.turn_id.ok_or_else(|| {
-            map_acp_error(crate::acp::error::AcpError::Shared(
-                SharedSessionError::ProtocolRequired,
-            ))
-        })?;
+        let turn_id = params
+            .turn_id
+            .ok_or_else(|| map_acp_error(SharedSessionError::ProtocolRequired.into()))?;
         manager
             .stop_shared_turn(&state.db.conn, SharedStopRequest { guard, turn_id })
             .await
@@ -1335,11 +1220,7 @@ pub async fn acp_cancel(
     manager
         .cancel(&state.db.conn, &params.connection_id)
         .await
-        .map_err(|error| {
-            error
-                .app_command_error()
-                .unwrap_or_else(|| AppCommandError::task_execution_failed(error.to_string()))
-        })?;
+        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
     Ok(Json(()))
 }
 
@@ -1347,43 +1228,41 @@ pub async fn acp_fork(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpForkParams>,
 ) -> Result<Json<ForkResultInfo>, AppCommandError> {
+    let manager = &state.connection_manager;
     crate::commands::delegate_access::ensure_effective_delegate_interactive(
         &state.db,
-        &state.connection_manager,
+        manager,
         &params.connection_id,
         params.conversation_id,
     )
     .await
-    .map_err(|error| {
-        error
-            .app_command_error()
-            .unwrap_or_else(|| AppCommandError::task_execution_failed(error.to_string()))
-    })?;
-    let manager = &state.connection_manager;
+    .map_err(delegate_access_error)?;
     if manager
         .is_broker_managed_connection(&params.connection_id)
         .await
     {
-        return Err(map_acp_error(crate::acp::error::AcpError::Shared(
-            SharedSessionError::ProtocolRequired,
-        )));
+        return Err(map_acp_error(SharedSessionError::ProtocolRequired.into()));
     }
     let result = manager
         .fork_session(
             &state.db,
-            state.internal_sessions.as_ref(),
             &params.connection_id,
             params.conversation_id,
             params.folder_id,
             params.fork_from_turn_id,
         )
         .await
-        .map_err(|error| {
-            // Prefer structured mapping (TurnInProgress, DelegateViewerOnly, …)
-            // so expected client conditions stay 409 rather than 500.
-            error
-                .app_command_error()
-                .unwrap_or_else(|| AppCommandError::task_execution_failed(error.to_string()))
+        .map_err(|e| {
+            let message = e.to_string();
+            // A fork requested while a turn is in flight is an expected,
+            // recoverable condition (409) — the frontend re-queues — not a
+            // server fault (500). Mirror `acp_prompt`. Other errors stay 500.
+            match e {
+                AcpError::TurnInProgress => {
+                    AppCommandError::new(AppErrorCode::TurnInProgress, message)
+                }
+                _ => AppCommandError::task_execution_failed(message),
+            }
         })?;
     Ok(Json(result))
 }
@@ -1393,10 +1272,6 @@ pub async fn acp_fork(
 pub struct AcpStopAsyncTaskParams {
     pub connection_id: String,
     pub task_id: String,
-    #[serde(default)]
-    pub generation: Option<u64>,
-    #[serde(default)]
-    pub lease_id: Option<String>,
 }
 
 /// `Ok(false)` = the adapter declined to stop the task — a real answer, not a
@@ -1405,26 +1280,11 @@ pub async fn acp_stop_async_task(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpStopAsyncTaskParams>,
 ) -> Result<Json<bool>, AppCommandError> {
-    let manager = &state.connection_manager;
-    crate::commands::delegate_access::ensure_web_shared_or_delegate_interactive(
-        &state.db,
-        manager,
-        &params.connection_id,
-        None,
-    )
-    .await
-    .map_err(map_acp_error)?;
-    validate_shared_mutation_if_managed(
-        manager,
-        &params.connection_id,
-        params.generation,
-        params.lease_id,
-    )
-    .await?;
-    let stopped = manager
+    let stopped = state
+        .connection_manager
         .stop_async_task(&params.connection_id, &params.task_id)
         .await
-        .map_err(map_acp_error)?;
+        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
     Ok(Json(stopped))
 }
 
@@ -1443,7 +1303,7 @@ pub struct AcpRespondPermissionParams {
 pub async fn acp_respond_permission(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<AcpRespondPermissionParams>,
-) -> Result<Json<()>, AppCommandError> {
+) -> Result<Json<crate::acp::ext_permission::PermissionSettlement>, AppCommandError> {
     let manager = &state.connection_manager;
     if manager
         .is_broker_managed_connection(&params.connection_id)
@@ -1467,13 +1327,15 @@ pub async fn acp_respond_permission(
             })
             .await
             .map_err(map_acp_error)?;
-        return Ok(Json(()));
+        return Ok(Json(
+            crate::acp::ext_permission::PermissionSettlement::Settled,
+        ));
     }
-    manager
+    let settlement = manager
         .respond_permission(&params.connection_id, &params.request_id, &params.option_id)
         .await
         .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
-    Ok(Json(()))
+    Ok(Json(settlement))
 }
 
 #[derive(Deserialize)]
@@ -1517,27 +1379,17 @@ pub async fn acp_answer_question(
             .map_err(map_acp_error)?;
         return Ok(Json(()));
     }
-    // Guard the connection that owns question_id, not the caller-supplied id —
-    // answer_question routes by question_id and ignores connection_id.
     crate::commands::delegate_access::ensure_pending_question_delegate_interactive(
         &state.db,
         &state.connection_manager,
         &params.question_id,
     )
     .await
-    .map_err(|error| {
-        error
-            .app_command_error()
-            .unwrap_or_else(|| AppCommandError::task_execution_failed(error.to_string()))
-    })?;
+    .map_err(delegate_access_error)?;
     manager
         .answer_question(&params.connection_id, &params.question_id, params.answer)
         .await
-        .map_err(|error| {
-            error
-                .app_command_error()
-                .unwrap_or_else(|| AppCommandError::task_execution_failed(error.to_string()))
-        })?;
+        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
     Ok(Json(()))
 }
 
@@ -1558,10 +1410,10 @@ pub async fn acp_answer_plan_approval(
     Json(params): Json<AcpAnswerPlanApprovalParams>,
 ) -> Result<Json<()>, AppCommandError> {
     let manager = &state.connection_manager;
-    let authoritative_owner = manager
-        .pending_plan_approval_parent_connection_id(&params.approval_id)
-        .await;
-    if interaction_is_broker_managed(manager, &params.connection_id, authoritative_owner).await? {
+    if manager
+        .is_broker_managed_connection(&params.connection_id)
+        .await
+    {
         crate::commands::delegate_access::ensure_web_shared_or_delegate_interactive(
             &state.db,
             manager,
@@ -1582,19 +1434,170 @@ pub async fn acp_answer_plan_approval(
             .map_err(map_acp_error)?;
         return Ok(Json(()));
     }
-    crate::commands::delegate_access::ensure_web_shared_or_delegate_interactive(
-        &state.db,
-        manager,
-        &params.connection_id,
-        None,
-    )
-    .await
-    .map_err(map_acp_error)?;
     manager
         .answer_plan_approval(&params.connection_id, &params.approval_id, params.answer)
         .await
         .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
     Ok(Json(()))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetDelegateAccessParams {
+    pub conversation_id: i32,
+}
+
+pub async fn get_delegate_access(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<GetDelegateAccessParams>,
+) -> Result<Json<crate::models::DelegateAccessState>, AppCommandError> {
+    Ok(Json(
+        crate::commands::delegate_access::get_delegate_access_core(
+            &state.db,
+            &state.connection_manager,
+            params.conversation_id,
+        )
+        .await,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpConnectOrAttachRequest {
+    pub conversation_id: Option<i32>,
+    pub agent_type: AgentType,
+    pub working_dir: Option<String>,
+    pub external_session_id: Option<String>,
+    pub delegation_route_override: Option<crate::acp::delegation::route::DelegationRoutePolicy>,
+    pub preferred_mode_id: Option<String>,
+    #[serde(default)]
+    pub preferred_config_values: BTreeMap<String, String>,
+    pub device_id: String,
+    pub client_instance_id: String,
+    pub request_id: String,
+    pub retry_failed_generation: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SharedPublicPhase {
+    Bootstrapping,
+    Ready,
+    Failed,
+    Closing,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpConnectOrAttachFailure {
+    pub code: String,
+    pub retryable: bool,
+    pub cleanup_complete: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpConnectOrAttachResponse {
+    pub connection_id: String,
+    pub generation: u64,
+    pub lease_id: String,
+    pub lease_expires_at: chrono::DateTime<chrono::Utc>,
+    pub disposition: SharedDisposition,
+    pub phase: SharedPublicPhase,
+    pub event_seq: u64,
+    pub error: Option<AcpConnectOrAttachFailure>,
+}
+
+pub async fn acp_connect_or_attach(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AcpConnectOrAttachRequest>,
+) -> Result<Json<AcpConnectOrAttachResponse>, AppCommandError> {
+    let target = resolve_shared_connect_target(&state, &params).await?;
+    let runtime = state.delegation_runtime_settings.snapshot();
+    let launch_inputs = crate::acp::terminal_context::build_acp_launch_inputs(
+        &state.db,
+        params.agent_type,
+        target.external_session_id.as_deref(),
+        &state.data_dir,
+        crate::acp::terminal_context::AcpRouteRequest::root(
+            target.conversation_id,
+            params.delegation_route_override,
+        ),
+        &runtime,
+    )
+    .await
+    .map_err(map_acp_error)?;
+    let launch_identity = SharedLaunchIdentity {
+        agent_type: params.agent_type,
+        working_dir_fingerprint: crate::parsers::normalize_path_for_matching(
+            target.working_dir.as_deref().unwrap_or_default(),
+        ),
+        external_session_id: target.external_session_id.clone(),
+        attach_mode: crate::acp::session_attach::SessionAttachMode::Default,
+        route_fingerprint: launch_inputs.route_plan.fingerprint.clone(),
+        route_capability: SharedRouteCapability::from_route_plan(&launch_inputs.route_plan),
+        terminal_shell_fingerprint: crate::terminal::shell::terminal_shell_selection_key(
+            &launch_inputs.terminal_settings,
+        ),
+        purpose: crate::acp::connection_purpose::ConnectionPurpose::User,
+    };
+    let root_launch = crate::auto_title::user_launch_context_from_db(&state.db.conn).await;
+    let launch_context = crate::acp::connection_purpose::ConnectionLaunchContext {
+        purpose: root_launch.purpose,
+        inherited_locale: root_launch.inherited_locale,
+        delegation_can_spawn_child: root_launch.delegation_can_spawn_child,
+        personal_agent: root_launch.personal_agent,
+    };
+    let attachment = state
+        .connection_manager
+        .connect_or_attach_shared(crate::acp::manager::SharedConnectLaunch {
+            database: state.db.conn.clone(),
+            key: target.key,
+            conversation_id: target.conversation_id,
+            folder_id: target.folder_id,
+            launch_identity,
+            agent_type: params.agent_type,
+            working_dir: target.working_dir,
+            external_session_id: target.external_session_id,
+            launch_inputs,
+            emitter: state.emitter.clone(),
+            preferred_mode_id: params.preferred_mode_id,
+            preferred_config_values: params.preferred_config_values,
+            launch_context,
+            session_attach_mode: crate::acp::session_attach::SessionAttachMode::Default,
+            device_id: params.device_id,
+            client_instance_id: params.client_instance_id,
+            request_id: params.request_id,
+            retry_failed_generation: params.retry_failed_generation,
+        })
+        .await
+        .map_err(map_acp_error)?;
+
+    tokio::task::yield_now().await;
+    let snapshot = state
+        .connection_manager
+        .shared_session_broker()
+        .authoritative_snapshot(&attachment.connection_id)
+        .await
+        .ok();
+    let (phase, event_seq) = select_shared_connect_response_state(
+        attachment.generation,
+        &attachment.phase,
+        snapshot
+            .as_ref()
+            .map(|snapshot| (snapshot.generation, &snapshot.phase, snapshot.event_seq)),
+    );
+    let (phase, error) = public_shared_phase(&phase)?;
+    Ok(Json(AcpConnectOrAttachResponse {
+        connection_id: attachment.connection_id,
+        generation: attachment.generation,
+        lease_id: attachment.lease_id,
+        lease_expires_at: attachment.lease_expires_at,
+        disposition: attachment.disposition,
+        phase,
+        event_seq,
+        error,
+    }))
 }
 
 pub async fn acp_list_connections(
@@ -1671,26 +1674,6 @@ pub async fn acp_find_connection_for_conversation(
     Ok(Json(info))
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GetDelegateAccessParams {
-    pub conversation_id: i32,
-}
-
-pub async fn get_delegate_access(
-    Extension(state): Extension<Arc<AppState>>,
-    Json(params): Json<GetDelegateAccessParams>,
-) -> Result<Json<crate::models::DelegateAccessState>, AppCommandError> {
-    Ok(Json(
-        crate::commands::delegate_access::get_delegate_access_core(
-            &state.db,
-            &state.connection_manager,
-            params.conversation_id,
-        )
-        .await,
-    ))
-}
-
 // --- Pattern B+: Core function handlers ---
 
 #[derive(Deserialize)]
@@ -1702,6 +1685,28 @@ pub struct AcpUpdateAgentPreferencesParams {
     pub config_json: Option<String>,
     pub codex_auth_json: Option<String>,
     pub codex_config_toml: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpUpdateAgentDisplayPreferencesParams {
+    pub agent_type: AgentType,
+    pub show_thinking: bool,
+}
+
+pub async fn acp_update_agent_display_preferences(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AcpUpdateAgentDisplayPreferencesParams>,
+) -> Result<Json<()>, AppCommandError> {
+    acp_commands::acp_update_agent_display_preferences_core(
+        params.agent_type,
+        params.show_thinking,
+        &state.db,
+        &state.emitter,
+    )
+    .await
+    .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    Ok(Json(()))
 }
 
 pub async fn acp_update_agent_preferences(
@@ -1729,33 +1734,15 @@ pub async fn acp_update_agent_preferences(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AcpUpdateAgentDisplayPreferencesParams {
-    pub agent_type: AgentType,
-    pub show_thinking: bool,
-}
-
-pub async fn acp_update_agent_display_preferences(
-    Extension(state): Extension<Arc<AppState>>,
-    Json(params): Json<AcpUpdateAgentDisplayPreferencesParams>,
-) -> Result<Json<()>, AppCommandError> {
-    acp_commands::acp_update_agent_display_preferences_core(
-        params.agent_type,
-        params.show_thinking,
-        &state.db,
-        &state.emitter,
-    )
-    .await
-    .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
-    Ok(Json(()))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct AcpUpdateAgentEnvParams {
     pub agent_type: AgentType,
     pub enabled: bool,
     pub env: BTreeMap<String, String>,
     pub model_provider_id: Option<i32>,
+    #[serde(default)]
+    pub model_provider_protocol: Option<crate::models::model_provider::ProviderProtocol>,
+    #[serde(default)]
+    pub model_provider_model: Option<String>,
 }
 
 pub async fn acp_update_agent_env(
@@ -1768,7 +1755,11 @@ pub async fn acp_update_agent_env(
         params.agent_type,
         params.enabled,
         params.env,
-        params.model_provider_id,
+        acp_commands::ProviderBindingRequest::from_args(
+            params.model_provider_id,
+            params.model_provider_protocol,
+            params.model_provider_model,
+        ),
         db,
         &state.connection_manager,
         &state.data_dir,
@@ -2048,10 +2039,20 @@ pub async fn acp_list_pi_model_capabilities(
     ))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpLoadDeepSeekModelCatalogParams {
+    /// The deepseek-acp version the settings page judges by (installed, else
+    /// pinned): it decides which document holds the catalog.
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
 pub async fn acp_load_deepseek_model_catalog(
+    Json(params): Json<AcpLoadDeepSeekModelCatalogParams>,
 ) -> Result<Json<deepseek_settings_commands::DeepSeekModelCatalog>, AppCommandError> {
     Ok(Json(
-        deepseek_settings_commands::load_deepseek_model_catalog_core(),
+        deepseek_settings_commands::load_deepseek_model_catalog_core(params.version.as_deref()),
     ))
 }
 
@@ -2062,6 +2063,9 @@ pub struct AcpUpdateDeepSeekModelCatalogParams {
     /// is inherited again.
     #[serde(default)]
     pub models: Option<Vec<deepseek_settings_commands::DeepSeekCatalogModel>>,
+    /// As in [`AcpLoadDeepSeekModelCatalogParams::version`].
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 pub async fn acp_update_deepseek_model_catalog(
@@ -2069,7 +2073,37 @@ pub async fn acp_update_deepseek_model_catalog(
     Json(params): Json<AcpUpdateDeepSeekModelCatalogParams>,
 ) -> Result<Json<()>, AppCommandError> {
     let emitter = state.emitter.clone();
-    deepseek_settings_commands::update_deepseek_model_catalog_core(params.models, &emitter)
+    deepseek_settings_commands::update_deepseek_model_catalog_core(
+        params.models,
+        params.version.as_deref(),
+        &emitter,
+    )
+    .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    Ok(Json(()))
+}
+
+pub async fn acp_load_deepseek_provider_routes(
+) -> Result<Json<deepseek_settings_commands::DeepSeekProviderRoutes>, AppCommandError> {
+    Ok(Json(
+        deepseek_settings_commands::load_deepseek_provider_routes_core(),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpUpdateDeepSeekProviderRoutesParams {
+    /// Absent (or empty) clears the stored routes so only the official
+    /// DeepSeek route remains.
+    #[serde(default)]
+    pub routes: Option<Vec<deepseek_settings_commands::DeepSeekProviderRoute>>,
+}
+
+pub async fn acp_update_deepseek_provider_routes(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AcpUpdateDeepSeekProviderRoutesParams>,
+) -> Result<Json<()>, AppCommandError> {
+    let emitter = state.emitter.clone();
+    deepseek_settings_commands::update_deepseek_provider_routes_core(params.routes, &emitter)
         .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
     Ok(Json(()))
 }
@@ -2086,15 +2120,6 @@ pub async fn acp_validate_pi_command(
     Ok(Json(acp_commands::acp_validate_pi_command_core(
         params.command,
     )))
-}
-
-pub async fn acp_sync_antigravity_settings(
-    Extension(state): Extension<Arc<AppState>>,
-) -> Result<Json<crate::acp::connection::AntigravitySyncReport>, AppCommandError> {
-    let result = acp_commands::acp_sync_antigravity_settings_core(&state.db)
-        .await
-        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
-    Ok(Json(result))
 }
 
 #[derive(Deserialize)]
@@ -2146,11 +2171,11 @@ pub async fn acp_antigravity_login_cancel(
 
 pub async fn acp_antigravity_sign_out(
     Extension(state): Extension<Arc<AppState>>,
-) -> Result<Json<crate::acp::connection::AntigravitySyncReport>, AppCommandError> {
-    let result = acp_commands::acp_antigravity_sign_out_core(&state.db, &state.connection_manager)
+) -> Result<Json<()>, AppCommandError> {
+    acp_commands::acp_antigravity_sign_out_core(&state.db, &state.connection_manager)
         .await
         .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
-    Ok(Json(result))
+    Ok(Json(()))
 }
 
 #[derive(Deserialize)]
@@ -2173,6 +2198,8 @@ pub async fn acp_pi_project_trust_state(
 #[serde(rename_all = "camelCase")]
 pub struct AcpPiSetProjectTrustParams {
     pub workspace: String,
+    /// `null` clears codeg's entry for this exact folder (revoke), rather than
+    /// recording a verdict — matching the command's `Option<bool>`.
     #[serde(default)]
     pub trusted: Option<bool>,
 }
@@ -2206,6 +2233,23 @@ pub async fn acp_pi_list_trust_entries(
     Extension(state): Extension<Arc<AppState>>,
 ) -> Result<Json<Vec<acp_commands::PiTrustEntry>>, AppCommandError> {
     let result = acp_commands::acp_pi_list_trust_entries_core(&state.db)
+        .await
+        .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    Ok(Json(result))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpCursorTrustWorkspaceParams {
+    pub path: String,
+}
+
+/// Trust a folder for Cursor — see `acp_cursor_trust_workspace_core`.
+pub async fn acp_cursor_trust_workspace(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AcpCursorTrustWorkspaceParams>,
+) -> Result<Json<String>, AppCommandError> {
+    let result = acp_commands::acp_cursor_trust_workspace_core(&state.db, params.path)
         .await
         .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
     Ok(Json(result))
@@ -2548,473 +2592,6 @@ pub async fn codex_poll_device_code(
     Ok(Json(result))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::acp::agent_mentions::append_agent_routes;
-    use crate::acp::session_attach::SessionAttachMode;
-    use crate::acp::shared_session::{
-        SharedLaunchIdentity, SharedReserveRequest, SharedSessionKey,
-    };
-    use crate::app_error::AppErrorCode;
-    use crate::auto_title::{parse_supported_app_locale, prompt_capture_from_wire};
-    use crate::web::event_bridge::EventEmitter;
-
-    #[test]
-    fn connect_response_does_not_mix_a_replacement_generation_snapshot() {
-        let selected = select_shared_connect_response_state(
-            1,
-            &SharedSessionPhase::Failed {
-                error_code: "session_unavailable".into(),
-                cleanup_complete: true,
-            },
-            Some((2, &SharedSessionPhase::Ready, 42)),
-        );
-
-        assert_eq!(
-            selected,
-            (
-                SharedSessionPhase::Failed {
-                    error_code: "session_unavailable".into(),
-                    cleanup_complete: true,
-                },
-                0,
-            )
-        );
-    }
-
-    async fn broker_owned_interaction_state(
-        connection_id: &str,
-        conversation_id: i32,
-    ) -> (Arc<AppState>, tempfile::TempDir) {
-        let (state, dir, _) = broker_owned_mutation_state(
-            connection_id,
-            conversation_id,
-            crate::auto_title::ConnectionPurpose::User,
-        )
-        .await;
-        (state, dir)
-    }
-
-    async fn broker_owned_mutation_state(
-        connection_id: &str,
-        conversation_id: i32,
-        purpose: crate::auto_title::ConnectionPurpose,
-    ) -> (
-        Arc<AppState>,
-        tempfile::TempDir,
-        crate::acp::shared_session::SharedSessionAttachment,
-    ) {
-        let db = crate::db::test_helpers::fresh_in_memory_db().await;
-        let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(AppState::new_for_test(db, dir.path().to_path_buf()));
-        state
-            .connection_manager
-            .insert_test_connection(connection_id, AgentType::Codex, None, EventEmitter::Noop)
-            .await;
-        let attachment = state
-            .connection_manager
-            .shared_session_broker()
-            .reserve_or_attach(SharedReserveRequest {
-                key: SharedSessionKey::Ephemeral(format!("handler-owner-{conversation_id}")),
-                connection_id: connection_id.into(),
-                launch_identity: SharedLaunchIdentity {
-                    agent_type: AgentType::Codex,
-                    working_dir_fingerprint: "handler-owner-cwd".into(),
-                    external_session_id: None,
-                    attach_mode: SessionAttachMode::Default,
-                    route_fingerprint: "handler-owner-route".into(),
-                    route_capability: SharedRouteCapability::Standard,
-                    terminal_shell_fingerprint: "handler-owner-shell".into(),
-                    purpose,
-                },
-                client_instance_id: "handler-owner-client".into(),
-                device_id: "handler-owner-device".into(),
-                request_id: "handler-owner-connect".into(),
-                retry_failed_generation: None,
-                now: tokio::time::Instant::now(),
-                now_utc: chrono::Utc::now(),
-            })
-            .await
-            .unwrap()
-            .attachment;
-        (state, dir, attachment)
-    }
-
-    #[tokio::test]
-    async fn broker_snapshot_retains_authoritative_identity_and_public_sequence() {
-        let (state, _dir, attachment) = broker_owned_mutation_state(
-            "retained-snapshot",
-            1965,
-            crate::auto_title::ConnectionPurpose::User,
-        )
-        .await;
-        let public_state = state
-            .connection_manager
-            .get_state(&attachment.connection_id)
-            .await
-            .expect("registered test state");
-        {
-            let mut public_state = public_state.write().await;
-            public_state.conversation_id = None;
-            public_state.event_seq = 41;
-        }
-        let broker = state.connection_manager.shared_session_broker();
-        broker
-            .bind_conversation_key(&attachment.connection_id, attachment.generation, 1965)
-            .await
-            .expect("bind authoritative conversation key");
-        broker
-            .install_registered(
-                &attachment.connection_id,
-                attachment.generation,
-                "retained-snapshot-driver".into(),
-                public_state,
-                EventEmitter::Noop,
-                Arc::new(std::sync::atomic::AtomicU32::new(0)),
-            )
-            .await
-            .expect("install broker-retained state");
-
-        let snapshot = broker
-            .authoritative_snapshot(&attachment.connection_id)
-            .await
-            .expect("authoritative snapshot");
-        assert_eq!(snapshot.purpose, crate::auto_title::ConnectionPurpose::User);
-        assert_eq!(snapshot.canonical_conversation_id, Some(1965));
-        assert_eq!(snapshot.generation, attachment.generation);
-        assert_eq!(snapshot.phase, SharedSessionPhase::Bootstrapping);
-        assert_eq!(snapshot.event_seq, 41);
-    }
-
-    #[tokio::test]
-    async fn public_release_rejects_a_non_user_broker_root() {
-        let (state, _dir, attachment) = broker_owned_mutation_state(
-            "delegation-release",
-            1963,
-            crate::auto_title::ConnectionPurpose::Delegation,
-        )
-        .await;
-
-        let error = acp_release_lease(
-            Extension(state.clone()),
-            Json(AcpSharedLeaseParams {
-                connection_id: attachment.connection_id.clone(),
-                generation: attachment.generation,
-                lease_id: attachment.lease_id.clone(),
-            }),
-        )
-        .await
-        .unwrap_err();
-
-        assert_eq!(error.code, AppErrorCode::SharedSessionProtocolRequired);
-        state
-            .connection_manager
-            .shared_session_broker()
-            .release_lease(&SharedMutationGuard {
-                connection_id: attachment.connection_id,
-                generation: attachment.generation,
-                lease_id: attachment.lease_id,
-            })
-            .await
-            .expect("rejected public release leaves the lease active");
-    }
-
-    #[tokio::test]
-    async fn public_termination_rejects_a_non_user_broker_root() {
-        let (state, _dir, attachment) = broker_owned_mutation_state(
-            "delegation-terminate",
-            1964,
-            crate::auto_title::ConnectionPurpose::Delegation,
-        )
-        .await;
-
-        let error = acp_terminate_shared_session(
-            Extension(state.clone()),
-            Json(AcpTerminateSharedSessionParams {
-                connection_id: attachment.connection_id.clone(),
-                generation: attachment.generation,
-            }),
-        )
-        .await
-        .unwrap_err();
-
-        assert_eq!(error.code, AppErrorCode::SharedSessionProtocolRequired);
-        assert!(
-            state
-                .connection_manager
-                .shared_session_broker()
-                .is_managed_connection(&attachment.connection_id)
-                .await
-        );
-    }
-
-    #[test]
-    fn acp_prompt_params_accept_optional_visible_text_and_lossy_locale() {
-        let with_fields = r#"{
-            "connectionId": "c1",
-            "blocks": [{"type":"text","text":"hi"}],
-            "visibleText": "composer visible",
-            "locale": "zh_cn"
-        }"#;
-        let params: AcpPromptParams =
-            serde_json::from_str(with_fields).expect("deserialize with optional fields");
-        assert_eq!(params.visible_text.as_deref(), Some("composer visible"));
-        assert_eq!(params.locale.as_deref(), Some("zh_cn"));
-        let capture = prompt_capture_from_wire(params.visible_text, params.locale).unwrap();
-        assert_eq!(capture.visible_text.as_deref(), Some("composer visible"));
-        assert_eq!(capture.locale, parse_supported_app_locale(Some("zh_cn")));
-
-        // Older clients omit the fields entirely.
-        let legacy = r#"{"connectionId":"c1","blocks":[]}"#;
-        let legacy_params: AcpPromptParams =
-            serde_json::from_str(legacy).expect("legacy payload without optional fields");
-        assert!(legacy_params.visible_text.is_none());
-        assert!(legacy_params.locale.is_none());
-        assert!(
-            prompt_capture_from_wire(legacy_params.visible_text, legacy_params.locale).is_none()
-        );
-
-        // Unknown locale must deserialize (not reject) then lossy-parse to None.
-        let unknown = r#"{
-            "connectionId": "c1",
-            "blocks": [],
-            "locale": "Klingon"
-        }"#;
-        let unknown_params: AcpPromptParams =
-            serde_json::from_str(unknown).expect("unknown locale must not reject request");
-        assert_eq!(unknown_params.locale.as_deref(), Some("Klingon"));
-        let capture = prompt_capture_from_wire(None, unknown_params.locale).unwrap();
-        assert_eq!(capture.locale, None);
-    }
-
-    #[test]
-    fn shared_mutation_fields_are_optional_for_legacy_payloads_but_fence_shared_calls() {
-        let legacy: AcpConnectionIdParams =
-            serde_json::from_str(r#"{"connectionId":"local"}"#).unwrap();
-        assert!(legacy.generation.is_none());
-        assert!(legacy.lease_id.is_none());
-        assert!(legacy.turn_id.is_none());
-
-        let error = shared_mutation_guard("shared", None, None).unwrap_err();
-        assert_eq!(error.code, AppErrorCode::SharedSessionProtocolRequired);
-
-        let permission: AcpRespondPermissionParams = serde_json::from_str(
-            r#"{
-                "connectionId":"shared",
-                "requestId":"permission-1",
-                "optionId":"allow",
-                "generation":7,
-                "leaseId":"lease-7"
-            }"#,
-        )
-        .unwrap();
-        let guard = shared_mutation_guard(
-            &permission.connection_id,
-            permission.generation,
-            permission.lease_id,
-        )
-        .unwrap();
-        assert_eq!(guard.connection_id, "shared");
-        assert_eq!(guard.generation, 7);
-    }
-
-    #[tokio::test]
-    async fn merge_regression_shared_async_task_stop_requires_fencing() {
-        let (state, _dir, _attachment) = broker_owned_mutation_state(
-            "async-stop-owner",
-            1966,
-            crate::auto_title::ConnectionPurpose::User,
-        )
-        .await;
-        let params: AcpStopAsyncTaskParams = serde_json::from_value(serde_json::json!({
-            "connectionId": "async-stop-owner",
-            "taskId": "task-1"
-        }))
-        .unwrap();
-
-        let result = tokio::time::timeout(
-            std::time::Duration::from_millis(100),
-            acp_stop_async_task(Extension(state), Json(params)),
-        )
-        .await
-        .expect("an unfenced shared stop must reject before command dispatch")
-        .unwrap_err();
-
-        assert_eq!(result.code, AppErrorCode::SharedSessionProtocolRequired);
-    }
-
-    #[test]
-    fn round1_explicit_fork_error_maps_to_stable_web_code() {
-        let error = map_acp_error(crate::acp::error::AcpError::ForkPointUnavailable {
-            detail: "the selected turn is missing or unsupported by codex".into(),
-        });
-
-        assert_eq!(error.code, AppErrorCode::ForkPointUnavailable);
-        assert_eq!(error.message, "Selected fork point is unavailable");
-        assert_eq!(
-            error.detail.as_deref(),
-            Some("the selected turn is missing or unsupported by codex")
-        );
-    }
-
-    #[tokio::test]
-    async fn spoofed_local_connection_cannot_answer_broker_owned_question() {
-        let (state, _dir) = broker_owned_interaction_state("question-owner", 1961).await;
-        let registered = state
-            .connection_manager
-            .register_question(
-                "question-owner",
-                vec![crate::acp::question::QuestionSpec {
-                    id: "choice".into(),
-                    question: "Choose".into(),
-                    header: "Choice".into(),
-                    multi_select: false,
-                    options: vec![],
-                    is_secret: false,
-                    recovery: None,
-                    allow_other: true,
-                }],
-            )
-            .await
-            .expect("question registered");
-
-        let spoofed = acp_answer_question(
-            Extension(state.clone()),
-            Json(AcpAnswerQuestionParams {
-                connection_id: "local-spoof".into(),
-                question_id: registered.question_id.clone(),
-                answer: Default::default(),
-                generation: None,
-                lease_id: None,
-            }),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(spoofed.code, AppErrorCode::InteractionAlreadyResolved);
-        assert!(state
-            .connection_manager
-            .pending_question_parent_connection_id(&registered.question_id)
-            .await
-            .is_some());
-
-        let unfenced_owner = acp_answer_question(
-            Extension(state),
-            Json(AcpAnswerQuestionParams {
-                connection_id: "question-owner".into(),
-                question_id: registered.question_id,
-                answer: Default::default(),
-                generation: None,
-                lease_id: None,
-            }),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(
-            unfenced_owner.code,
-            AppErrorCode::SharedSessionProtocolRequired
-        );
-    }
-
-    #[tokio::test]
-    async fn spoofed_local_connection_cannot_answer_broker_owned_plan_approval() {
-        let (state, _dir) = broker_owned_interaction_state("plan-owner", 1962).await;
-        let registered = state
-            .connection_manager
-            .register_plan_approval("plan-owner", "tool-call".into(), "plan".into())
-            .await
-            .expect("plan approval registered");
-
-        let spoofed = acp_answer_plan_approval(
-            Extension(state.clone()),
-            Json(AcpAnswerPlanApprovalParams {
-                connection_id: "local-spoof".into(),
-                approval_id: registered.approval_id.clone(),
-                answer: crate::acp::plan_approval::PlanApprovalAnswer {
-                    decision: crate::acp::plan_approval::PlanApprovalDecision::Approve,
-                    feedback: None,
-                },
-                generation: None,
-                lease_id: None,
-            }),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(spoofed.code, AppErrorCode::InteractionAlreadyResolved);
-        assert_eq!(
-            state
-                .connection_manager
-                .pending_plan_approval_parent_connection_id(&registered.approval_id)
-                .await
-                .as_deref(),
-            Some("plan-owner")
-        );
-
-        let unfenced_owner = acp_answer_plan_approval(
-            Extension(state),
-            Json(AcpAnswerPlanApprovalParams {
-                connection_id: "plan-owner".into(),
-                approval_id: registered.approval_id,
-                answer: crate::acp::plan_approval::PlanApprovalAnswer {
-                    decision: crate::acp::plan_approval::PlanApprovalDecision::Approve,
-                    feedback: None,
-                },
-                generation: None,
-                lease_id: None,
-            }),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(
-            unfenced_owner.code,
-            AppErrorCode::SharedSessionProtocolRequired
-        );
-    }
-
-    #[test]
-    fn prompt_params_deserialize_camel_case_fields() {
-        let params: AcpPromptParams = serde_json::from_value(serde_json::json!({
-            "connectionId": "conn-1",
-            "blocks": [{"type": "text", "text": "delegate this"}],
-            "folderId": 7,
-            "conversationId": 9,
-            "clientMessageId": "optimistic-1"
-        }))
-        .unwrap();
-
-        assert_eq!(params.connection_id, "conn-1");
-        assert_eq!(params.folder_id, Some(7));
-        assert_eq!(params.client_message_id.as_deref(), Some("optimistic-1"));
-    }
-
-    #[test]
-    fn an_older_clients_agent_mentions_sidecar_is_ignored_not_rejected() {
-        // The sidecar was removed; a client that still posts it must keep
-        // working, since routing now comes from the prompt's own visible link.
-        let params: AcpPromptParams = serde_json::from_value(serde_json::json!({
-            "connectionId": "conn-1",
-            "blocks": [{
-                "type": "text",
-                "text": "ask [@Antigravity](codeg://agent/antigravity)"
-            }],
-            "agentMentions": [{"agentType": "codex", "proof": "whatever"}]
-        }))
-        .expect("an unknown field must not fail the request");
-
-        let mut blocks = params.blocks;
-        append_agent_routes(&mut blocks, true);
-
-        // The frame follows the VISIBLE link, so the stale sidecar's `codex`
-        // has no effect either way.
-        assert_eq!(blocks.len(), 2);
-        let crate::acp::types::PromptInputBlock::Text { text } = &blocks[1] else {
-            panic!("expected a routing text block");
-        };
-        assert!(text.contains(r#"{"agentType":"antigravity"}"#));
-        assert!(!text.contains("codex"));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Custom ACP agents (user-registered). See `commands::custom_agents`.
 // ---------------------------------------------------------------------------
@@ -3107,8 +2684,83 @@ pub async fn acp_current_platform() -> Json<String> {
     Json(custom_agent_commands::acp_current_platform_core())
 }
 
+/// Constructs a process-free registered shared root for HTTP integration
+/// tests. The feature gate keeps the fake driver surface out of production
+/// builds while allowing `tests/shared_session_http.rs` to exercise the real
+/// router and manager registration path.
+#[cfg(any(test, feature = "test-utils"))]
+pub async fn registered_shared_spawn_attempt_for_http_test(
+    connection_id: String,
+    connection_incarnation: String,
+    launch: crate::acp::manager::SharedConnectLaunch,
+    existing_public_state: Option<
+        Arc<tokio::sync::RwLock<crate::acp::session_state::SessionState>>,
+    >,
+    route_bootstrap_rx: tokio::sync::oneshot::Receiver<
+        crate::acp::connection::RouteBootstrapOutcome,
+    >,
+    agent_stderr: Option<String>,
+) -> crate::acp::connection::RegisteredSpawnAttempt {
+    let state = match existing_public_state {
+        Some(state) => {
+            let mut replacement = crate::acp::session_state::SessionState::new(
+                connection_id.clone(),
+                launch.agent_type,
+                launch.working_dir.clone().map(std::path::PathBuf::from),
+                "shared-server".into(),
+                launch.folder_id,
+            );
+            replacement.connection_incarnation = connection_incarnation.clone();
+            replacement.set_route_plan_snapshot(&launch.launch_inputs.route_plan);
+            state
+                .write()
+                .await
+                .prepare_registered_replacement(replacement);
+            state
+        }
+        None => {
+            let mut state = crate::acp::session_state::SessionState::new(
+                connection_id.clone(),
+                launch.agent_type,
+                launch.working_dir.clone().map(std::path::PathBuf::from),
+                "shared-server".into(),
+                launch.folder_id,
+            );
+            state.connection_incarnation = connection_incarnation.clone();
+            state.set_route_plan_snapshot(&launch.launch_inputs.route_plan);
+            Arc::new(tokio::sync::RwLock::new(state))
+        }
+    };
+    if let Some(agent_stderr) = agent_stderr {
+        state
+            .write()
+            .await
+            .apply_event(&crate::acp::types::AcpEvent::Error {
+                message: agent_stderr,
+                agent_type: launch.agent_type.as_wire().into_owned(),
+                code: Some("agent_stderr".into()),
+                details: None,
+                terminal: false,
+            });
+    }
+    let (_session_started_tx, session_started_rx) = tokio::sync::oneshot::channel();
+    crate::acp::connection::RegisteredSpawnAttempt {
+        connection_id,
+        connection_incarnation,
+        state,
+        emitter: crate::web::event_bridge::EventEmitter::Noop,
+        handshake: crate::acp::connection::SpawnHandshake {
+            session_started_rx,
+            route_bootstrap_rx,
+        },
+        route_plan: launch.launch_inputs.route_plan,
+        driver_start_tx: None,
+        child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+    }
+}
+
 #[cfg(test)]
-mod skill_save_tests {
+mod tests {
 
     use super::*;
 
@@ -3116,6 +2768,7 @@ mod skill_save_tests {
 
     /// The editor reopens what it just saved from this response, so the web
     /// endpoint must return the saved item as the desktop command does.
+    #[cfg(not(windows))] // a home of its own: `skills::test_support::hermetic_home_vars`
     #[tokio::test]
     async fn skill_save_returns_the_item_the_web_editor_needs() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3128,7 +2781,17 @@ mod skill_save_tests {
             "layout": "markdown_file"
         }))
         .unwrap();
-        let response = acp_save_agent_skill(Json(params)).await.unwrap();
+        // The handler announces the change through the server's emitter, and
+        // the save consults Codeg's skill store: under a home of the test's own.
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let state = Arc::new(AppState::new_for_test(db, tmp.path().join("data")));
+        let home = tempfile::tempdir().unwrap();
+        let response = temp_env::async_with_vars(
+            crate::skills::test_support::hermetic_home_vars(home.path()),
+            acp_save_agent_skill(Extension(state), Json(params)),
+        )
+        .await
+        .unwrap();
         let value = serde_json::to_value(response.0).unwrap();
         assert_eq!(value["id"], "web-skill");
         assert_eq!(value["scope"], "project");

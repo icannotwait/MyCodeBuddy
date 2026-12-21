@@ -578,6 +578,7 @@ describe("handle_send_forwards_display_text_and_effective_locale", () => {
           folderId: 1,
           conversationId: 2,
           clientMessageId: "m1",
+          onDispatch: expect.any(Function),
           promptContext: {
             visibleText: "README.md task",
             locale: "zh_cn",

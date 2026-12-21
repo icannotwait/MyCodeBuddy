@@ -6,6 +6,7 @@ use tokio::sync::Semaphore;
 use crate::app_error::{AppCommandError, AppErrorCode};
 
 pub(crate) const FILE_BASE64_DEFAULT_MAX_BYTES: usize = 20_000_000;
+#[allow(dead_code)]
 pub(crate) const FILE_BASE64_MAX_BYTES: usize = 100_000_000;
 const FILE_IO_MAX_CONCURRENT_OPS: usize = 8;
 

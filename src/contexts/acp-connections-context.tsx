@@ -13,8 +13,10 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
+  useState,
   type ReactNode,
 } from "react"
 import { useTranslations } from "next-intl"
@@ -71,10 +73,13 @@ import {
 import {
   acpConnect,
   acpConnectOrAttach,
+  acpCursorTrustWorkspace,
   acpGetAgentStatus,
   acpPrompt,
+  acpPromptOutcome,
   acpSetMode,
   acpSetConfigOption,
+  acpSetComposerMode,
   acpGoalControl,
   acpCancel,
   acpCancelQueuedPrompt,
@@ -94,7 +99,9 @@ import {
   openSettingsWindow,
   type AcpDisconnectLease,
   type AcpDisconnectOrigin,
+  type PromptRewindTarget,
 } from "@/lib/api"
+import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import {
   getSharedClientIdentity,
   newSharedRequestId,
@@ -120,10 +127,7 @@ import {
   type StreamingPerfReport,
 } from "@/lib/perf/streaming-perf-report"
 import { denormalizeSnapshot } from "@/lib/snapshot-denormalize"
-import {
-  filterSessionConfigOptions,
-  isHiddenSessionConfigOptionId,
-} from "@/lib/session-config-filter"
+import { filterSessionConfigOptions } from "@/lib/session-config-filter"
 import { buildDelegationSeedEnvelopes } from "@/lib/delegation-seed"
 import { reduceToolWatchdogProjection as reduceToolWatchdogProjectionMap } from "@/lib/tool-watchdog-projection"
 import { isNewerDiagnostic as isNewerDiagnosticProjection } from "@/lib/tool-watchdog-diagnostic"
@@ -149,12 +153,16 @@ import {
   resolveRuntimeConversationIdForOwnership,
   useConversationRuntimeStore,
 } from "@/stores/conversation-runtime-store"
-import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import {
+  delegatesPermission,
+  delegatesPlan,
+  delegatesQuestion,
+} from "@/lib/ask-delegate"
 import type {
   AgentType,
   AcpAgentStatus,
   AcpEvent,
-  AcpEventDeliverySource,
+  AskDelegate,
   ActiveDelegationState,
   AsyncTaskDelta,
   AsyncTaskRecord,
@@ -175,11 +183,13 @@ import type {
   PlanApprovalAnswer,
   SessionConfigKindInfo,
   SessionConfigOptionInfo,
+  SessionConfigSelectOptionInfo,
   SessionFailureRecord,
   SessionModeStateInfo,
   SessionUsageUpdateInfo,
   MessageTurn,
   PromptCapabilitiesInfo,
+  PromptHandle,
   AcceptedConnectionFrame,
   AcceptedEventFrame,
   DesktopAcpEventBatch,
@@ -197,6 +207,7 @@ import type {
   PromptEnqueueResult,
   AcpConnectOrAttachResponse,
   SharedSessionPhase,
+  AcpEventDeliverySource,
 } from "@/lib/types"
 import {
   dismissSessionFailures,
@@ -232,6 +243,7 @@ import { presentSessionNotice, splitHeadline } from "@/lib/session-notices"
 import { presentPluginLoadFailures } from "@/lib/plugin-load-failures"
 import {
   acpErrorNotifiesDesktop,
+  cursorUntrustedFolder,
   isFailedTurnVerdict,
   isTurnFailureCode,
   rejectedPromptText,
@@ -239,6 +251,11 @@ import {
   type AcpErrorLevel,
 } from "@/lib/acp-error-presentation"
 import { dismissNotification, notify, type NotifyAction } from "@/lib/notify"
+import {
+  admittedOrThrow,
+  PermissionAnswerRefusedError,
+  promptSendArgs,
+} from "@/lib/extensions/acp-compat"
 import { useAlertContext, type AlertAction } from "@/contexts/alert-context"
 import {
   appendLiveToolRawOutput,
@@ -271,12 +288,20 @@ import {
 } from "@/lib/window-attention"
 import {
   getSavedPrefsForConnect,
-  saveModePreference,
   saveConfigPreference,
 } from "@/lib/selector-prefs-storage"
 import { rememberAdvertisedCommands } from "@/lib/advertised-commands-store"
+import { blockingPrompts } from "@/lib/blocking-prompts"
+import {
+  buildAttentionIndex,
+  EMPTY_ATTENTION_INDEX,
+  sameAttentionIndex,
+  type AttentionCandidate,
+  type AttentionIndex,
+} from "@/lib/conversation-attention"
 import { rememberModelLabels } from "@/lib/model-label-store"
 import { useActiveFolder } from "@/contexts/active-folder-context"
+import { noteTurnFailure } from "@/lib/usage-limits/turn-failures"
 
 /**
  * A session id we are willing to interpolate into a shell command we hand the
@@ -321,6 +346,11 @@ export interface ToolCallInfo {
    */
   images: ToolCallImage[]
 }
+
+type PermissionToolContext = Pick<
+  ToolCallInfo,
+  "tool_call_id" | "title" | "kind" | "raw_input" | "meta"
+>
 
 export interface PendingPermission {
   request_id: string
@@ -468,7 +498,24 @@ export interface ConnectionState {
   status: ConnectionStatus
   promptCapabilities: PromptCapabilitiesInfo
   supportsFork: boolean
+  /** Whether a sent message can be edited and resent in place
+   *  (`_session/rewind`; see the `rewind_supported` event). */
+  supportsRewind: boolean
   selectorsReady: boolean
+  /**
+   * The composer's pending mode pick on this connection (codeg#1179): a mode
+   * the user picked for a persisted conversation, which the tab applies at
+   * its next send. Recorded by the backend (`acp_set_composer_mode`), carried
+   * on the snapshot, cleared by the backend once the agent's mode reached it.
+   * Absent / `null` when there is none.
+   */
+  composerModeId?: string | null
+  /**
+   * True while a draft's first send is being admitted (`beginFirstSend` →
+   * `releaseFirstSend`): the surfaces disable the mode / option selectors so
+   * the prompt runs with exactly what was showing at submit.
+   */
+  selectorsLocked?: boolean
   sessionId: string | null
   modes: SessionModeStateInfo | null
   configOptions: SessionConfigOptionInfo[] | null
@@ -491,9 +538,17 @@ export interface ConnectionState {
    * phone for as long as the agent CLI runs. Set by `remote_control`, cleared
    * by its `null`, by a fork (codeg closes the session it leaves) and when the
    * connection goes. While it is set the idle sweep leaves the connection
-   * alone. The backend keeps the same value for the snapshot.
+   * alone — unless it started with the session on its own (`at_startup`,
+   * 0.113.0). The backend keeps the same value for the snapshot.
    */
   remoteControl: RemoteControlInfo | null
+  /**
+   * The usage-limits report this session's own login draws on (its passive
+   * binding; an extension's `session.open.before` may have moved it off the
+   * configured account). Set by `usage_limits_report`, once per connection;
+   * absent or `null` while there is none. The composer's limits follow it.
+   */
+  usageReportId?: string | null
   liveMessage: LiveMessage | null
   /** Final live message admitted by a runtime-owned turn_complete commit. */
   acceptedCompletionMessageId?: string | null
@@ -527,6 +582,12 @@ export interface ConnectionState {
    *  blocked on). Set from a `plan_approval_request` event or a snapshot's
    *  `pending_plan_approval`; cleared on `plan_approval_resolved` or turn end. */
   pendingPlanApproval: PendingPlanApprovalState | null
+  /** What the assistant that dispatched this session answers here for the
+   *  owner (personal agent 7.3.1): its questions and plan approvals are not
+   *  notified here — one forwarded to the owner (`ask_forwarded`) is the
+   *  assistant's own notification (1.13). Set from an `ask_delegate` event
+   *  or a snapshot's `ask_delegate`. */
+  askDelegate?: AskDelegate | null
   claudeApiRetry: ClaudeApiRetryState | null
   /** AIR typed session failure table (see `lib/session-failures.ts` for the
    *  merge/settle contract). Retained resolved — entries double as per-id
@@ -692,7 +753,7 @@ export interface ConnectionState {
    * out-of-turn stand-in. Cleared when the next prompting turn starts.
    * `null` when empty (the common case allocates nothing).
    */
-  outOfTurnToolCalls: ReadonlyMap<string, ToolCallInfo> | null
+  outOfTurnToolCalls: ReadonlyMap<string, PermissionToolContext> | null
   /**
    * Whether a turn has run on this connection: it has been `prompting` at
    * least once, or the snapshot it was hydrated from says one has (it is
@@ -1285,6 +1346,11 @@ type Action =
        *  late `plan_approval_resolved` from wiping a freshly-raised approval). */
       approvalId?: string
     }
+  | {
+      type: "SET_ASK_DELEGATE"
+      contextKey: string
+      askDelegate: AskDelegate | null
+    }
   | { type: "SESSION_STARTED"; contextKey: string; sessionId: string }
   | {
       /** Backend bound a draft/live connection to a persisted conversation row. */
@@ -1326,7 +1392,18 @@ type Action =
       contextKey: string
       supported: boolean
     }
+  | {
+      type: "REWIND_SUPPORTED"
+      contextKey: string
+      supported: boolean
+    }
   | { type: "MODE_CHANGED"; contextKey: string; modeId: string }
+  | {
+      type: "COMPOSER_MODE_CHANGED"
+      contextKey: string
+      modeId: string | null
+    }
+  | { type: "SELECTORS_LOCKED"; contextKey: string; locked: boolean }
   | {
       type: "CONFIG_OPTION_CHANGED"
       contextKey: string
@@ -1356,11 +1433,20 @@ type Action =
       message: string
       /** The agent's own words, as opposed to codeg's verdict. */
       fromAgent: boolean
+      /** `message` also streamed as reply text, which the line replaces
+       *  (`SessionFailureRecord.echoed_in_reply`). */
+      echoedInReply?: boolean
+      /** The failure record's category is `limit`. */
+      limit?: boolean
+      failedAt?: number
     }
   | {
       type: "CLAUDE_API_RETRY"
       contextKey: string
       retry: ClaudeApiRetryState | null
+      /** The retried failure's account, which also streamed as reply text
+       *  and is cut out of the live message (`turn_retrying.echoed_in_reply`). */
+      echoedText?: string
     }
   | {
       // A `session`-kind `error` event (see `routeAcpError`), localized.
@@ -1417,6 +1503,11 @@ type Action =
       type: "REMOTE_CONTROL"
       contextKey: string
       remoteControl: RemoteControlInfo | null
+    }
+  | {
+      type: "USAGE_LIMITS_REPORT"
+      contextKey: string
+      reportId: string
     }
   | {
       type: "EVENT_APPLIED"
@@ -1545,6 +1636,12 @@ const STREAM_FLUSH_BLOCK_CHARS = 16
  * window it pre-empts.
  */
 const STREAM_QUEUE_CAP = 256
+/**
+ * Backstop for the frame `tool_call_update` batches wait for. A visible page's
+ * frame comes first; a hidden page runs none, and the browser stretches this
+ * timer to its own hidden-page cadence instead.
+ */
+const TOOL_CALL_UPDATE_FLUSH_FALLBACK_MS = 250
 
 /**
  * What the next batch will re-render, in prose-equivalent characters, read off
@@ -1711,6 +1808,13 @@ function localizeBackendErrorMessage(
       return translate("backendErrors.agentRuntimeOutdated", {
         agent: agentLabel,
       })
+    // Cursor refused to open a session in a folder it does not trust.
+    // The folder rides in the backend's message, after a fixed prefix.
+    case "cursor_workspace_trust_required":
+      return translate("backendErrors.cursorWorkspaceTrustRequired", {
+        agent: agentLabel,
+        path: cursorUntrustedFolder(message) ?? message,
+      })
     case "sdk_not_installed":
       return translate("blocked.sdkMissing", { agent: agentLabel })
     case "platform_not_supported":
@@ -1751,6 +1855,10 @@ function localizeBackendErrorMessage(
       })
     case "turn_failed_empty_metadata":
       return translate("backendErrors.turnFailedEmptyMetadata", {
+        agent: agentLabel,
+      })
+    case "turn_failed_empty_hook":
+      return translate("backendErrors.turnFailedEmptyHook", {
         agent: agentLabel,
       })
     case "grok_model_switch_incompatible_agent":
@@ -2044,7 +2152,7 @@ function fillStrippedEditInput(
 
 function mergePermissionToolCallWithLiveInfo(
   toolCall: unknown,
-  liveInfo: ToolCallInfo | null
+  liveInfo: PermissionToolContext | null
 ): unknown {
   if (!liveInfo) return toolCall
 
@@ -2110,7 +2218,7 @@ function mergePermissionToolCallWithLiveInfo(
 
 function mergePendingPermissionWithLiveInfo(
   pendingPermission: PendingPermission | null,
-  liveInfo: ToolCallInfo | null
+  liveInfo: PermissionToolContext | null
 ): PendingPermission | null {
   if (!pendingPermission || !liveInfo) return pendingPermission
   const permissionCallId = extractPermissionToolCallId(
@@ -2238,6 +2346,87 @@ function samePlanEntries(a: PlanEntryInfo[], b: PlanEntryInfo[]): boolean {
   return true
 }
 
+/**
+ * One select entry against another, everything rendered included: a model
+ * entry's `reasoning_efforts` sets the effort range on its row, and an agent
+ * can change it without touching anything else (a codex catalog refresh that
+ * gives an unselected model another level) — a push swallowed here would leave
+ * the row's range stale.
+ */
+function sameSelectEntry(
+  a: SessionConfigSelectOptionInfo,
+  b: SessionConfigSelectOptionInfo
+): boolean {
+  if (
+    a.value !== b.value ||
+    a.name !== b.name ||
+    a.description !== b.description
+  ) {
+    return false
+  }
+  const left = a.reasoning_efforts ?? null
+  const right = b.reasoning_efforts ?? null
+  if (left === right) return true
+  if (!left || !right) return false
+  return (
+    (left.recommended ?? null) === (right.recommended ?? null) &&
+    left.values.length === right.values.length &&
+    left.values.every((level, index) => level === right.values[index])
+  )
+}
+
+/**
+ * The session modes once they follow the agent's mode selector (a `select`
+ * under the `mode` category or id), when that selector names one of the
+ * session's own modes — the live twin of the backend's `SessionState`
+ * handling of `SessionConfigOptions`. Antigravity 1.5.2 answers a mode pick
+ * made through the selector without a `current_mode_update` (#1309). Grok's
+ * effort list shares the category, but its values are no mode, so it never
+ * moves one. Returns `modes` itself when nothing changes.
+ */
+function isModeOption(option: SessionConfigOptionInfo): boolean {
+  return option.category === "mode" || option.id === "mode"
+}
+
+/**
+ * The options with every mode selector that lists `modeId` pointed at it —
+ * the live twin of `SessionState`'s handling of `ModeChanged`: Antigravity
+ * 1.5.2 answers `session/set_mode` with `{}` and pushes no option list
+ * (#1309). Returns `options` itself when nothing changes.
+ */
+export function modeOptionsPointedAt(
+  options: SessionConfigOptionInfo[],
+  modeId: string
+): SessionConfigOptionInfo[] {
+  let next: SessionConfigOptionInfo[] | null = null
+  options.forEach((option, i) => {
+    if (!isModeOption(option) || option.kind.type !== "select") return
+    const kind = option.kind
+    const listed =
+      kind.options.some((o) => o.value === modeId) ||
+      kind.groups.some((g) => g.options.some((o) => o.value === modeId))
+    if (!listed || kind.current_value === modeId) return
+    next ??= [...options]
+    next[i] = { ...option, kind: { ...kind, current_value: modeId } }
+  })
+  return next ?? options
+}
+
+export function modesFollowingModeOption(
+  modes: SessionModeStateInfo | null,
+  options: SessionConfigOptionInfo[]
+): SessionModeStateInfo | null {
+  if (!modes) return modes
+  for (const option of options) {
+    if (!isModeOption(option) || option.kind.type !== "select") continue
+    const value = option.kind.current_value
+    if (!modes.available_modes.some((mode) => mode.id === value)) continue
+    if (value === modes.current_mode_id) return modes
+    return { ...modes, current_mode_id: value }
+  }
+  return modes
+}
+
 function sameConfigOptions(
   a: SessionConfigOptionInfo[] | null,
   b: SessionConfigOptionInfo[]
@@ -2284,13 +2473,7 @@ function sameConfigOptions(
     if (leftKind.groups.length !== rightKind.groups.length) return false
 
     for (let j = 0; j < leftKind.options.length; j += 1) {
-      const lo = leftKind.options[j]
-      const ro = rightKind.options[j]
-      if (
-        lo.value !== ro.value ||
-        lo.name !== ro.name ||
-        lo.description !== ro.description
-      ) {
+      if (!sameSelectEntry(leftKind.options[j], rightKind.options[j])) {
         return false
       }
     }
@@ -2301,15 +2484,7 @@ function sameConfigOptions(
       if (lg.group !== rg.group || lg.name !== rg.name) return false
       if (lg.options.length !== rg.options.length) return false
       for (let k = 0; k < lg.options.length; k += 1) {
-        const lgo = lg.options[k]
-        const rgo = rg.options[k]
-        if (
-          lgo.value !== rgo.value ||
-          lgo.name !== rgo.name ||
-          lgo.description !== rgo.description
-        ) {
-          return false
-        }
+        if (!sameSelectEntry(lg.options[k], rg.options[k])) return false
       }
     }
   }
@@ -2421,6 +2596,49 @@ function rollbackLiveMessageAttempt(prev: LiveMessage): LiveMessage {
   const retainedLength = boundary + 1
   if (retainedLength === prev.content.length) return prev
   return { ...prev, content: prev.content.slice(0, retainedLength) }
+}
+
+/**
+ * `content` without the failure account `message` a reply chunk told (see
+ * `SessionFailureRecord.echoed_in_reply`): its LAST occurrence in the last
+ * main-thread text block is cut out — anything the agent appended after it
+ * (Antigravity's citation notice) stays — and the block goes once nothing is
+ * left. Returned as is (same reference) when there is no such occurrence.
+ *
+ * With `continued` (a retry: the agent is about to be asked to continue, and
+ * its reply streams on into this block) what is left ends a paragraph, so the
+ * continued reply neither runs into the text before it nor lands on a line it
+ * would break (a closing code fence).
+ *
+ * The backend's `drop_echoed_failure_text` (`acp/session_state.rs`) is the
+ * same rule, so a snapshot and a watching client agree; keep them in step.
+ */
+export function dropEchoedFailureText(
+  content: LiveContentBlock[],
+  message: string,
+  continued = false
+): LiveContentBlock[] {
+  const account = message.trim()
+  if (!account) return content
+  let index = -1
+  for (let i = content.length - 1; i >= 0; i--) {
+    const block = content[i]
+    if (block.type === "text" && block.parentToolUseId === undefined) {
+      index = i
+      break
+    }
+  }
+  if (index < 0) return content
+  const block = content[index] as Extract<LiveContentBlock, { type: "text" }>
+  const at = block.text.lastIndexOf(account)
+  if (at < 0) return content
+  const before = block.text.slice(0, at).trimEnd()
+  const after = block.text.slice(at + account.length).trimStart()
+  const joined = before && after ? `${before}\n\n${after}` : before || after
+  const rest = joined && continued ? `${joined.trimEnd()}\n\n` : joined
+  return rest
+    ? content.map((b, i) => (i === index ? { ...block, text: rest } : b))
+    : content.filter((_, i) => i !== index)
 }
 
 /** Shared empty `steeredMessageIds`, so a turn that steers nothing (almost all
@@ -2725,9 +2943,9 @@ export function __resetToolWatchdogNotifyDedupeForTests(): void {
 /** Upsert one out-of-turn tool-call info into the bounded registry,
  *  evicting the oldest entry past the cap. Returns a fresh map. */
 function recordOutOfTurnToolCall(
-  existing: ReadonlyMap<string, ToolCallInfo> | null,
-  info: ToolCallInfo
-): ReadonlyMap<string, ToolCallInfo> {
+  existing: ReadonlyMap<string, PermissionToolContext> | null,
+  info: PermissionToolContext
+): ReadonlyMap<string, PermissionToolContext> {
   const next = new Map(existing ?? [])
   next.delete(info.tool_call_id)
   next.set(info.tool_call_id, info)
@@ -2856,6 +3074,7 @@ function reduceSingleAction(
           embedded_context: false,
         },
         supportsFork: false,
+        supportsRewind: false,
         selectorsReady: false,
         sessionId: null,
         modes: null,
@@ -3162,6 +3381,7 @@ function reduceSingleAction(
           embedded_context: false,
         },
         supportsFork: false,
+        supportsRewind: false,
         selectorsReady: true,
         sessionId: null,
         modes: null,
@@ -3287,6 +3507,12 @@ function reduceSingleAction(
         action.patch.selectorsReady || current.selectorsReady
       const mergedSupportsFork =
         action.patch.supportsFork || current.supportsFork
+      const mergedSupportsRewind =
+        action.patch.supportsRewind || current.supportsRewind
+      // Fill-null like `modes`: set once per connection, by an event a
+      // refresh may have missed.
+      const mergedUsageReportId =
+        current.usageReportId ?? action.patch.usageReportId ?? null
       const mergedModes = current.modes ?? action.patch.modes
       const mergedConfigOptions =
         current.configOptions ?? action.patch.configOptions
@@ -3388,6 +3614,8 @@ function reduceSingleAction(
         if (
           mergedSelectorsReady === current.selectorsReady &&
           mergedSupportsFork === current.supportsFork &&
+          mergedSupportsRewind === current.supportsRewind &&
+          mergedUsageReportId === (current.usageReportId ?? null) &&
           mergedModes === current.modes &&
           mergedConfigOptions === current.configOptions &&
           mergedAvailableCommands === current.availableCommands &&
@@ -3410,10 +3638,11 @@ function reduceSingleAction(
           promptCapabilities: mergedPromptCapabilities,
           selectorsReady: mergedSelectorsReady,
           supportsFork: mergedSupportsFork,
-          conversationId: mergedConversationId,
+          supportsRewind: mergedSupportsRewind,
+          usageReportId: mergedUsageReportId,
+          hasPrompted: mergedHasPrompted,
           sessionFailures: mergedSessionFailures,
           sharedSession: mergedSharedSession,
-          hasPrompted: mergedHasPrompted,
           toolApprovals: mergedToolApprovals,
           asyncTasks: mergedAsyncTasks,
         })
@@ -3479,10 +3708,15 @@ function reduceSingleAction(
         pendingPermission: hydratedPendingPermission,
         pendingAskQuestion: action.patch.pendingAskQuestion,
         pendingPlanApproval: action.patch.pendingPlanApproval,
+        askDelegate: action.patch.askDelegate ?? null,
         pendingUserMessage: action.patch.pendingUserMessage,
         promptCapabilities: mergedPromptCapabilities,
         selectorsReady: mergedSelectorsReady,
+        // Current state like `status`: the backend's recorded composer pick.
+        composerModeId: action.patch.composerModeId,
         supportsFork: mergedSupportsFork,
+        supportsRewind: mergedSupportsRewind,
+        usageReportId: mergedUsageReportId,
         hasPrompted: mergedHasPrompted,
         // Staleness is a current-state field (like status): apply the snapshot's
         // value on the fresh path. `configStaleDismissed` is client-local and
@@ -3915,17 +4149,12 @@ function reduceSingleAction(
       // the garbled-timeline bug), but its context is still recorded so a
       // background permission request can render command/diff details.
       if (conn.status !== "prompting") {
-        const info: ToolCallInfo = {
+        const info: PermissionToolContext = {
           tool_call_id: action.tool_call_id,
           title: action.title,
           kind: action.kind,
-          status: action.status,
-          content: action.content,
           raw_input: action.raw_input,
-          ...replaceLiveToolRawOutput(action.raw_output),
-          locations: action.locations,
           meta,
-          images: action.images ?? [],
         }
         const next = writableConnections(state, mutateUnpublished)
         next.set(action.contextKey, {
@@ -4042,30 +4271,13 @@ function reduceSingleAction(
       // flips back.
       if (conn.status !== "prompting") {
         const existing = conn.outOfTurnToolCalls?.get(action.tool_call_id)
-        const merged: ToolCallInfo = existing
-          ? {
-              ...existing,
-              title: action.title ?? existing.title,
-              status: action.status ?? existing.status,
-              content: action.content ?? existing.content,
-              raw_input: action.raw_input ?? existing.raw_input,
-              locations: action.locations ?? existing.locations,
-              meta: action.meta ?? existing.meta,
-              images: action.images !== null ? action.images : existing.images,
-            }
-          : {
-              tool_call_id: action.tool_call_id,
-              title: action.title ?? action.fallback_title,
-              kind: action.fallback_kind,
-              status: action.status ?? "pending",
-              content: action.content,
-              raw_input: action.raw_input,
-              raw_output_chunks: [],
-              raw_output_total_bytes: 0,
-              locations: action.locations,
-              meta: action.meta,
-              images: action.images ?? [],
-            }
+        const merged: PermissionToolContext = {
+          tool_call_id: action.tool_call_id,
+          title: action.title ?? existing?.title ?? action.fallback_title,
+          kind: existing?.kind ?? action.fallback_kind,
+          raw_input: action.raw_input ?? existing?.raw_input ?? null,
+          meta: action.meta ?? existing?.meta ?? null,
+        }
         const next = writableConnections(state, mutateUnpublished)
         next.set(action.contextKey, {
           ...conn,
@@ -4371,6 +4583,17 @@ function reduceSingleAction(
       return next
     }
 
+    case "SET_ASK_DELEGATE": {
+      const conn = state.get(action.contextKey)
+      if (!conn) return state
+      const next = new Map(state)
+      next.set(action.contextKey, {
+        ...conn,
+        askDelegate: action.askDelegate,
+      })
+      return next
+    }
+
     case "CLEAR_PLAN_APPROVAL": {
       const conn = state.get(action.contextKey)
       if (!conn) return state
@@ -4462,12 +4685,17 @@ function reduceSingleAction(
     case "SESSION_CONFIG_OPTIONS": {
       const conn = state.get(action.contextKey)
       if (!conn) return state
-      if (sameConfigOptions(conn.configOptions, action.configOptions)) {
+      const modes = modesFollowingModeOption(conn.modes, action.configOptions)
+      if (
+        modes === conn.modes &&
+        sameConfigOptions(conn.configOptions, action.configOptions)
+      ) {
         return state
       }
       const next = writableConnections(state, mutateUnpublished)
       next.set(action.contextKey, {
         ...conn,
+        modes,
         configOptions: action.configOptions,
       })
       return next
@@ -4550,17 +4778,56 @@ function reduceSingleAction(
       return next
     }
 
+    case "REWIND_SUPPORTED": {
+      const conn = state.get(action.contextKey)
+      if (!conn) return state
+      if (conn.supportsRewind === action.supported) return state
+      const next = new Map(state)
+      next.set(action.contextKey, {
+        ...conn,
+        supportsRewind: action.supported,
+      })
+      return next
+    }
+
+    case "COMPOSER_MODE_CHANGED": {
+      const conn = state.get(action.contextKey)
+      if (!conn) return state
+      if ((conn.composerModeId ?? null) === action.modeId) return state
+      const next = new Map(state)
+      next.set(action.contextKey, { ...conn, composerModeId: action.modeId })
+      return next
+    }
+
+    case "SELECTORS_LOCKED": {
+      const conn = state.get(action.contextKey)
+      if (!conn) return state
+      if ((conn.selectorsLocked ?? false) === action.locked) return state
+      const next = new Map(state)
+      next.set(action.contextKey, { ...conn, selectorsLocked: action.locked })
+      return next
+    }
+
     case "MODE_CHANGED": {
       const conn = state.get(action.contextKey)
       if (!conn?.modes) return state
-      if (conn.modes.current_mode_id === action.modeId) return state
-      const next = writableConnections(state, mutateUnpublished)
+      const configOptions = conn.configOptions
+        ? modeOptionsPointedAt(conn.configOptions, action.modeId)
+        : conn.configOptions
+      if (
+        conn.modes.current_mode_id === action.modeId &&
+        configOptions === conn.configOptions
+      ) {
+        return state
+      }
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
         modes: {
           ...conn.modes,
           current_mode_id: action.modeId,
         },
+        configOptions,
       })
       return next
     }
@@ -4697,6 +4964,12 @@ function reduceSingleAction(
       if (conn.status !== "prompting") return state
       const message = action.message.trim()
       if (!message) return state
+      // Idempotent, so a reducer run twice notes it once.
+      noteTurnFailure(
+        message,
+        action.limit === true,
+        action.failedAt ?? Date.now()
+      )
       const prev = ensureLiveMessage(conn.liveMessage)
       const current = prev.content.find((block) => block.type === "turn_error")
       // One account per turn. The agent's own words win over codeg's verdict
@@ -4711,13 +4984,19 @@ function reduceSingleAction(
           return state
         }
       }
-      const next = writableConnections(state, mutateUnpublished)
+      // The account already streamed as reply text (Antigravity tells a dead
+      // executor as an ordinary reply chunk, and only its trajectory says it
+      // ended the turn): the line takes those words' place, as on reload.
+      const content = action.echoedInReply
+        ? dropEchoedFailureText(prev.content, message)
+        : prev.content
+      const next = new Map(state)
       next.set(action.contextKey, {
         ...conn,
         liveMessage: {
           ...prev,
           content: [
-            ...prev.content.filter((block) => block.type !== "turn_error"),
+            ...content.filter((block) => block.type !== "turn_error"),
             {
               type: "turn_error" as const,
               message,
@@ -4732,9 +5011,24 @@ function reduceSingleAction(
     case "CLAUDE_API_RETRY": {
       const conn = state.get(action.contextKey)
       if (!conn) return state
+      // The failure the agent is about to be asked to continue past told
+      // itself as reply text (Antigravity): the continued run's reply must
+      // not follow it. Same cut as `TURN_FAILED`'s, and as the backend's.
+      let liveMessage = conn.liveMessage
+      if (action.echoedText && liveMessage) {
+        const content = dropEchoedFailureText(
+          liveMessage.content,
+          action.echoedText,
+          true
+        )
+        if (content !== liveMessage.content) {
+          liveMessage = { ...liveMessage, content }
+        }
+      }
       const next = writableConnections(state, mutateUnpublished)
       next.set(action.contextKey, {
         ...conn,
+        liveMessage,
         claudeApiRetry: action.retry,
       })
       return next
@@ -4969,6 +5263,14 @@ function reduceSingleAction(
       return next
     }
 
+    case "USAGE_LIMITS_REPORT": {
+      const conn = state.get(action.contextKey)
+      if (!conn || conn.usageReportId === action.reportId) return state
+      const next = new Map(state)
+      next.set(action.contextKey, { ...conn, usageReportId: action.reportId })
+      return next
+    }
+
     case "REMOTE_CONTROL": {
       const conn = state.get(action.contextKey)
       if (!conn) return state
@@ -4978,7 +5280,8 @@ function reduceSingleAction(
         (before === null && after === null) ||
         (before !== null &&
           after !== null &&
-          before.session_url === after.session_url)
+          before.session_url === after.session_url &&
+          !before.at_startup === !after.at_startup)
       ) {
         return state
       }
@@ -5590,6 +5893,13 @@ function prepareMappedEnvelope(
         approvalId: e.approval_id,
       })
       break
+    case "ask_delegate":
+      actions.push({
+        type: "SET_ASK_DELEGATE",
+        contextKey,
+        askDelegate: e.delegate ?? null,
+      })
+      break
     case "background_activity": {
       actions.push({
         type: "SET_BACKGROUND_OUTSTANDING",
@@ -5877,6 +6187,7 @@ function prepareMappedEnvelope(
           retryDelayMs: e.retry_delay_ms ?? null,
           reportsError: e.message.trim().length > 0,
         },
+        echoedText: e.echoed_in_reply ? e.message : undefined,
       })
       break
     case "turn_complete": {
@@ -5940,7 +6251,15 @@ function prepareMappedEnvelope(
       // A verdict that the turn FAILED, or a prompt the agent rejected (no
       // code: the message is the agent's own), closes the turn with the
       // failure line (see `TURN_FAILED`); outside a turn the reducer ignores it.
-      if (isFailedTurnVerdict(e.code)) {
+      // A hook stop names the agent's reason, same as the live desktop path.
+      if (e.code === "turn_failed_empty_hook") {
+        actions.push({
+          type: "TURN_FAILED",
+          contextKey,
+          message: e.message,
+          fromAgent: true,
+        })
+      } else if (isFailedTurnVerdict(e.code)) {
         actions.push({
           type: "TURN_FAILED",
           contextKey,
@@ -6121,7 +6440,10 @@ function prepareMappedEnvelope(
         type: "REMOTE_CONTROL",
         contextKey,
         remoteControl: e.remote_control
-          ? { session_url: e.remote_control.session_url ?? null }
+          ? {
+              session_url: e.remote_control.session_url ?? null,
+              ...(e.remote_control.at_startup ? { at_startup: true } : {}),
+            }
           : null,
       })
       break
@@ -6173,6 +6495,39 @@ function resolveContextKeyForConnection(
     if (conn.connectionId === connectionId) return key
   }
   return fallbackKey
+}
+
+function siblingSurfaceKeys(
+  connectionId: string,
+  primaryKey: string,
+  reverseMap: Map<string, ReadonlySet<string>>,
+  connections: ConnectionsMap
+): string[] {
+  const keys = new Set<string>()
+  const mapped = reverseMap.get(connectionId)
+  if (mapped) {
+    for (const key of mapped) keys.add(key)
+  }
+  for (const [key, conn] of connections) {
+    if (conn.connectionId === connectionId) keys.add(key)
+  }
+  keys.delete(primaryKey)
+  return [...keys].filter((key) => connections.has(key))
+}
+
+function mirrorsOntoSiblingSurface(action: FrameAction): boolean {
+  switch (action.type) {
+    case "PERMISSION_REQUEST":
+    case "PERMISSION_CLEARED":
+    case "SET_ASK_QUESTION":
+    case "CLEAR_ASK_QUESTION":
+    case "SET_PLAN_APPROVAL":
+    case "CLEAR_PLAN_APPROVAL":
+    case "SET_ASK_DELEGATE":
+      return true
+    default:
+      return false
+  }
 }
 
 function onlyCursorChanged(
@@ -6737,6 +7092,23 @@ function prepareEventFrame(
       const prepared = prepareMappedEnvelope(contextKey, event, snapshot, env)
       actions.push(...prepared.actions)
       afterCommit.push(...prepared.afterCommit)
+      // The desktop firehose commits to the first reverse-map key. A tab and
+      // its transcript viewer are separate rows of one connection, and a
+      // blocking prompt has to land on both or the viewer's copy never sees
+      // the permission the tab already holds.
+      for (const siblingKey of siblingSurfaceKeys(
+        connFrame.connectionId,
+        contextKey,
+        reverseMap,
+        draft
+      )) {
+        for (const item of prepared.actions) {
+          if (!mirrorsOntoSiblingSurface(item)) continue
+          const mirrored = { ...item, contextKey: siblingKey }
+          actions.push(mirrored)
+          draft = reduceSingleAction(draft, mirrored, false)
+        }
+      }
       for (const item of prepared.actions) {
         draft = reduceSingleAction(draft, item, false)
       }
@@ -7092,6 +7464,13 @@ interface InternalStore {
   activeKey: string | null
   keyListeners: Map<string, Set<() => void>>
   activeKeyListeners: Set<() => void>
+  /** Which persisted conversations are parked on the user right now, folded
+   *  from every connection this window holds (see `conversation-attention`).
+   *  Derived, never persisted: it is a property of live connections, not of the
+   *  conversation row. Kept here rather than recomputed per subscriber because
+   *  the sidebar asks about every row it draws. */
+  attention: AttentionIndex
+  attentionListeners: Set<() => void>
 }
 
 // ── Store API for consumers ──
@@ -7109,6 +7488,19 @@ export interface ConnectionStoreApi {
   getActiveKey(): string | null
   subscribeKey(key: string, cb: () => void): () => void
   subscribeActiveKey(cb: () => void): () => void
+  /**
+   * Which persisted conversations are parked on a decision the user has to make
+   * (see `conversation-attention`), for a surface that marks a whole list at
+   * once (the sidebar). Reference-stable between changes, so it is safe as a
+   * `useSyncExternalStore` snapshot; subscribe ONCE at the list level and pass
+   * each row the boolean it needs rather than subscribing per row.
+   *
+   * Only conversations this window holds a connection for are in it. A session
+   * started by an automation or `codeg-cli` in another process, never opened
+   * here, is unknown to this client and never marked.
+   */
+  getAttention(): AttentionIndex
+  subscribeAttention(cb: () => void): () => void
 }
 
 const ConnectionStoreContext = createContext<ConnectionStoreApi | null>(null)
@@ -7199,7 +7591,29 @@ export interface AcpActionsValue {
     intent?: ConnectionIntent,
     retryObserverDiscovery?: boolean
   ): Promise<void>
-  disconnect(contextKey: string, origin?: AcpDisconnectOrigin): Promise<boolean>
+  /**
+   * Release the connection for `contextKey`. The LOCAL entry always goes away
+   * — a stranded one would make the next `connect()` take its "already
+   * connected" fast path onto a session that may be dead.
+   *
+   * Resolves `true` when the backend teardown is confirmed (including a
+   * connection that was already gone), `false` when it failed for any other
+   * reason and the agent process may still be alive. Callers that report a
+   * restart to the user gate on it; fire-and-forget teardowns ignore it.
+   */
+  disconnect(
+    contextKey: string,
+    reason?: boolean | AcpDisconnectOrigin
+  ): Promise<boolean>
+  /**
+   * Release a connection whose SURFACE went away on its own (a preview tab
+   * replaced by the next single-click in the sidebar) — never a user-intent
+   * teardown. Disconnects viewers and idle owners; a busy owner (prompting
+   * turn, or unresolved background tasks) is left running for the idle sweep,
+   * because `acpDisconnect` kills the agent CLI mid-turn and the agent records
+   * that as an interrupted request. Use `disconnect` when the user asked to
+   * stop.
+   */
   disconnectIfIdle(contextKey: string): Promise<void>
   disconnectAll(): Promise<void>
   sendPrompt(
@@ -7210,14 +7624,46 @@ export interface AcpActionsValue {
       conversationId?: number | null
       clientMessageId?: string | null
       promptContext?: AcpPromptContext
+      rewind?: PromptRewindTarget | null
+      /** A held prompt (plan §7.3): the backend sends what it holds for this
+       *  handle; `blocks` are not sent. Never with `rewind`. */
+      promptHandle?: PromptHandle | null
+      /** Called right before the prompt goes to the backend (after the
+       *  selector changes it waits for): from then on a stop reaches its
+       *  admission. Not called when nothing is sent. */
+      onDispatch?: () => void
     }
   ): Promise<PromptEnqueueResult | null>
   setMode(contextKey: string, modeId: string): Promise<void>
+  /**
+   * Apply a config option pick. `saveAsDefault` also records it as the
+   * new-conversation default — only an explicit pick in a DRAFT does that
+   * (codeg#1179); a pick in an existing conversation is persisted on its row
+   * by the backend and never touches the default.
+   */
   setConfigOption(
     contextKey: string,
     configId: string,
-    valueId: string
+    valueId: string,
+    opts?: { saveAsDefault?: boolean }
   ): Promise<void>
+  /**
+   * Record the composer's pending mode pick for a persisted conversation
+   * (optimistic; rolled back when the backend refuses or vetoes it).
+   * `initial` = a draft's one-time hand-over at its first send. Resolves to
+   * whether the backend applied it.
+   */
+  setComposerMode(
+    contextKey: string,
+    modeId: string | null,
+    opts?: { initial?: boolean }
+  ): Promise<boolean>
+  /** Lock the selectors at `contextKey` for a draft's first send. Returns
+   *  the token `releaseFirstSend` needs. */
+  beginFirstSend(contextKey: string): number
+  /** Release a first-send lock. Idempotent and token-specific: a stale token
+   *  never unlocks a newer attempt. */
+  releaseFirstSend(contextKey: string, token: number): void
   cancel(contextKey: string): Promise<void>
   cancelQueuedPrompt(contextKey: string, queueItemId: string): Promise<void>
   dismissFailedSharedPrompt(contextKey: string, queueItemId: string): void
@@ -7533,9 +7979,18 @@ type TurnFailurePart =
   | {
       kind: "verdict"
       title: string
+      /** The agent's own account behind the verdict, as the second line. */
+      description?: string
       evidence?: string
       /** Buttons of the verdict's own, for a failure no typed record explains. */
       actions?: NotifyAction[]
+      /**
+       * The verdict restates the warning the agent raised during the turn
+       * (`turn_failed_empty_hook`, whose message is that warning's text):
+       * it takes over that notice's notification instead of raising a second
+       * one, when this text is the one the notice told.
+       */
+      explainedBy?: string
     }
 
 /** A connect failure's notification key: one per surface. */
@@ -7558,6 +8013,9 @@ interface TurnFailureState {
   }
   /** codeg's verdict; `paired` once a typed account carries it. */
   verdict?: { key: string; evidence?: string; paired: boolean }
+  /** The last warning or error notice of the turn: its notification's key and
+   *  its headline, for a verdict that restates it (see `explainedBy`). */
+  lastNotice?: { key: string; title: string }
 }
 
 // ── Provider ──
@@ -7569,6 +8027,13 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   const vocabularyT = useTranslations("AgentVocabulary")
   const tChat = useTranslations("Folder.chat")
   const tFailure = useTranslations("Folder.chat.sessionFailure")
+  // Read through a ref by `respondPermission`, so its identity (and the
+  // actions bundle's) does not follow the translator's.
+  const tExtensions = useTranslations("extensions.F0")
+  const tExtensionsRef = useRef(tExtensions)
+  useEffect(() => {
+    tExtensionsRef.current = tExtensions
+  })
   const { activeFolder: folder } = useActiveFolder()
   const folderNameRef = useRef(folder?.name)
   useEffect(() => {
@@ -7690,6 +8155,8 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     activeKey: null,
     keyListeners: new Map(),
     activeKeyListeners: new Set(),
+    attention: EMPTY_ATTENTION_INDEX,
+    attentionListeners: new Set(),
   })
 
   // connectionId → contextKey reverse mapping. Used by the legacy global
@@ -7820,6 +8287,12 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   // at all, so the request as issued would reconnect into a FRESH session and
   // silently abandon the conversation's history.
   const lastConnectParamsRef = useRef(new Map<string, ConnectRequest>())
+  // How many `connect()` calls each contextKey has seen. A notification whose
+  // action reopens a session captures it, so a late click can tell the
+  // request it was raised for from one the surface made since (another
+  // folder, another agent) — `lastConnectParamsRef` alone holds only the
+  // latest.
+  const connectAttemptsRef = useRef(new Map<string, number>())
   // Keys whose disconnect was requested while connect was still in flight
   const abandonedKeysRef = useRef(new Set<string>())
   // Per-key rekey generation distinguishes a connection moved to another
@@ -8002,6 +8475,106 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   }
 
   /**
+   * Rebuild the `conversation → blocking prompt` index from every connection
+   * this window holds, and wake the whole-list subscribers only when the marks
+   * actually changed.
+   *
+   * Called from `dispatch` after each accepted action, so it covers every route
+   * a prompt appears or clears by — the live `question_request` /
+   * `permission_request` / `plan_approval_request` events, their resolutions, a
+   * turn end that clears them, and a snapshot hydrate that arrives while one is
+   * open (the only way a client attaching mid-turn learns of it).
+   *
+   * The conversation id comes off `lastConnectParamsRef`, NOT off an open tab:
+   * a connection outlives its tab (closing a tab whose agent is still busy
+   * keeps it running), and that background case is the whole point. The ref
+   * holds the id `connect()` was given plus the one a first send linked
+   * (`conversation_linked`), both remembered past the surface.
+   */
+  const refreshAttention = useCallback(() => {
+    const store = storeRef.current
+    // Backend connection id → the store key it lives under, so a delegated
+    // child (keyed by its own connection id) can be walked up to the top-level
+    // connection whose conversation the user actually has to open. Several keys
+    // can share one connection id (a tab viewing a work task's connection and
+    // that task's transcript dialog, attached as a self-parented child), so a
+    // top-level entry wins over a child one: the walk must land on a row, not
+    // loop back into the viewer.
+    const keyByConnectionId = new Map<string, string>()
+    for (const [key, conn] of store.connections) {
+      const existing = keyByConnectionId.get(conn.connectionId)
+      if (
+        existing === undefined ||
+        (!conn.isDelegationChild &&
+          store.connections.get(existing)?.isDelegationChild)
+      ) {
+        keyByConnectionId.set(conn.connectionId, key)
+      }
+    }
+    const candidates: AttentionCandidate[] = []
+    for (const [key, conn] of store.connections) {
+      // A connection known to be gone can no longer be answered. Leaving a turn
+      // clears the question and plan cards, but a permission survives the
+      // settle to `disconnected` (the liveness fallback dispatches the status
+      // alone), and marking it would point the user at a prompt that is dead.
+      if (conn.status === "disconnected" || conn.status === "error") continue
+      const prompts = blockingPrompts(conn)
+      let ownerKey: string | undefined = key
+      if (conn.isDelegationChild) {
+        // A sub-agent's prompt is answered from the PARENT conversation's
+        // delegation card (the live-runs chip already reads it as "awaiting
+        // you"), so it marks the parent's row. Skip the walk when the child
+        // waits on nobody — the common case on every dispatch.
+        if (!prompts) continue
+        // A self-parented child is a work-task transcript VIEWER, not a
+        // sub-agent: it answers to no parent row, and when a tab shares its
+        // connection the tab's own entry already carries the prompt. Its
+        // copy is also never settled by the liveness sweep, so routing it
+        // through the tab could revive a mark the tab's settle just dropped.
+        if (conn.parentConnectionId === conn.connectionId) continue
+        // Nested delegations chain child → child → root; the guard only stops
+        // a malformed cycle from spinning.
+        let cursor: ConnectionState = conn
+        const seen = new Set<string>()
+        while (cursor.isDelegationChild && ownerKey !== undefined) {
+          if (seen.has(ownerKey)) {
+            ownerKey = undefined
+            break
+          }
+          seen.add(ownerKey)
+          const parentKey: string | undefined = cursor.parentConnectionId
+            ? keyByConnectionId.get(cursor.parentConnectionId)
+            : undefined
+          const parent =
+            parentKey !== undefined
+              ? store.connections.get(parentKey)
+              : undefined
+          ownerKey = parent ? parentKey : undefined
+          if (parent) cursor = parent
+        }
+        // A child whose parent this window does not hold has no row to mark,
+        // and one whose root has gone has no live card to answer it from.
+        if (
+          ownerKey === undefined ||
+          cursor.status === "disconnected" ||
+          cursor.status === "error"
+        ) {
+          continue
+        }
+      }
+      candidates.push({
+        conversationId:
+          lastConnectParamsRef.current.get(ownerKey)?.conversationId,
+        prompts,
+      })
+    }
+    const next = buildAttentionIndex(candidates)
+    if (sameAttentionIndex(store.attention, next)) return
+    store.attention = next
+    for (const cb of store.attentionListeners) cb()
+  }, [])
+
+  /**
    * Fold backend-resolved identity into the remembered connect params.
    *
    * `connect()` records what the CALLER asked for, and for a new conversation
@@ -8024,8 +8597,13 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       const remembered = lastConnectParamsRef.current.get(contextKey)
       if (!remembered) return
       lastConnectParamsRef.current.set(contextKey, { ...remembered, ...patch })
+      // A connection that was parked on a prompt before its conversation id was
+      // known (a brand-new conversation answers a question in its first turn)
+      // becomes markable exactly now — no `dispatch` follows this event, so
+      // nothing else would fold it in.
+      if (patch.conversationId != null) refreshAttention()
     },
-    []
+    [refreshAttention]
   )
 
   /**
@@ -8153,9 +8731,16 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   const desktopDeliveryFailedRef = useRef(readDesktopDeliveryFailed())
   // Set of refs (not callbacks) so unmount cleanup matches the original
   // registration even when caller-side handler identity changes per render.
-  // Populated by the `useAcpEvent` hook; read by the primary event path
-  // and the buffered-events replay loop.
-  const eventSubscribersRef = useRef<Set<EventSubscriberRef>>(new Set())
+  // Populated by the `useAcpEvent` hook; read by the primary `acp://event`
+  // listener and the buffered-events replay loop. The set is created once as
+  // part of the context value (`eventSubscriberApi`), so the provider can hand
+  // it out without reading the ref during render.
+  const [eventSubscriberApi] = useState<AcpEventSubscriberApi>(() => ({
+    subscribers: new Set(),
+  }))
+  const eventSubscribersRef = useRef<Set<EventSubscriberRef>>(
+    eventSubscriberApi.subscribers
+  )
 
   // Observer tabs are names only. Canonical ACP state, cursor, subscription and
   // reverse routing stay under the backend connection id.
@@ -8545,6 +9130,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           publishedConnectionMapsCount += 1
         }
         for (const effect of reducerEffects) effect()
+        refreshAttention()
         for (const connFrame of frame.connections) {
           const folded = next.get(connFrame.contextKey)?.cancelledTurn
           if (
@@ -9214,6 +9800,97 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     [t]
   )
 
+  /**
+   * The "Trust folder" of Cursor's trust refusal
+   * (`cursor_workspace_trust_required`): the user's explicit decision, and the
+   * only way codeg trusts a folder for Cursor — it writes the marker Cursor's
+   * own interactive prompt writes.
+   *
+   * Then the session is opened again, the way the connect failure's Retry does
+   * it, but only while the surface is still where the refusal left it: holding
+   * the refused connection, ended — or, once the backend has collected that
+   * connection (`connection_gone` removes the entry), still open with no
+   * connect made since the refused one. A surface that closed, or that has
+   * since moved on to another connection or request, must not be restarted
+   * by a late click.
+   * Otherwise the user is told to send their message again.
+   */
+  const trustCursorFolder = useCallback(
+    async ({
+      contextKey,
+      connectionId,
+      attempt,
+      refused,
+      refusalKey,
+      path,
+      agentLabel,
+    }: {
+      contextKey: string
+      /** The refused connection, when the surface held one. */
+      connectionId: string | undefined
+      /** The surface's `connect()` count when the refusal arrived. */
+      attempt: number | undefined
+      /**
+       * The refused connection's agent and folder. The count alone can be a
+       * newer request's — the surface may have switched agents while this one
+       * was still opening — so the request a reopen would make must also be
+       * for what was refused.
+       */
+      refused: { agentType: AgentType; workingDir: string | null } | undefined
+      /** The refusal's notification, taken down once the folder is trusted. */
+      refusalKey: string
+      path: string
+      agentLabel: string
+    }) => {
+      const key = `cursor-trust:${path}`
+      try {
+        await acpCursorTrustWorkspace(path)
+      } catch (err) {
+        notify({
+          level: "error",
+          key,
+          title: t("cursorTrust.failed", { path }),
+          description: err instanceof Error ? err.message : String(err),
+        })
+        return
+      }
+      dismissNotification(refusalKey)
+      // Whichever way the surface holds it, it must still be waiting on the
+      // refused request: nothing connecting, no connect since, and the
+      // request a reopen would make is for the refused agent and folder.
+      const remembered = lastConnectParamsRef.current.get(contextKey)
+      const sameRequest =
+        !connectingKeysRef.current.has(contextKey) &&
+        attempt !== undefined &&
+        connectAttemptsRef.current.get(contextKey) === attempt &&
+        refused !== undefined &&
+        remembered?.agentType === refused.agentType &&
+        (remembered.workingDir ?? null) === refused.workingDir
+      const conn = storeRef.current.connections.get(contextKey)
+      const reopen =
+        sameRequest &&
+        (conn
+          ? connectionId !== undefined &&
+            conn.connectionId === connectionId &&
+            (conn.status === "error" || conn.status === "disconnected")
+          : heldOpenKeys().has(contextKey))
+      notify({
+        level: "info",
+        key,
+        title: t("cursorTrust.trusted", { agent: agentLabel, path }),
+        description: reopen
+          ? t("cursorTrust.reconnecting", { agent: agentLabel })
+          : t("cursorTrust.sendAgain"),
+      })
+      if (reopen) {
+        void reconnectRef.current?.(contextKey).catch(() => {
+          // A failed reconnect publishes (and notifies) its own failure.
+        })
+      }
+    },
+    [heldOpenKeys, t]
+  )
+
   // ── Dispatch (replaces useReducer dispatch) ──
 
   /**
@@ -9248,6 +9925,19 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       const prev = storeRef.current.connections
       const reducerEffects: ReducerEffect[] = []
       const next = connectionsReducer(prev, action, reducerEffects)
+      if (next === prev) return // no change
+
+      if (
+        action.type === "EVENT_APPLIED" ||
+        action.type === "GENERATION_CLOCK_START"
+      ) {
+        // Internal seq-dedup cursor and generation clock only (`useConnection`
+        // already ignores `lastAppliedSeq`): neither deletes keys, touches
+        // attention, or changes a rendered snapshot. Skip the prev-key scan,
+        // the attention walk and the per-token subscriber fan-out.
+        storeRef.current.connections = next
+        return
+      }
 
       // "No entry, no queue." A removed key must not leave deltas armed behind
       // it: they land up to `STREAM_FLUSH_MAX_MS` later, and context keys are
@@ -9275,7 +9965,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       // deltas landed first call `flushStreamingQueue(key)` before removing —
       // `connect()`'s orphan rescue is the one that does, ahead of its rekey.
       if (
-        next !== prev &&
         action.type !== "STREAM_BATCH" &&
         action.type !== "BATCH_TOOL_CALL_UPDATES"
       ) {
@@ -9284,14 +9973,34 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         }
       }
 
-      if (next === prev) return // no change
-
       storeRef.current.connections = next
       if (process.env.NODE_ENV === "test") {
         publishedConnectionMapsCount += 1
       }
       for (const effect of reducerEffects) effect()
 
+      // Fold the new state into the attention index. A streaming batch moves
+      // no prompt (the deltas touch prose, not the cards), so the two hot paths
+      // skip the walk; every other accepted action may have added, moved or
+      // cleared one.
+      if (
+        action.type !== "STREAM_BATCH" &&
+        action.type !== "BATCH_TOOL_CALL_UPDATES"
+      ) {
+        refreshAttention()
+      }
+
+      // Mirror a changed liveMessage into the runtime store OUTSIDE React, so
+      // the keep-alive conversation panel no longer has to re-render per
+      // streaming token just to run a mirror effect. Fires only when the
+      // reference actually changed and a sink is registered for the key; writes
+      // non-null values (turn-end clearing is owned by COMPLETE_TURN, unmount by
+      // removeConversation). `isLive = status === "prompting"`.
+      //
+      // Ordering: mirror BEFORE notifying the connection's key listeners, so the
+      // runtime store is updated before React observes the connection change —
+      // the panel and the runtime-store-driven message list then re-render off a
+      // consistent snapshot (not relying on React batching to reconcile the two).
       const mirrorLiveMessage = (key: string) => {
         const stateKey = observerAliasesRef.current.get(key) ?? key
         const previousConnection = prev.get(stateKey)
@@ -9409,12 +10118,9 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     },
     [
       discardStreamingKey,
-      mirrorLiveMessageForCanonical,
-      replayCurrentLiveMessageToSink,
-      aliasKeysFor,
-      notifyConnectionKeys,
       notifyKeyListeners,
       notifyAllKeyListeners,
+      refreshAttention,
     ]
   )
 
@@ -9472,6 +10178,16 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         storeRef.current.activeKeyListeners.add(cb)
         return () => {
           storeRef.current.activeKeyListeners.delete(cb)
+        }
+      },
+      getAttention() {
+        return storeRef.current.attention
+      },
+      subscribeAttention(cb: () => void) {
+        const { attentionListeners } = storeRef.current
+        attentionListeners.add(cb)
+        return () => {
+          attentionListeners.delete(cb)
         }
       },
     }
@@ -9767,13 +10483,21 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           })
           return
         }
-        const key = state.verdict?.key ?? newKey()
+        const notice = state.lastNotice
+        const key =
+          state.verdict?.key ??
+          (notice &&
+          part.explainedBy !== undefined &&
+          part.explainedBy.trimStart().startsWith(notice.title)
+            ? notice.key
+            : newKey())
         state.verdict = { key, evidence: part.evidence, paired: false }
         state.keys.add(key)
         notify({
           level: "error",
           key,
           title: part.title,
+          description: part.description,
           evidence: part.evidence,
           actions: part.actions,
         })
@@ -9821,6 +10545,21 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           state.verdict?.key === key ? state.verdict.evidence : undefined,
         actions,
       })
+    },
+    []
+  )
+
+  /** A warning or error notice told during the turn: remembered, so a verdict
+   *  that only restates it takes its notification over (see `explainedBy`). */
+  const noteTurnNotice = useCallback(
+    (connectionId: string, key: string, title: string) => {
+      const states = turnFailuresRef.current
+      let state = states.get(connectionId)
+      if (!state) {
+        state = { keys: new Set(), typedKeys: new Map() }
+        states.set(connectionId, state)
+      }
+      state.lastNotice = { key, title }
     },
     []
   )
@@ -9950,6 +10689,13 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   )
 
   // ── RAF batching for tool_call_update events ──
+  const pendingMappedToolCallUpdates = useRef<
+    Array<{
+      contextKey: string
+      envelope: EventEnvelope
+      source: AcpEventDeliverySource
+    }>
+  >([])
   const pendingToolCallUpdates = useRef<
     Array<{
       contextKey: string
@@ -9969,33 +10715,59 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     }>
   >([])
   const toolCallUpdateRafId = useRef<number | null>(null)
+  // A hidden page runs no animation frames (a minimised or tray-hidden window,
+  // a background browser tab), so the frame alone would hold every update of a
+  // turn — and of the background work after it — until the window came back.
+  // The timer drains the batch anyway: the browser clamps it to about once a
+  // second while hidden, and a visible frame beats it.
+  const toolCallUpdateTimerId = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  )
 
-  const flushPendingToolCallUpdates = useCallback(() => {
-    if (pendingToolCallUpdates.current.length === 0) return
+  const cancelToolCallUpdateFlush = useCallback(() => {
     if (toolCallUpdateRafId.current !== null) {
       cancelAnimationFrame(toolCallUpdateRafId.current)
       toolCallUpdateRafId.current = null
     }
+    if (toolCallUpdateTimerId.current !== null) {
+      clearTimeout(toolCallUpdateTimerId.current)
+      toolCallUpdateTimerId.current = null
+    }
+  }, [])
+
+  const flushPendingToolCallUpdates = useCallback(() => {
+    const mapped = pendingMappedToolCallUpdates.current
     const batch = pendingToolCallUpdates.current
+    if (mapped.length === 0 && batch.length === 0) return
+    cancelToolCallUpdateFlush()
+    pendingMappedToolCallUpdates.current = []
     pendingToolCallUpdates.current = []
-    dispatch({ type: "BATCH_TOOL_CALL_UPDATES", actions: batch })
-  }, [dispatch])
+    if (batch.length > 0) {
+      dispatch({ type: "BATCH_TOOL_CALL_UPDATES", actions: batch })
+    }
+    const ingestor = eventIngestorRef.current
+    if (mapped.length > 0 && ingestor) {
+      for (const item of mapped) {
+        ingestor.pushMapped(item.contextKey, [item.envelope], item.source)
+      }
+      if (!holdIngestorFlushForTests) ingestor.flushNow()
+    }
+  }, [cancelToolCallUpdateFlush, dispatch])
 
   const scheduleToolCallUpdateFlush = useCallback(() => {
     if (toolCallUpdateRafId.current !== null) return
-    toolCallUpdateRafId.current = requestAnimationFrame(() => {
-      toolCallUpdateRafId.current = null
+    const flush = () => {
+      cancelToolCallUpdateFlush()
       flushPendingToolCallUpdates()
-    })
-  }, [flushPendingToolCallUpdates])
-
-  useEffect(() => {
-    return () => {
-      if (toolCallUpdateRafId.current !== null) {
-        cancelAnimationFrame(toolCallUpdateRafId.current)
-      }
     }
-  }, [])
+    toolCallUpdateRafId.current = requestAnimationFrame(flush)
+    toolCallUpdateTimerId.current = setTimeout(
+      flush,
+      TOOL_CALL_UPDATE_FLUSH_FALLBACK_MS
+    )
+  }, [cancelToolCallUpdateFlush, flushPendingToolCallUpdates])
+
+  useEffect(() => cancelToolCallUpdateFlush, [cancelToolCallUpdateFlush])
 
   /**
    * Say so when the agent settled a config-option pick somewhere else.
@@ -10346,6 +11118,9 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       switch (e.type) {
         case "status_changed":
           flushStreamingQueue(contextKey)
+          // Updates still batched belong to the turn before this change — a
+          // late result of the last turn's tool must not open the next one.
+          flushPendingToolCallUpdates()
           if (e.status === "prompting") {
             // A new turn: the last one's failures are behind the user now,
             // and if this one fails, that is a new notification.
@@ -10424,18 +11199,9 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           scheduleToolCallUpdateFlush()
           break
         case "feedback_submitted": {
-          // A note that is ALREADY `delivered` when it is submitted was pushed
-          // into the running turn over the native `_session/steering` channel
-          // (`FeedbackItem::new_delivered` is that path's only producer). The
-          // agent has the text as a user message, so the transcript shows it
-          // as one: it closes the assistant turn at this point in the stream
-          // and the reply to it starts a new turn.
-          //
-          // A `pending` note is the cooperative `check_user_feedback` pull
-          // channel — the agent has not read it, and when it does it arrives
-          // as a tool result, never a user message. Those stay in the notes
-          // list above the composer, which is where a reload leaves them too.
-          if (e.item.status !== "delivered") break
+          // Native inputs are user messages. Some adapters acknowledge them
+          // at turn end; a pull note is only ever displayed as a note.
+          if (e.item.status !== "delivered" && e.item.status !== "sent") break
           flushStreamingQueue(contextKey)
           dispatch({
             type: "STEERING_MESSAGE",
@@ -10501,12 +11267,14 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           })
           // A blocked agent is exactly what a notification is for — the sound
           // path had covered this one since it shipped. Body names the agent
-          // only: the question text is the agent's own prose.
+          // only: the question text is the agent's own prose. One the
+          // dispatching assistant answers for the owner waits until it is
+          // forwarded to them (`ask_forwarded`).
           {
             const nc = quiet
               ? null
               : storeRef.current.connections.get(contextKey)
-            if (nc) {
+            if (nc && !delegatesQuestion(nc.askDelegate, e.questions)) {
               void notifyDesktop(
                 "question_request",
                 sessionNotification(contextKey, {
@@ -10548,11 +11316,12 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           // asks under that event's switches rather than a row of its own,
           // and every plan approval reads the same whichever agent raised it.
           // Body names the agent only: the plan is the agent's own prose.
+          // Held back while the dispatching assistant answers it.
           {
             const nc = quiet
               ? null
               : storeRef.current.connections.get(contextKey)
-            if (nc) {
+            if (nc && !delegatesPlan(nc.askDelegate)) {
               void notifyDesktop(
                 "permission_request",
                 sessionNotification(contextKey, {
@@ -10564,6 +11333,20 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
               void requestWindowAttention("permission_request")
             }
           }
+          break
+        case "ask_delegate":
+          dispatch({
+            type: "SET_ASK_DELEGATE",
+            contextKey,
+            askDelegate: e.delegate ?? null,
+          })
+          break
+        case "ask_forwarded":
+          // A question or plan approval the dispatching assistant was
+          // answering is the owner's now. The assistant tells them itself
+          // (1.13): an urgent notification under its own name, routed by
+          // the backend (`personal-agent://notify`) — one here as well
+          // would be the same news twice. The card is already up.
           break
         case "plan_approval_resolved":
           // The approval was answered (this or another window) or canceled.
@@ -10746,12 +11529,16 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             options: e.options,
             queued: e.queued,
           })
-          // Send OS notification when permission approval is needed
+          // Send OS notification when permission approval is needed — except
+          // a plan approval the dispatching assistant answers for the owner.
           {
             const nc = quiet
               ? null
               : storeRef.current.connections.get(contextKey)
-            if (nc) {
+            if (
+              nc &&
+              !delegatesPermission(nc.askDelegate, e.tool_call, e.options)
+            ) {
               const agentLabel = getAgentLabel(nc.agentType)
               // No redacted variant: the body is a fixed localized string
               // plus the agent's name, and names nothing of the user's. (The
@@ -10919,12 +11706,36 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             supported: e.supported,
           })
           break
+        case "usage_limits_report":
+          flushStreamingQueue(contextKey)
+          dispatch({
+            type: "USAGE_LIMITS_REPORT",
+            contextKey,
+            reportId: e.report_id,
+          })
+          break
+        case "rewind_supported":
+          flushStreamingQueue(contextKey)
+          dispatch({
+            type: "REWIND_SUPPORTED",
+            contextKey,
+            supported: e.supported,
+          })
+          break
         case "mode_changed":
           flushStreamingQueue(contextKey)
           dispatch({
             type: "MODE_CHANGED",
             contextKey,
             modeId: e.mode_id,
+          })
+          break
+        case "composer_mode_changed":
+          flushStreamingQueue(contextKey)
+          dispatch({
+            type: "COMPOSER_MODE_CHANGED",
+            contextKey,
+            modeId: e.mode_id ?? null,
           })
           break
         case "plan_update":
@@ -10969,6 +11780,10 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
                 own ||
                 tFailure(sessionFailureCategoryLabelKey(e.record.category)),
               fromAgent: own.length > 0,
+              echoedInReply:
+                own.length > 0 && e.record.echoed_in_reply === true,
+              limit: e.record.category === "limit",
+              failedAt: Date.now(),
             })
           }
           if (quiet || !failureConn) break
@@ -11045,6 +11860,16 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
               : notice.title,
             description: notice.description,
           })
+          // An empty turn this notice accounts for ends on a verdict that
+          // restates it (`turn_failed_empty_hook`); that one takes this
+          // notification over rather than telling it twice.
+          if (notice.level !== "info") {
+            noteTurnNotice(
+              nc?.connectionId ?? contextKey,
+              notice.id,
+              notice.title
+            )
+          }
           break
         }
         case "plugin_load_failures": {
@@ -11125,6 +11950,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
               retryDelayMs: e.retry_delay_ms ?? null,
               reportsError: e.message.trim().length > 0,
             },
+            echoedText: e.echoed_in_reply ? e.message : undefined,
           })
           break
         }
@@ -11191,18 +12017,24 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           // error is raised just before this event), and "finished
           // responding" right behind it was only ever kept off screen by the
           // notifier's 400ms global gap; a cancelled turn is one the user
-          // stopped, from this window. The one failure with no `error` event
-          // is the adapters' disguised `end_turn` carrying a typed terminal
-          // failure (landed just before this event) — that turn failed too.
+          // stopped, from this window. The failures with no `error` event
+          // are the ones a typed terminal failure record (landed just before
+          // this event) reports instead: the adapters' disguised `end_turn`,
+          // and a prompt rejection carrying the record (codex-acp 2.14's
+          // -32003 spend / usage limit, which ends `rejected`; a rejection
+          // without one raised its `error`).
           {
+            const rejected = e.stop_reason === "rejected"
             const nc =
-              quiet || e.stop_reason !== "end_turn"
+              quiet || (e.stop_reason !== "end_turn" && !rejected)
                 ? null
                 : storeRef.current.connections.get(contextKey)
             if (nc) {
               const agentLabel = getAgentLabel(nc.agentType)
               const failure = latestActiveTerminalFailure(nc.sessionFailures)
-              if (failure) {
+              if (rejected && !failure) {
+                // Notified by its own `error` event.
+              } else if (failure) {
                 void notifyDesktop(
                   "error",
                   sessionNotification(contextKey, {
@@ -11249,7 +12081,17 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           // code: the message is the agent's own), closes the turn with the
           // failure line (see `TURN_FAILED`). Store state, so even when
           // `quiet`; outside a turn the reducer ignores it.
-          if (isFailedTurnVerdict(e.code)) {
+          if (e.code === "turn_failed_empty_hook") {
+            // A hook stopped the turn before any reply, as the agent said:
+            // its words (the hook's reason included) close the turn, as a
+            // typed record's do.
+            dispatch({
+              type: "TURN_FAILED",
+              contextKey,
+              message: e.message,
+              fromAgent: true,
+            })
+          } else if (isFailedTurnVerdict(e.code)) {
             dispatch({
               type: "TURN_FAILED",
               contextKey,
@@ -11316,6 +12158,9 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             notifyTurnFailure(connKey, {
               kind: "verdict",
               title: text,
+              description: reason,
+              explainedBy:
+                e.code === "turn_failed_empty_hook" ? e.message : undefined,
               evidence,
               actions:
                 e.code === "turn_failed_auth_required" && signInAgentType
@@ -11339,16 +12184,52 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             break
           }
           const errorAgentType = nc?.agentType
+          // Cursor refused a folder it does not trust: the fix is trusting it,
+          // which only the user decides — the notification offers it, and says
+          // what trusting allows.
+          const untrustedFolder =
+            e.code === "cursor_workspace_trust_required"
+              ? cursorUntrustedFolder(e.message)
+              : null
+          // One per connection and code: the same refusal twice in a row, or
+          // a second surface on the connection, refreshes it instead.
+          const notificationKey = `acp-error:${connKey}:${e.code || e.message}`
+          const refusedAttempt = untrustedFolder
+            ? connectAttemptsRef.current.get(contextKey)
+            : undefined
           notify({
             level: route.level,
-            // One per connection and code: the same refusal twice in a row, or
-            // a second surface on the connection, refreshes it instead.
-            key: `acp-error:${connKey}:${e.code || e.message}`,
+            key: notificationKey,
             title: text,
-            description: reason,
+            description: untrustedFolder
+              ? t("backendErrors.cursorWorkspaceTrustRequiredDetail", {
+                  agent: agentLabel,
+                })
+              : reason,
             evidence,
-            actions:
-              route.opensAgentSettings && errorAgentType
+            actions: untrustedFolder
+              ? [
+                  {
+                    label: t("actions.trustFolder"),
+                    onClick: () => {
+                      void trustCursorFolder({
+                        contextKey,
+                        connectionId: nc?.connectionId,
+                        attempt: refusedAttempt,
+                        refused: nc
+                          ? {
+                              agentType: nc.agentType,
+                              workingDir: nc.workingDir,
+                            }
+                          : undefined,
+                        refusalKey: notificationKey,
+                        path: untrustedFolder,
+                        agentLabel,
+                      })
+                    },
+                  },
+                ]
+              : route.opensAgentSettings && errorAgentType
                 ? [
                     {
                       label: t("actions.openAgentsSettings"),
@@ -11499,7 +12380,10 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             type: "REMOTE_CONTROL",
             contextKey,
             remoteControl: e.remote_control
-              ? { session_url: e.remote_control.session_url ?? null }
+              ? {
+                  session_url: e.remote_control.session_url ?? null,
+                  ...(e.remote_control.at_startup ? { at_startup: true } : {}),
+                }
               : null,
           })
           break
@@ -11510,6 +12394,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       enqueueStreamingAction,
       flushPendingToolCallUpdates,
       flushStreamingQueue,
+      noteTurnNotice,
       notifyTurnFailure,
       rememberResolvedIdentity,
       reportConfigOptionVerdict,
@@ -11521,6 +12406,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       t,
       tChat,
       tFailure,
+      trustCursorFolder,
     ]
   )
 
@@ -11573,13 +12459,31 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       // The flush window only holds live attach ticks (`emitAcpEvent`).
       // Replay (and desktop) must enter the ingestor so provenance survives
       // a deferred commit. Only live attach ticks use the flush window.
+      const toolUpdatesOnly =
+        source === "live" &&
+        events.length > 0 &&
+        events.every((event) => event.type === "tool_call_update")
+      if (toolUpdatesOnly) {
+        for (const envelope of events) {
+          pendingMappedToolCallUpdates.current.push({
+            contextKey,
+            envelope,
+            source,
+          })
+        }
+        scheduleToolCallUpdateFlush()
+        return
+      }
+
       if (!streamingOnly || source !== "live") {
         flushStreamingQueue(contextKey)
+        flushPendingToolCallUpdates()
         ingestor.pushMapped(contextKey, events, source)
         if (flush && !holdIngestorFlushForTests) ingestor.flushNow()
         return
       }
 
+      flushPendingToolCallUpdates()
       for (const event of events) {
         if (!isStreamingEnvelope(event)) continue
         const stamped = prepareEventEnvelope(event)
@@ -11624,8 +12528,10 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     [
       dispatch,
       enqueueStreamingAction,
+      flushPendingToolCallUpdates,
       flushStreamingQueue,
       notifyRawSubscribers,
+      scheduleToolCallUpdateFlush,
     ]
   )
 
@@ -11724,7 +12630,10 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     },
     []
   )
-  seedDelegationsFromSnapshotRef.current = seedDelegationsFromSnapshot
+
+  useLayoutEffect(() => {
+    seedDelegationsFromSnapshotRef.current = seedDelegationsFromSnapshot
+  }, [seedDelegationsFromSnapshot])
 
   const applyAcceptedEventEffects = useCallback(
     (
@@ -11823,10 +12732,19 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           if (event.stop_reason === "end_turn") {
             replaceShadow(settleSessionFailures(shadow(), "warnings"))
           }
-          if (!mayNotify || event.stop_reason !== "end_turn" || !conn) break
+          const rejected = event.stop_reason === "rejected"
+          if (
+            !mayNotify ||
+            (event.stop_reason !== "end_turn" && !rejected) ||
+            !conn
+          ) {
+            break
+          }
           const agentLabel = getAgentLabel(conn.agentType)
           const failure = latestActiveTerminalFailure(shadow())
-          if (failure) {
+          if (rejected && !failure) {
+            // Notified by its own `error` event.
+          } else if (failure) {
             void notifySession("error", {
               body: translate("notificationError", {
                 agent: agentLabel,
@@ -11846,7 +12764,14 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           break
         }
         case "question_request":
-          if (mayNotify && conn) {
+          if (
+            mayNotify &&
+            conn &&
+            !delegatesQuestion(
+              (next.get(shadowKey) ?? conn).askDelegate,
+              event.questions
+            )
+          ) {
             void notifySession("question_request", {
               body: translate("notificationQuestion", {
                 agent: getAgentLabel(conn.agentType),
@@ -11855,7 +12780,11 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           }
           break
         case "plan_approval_request":
-          if (mayNotify && conn) {
+          if (
+            mayNotify &&
+            conn &&
+            !delegatesPlan((next.get(shadowKey) ?? conn).askDelegate)
+          ) {
             void notifySession("permission_request", {
               body: translate("notificationPlanApproval", {
                 agent: getAgentLabel(conn.agentType),
@@ -11864,7 +12793,15 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           }
           break
         case "permission_request":
-          if (mayNotify && conn) {
+          if (
+            mayNotify &&
+            conn &&
+            !delegatesPermission(
+              (next.get(shadowKey) ?? conn).askDelegate,
+              event.tool_call,
+              event.options
+            )
+          ) {
             const agentLabel = getAgentLabel(conn.agentType)
             void notifySession("permission_request", {
               body: `${agentLabel}: ${tChat("permissionDialog.subtitle")}`,
@@ -11981,6 +12918,15 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
               : notice.title,
             description: notice.description,
           })
+          // An empty turn this notice accounts for ends on a verdict that
+          // restates it; that verdict takes this notification over.
+          if (notice.level !== "info") {
+            noteTurnNotice(
+              conn?.connectionId ?? event.connection_id,
+              notice.id,
+              notice.title
+            )
+          }
           break
         }
         case "config_option_rejected": {
@@ -12045,6 +12991,11 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             notifyTurnFailure(connKey, {
               kind: "verdict",
               title: presented.text,
+              description: presented.reason,
+              explainedBy:
+                event.code === "turn_failed_empty_hook"
+                  ? event.message
+                  : undefined,
               evidence: presented.evidence,
               actions:
                 event.code === "turn_failed_auth_required" && signInAgentType
@@ -12068,14 +13019,50 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             break
           }
           const errorAgentType = conn?.agentType
+          // Cursor refused a folder it does not trust: the fix is trusting it,
+          // which only the user decides — the notification offers it, and says
+          // what trusting allows.
+          const untrustedFolder =
+            event.code === "cursor_workspace_trust_required"
+              ? cursorUntrustedFolder(event.message)
+              : null
+          const notificationKey = `acp-error:${connKey}:${event.code || event.message}`
+          const refusedAttempt = untrustedFolder
+            ? connectAttemptsRef.current.get(shadowKey)
+            : undefined
           notify({
             level: presented.route.level,
-            key: `acp-error:${connKey}:${event.code || event.message}`,
+            key: notificationKey,
             title: presented.text,
-            description: presented.reason,
+            description: untrustedFolder
+              ? translate("backendErrors.cursorWorkspaceTrustRequiredDetail", {
+                  agent: agentLabel,
+                })
+              : presented.reason,
             evidence: presented.evidence,
-            actions:
-              presented.route.opensAgentSettings && errorAgentType
+            actions: untrustedFolder
+              ? [
+                  {
+                    label: translate("actions.trustFolder"),
+                    onClick: () => {
+                      void trustCursorFolder({
+                        contextKey: shadowKey,
+                        connectionId: conn?.connectionId,
+                        attempt: refusedAttempt,
+                        refused: conn
+                          ? {
+                              agentType: conn.agentType,
+                              workingDir: conn.workingDir,
+                            }
+                          : undefined,
+                        refusalKey: notificationKey,
+                        path: untrustedFolder,
+                        agentLabel,
+                      })
+                    },
+                  },
+                ]
+              : presented.route.opensAgentSettings && errorAgentType
                 ? [
                     {
                       label: translate("actions.openAgentsSettings"),
@@ -12116,6 +13103,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       }
     },
     [
+      noteTurnNotice,
       notifyTurnFailure,
       rememberResolvedIdentity,
       retireTurnFailures,
@@ -12127,7 +13115,10 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       vocabularyT,
     ]
   )
-  applyAcceptedEventEffectsRef.current = applyAcceptedEventEffects
+
+  useLayoutEffect(() => {
+    applyAcceptedEventEffectsRef.current = applyAcceptedEventEffects
+  }, [applyAcceptedEventEffects])
 
   // Present a snapshot's `last_error` the way the live `error` event would
   // have been presented, before the patch hydrates the store.
@@ -12173,7 +13164,10 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     },
     [t]
   )
-  presentSnapshotPatchRef.current = presentSnapshotPatch
+
+  useLayoutEffect(() => {
+    presentSnapshotPatchRef.current = presentSnapshotPatch
+  }, [presentSnapshotPatch])
 
   // Open a Subscribe-with-Snapshot stream for `connectionId` and route its
   // frames into the store under `contextKey`. Returns the subscription
@@ -12580,7 +13574,10 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     },
     [dispatch, setupAttachSubscription]
   )
-  retryAttachRef.current = retryAttachNow
+
+  useLayoutEffect(() => {
+    retryAttachRef.current = retryAttachNow
+  }, [retryAttachNow])
 
   const retryAttach = useCallback(
     (contextKey: string) => {
@@ -12884,6 +13881,8 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   // sending — forcing them to re-spawn the agent on next message.
   // Touching only bumps last_activity_at; it does not emit any event.
   useEffect(() => {
+    const pending = new Map<string, Set<string>>()
+    let disposed = false
     const timer = setInterval(() => {
       const currentActiveKey = storeRef.current.activeKey
       const currentOpenTabKeys = heldOpenKeys()
@@ -12909,13 +13908,26 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       if (currentActiveKey) consider(currentActiveKey)
       for (const contextKey of currentOpenTabKeys) consider(contextKey)
       for (const { contextKey, connectionId } of toTouch) {
-        void isConnectionLiveOnBackend(connectionId).then((live) => {
-          if (!live) markConnectionGone(contextKey, connectionId)
-        })
+        // A slow IPC must not leave another unresolved probe on every tick.
+        const contexts = pending.get(connectionId) ?? new Set<string>()
+        if (contexts.has(contextKey)) continue
+        contexts.add(contextKey)
+        pending.set(connectionId, contexts)
+        void isConnectionLiveOnBackend(connectionId)
+          .then((live) => {
+            if (!disposed && !live) markConnectionGone(contextKey, connectionId)
+          })
+          .finally(() => {
+            contexts.delete(contextKey)
+            if (contexts.size === 0) pending.delete(connectionId)
+          })
       }
     }, CONNECTION_KEEPALIVE_INTERVAL_MS)
 
-    return () => clearInterval(timer)
+    return () => {
+      disposed = true
+      clearInterval(timer)
+    }
   }, [
     canonicalKey,
     heldOpenKeys,
@@ -13404,34 +14416,25 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       }
 
       for (const { contextKey, connectionId } of toDisconnect) {
-        const leaseConn = storeRef.current.connections.get(contextKey)
-        if (leaseConn?.sharedSession) {
-          acpReleaseLease(
-            connectionId,
-            leaseConn.sharedSession.generation,
-            leaseConn.sharedSession.leaseId
-          ).catch(() => {})
-        } else {
-          acpDisconnect(
-            connectionId,
-            disconnectLeaseWithOrigin(
-              leaseConn ? leaseArgsForDisconnect(leaseConn) : null,
-              "idle_timeout"
+        void acpDisconnect(connectionId, true)
+          .catch((error: unknown) => isConnectionGoneError(error))
+          .then((released) => {
+            if (
+              released === false ||
+              storeRef.current.connections.get(contextKey)?.connectionId !==
+                connectionId
             )
-          ).catch(() => {})
-        }
-        reverseMapRef.current.delete(connectionId)
-        teardownAttachSubscription(contextKey)
-        lastActivityRef.current.delete(contextKey)
-        pendingUnmappedEventsRef.current.delete(connectionId)
-        clearAliasesPointingTo(contextKey)
-        if (connectionId !== contextKey) {
-          clearAliasesPointingTo(connectionId)
-        }
-        // Reclaimed for idleness, not closed: the tab is still open and its
-        // Reconnect button must resume this session, not start a new one.
-        captureIdentityBeforeRemoval(contextKey)
-        dispatch({ type: "CONNECTION_REMOVED", contextKey })
+              return
+            releaseConnectionRoute(connectionId, contextKey)
+            teardownAttachSubscription(contextKey)
+            lastActivityRef.current.delete(contextKey)
+            pendingUnmappedEventsRef.current.delete(connectionId)
+            // Reclaimed for idleness, not closed: the tab is still open and its
+            // Reconnect button must resume this session, not start a new one.
+            captureIdentityBeforeRemoval(contextKey)
+            dispatch({ type: "CONNECTION_REMOVED", contextKey })
+          })
+          .catch(() => {})
       }
     }, IDLE_SWEEP_INTERVAL_MS)
 
@@ -13492,10 +14495,9 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           if (conn && isConnectionBusy(conn)) busy = true
         }
         if (owned && !busy) {
-          acpDisconnect(
-            connectionId,
-            disconnectLeaseWithOrigin(null, "provider_unmount")
-          ).catch(() => {})
+          acpDisconnect(connectionId, {
+            origin: "provider_unmount",
+          }).catch(() => {})
         }
       }
       for (const [, sub] of attachSubs) {
@@ -13807,6 +14809,10 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       // throw: a connect that never produced a store entry is precisely when
       // `reconnect()` has nothing else to go on.
       lastConnectParamsRef.current.set(contextKey, request)
+      connectAttemptsRef.current.set(
+        contextKey,
+        (connectAttemptsRef.current.get(contextKey) ?? 0) + 1
+      )
       if (connectingKeysRef.current.has(contextKey)) {
         // Parked: the call in flight runs this next, unless a newer request
         // replaces it first. The surface is waiting on THIS request from now
@@ -14567,9 +15573,15 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         // need this gate, but the wait is a fast no-op once the initial
         // subscribe resolves.
         await waitForListenerReady()
-        // Ship the user's saved selector preferences (mode + per-config
-        // values, persisted per agentType in localStorage) up to the backend
-        // at connect time. The backend applies them on the freshly-attached
+        // Ship the new-conversation default (mode + per-config values,
+        // persisted per agentType in localStorage) up to the backend at
+        // connect time, with the conversation's id when it is an existing one:
+        // the backend then replays that conversation's OWN stored selection
+        // instead, and uses the default only for a draft or (once) a legacy
+        // conversation that never recorded one (codeg#1179).
+        //
+        // Previously: ship the user's saved selector preferences up to the
+        // backend at connect time. The backend applies them on the freshly-attached
         // session before emitting `session_modes` / `session_config_options`,
         // so by the time the frontend sees those events (or a snapshot frame
         // on the Subscribe-with-Snapshot attach), `current_mode_id` and
@@ -14579,7 +15591,9 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         // regressed when the snapshot path replaced the event path on tab
         // re-open (the snapshot frame doesn't carry a `session_modes` event,
         // so the apply-on-event hook never fired).
-        const savedPrefs = getSavedPrefsForConnect(agentType)
+        // With any one-off selection this surface was opened with (the ask
+        // composer's pick, `setConnectSelection`) laid over the default.
+        const savedPrefs = getSavedPrefsForConnect(agentType, contextKey)
         const coldOwnerOperationId =
           ownerOperationId && ownerOperationId.trim() !== ""
             ? ownerOperationId.trim()
@@ -14603,14 +15617,15 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             sessionId,
             savedPrefs.modeId,
             savedPrefs.configValues,
-            conversationId,
-            delegationRouteOverride,
+            conversationId != null && conversationId > 0
+              ? conversationId
+              : null,
+            request.delegationRouteOverride,
             coldOwnerOperationId
           )
         } catch (spawnErr) {
-          // Session route conflict: another live connection already owns this
-          // conversation under a different route. Attach as viewer/current —
-          // keep its snapshot route; never disconnect except explicit reapply.
+          // Another live connection already owns this conversation under a
+          // different route. Attach as a viewer and keep its snapshot route.
           const appErr = extractAppCommandError(spawnErr)
           if (
             appErr?.code === "session_route_conflict" &&
@@ -14877,13 +15892,19 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       waitForListenerReady,
     ]
   )
-  connectRef.current = connect
 
   const disconnect = useCallback(
     async (
       contextKey: string,
-      origin: AcpDisconnectOrigin = "explicit_user"
-    ) => {
+      reason?: boolean | AcpDisconnectOrigin
+    ): Promise<boolean> => {
+      const onlyIfIdle = reason === true
+      const origin =
+        typeof reason === "string"
+          ? reason
+          : reason === true
+            ? undefined
+            : "explicit_user"
       pendingConnectRequestsRef.current.delete(contextKey)
       // A snapshot fetch still in flight must settle the connect() promise
       // when this surface goes away. Otherwise the caller waits on native
@@ -15018,21 +16039,23 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       // next `connect()` take its "already connected" fast path. Release
       // locally either way, and report whether the backend is actually gone.
       let tornDown = true
-      try {
-        await acpDisconnect(
-          conn.connectionId,
-          disconnectLeaseWithOrigin(leaseArgsForDisconnect(conn), origin)
-        )
-      } catch (error: unknown) {
-        if (!isConnectionGoneError(error)) {
-          console.warn(
-            "[Acp] backend teardown failed, releasing locally:",
-            error
-          )
-          tornDown = false
-        }
-      }
-      reverseMapRef.current.delete(conn.connectionId)
+      const released = await (
+        onlyIfIdle
+          ? acpDisconnect(conn.connectionId, true)
+          : acpDisconnect(
+              conn.connectionId,
+              disconnectLeaseWithOrigin(
+                leaseArgsForDisconnect(conn),
+                origin ?? "explicit_user"
+              )
+            )
+      ).catch((error: unknown) => {
+        if (isConnectionGoneError(error)) return
+        console.warn("[Acp] backend teardown failed, releasing locally:", error)
+        tornDown = false
+      })
+      if (released === false) return false
+      releaseConnectionRoute(conn.connectionId, contextKey)
       teardownAttachSubscription(contextKey)
       lastActivityRef.current.delete(contextKey)
       pendingUnmappedEventsRef.current.delete(conn.connectionId)
@@ -15249,7 +16272,13 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     [connect, disconnect, resolveReconnectRequest, waitForConnectSettled]
   )
 
-  reconnectRef.current = reconnect
+  // Synced in a layout effect rather than during render. Every reader runs
+  // after the commit: `connectRef` from a connect() `finally` (async, so past
+  // any awaiting), `reconnectRef` from a toast's Retry click.
+  useLayoutEffect(() => {
+    connectRef.current = connect
+    reconnectRef.current = reconnect
+  })
 
   const dismissConfigStale = useCallback(
     (contextKey: string) => {
@@ -15347,6 +16376,35 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     teardownAttachSubscription,
   ])
 
+  // The newest setter still in flight per contextKey and selector. A
+  // setter's IPC returns once its command is enqueued on the connection, and
+  // the prompt goes through the same queue — so a prompt issued after the
+  // newest pick of every selector was enqueued runs with what the composer
+  // showed (codeg#1179). Only the NEWEST per selector is waited for: waiting
+  // for a superseded one too would hold the prompt until that stale request
+  // landed. Setters are issued at once, as before; the row records whatever
+  // the session ends up running with.
+  const inflightSettersRef = useRef(
+    new Map<string, Map<string, Promise<unknown>>>()
+  )
+  const trackSetter = useCallback(
+    <T,>(contextKey: string, selector: string, p: Promise<T>): Promise<T> => {
+      let bySelector = inflightSettersRef.current.get(contextKey)
+      if (!bySelector) {
+        bySelector = new Map()
+        inflightSettersRef.current.set(contextKey, bySelector)
+      }
+      const tracked = Promise.resolve(p).finally(() => {
+        const cur = inflightSettersRef.current.get(contextKey)
+        if (cur?.get(selector) === tracked) cur.delete(selector)
+        if (cur && cur.size === 0) inflightSettersRef.current.delete(contextKey)
+      })
+      bySelector.set(selector, tracked)
+      return tracked
+    },
+    []
+  )
+
   const sendPrompt = useCallback(
     async (
       contextKey: string,
@@ -15356,6 +16414,9 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         conversationId?: number | null
         clientMessageId?: string | null
         promptContext?: AcpPromptContext
+        rewind?: PromptRewindTarget | null
+        promptHandle?: PromptHandle | null
+        onDispatch?: () => void
       }
     ) => {
       if (desktopDeliveryFailedRef.current || readDesktopDeliveryFailed()) {
@@ -15372,9 +16433,16 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           "Desktop ACP event listener is not ready; cannot send prompt"
         )
       }
+      const pendingSetters = [
+        ...(inflightSettersRef.current.get(contextKey)?.values() ?? []),
+      ]
+      if (pendingSetters.length > 0) {
+        await Promise.allSettled(pendingSetters)
+      }
       const key = canonicalKey(contextKey)
       const conn = storeRef.current.connections.get(key)
       if (!conn) {
+        if (opts?.rewind) throw new Error("The connection is gone; try again")
         throw Object.assign(new Error(`connection not found: ${contextKey}`), {
           code: CONNECTION_NOT_FOUND_CODE,
         })
@@ -15384,15 +16452,25 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         visibleText: null,
         locale: null,
       }
-      // Begin optimistic sidebar activity only once a real connection exists
-      // and immediately before the ACP wire call. Explicit prompt conversationId
-      // wins over the connection-bound id; rollback the exact token on reject.
       const activity = beginRootConversationActivity(conn, opts?.conversationId)
       try {
+        opts?.onDispatch?.()
         const shared = conn.sharedSession
         const identity = shared
           ? getSharedClientIdentity(shared.connectRequestId)
           : null
+        if (opts?.promptHandle && !shared) {
+          // `acpPrompt`'s contract (rejections included), plus the held prompt
+          // a rerouted send carries (`heldPromptOf`) and a handle to send.
+          const send = promptSendArgs(blocks, opts)
+          admittedOrThrow(
+            await acpPromptOutcome(conn.connectionId, send.blocks, {
+              ...send.options,
+              context: promptContext,
+            })
+          )
+          return null
+        }
         const result = shared
           ? await acpPrompt(
               conn.connectionId,
@@ -15405,12 +16483,9 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
                 generation: shared.generation,
                 leaseId: shared.leaseId,
                 clientInstanceId: identity!.clientInstanceId,
-                // Prompt admission has an idempotency domain separate from
-                // connect-or-attach. The optimistic message id is stable for
-                // a retry of one logical prompt, while a new message gets a
-                // distinct request id.
                 clientRequestId: opts?.clientMessageId ?? newSharedRequestId(),
-              }
+              },
+              opts?.rewind ?? null
             )
           : await acpPrompt(
               conn.connectionId,
@@ -15418,50 +16493,55 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
               opts?.folderId ?? null,
               opts?.conversationId ?? null,
               opts?.clientMessageId ?? null,
-              promptContext
+              promptContext,
+              undefined,
+              opts?.rewind ?? null
             )
         return result
       } catch (e) {
         rollbackRootConversationActivity(activity)
+        if (isConnectionGoneError(e)) {
+          markConnectionGone(key, conn.connectionId)
+        }
         throw e
       }
     },
-    [canonicalKey]
+    [canonicalKey, markConnectionGone]
   )
 
+  // Never writes the new-conversation default: this mostly runs as a send's
+  // catch-up for the composer's mode, and the default is the draft
+  // surfaces' to write at pick time (codeg#1179).
   const setMode = useCallback(
     async (contextKey: string, modeId: string) => {
       const key = canonicalKey(contextKey)
       const conn = storeRef.current.connections.get(key)
       if (!conn) return
-      // Persist user's mode selection to localStorage
-      const modes =
-        conn.modes ?? selectorsCache.get(conn.agentType)?.modes ?? null
-      if (modes) {
-        saveModePreference(conn.agentType, {
-          ...modes,
-          current_mode_id: modeId,
-        })
-      }
       lastActivityRef.current.set(key, Date.now())
       const shared = conn.sharedSession
-      if (shared) {
-        await acpSetMode(conn.connectionId, modeId, {
-          generation: shared.generation,
-          leaseId: shared.leaseId,
-        })
-      } else {
-        await acpSetMode(conn.connectionId, modeId)
-      }
+        ? {
+            generation: conn.sharedSession.generation,
+            leaseId: conn.sharedSession.leaseId,
+          }
+        : null
+      await trackSetter(
+        key,
+        "mode",
+        shared
+          ? acpSetMode(conn.connectionId, modeId, shared)
+          : acpSetMode(conn.connectionId, modeId)
+      )
     },
-    [canonicalKey]
+    [canonicalKey, trackSetter]
   )
 
   const setConfigOption = useCallback(
-    async (contextKey: string, configId: string, valueId: string) => {
-      // Host-hidden options (e.g. Codex fast-mode) must not be toggled or
-      // persisted even if an older agent package still advertises them.
-      if (isHiddenSessionConfigOptionId(configId)) return
+    async (
+      contextKey: string,
+      configId: string,
+      valueId: string,
+      opts?: { saveAsDefault?: boolean }
+    ) => {
       const key = canonicalKey(contextKey)
       const conn = storeRef.current.connections.get(key)
       if (!conn) return
@@ -15471,19 +16551,86 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         configId,
         valueId,
       })
-      // Persist user selection to localStorage so the next `acp_connect`
-      // can ship it back to the backend as a preferred config value.
+      // The pick is the new-conversation default for this agent. An existing
+      // conversation's row is updated by the backend from the same call.
       saveConfigPreference(conn.agentType, configId, valueId)
+      void opts
       lastActivityRef.current.set(key, Date.now())
       const shared = conn.sharedSession
-      if (shared) {
-        await acpSetConfigOption(conn.connectionId, configId, valueId, {
-          generation: shared.generation,
-          leaseId: shared.leaseId,
-        })
-      } else {
-        await acpSetConfigOption(conn.connectionId, configId, valueId)
+        ? {
+            generation: conn.sharedSession.generation,
+            leaseId: conn.sharedSession.leaseId,
+          }
+        : null
+      await trackSetter(
+        key,
+        `config:${configId}`,
+        shared
+          ? acpSetConfigOption(conn.connectionId, configId, valueId, shared)
+          : acpSetConfigOption(conn.connectionId, configId, valueId)
+      )
+    },
+    [canonicalKey, dispatch, trackSetter]
+  )
+
+  const setComposerMode = useCallback(
+    async (
+      contextKey: string,
+      modeId: string | null,
+      opts?: { initial?: boolean }
+    ): Promise<boolean> => {
+      const conn = storeRef.current.connections.get(contextKey)
+      if (!conn) return false
+      const previous = conn.composerModeId ?? null
+      dispatch({ type: "COMPOSER_MODE_CHANGED", contextKey, modeId })
+      lastActivityRef.current.set(contextKey, Date.now())
+      const rollback = () => {
+        const cur = storeRef.current.connections.get(contextKey)
+        if (
+          cur?.connectionId === conn.connectionId &&
+          (cur.composerModeId ?? null) === modeId
+        ) {
+          dispatch({
+            type: "COMPOSER_MODE_CHANGED",
+            contextKey,
+            modeId: previous,
+          })
+        }
       }
+      try {
+        const applied = await acpSetComposerMode(
+          conn.connectionId,
+          modeId,
+          opts?.initial ?? false
+        )
+        if (!applied) rollback()
+        return applied
+      } catch (e) {
+        rollback()
+        throw e
+      }
+    },
+    [dispatch]
+  )
+
+  // First-send locks by contextKey (survives a canvas card replacement).
+  const firstSendTokenRef = useRef(new Map<string, number>())
+  const firstSendSeqRef = useRef(0)
+  const beginFirstSend = useCallback(
+    (contextKey: string) => {
+      firstSendSeqRef.current += 1
+      const token = firstSendSeqRef.current
+      firstSendTokenRef.current.set(contextKey, token)
+      dispatch({ type: "SELECTORS_LOCKED", contextKey, locked: true })
+      return token
+    },
+    [dispatch]
+  )
+  const releaseFirstSend = useCallback(
+    (contextKey: string, token: number) => {
+      if (firstSendTokenRef.current.get(contextKey) !== token) return
+      firstSendTokenRef.current.delete(contextKey)
+      dispatch({ type: "SELECTORS_LOCKED", contextKey, locked: false })
     },
     [canonicalKey, dispatch]
   )
@@ -15652,6 +16799,16 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       } catch (e) {
         if (convergeSharedMutation(key, conn, e)) return
         console.error("[AcpConnections] respondPermission failed:", e)
+        if (e instanceof PermissionAnswerRefusedError) {
+          // The request is still open: the card stays, and the user learns
+          // why the answer did not take.
+          notify({
+            level: "warning",
+            key: `permission-refused:${key}:${requestId}`,
+            title: tExtensionsRef.current("permission.answerRefused"),
+            description: e.reason,
+          })
+        }
         throw e
       }
     },
@@ -15917,6 +17074,9 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       sendPrompt,
       setMode,
       setConfigOption,
+      setComposerMode,
+      beginFirstSend,
+      releaseFirstSend,
       cancel,
       cancelQueuedPrompt,
       dismissFailedSharedPrompt,
@@ -15943,6 +17103,9 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       registerSessionFailureActions,
     }),
     [
+      setComposerMode,
+      beginFirstSend,
+      releaseFirstSend,
       connect,
       disconnect,
       disconnectIfIdle,
@@ -15975,11 +17138,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       dismissSessionFailuresAction,
       registerSessionFailureActions,
     ]
-  )
-
-  const eventSubscriberApi = useMemo<AcpEventSubscriberApi>(
-    () => ({ subscribers: eventSubscribersRef.current }),
-    []
   )
 
   // Install `window.__codegStreamingPerf` only when the test-utils replay

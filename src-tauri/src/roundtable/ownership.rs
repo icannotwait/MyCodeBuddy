@@ -143,7 +143,7 @@ impl RoundtableReadService {
     pub async fn boot_epoch(&self) -> RtResult<u64> {
         let row = self
             .conn
-            .query_one(sea_orm::Statement::from_sql_and_values(
+            .query_one_raw(sea_orm::Statement::from_sql_and_values(
                 sea_orm::DatabaseBackend::Sqlite,
                 "SELECT coordinator_boot FROM rt_schema_meta WHERE singleton = 1",
                 vec![],

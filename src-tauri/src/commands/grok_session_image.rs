@@ -1,3 +1,4 @@
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
@@ -16,7 +17,111 @@ use crate::db::AppDatabase;
 use crate::models::agent::AgentType;
 #[cfg(feature = "tauri-runtime")]
 use crate::parsers::grok::resolve_grok_home_dir;
-use crate::parsers::grok::{locate_grok_session_dir, GrokSessionLocatorError};
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum GrokSessionLocatorError {
+    #[error("Grok sessions scan failed: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("Ambiguous Grok session id at {strictness:?} strictness ({count} matches)")]
+    Ambiguous {
+        strictness: GrokSessionMatchStrictness,
+        count: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GrokSessionMatchStrictness {
+    Strict,
+    Loose,
+}
+
+#[cfg(windows)]
+fn is_unsupported_drive_relative_root_shape(has_root: bool, starts_with_prefix: bool) -> bool {
+    !has_root && starts_with_prefix
+}
+
+#[cfg(windows)]
+fn is_unsupported_drive_relative_sessions_root(path: &Path) -> bool {
+    is_unsupported_drive_relative_root_shape(
+        path.has_root(),
+        matches!(
+            path.components().next(),
+            Some(std::path::Component::Prefix(_))
+        ),
+    )
+}
+
+#[cfg(not(windows))]
+fn is_unsupported_drive_relative_sessions_root(_path: &Path) -> bool {
+    false
+}
+
+pub(crate) fn locate_grok_session_dir(
+    sessions_root: &Path,
+    session_id: &str,
+) -> Result<Option<PathBuf>, GrokSessionLocatorError> {
+    if is_unsupported_drive_relative_sessions_root(sessions_root) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Grok sessions root must not be drive-relative",
+        )
+        .into());
+    }
+    let entries = match fs::read_dir(sessions_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match has_dangling_alias_component(sessions_root) {
+                Ok(false) => return Ok(None),
+                Ok(true) => return Err(error.into()),
+                Err(other) => return Err(other.into()),
+            }
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut strict = Vec::new();
+    let mut loose = Vec::new();
+
+    for entry in entries {
+        let entry = entry?;
+        let group_type = entry.file_type()?;
+        if !group_type.is_dir() && !group_type.is_symlink() {
+            continue;
+        }
+        let candidate = entry.path().join(session_id);
+        let candidate_metadata = match fs::symlink_metadata(&candidate) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if !candidate_metadata.is_dir() && !candidate_metadata.file_type().is_symlink() {
+            continue;
+        }
+        loose.push(candidate.clone());
+
+        match fs::metadata(candidate.join("updates.jsonl")) {
+            Ok(metadata) if metadata.is_file() => strict.push(candidate),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    strict.sort();
+    loose.sort();
+    let (matches, strictness) = if strict.is_empty() {
+        (&loose, GrokSessionMatchStrictness::Loose)
+    } else {
+        (&strict, GrokSessionMatchStrictness::Strict)
+    };
+    match matches.as_slice() {
+        [] => Ok(None),
+        [only] => Ok(Some(only.clone())),
+        many => Err(GrokSessionLocatorError::Ambiguous {
+            strictness,
+            count: many.len(),
+        }),
+    }
+}
 
 pub(crate) const GROK_IMAGE_MAX_BYTES: usize = FILE_BASE64_DEFAULT_MAX_BYTES;
 pub(crate) const GROK_IMAGE_MAX_PIXELS: u64 = 40_000_000;

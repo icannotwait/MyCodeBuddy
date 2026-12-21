@@ -896,9 +896,15 @@ describe("syncTurnMetadata round anchoring", () => {
     mockGet.mockResolvedValue(
       windowedDetail(6, {
         turns: [
-          turn("turn-6", "user", 6),
+          {
+            ...turn("turn-6", "user", 6),
+            blocks: turn("live-a", "user", 6).blocks,
+          },
           reply("turn-7", 7, 100, 1),
-          turn("turn-8", "user", 8),
+          {
+            ...turn("turn-8", "user", 8),
+            blocks: turn("live-c", "user", 8).blocks,
+          },
           reply("turn-9", 9, 200, 2),
           // Another client's prompt and the start of its reply.
           turn("turn-10", "user", 10),
@@ -1006,7 +1012,11 @@ describe("syncTurnMetadata round anchoring", () => {
       legacy([
         turn("turn-0", "user", 0),
         reply("turn-1", 1, 1_000, 1),
-        turn("turn-2", "user", 4),
+        // p2 as recorded: the same words the tab sent.
+        {
+          ...turn("turn-2", "user", 4),
+          blocks: turn("opt-p2", "user", 4).blocks,
+        },
         reply("turn-3", 5, 600_000, 60),
         turn("turn-4", "user", 6),
         reply("turn-5", 7, 5_000, 5),
@@ -1245,7 +1255,7 @@ describe("syncTurnMetadata transcript-lag polling", () => {
     expect(session()?.localTurns[3]?.completed_at).toBe(ts(9))
   })
 
-  it("names EARLIER replies once the lagging tail lands", async () => {
+  it("names EARLIER replies as soon as the next prompt is on disk", async () => {
     vi.useFakeTimers()
     seedBatch()
     mockGet
@@ -1255,13 +1265,15 @@ describe("syncTurnMetadata transcript-lag polling", () => {
     actions().syncTurnMetadata(CID)
     await vi.advanceTimersByTimeAsync(1600)
     await vi.advanceTimersByTimeAsync(3100)
-    // One reply short, the parse can name nothing — including the FIRST
-    // reply, which is no longer the thread tail and therefore greys its
-    // "fork from here" out until it has a name the backend can resolve.
-    expect(session()?.localTurns[1]?.source_turn_id).toBeUndefined()
+    // One reply short, the parse already names the FIRST reply: the second
+    // prompt on disk closes its round. The newest reply is the thread's tail,
+    // which forks where it should unnamed, and stays so once it lands.
+    expect(session()?.localTurns[1]?.source_turn_id).toBe("turn-7")
+    expect(session()?.localTurns[3]?.source_turn_id).toBeUndefined()
     await vi.advanceTimersByTimeAsync(5100)
     expect(session()?.localTurns[1]?.source_turn_id).toBe("turn-7")
-    expect(session()?.localTurns[3]?.source_turn_id).toBe("turn-9")
+    expect(session()?.localTurns[3]?.usage?.input_tokens).toBe(10)
+    expect(session()?.localTurns[3]?.source_turn_id).toBeUndefined()
   })
 
   it("stops as soon as the newest reply is covered", async () => {
@@ -1364,6 +1376,25 @@ describe("syncTurnMetadata transcript-lag polling", () => {
     actions().syncTurnMetadata(CID)
     await vi.advanceTimersByTimeAsync(120_000)
     expect(mockGet).toHaveBeenCalledTimes(5)
+  })
+
+  it("keeps polling for a completion clock the read did not carry", async () => {
+    vi.useFakeTimers()
+    // Tokens arrived, the end-marker has not: the old gate stopped here and the
+    // footer stayed timeless until a reload.
+    seedBatch()
+    const clockless = windowedDetail(BOUNDARY, {
+      turns: parsed.map((t) => ({ ...t, completed_at: null })),
+      turns_total: BOUNDARY + parsed.length,
+    })
+    mockGet
+      .mockResolvedValueOnce(clockless)
+      .mockResolvedValueOnce(clockless)
+      .mockResolvedValue(parseWindow(4))
+    actions().syncTurnMetadata(CID)
+    await vi.advanceTimersByTimeAsync(40_000)
+    expect(mockGet).toHaveBeenCalledTimes(3)
+    expect(session()?.localTurns[3]?.completed_at).toBe(ts(9))
   })
 
   it("cancelling stops the poll mid-schedule", async () => {

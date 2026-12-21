@@ -89,7 +89,7 @@ vi.mock("@/contexts/acp-connections-context", () => ({
 }))
 
 const agentRegistryMock = vi.hoisted(() => ({
-  sortedTypes: ["codex"] as AgentType[],
+  sortedTypes: ["codex", "claude_code"] as AgentType[],
   fresh: true,
 }))
 
@@ -207,6 +207,11 @@ const defaultConversationsMock: DbConversationSummary[] = [
 // to loaded (false) so most tests seed immediately. Individual tests override
 // slices via `useAppWorkspaceStore.setState` (e.g. an empty root list for the
 // loaded-but-empty case).
+beforeEach(() => {
+  agentRegistryMock.sortedTypes = ["codex", "claude_code"]
+  agentRegistryMock.fresh = true
+})
+
 function seedWorkspaceStore() {
   resetFolderTabsStore()
   resetAppWorkspaceStore()
@@ -2555,6 +2560,33 @@ describe("TabProvider tab groups", () => {
     expect(store().groupSelection[g1]).toBe(draft.id)
   })
 
+  it("restores a hand-picked agent as picked, so 'new conversation' keeps it", async () => {
+    // Folder 1 pins "codex": a restored pick has to outrank it, not just match.
+    const first = await renderWithTabs([tabItem(1, 1, true)])
+    act(() => {
+      store().openNewConversationTab(1, "/repo")
+    })
+    const draftId = store().activeTabId!
+    act(() => {
+      store().confirmDraftAgent(draftId, "claude_code")
+    })
+
+    first.unmount()
+    act(() => {
+      resetTabStore()
+    })
+    await renderWithTabs([tabItem(1, 1, true)])
+    act(() => {
+      store().openTab(1, 1, "codex", true)
+    })
+
+    let opened: OpenedDraftTarget | null = null
+    act(() => {
+      opened = store().openNewConversationTab(1, "/repo")
+    })
+    expect(opened).toMatchObject({ tabId: draftId, agentType: "claude_code" })
+  })
+
   // A transient backend failure must not be mistaken for "the user closed
   // everything": the empty tab set would prune every assignment, collapse the
   // layout, write that ruin over the blob, and sweep every per-tab composer key
@@ -3211,6 +3243,7 @@ describe("TabProvider: a conversation moved to another project", () => {
     path: "/data/chat-sessions/2026-11-12/abc",
     git_branch: null,
     default_agent_type: null,
+    last_agent_type: null,
     last_opened_at: "2026-11-12T00:00:00Z",
     sort_order: 99,
     color: "inherit",

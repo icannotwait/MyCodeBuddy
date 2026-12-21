@@ -1,18 +1,8 @@
-use std::sync::Arc;
-
 use sea_orm::DatabaseConnection;
 
 use crate::models::system::AppLocale;
 
-/// Immutable, event-owned snapshot of a completed turn for lifecycle title work.
-/// Built under the SessionState lock at TurnComplete and never re-reads live state.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TurnCompletionSnapshot {
-    pub conversation_id: i32,
-    pub turn_token: String,
-    pub locale: AppLocale,
-    pub final_text: Arc<str>,
-}
+pub use crate::acp::types::TurnCompletionSnapshot;
 
 /// Result of applying a usable completion to an auto-title job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,35 +134,7 @@ pub enum FailureTransition {
     Cancelled,
 }
 
-/// Why a connection was launched. Title capture bypasses internal purposes.
-///
-/// `Roundtable` is service-owned and is not hidden generation. Hidden
-/// generation also strips companion tools and multi-turn behavior the room
-/// still needs; roundtable admission uses its own deny-by-default policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConnectionPurpose {
-    User,
-    Delegation,
-    InternalProbe,
-    InternalTitle,
-    /// Hidden document-translation run (reserved cwd, no UI / MCP injection).
-    InternalTranslate,
-    /// A roundtable member owned by the service, not by an observer window.
-    Roundtable,
-}
-
-impl ConnectionPurpose {
-    /// Title and translate generation share hidden-lifecycle policy (no MCP
-    /// injection, no title capture, suppressed terminal prefix / bg watch,
-    /// auto-decline permissions). Probe is **not** hidden generation — it
-    /// keeps probe-only admission paths.
-    ///
-    /// `Roundtable` is excluded on purpose. It must not capture an ordinary
-    /// conversation, but it is not a hidden-generation session.
-    pub fn is_hidden_generation(self) -> bool {
-        matches!(self, Self::InternalTitle | Self::InternalTranslate)
-    }
-}
+pub use crate::acp::connection_purpose::ConnectionPurpose;
 
 /// Launch-time purpose and optional inherited locale for a connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +142,9 @@ pub struct ConnectionLaunchContext {
     pub purpose: ConnectionPurpose,
     pub inherited_locale: Option<AppLocale>,
     pub delegation_can_spawn_child: bool,
+    /// The personal agent's own connection: companion tools are the
+    /// personal-agent set, and the session is marked before the process starts.
+    pub personal_agent: bool,
 }
 
 impl Default for ConnectionLaunchContext {
@@ -191,6 +156,7 @@ impl Default for ConnectionLaunchContext {
             purpose: ConnectionPurpose::User,
             inherited_locale: Some(AppLocale::En),
             delegation_can_spawn_child: false,
+            personal_agent: false,
         }
     }
 }
@@ -284,6 +250,7 @@ pub async fn user_launch_context_from_db(conn: &DatabaseConnection) -> Connectio
         purpose: ConnectionPurpose::User,
         inherited_locale: Some(language),
         delegation_can_spawn_child: false,
+        personal_agent: false,
     }
 }
 

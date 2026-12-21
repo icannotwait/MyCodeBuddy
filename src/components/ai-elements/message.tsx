@@ -47,6 +47,7 @@ import { normalizeInlineDollarMath } from "./inline-dollar-math"
 import { rehypePluginsAllowingCodeg } from "./rehype-allow-codeg"
 import { remarkAutolinkLocalPaths } from "./remark-autolink-local-paths"
 import { remarkTrimCjkAutolinkTail } from "./remark-cjk-autolink-tail"
+import { remarkInlineCodeHttpLinks } from "./remark-inline-code-http-links"
 import { withRelativeFileLinks } from "./rehype-relative-file-links"
 import { remarkRewriteFileUriLinks } from "./remark-file-uri-links"
 import {
@@ -60,6 +61,8 @@ import { remarkRestoreWindowsPaths } from "./remark-windows-paths"
 import { remarkLocalImages } from "./remark-local-images"
 import { rehypeListDirection } from "./rehype-list-direction"
 import { markdownLocalImageComponents } from "./markdown-local-image"
+import { markdownImageComponents } from "./markdown-image-zoom"
+import { rehypeLinkedImages } from "./rehype-linked-images"
 
 export type MessageProps = HTMLAttributes<HTMLDivElement> & {
   from: UIMessage["role"]
@@ -504,6 +507,9 @@ const remarkPlugins = [
   remarkLocalImages,
   remarkRewriteFileUriLinks,
   remarkTrimCjkAutolinkTail,
+  // After remarkTrimCjkAutolinkTail: a url the backticks delimit is never
+  // trimmed like a bare autolink literal.
+  remarkInlineCodeHttpLinks,
 ]
 
 const remarkPluginsWithLocalPaths = [
@@ -516,6 +522,7 @@ const remarkPluginsWithLocalPaths = [
   remarkLocalImages,
   remarkRewriteFileUriLinks,
   remarkTrimCjkAutolinkTail,
+  remarkInlineCodeHttpLinks,
 ]
 
 // Grok session images are retagged in rehype after harden. remarkLocalImages
@@ -541,6 +548,8 @@ const remarkPluginsForGrokSessionImagesWithLocalPaths = [
 const rehypePlugins = [
   ...rehypePluginsAllowingCodeg(withRelativeFileLinks(defaultRehypePlugins)),
   rehypeListDirection,
+  // Last, so it sees the links sanitize and harden kept.
+  rehypeLinkedImages,
 ]
 const grokSessionImageRehypePlugins = [
   ...rehypePluginsAllowingCodeg(withRelativeFileLinks(defaultRehypePlugins), {
@@ -692,6 +701,7 @@ function MessageResponseImpl({
   const components = useMemo(
     () => ({
       ...markdownLocalImageComponents,
+      ...markdownImageComponents,
       ...props.components,
       ...selectedAppComponents,
       ...scrollportComponents,
@@ -722,8 +732,9 @@ function MessageResponseImpl({
   )
 
   return (
-    <div ref={ref} className="min-w-0">
+    <div ref={ref}>
       <Streamdown
+        key={pipelineKey}
         className={cn(
           // `chat-markdown`: while it streams, its blocks keep the spacing they
           // settle with (globals.css).
@@ -734,17 +745,14 @@ function MessageResponseImpl({
           // `-webkit-match-parent`, which would align an English item in an
           // Arabic list (or the reverse) by the list's side, not its own.
           "[&_li]:text-start",
-          // Streamdown gives `blockquote` its own `border-l-4
-          // border-muted-foreground/30 … italic`, but those class names live in
-          // node_modules, which Tailwind v4 does not scan — so the two border
-          // utilities generate no CSS and a quote renders as bare indented text
-          // with no rule (the `pl-4`/`my-4`/`text-muted-foreground` on the same
-          // element only survive because they happen to be used elsewhere in src).
-          // Re-declare the rule here, where it IS scanned; the descendant selector
-          // also outranks Streamdown's plain utility class. Rule and indent sit
-          // on the quote's start side, which follows its text: in a left-to-right
-          // quote `ps-4` is Streamdown's own `pl-4`; in a right-to-left one `pe-0`
-          // drops that left padding.
+          // Streamdown gives `blockquote` its own `border-s-4
+          // border-muted-foreground/30 ps-4 … italic`, but those class names live
+          // in node_modules, which Tailwind v4 does not scan — so a utility of
+          // theirs only has CSS when src happens to use it too, and the border
+          // ones do not: a quote would render as bare indented text with no rule.
+          // Re-declare the rule and the indent here, where they ARE scanned; the
+          // descendant selector also outranks Streamdown's plain utility classes.
+          // Both sit on the quote's start side, which follows its text.
           // Upright, not italic: CJK has no true italic, so a browser fakes it by
           // skewing, which looks broken.
           "[&_blockquote]:border-s-2 [&_blockquote]:border-border [&_blockquote]:ps-4 [&_blockquote]:pe-0 [&_blockquote]:not-italic",
@@ -761,8 +769,12 @@ function MessageResponseImpl({
         // in the Arabic interface reads left-to-right with its full stop at the
         // end, and an Arabic one in an English interface the other way.
         dir="auto"
-        key={pipelineKey}
+        // Tables grow to their full height: no inner vertical scroll.
+        tableMaxHeight={0}
         {...props}
+        // Merge after spreading props so a caller can still override other
+        // elements, but the link icon + safety routing on `a`, the diagram and
+        // json-render blocks on `pre` and the table's scrollbars always win.
         components={components}
       >
         {normalized}

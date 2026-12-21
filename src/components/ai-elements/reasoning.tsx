@@ -32,6 +32,7 @@ import { LIVE_REMEND, normalizeMathDelimiters } from "./message"
 import { rehypePluginsAllowingCodeg } from "./rehype-allow-codeg"
 import { rehypeListDirection } from "./rehype-list-direction"
 import { remarkTrimCjkAutolinkTail } from "./remark-cjk-autolink-tail"
+import { remarkInlineCodeHttpLinks } from "./remark-inline-code-http-links"
 import { withRelativeFileLinks } from "./rehype-relative-file-links"
 import { remarkRewriteFileUriLinks } from "./remark-file-uri-links"
 import { remarkRestoreWindowsPaths } from "./remark-windows-paths"
@@ -56,6 +57,9 @@ const remarkPlugins = [
   remarkRestoreWindowsPaths,
   remarkRewriteFileUriLinks,
   remarkTrimCjkAutolinkTail,
+  // After remarkTrimCjkAutolinkTail: a url the backticks delimit is never
+  // trimmed like a bare autolink literal.
+  remarkInlineCodeHttpLinks,
   remarkReasoningBreaks,
 ]
 
@@ -118,6 +122,8 @@ export const ReasoningMarkdown = memo(function ReasoningMarkdown({
       // bulleted, the marker inside the text column — outside it, a bullet
       // would sit on the timeline's rail beside a thought.
       dir="auto"
+      // Tables grow to their full height, as in MessageResponse.
+      tableMaxHeight={0}
       className="[&_ul]:list-inside [&_ol]:list-inside [&_ul]:list-disc [&_ol]:list-decimal [&_ul]:ps-2 [&_ol]:ps-2 [&_li]:text-start"
       // The link icon + safety override, and the diagram blocks.
       components={reasoningComponents}

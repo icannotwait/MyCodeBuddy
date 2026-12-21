@@ -12,13 +12,13 @@ use std::sync::{Arc, Mutex};
 use roundtable_protocol::{AttemptId, Epoch, ErrorCode, RoomId, RtResult};
 use tokio::sync::{mpsc, RwLock};
 
-use crate::acp::agent_process::{plan_roundtable_process, spawn_roundtable_process};
 use crate::acp::connection::{ConnectionCommand, LaneOwnedPermit, LaneSender};
 use crate::acp::host_tools_policy::roundtable_interactive_permission;
 use crate::acp::manager::ConnectionManager;
 use crate::acp::types::PromptInputBlock;
 use crate::acp::SessionState;
 use crate::auto_title::ConnectionPurpose;
+use crate::roundtable::process::{plan_roundtable_process, spawn_roundtable_process};
 use crate::roundtable::PreparedSandbox;
 
 pub use crate::acp::host_tools_policy::InteractivePermission;
@@ -72,7 +72,7 @@ pub struct PreparedRoundtableConnection {
     pub owner: ConnectionOwner,
     pub compatibility_label: String,
     pub policy: RoundtableLaunchPolicy,
-    pub launch: crate::acp::agent_process::RoundtableProcessPlan,
+    pub launch: crate::roundtable::process::RoundtableProcessPlan,
     pub manifest: super::capabilities::LaunchCapabilityManifestV1,
     pub state: Arc<RwLock<SessionState>>,
     cmd_tx: LaneSender<ConnectionCommand>,
@@ -245,10 +245,11 @@ pub fn try_enqueue(prepared: PreparedPrompt) -> Result<TurnGeneration, QueueReje
     owned_permit.send(ConnectionCommand::Prompt {
         blocks: prompt.blocks,
         user_message: None,
-        mark_awaiting_reply: false,
-        bypass_autonomous_hold: false,
-        turn_generation,
         internal_suffix: Vec::new(),
+        reply_token: None,
+        receipt: None,
+        extension_frames: Vec::new(),
+        origin: None,
     });
     Ok(TurnGeneration(turn_generation))
 }

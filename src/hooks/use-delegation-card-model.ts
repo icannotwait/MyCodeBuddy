@@ -114,6 +114,11 @@ export interface DelegationIdentity {
   /** The assistant's name when the delegation started: the fallback for a row
    *  the assistants store does not hold. */
   assistantName: string | null
+  /** The owner's assistant it ran as (its uid), looked up on the roster;
+   *  with it, `assistantId` is that assistant's row. Null for a plain agent
+   *  delegation and for one from before them (then `assistantId` is the
+   *  collaboration settings' assistant). */
+  botUid: string | null
 }
 
 export type DelegationLifecycleStatus = "running" | "ok" | "err"
@@ -722,6 +727,7 @@ export function buildDelegationCardModel(input: {
     | (DelegationBinding & {
         assistantId?: number | null
         assistantName?: string | null
+        botUid?: string | null
       })
     | undefined
   const assistantId =
@@ -741,7 +747,17 @@ export function buildDelegationCardModel(input: {
     toolOutput?.agentType ??
     parsedMeta?.agentType ??
     agentTypeFromRunSnapshot(effectiveRunSnapshot)
-  const identity: DelegationIdentity = { agentType, assistantId, assistantName }
+  const identity: DelegationIdentity = {
+    agentType,
+    assistantId,
+    assistantName,
+    botUid:
+      assistantBinding?.botUid ??
+      parsedInput.botUid ??
+      toolOutput?.botUid ??
+      effectiveMeta?.botUid ??
+      null,
+  }
   // Cold recovery may only have summary error_code — fold projection last.
   // Correlation failures never mint a run snapshot; surface the wire code from
   // the parent tool outcome so the badge is not mislabeled as spawn/unresumable.
@@ -1190,6 +1206,7 @@ export function useDelegationCardModel(
 
   // Build the same sticky merge used by the final model before subscribing;
   // recoverable terminal records must keep the shared ticker alive.
+  // eslint-disable-next-line react-hooks/purity -- elapsed time is refreshed when the running ticker re-renders
   const previewNowMs = Date.now()
   const previewModel = mergeDelegationWorkUnitModel({
     model: buildDelegationCardModel({
@@ -1235,6 +1252,7 @@ export function useDelegationCardModel(
 
   return useMemo(
     () => {
+      // eslint-disable-next-line react-hooks/purity -- tickerVersion is the clock; this reads it when the ticker re-renders
       const nowMs = Date.now()
       return mergeDelegationWorkUnitModel({
         model: buildDelegationCardModel({
